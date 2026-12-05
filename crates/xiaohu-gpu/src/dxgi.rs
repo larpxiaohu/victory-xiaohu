@@ -1189,7 +1189,11 @@ pub mod focus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::slot;
+
+    fn slot<F: Copy>(object: &Object, offset: usize) -> F {
+        // SAFETY: test helper reading a COM vtable slot at byte `offset` on static `Object`.
+        unsafe { std::mem::transmute_copy(&*object.table().add(offset / std::mem::size_of::<usize>())) }
+    }
 
     type Indexed = extern "system" fn(This, u32, *mut This) -> HRESULT;
 

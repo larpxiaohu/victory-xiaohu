@@ -15,7 +15,10 @@
 //! nothing; nothing runs on recording threads.
 
 mod font;
+mod menu_ui;
 pub mod perf;
+
+pub use menu_ui::{MenuIcon, MenuRow, MenuView, RowControl, SidebarTab, render_menu_rgba};
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -107,24 +110,34 @@ enum Place {
 
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
-struct Slot {
-    shown: AtomicBool,
-    panel: Mutex<Option<(u64, Panel)>>,
+#[derive(Clone)]
+enum Content {
+    Grid(Panel),
+    Menu(MenuView),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+struct Slot {
+    shown: AtomicBool,
+    content: Mutex<Option<(u64, Content)>>,
+}
+
+static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), content: Mutex::new(None) } }; 3];
 /// Whether any panel shows: the one thing present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put(place: Place, panel: Panel) {
+fn put_content(place: Place, content: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    *slot.content.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, content));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
+}
+
+fn put(place: Place, panel: Panel) {
+    put_content(place, Content::Grid(panel));
 }
 
 fn take_away(place: Place) {
@@ -137,6 +150,12 @@ fn take_away(place: Place) {
 /// shown there.
 pub fn show(panel: Panel) {
     put(Place::Middle, panel);
+}
+
+/// Shows the structured Xiaohu glass settings menu (`MenuView`) in the middle
+/// from the next present on, rendered with proportional typography & SDF icons.
+pub fn show_menu(view: MenuView) {
+    put_content(Place::Middle, Content::Menu(view));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -328,7 +347,7 @@ pub(crate) struct Picture {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+pub(super) fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
     let ox = qx.max(0.0);
@@ -361,7 +380,7 @@ fn sd_triangle(px: f32, py: f32, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32))
 }
 
 #[inline]
-fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+pub(super) fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
 }
 
@@ -375,15 +394,15 @@ fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     ]
 }
 
-struct Canvas<'a> {
-    pixels: &'a mut [[u8; 4]],
-    width: i32,
-    height: i32,
+pub(super) struct Canvas<'a> {
+    pub(super) pixels: &'a mut [[u8; 4]],
+    pub(super) width: i32,
+    pub(super) height: i32,
 }
 
 impl<'a> Canvas<'a> {
     #[inline]
-    fn blend_px(&mut self, x: i32, y: i32, src: [u8; 4]) {
+    pub(super) fn blend_px(&mut self, x: i32, y: i32, src: [u8; 4]) {
         if x < 0 || y < 0 || x >= self.width || y >= self.height || src[3] == 0 {
             return;
         }
@@ -420,7 +439,7 @@ impl<'a> Canvas<'a> {
     }
 
     #[inline]
-    fn blend_cov(&mut self, x: i32, y: i32, col: [u8; 4], cov: f32) {
+    pub(super) fn blend_cov(&mut self, x: i32, y: i32, col: [u8; 4], cov: f32) {
         if cov <= 0.002 {
             return;
         }
@@ -430,7 +449,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
+    pub(super) fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
         let x0 = x0.clamp(0, self.width);
         let x1 = x1.clamp(0, self.width);
         let y0 = y0.clamp(0, self.height);
@@ -452,7 +471,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn round_rect(
+    pub(super) fn round_rect(
         &mut self,
         x0: f32,
         y0: f32,
@@ -512,7 +531,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn round_rect_hgrad(
+    pub(super) fn round_rect_hgrad(
         &mut self,
         x0: f32,
         y0: f32,
@@ -570,7 +589,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
+    pub(super) fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
         let ix0 = (cx - r - 1.0).floor().max(0.0) as i32;
         let iy0 = (cy - r - 1.0).floor().max(0.0) as i32;
         let ix1 = (cx + r + 1.0).ceil().min(self.width as f32) as i32;
@@ -587,7 +606,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn glow_dot(&mut self, cx: f32, cy: f32, r: f32, halo: f32, col: [u8; 4]) {
+    pub(super) fn glow_dot(&mut self, cx: f32, cy: f32, r: f32, halo: f32, col: [u8; 4]) {
         let pad = r + halo + 1.0;
         let ix0 = (cx - pad).floor().max(0.0) as i32;
         let iy0 = (cy - pad).floor().max(0.0) as i32;
@@ -760,7 +779,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Geometric Xiaohu V-wing amber emblem for the header bar.
-    fn draw_xiaohu_emblem(&mut self, cx: f32, cy: f32, s: f32) {
+    pub(super) fn draw_xiaohu_emblem(&mut self, cx: f32, cy: f32, s: f32) {
         self.glow_dot(cx, cy, 3.5 * s, 16.0 * s, [248, 174, 36, 92]);
         let gold_hi = [255, 218, 104, 255];
         let gold_mid = [250, 176, 34, 255];
@@ -1271,17 +1290,17 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 fn picture(
     place: Place,
     drawn: u64,
-    draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
+    draw: impl FnOnce(&Content) -> Option<(Picture, u32)>,
 ) -> Option<(u64, Picture, u32)> {
-    let (number, panel) = {
-        let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
+    let (number, content) = {
+        let slot = SLOTS[place as usize].content.lock().unwrap_or_else(|e| e.into_inner());
+        let (number, content) = slot.as_ref()?;
         if *number == drawn {
             return None;
         }
-        (*number, panel.clone())
+        (*number, content.clone())
     };
-    let (picture, inset) = draw(&panel)?;
+    let (picture, inset) = draw(&content)?;
     Some((number, picture, inset))
 }
 
@@ -1363,7 +1382,8 @@ mod copy {
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     use super::{
-        Band, Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of,
+        Band, Content, Look, PLACES, Place, SLOTS, Texel, encode, menu_ui, picture, raster, scale, size, squeeze,
+        squeeze_of,
     };
 
     const BLIT_HLSL: &str = r#"
@@ -1690,14 +1710,15 @@ float4 ps(V v) : SV_Target {
         });
 
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let draw = |panel: &Panel| {
-            let (picture, inset) = match place {
-                Place::Middle => {
+        let draw = |content: &Content| {
+            let (picture, inset) = match (place, content) {
+                (Place::Middle, Content::Menu(view)) => (menu_ui::raster_menu(view, width, height), 0),
+                (Place::Middle, Content::Grid(panel)) => {
                     let s = scale(panel, width, height);
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                (Place::Corner | Place::Top, Content::Grid(panel)) => {
                     let is_pill = panel.rows.iter().any(|r| matches!(r.band, Band::Pill));
                     let look = Look::corner(corner_scale(height), is_pill);
                     let (w, h) = size(panel, &look);
@@ -1706,6 +1727,7 @@ float4 ps(V v) : SV_Target {
                         .then_some(())?;
                     (raster(panel, look), look.px(inset_logical))
                 }
+                (Place::Corner | Place::Top, Content::Menu(_)) => return None,
             };
             Some((squeeze(picture, fx, fy), inset))
         };

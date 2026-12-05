@@ -77,7 +77,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         victory_var: "VICTORY_HW_RT",
         xiaohu_var: Some("XIAOHU_HW_RT"),
         label_key: "setting.ray_tracing.label",
-        label_fallback: "Ray Tracing",
+        label_fallback: "Ray Tracing (HW DXR)",
         about_key: "setting.ray_tracing.about",
         about_fallback: "Hardware-accelerated DXR ray tracing on supported GPUs. Off by default; saved to victory-settings.txt and takes effect at next start.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
@@ -169,13 +169,39 @@ pub(super) struct ExtraOpt {
     pub(super) env_fixed: Option<String>,
 }
 
+pub(super) fn title_case_choice(s: &str) -> String {
+    match s {
+        "dlss" => return "DLSS".to_owned(),
+        "fsr" => return "FSR".to_owned(),
+        "mvfg" => return "MVFG".to_owned(),
+        "2x" => return "2X".to_owned(),
+        "3x" => return "3X".to_owned(),
+        "4x" => return "4X".to_owned(),
+        "5x" => return "5X".to_owned(),
+        "6x" => return "6X".to_owned(),
+        _ => {}
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut cap_next = true;
+    for ch in s.chars() {
+        if cap_next && ch.is_ascii_lowercase() {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+            cap_next = ch == ' ' || ch == '/' || ch == '(';
+        }
+    }
+    out
+}
+
 impl ExtraOpt {
     pub(super) fn display_idx(&self, idx: usize) -> String {
         let (_, _, disp) = self.def.choices[idx.min(self.def.choices.len() - 1)];
         match disp {
-            "off" => xiaohu_core::i18n::text("menu.choice.off").to_owned(),
-            "on" => xiaohu_core::i18n::text("menu.choice.on").to_owned(),
-            "auto" => xiaohu_core::i18n::text("menu.choice.auto").to_owned(),
+            "off" => title_case_choice(xiaohu_core::i18n::text("menu.choice.off")),
+            "on" => title_case_choice(xiaohu_core::i18n::text("menu.choice.on")),
+            "auto" => title_case_choice(xiaohu_core::i18n::text("menu.choice.auto")),
             other => other.to_owned(),
         }
     }
@@ -349,20 +375,18 @@ impl Opt {
         match pick {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
             None if let Some(ours) = self.def.target.layer_default() => {
-                let default_word = xiaohu_core::i18n::text("menu.value.default");
+                let default_word = title_case_choice(xiaohu_core::i18n::text("menu.value.default"));
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        xiaohu_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
+                    Target::Upscaler | Target::FrameGenerator => "DLSS / FSR".to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
             }
             None => {
-                let title_word = xiaohu_core::i18n::text("menu.value.title");
+                let title_word = title_case_choice(xiaohu_core::i18n::text("menu.value.title"));
                 match self.title {
                     Some(v) => format!("{title_word} ({})", self.number(v)),
-                    None => title_word.to_owned(),
+                    None => title_word,
                 }
             }
         }
@@ -572,7 +596,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "auto" => Some("menu.choice.auto"),
         _ => None,
     };
-    key.map_or_else(|| text.to_owned(), |k| xiaohu_core::i18n::text(k).to_owned())
+    let raw = key.map_or(text, xiaohu_core::i18n::text);
+    title_case_choice(raw)
 }
 
 fn ours_status(target: Target) -> String {

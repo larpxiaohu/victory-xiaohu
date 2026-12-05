@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use xiaohu_game::settings::{Page, Target, When};
-use xiaohu_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use xiaohu_gpu::overlay::{self, MenuIcon, MenuRow, MenuView, RowControl, SidebarTab};
 
 use super::{
     Pick, QUEUED, State, apply_extra, file, save, save_share, state, sync_victory_for_opt,
@@ -33,14 +33,8 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 78;
-/// Rows shown at once in the scrollable list pane.
-const VISIBLE: usize = 15;
-const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 62;
-const ABOUT_ROWS: usize = 2;
-const EFFECT_ROWS: usize = 1;
+/// Rows shown at once in the scrollable settings pane.
+const VISIBLE: usize = 19;
 const PAGE_COUNT: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -687,74 +681,6 @@ fn change_extra(s: &mut State, idx: usize, to: usize) {
     }
 }
 
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    let mut col = 0usize;
-    let mut is_first_word = true;
-    for word in text.split_whitespace() {
-        let word_w = xiaohu_core::i18n::display_width(word);
-        let need_space = usize::from(!is_first_word && col > 0);
-        if col > 0 && col + need_space + word_w <= width {
-            let line = lines.last_mut().expect("one line at least");
-            if need_space > 0 {
-                line.push(' ');
-                col += 1;
-            }
-            line.push_str(word);
-            col += word_w;
-        } else if word_w <= width {
-            if col > 0 {
-                lines.push(String::new());
-            }
-            let line = lines.last_mut().expect("one line at least");
-            line.push_str(word);
-            col = word_w;
-        } else {
-            if col > 0 && need_space > 0 {
-                let first_cw = word.chars().next().map_or(1, xiaohu_core::i18n::char_width);
-                if col + 1 + first_cw <= width {
-                    lines.last_mut().expect("one line at least").push(' ');
-                    col += 1;
-                } else {
-                    lines.push(String::new());
-                    col = 0;
-                }
-            }
-            for ch in word.chars() {
-                let cw = xiaohu_core::i18n::char_width(ch);
-                if col > 0 && col + cw > width {
-                    lines.push(String::new());
-                    col = 0;
-                }
-                lines.last_mut().expect("one line at least").push(ch);
-                col += cw;
-            }
-        }
-        is_first_word = false;
-    }
-    lines
-}
-
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span {
-        column,
-        text: text.into(),
-        tone,
-    }
-}
-
-fn row(band: Band, spans: Vec<Span>) -> Row {
-    Row { band, spans }
-}
-
-fn when_text(when: When) -> (&'static str, Tone) {
-    match when {
-        When::Now => (xiaohu_core::i18n::text("menu.when.now"), Tone::Now),
-        When::Reset => (xiaohu_core::i18n::text("menu.when.reset"), Tone::Now),
-        When::Start(_) => (xiaohu_core::i18n::text("menu.when.start"), Tone::Later),
-    }
-}
-
 fn setting_label(def: &xiaohu_game::settings::Setting) -> &str {
     let key = format!("setting.{}.label", def.key);
     xiaohu_core::i18n::lookup(&key).unwrap_or(def.label)
@@ -779,22 +705,98 @@ fn section_title(key: &str) -> &str {
         "menu.section.framegen" => "FRAME GEN / PERFORMANCE",
         "menu.section.display" => "DISPLAY / OVERLAYS",
         "menu.section.controls" => "CONTROLS / INPUT",
-        "menu.section.actions" => "SAVES & ACTIONS",
+        "menu.section.actions" => "ACTIONS",
         _ => key,
     })
 }
 
+fn section_icon(key: &str) -> MenuIcon {
+    match key {
+        "menu.section.visual" => MenuIcon::Monitor,
+        "menu.section.framegen" => MenuIcon::Bolt,
+        "menu.section.display" => MenuIcon::Fullscreen,
+        "menu.section.controls" => MenuIcon::Mouse,
+        "menu.section.actions" => MenuIcon::StarGear,
+        _ => MenuIcon::KeyList,
+    }
+}
+
+fn opt_icon(key: &str, target: Target) -> MenuIcon {
+    match key {
+        "upscaler" => MenuIcon::Monitor,
+        "upscaler_mode" => MenuIcon::Eye,
+        "upscaler_sharpening" => MenuIcon::Spark,
+        "resolution" => MenuIcon::Monitor,
+        "exposure" => MenuIcon::Spark,
+        "texture_detail" => MenuIcon::Layers,
+        "frame_generation" => MenuIcon::Layers,
+        "frame_generator" => MenuIcon::StarGear,
+        "reflex" => MenuIcon::Wave,
+        "frame_rate" => MenuIcon::Gauge,
+        "first_person" => MenuIcon::Eye,
+        "language" => MenuIcon::Globe,
+        "nvapi_cvv" => MenuIcon::Bolt,
+        _ => match target {
+            Target::OutputSize { .. } => MenuIcon::Monitor,
+            Target::Upscaler | Target::UpscalerScale => MenuIcon::Eye,
+            Target::FrameGeneration | Target::FrameGenerator => MenuIcon::Layers,
+            Target::Reflex => MenuIcon::Wave,
+            Target::Language => MenuIcon::Globe,
+            _ => MenuIcon::KeyList,
+        },
+    }
+}
+
+fn extra_icon(key: &str) -> MenuIcon {
+    match key {
+        "dlss_preset" => MenuIcon::Cube,
+        "ray_tracing" => MenuIcon::Sun,
+        "fps_pill" => MenuIcon::FpsBadge,
+        "perf_panel" => MenuIcon::Bars,
+        "mnk_mode" => MenuIcon::Keyboard,
+        "ds5_icons" | "ds5_triggers" => MenuIcon::Gamepad,
+        _ => MenuIcon::KeyList,
+    }
+}
+
+fn action_icon(a: Action) -> MenuIcon {
+    match a {
+        Action::SaveAndRestart => MenuIcon::Restart,
+        Action::ExitGame => MenuIcon::Power,
+        Action::PreloadShaders => MenuIcon::Bolt,
+        Action::ResetDefaults => MenuIcon::Reset,
+        Action::ExportSave => MenuIcon::Export,
+        Action::ImportSave => MenuIcon::Import,
+        Action::Close => MenuIcon::Close,
+    }
+}
+
 fn action_label(a: Action) -> &'static str {
     match a {
-        Action::SaveAndRestart => "SAVE AND RESTART NOW",
-        Action::ExitGame => "EXIT GAME",
-        Action::PreloadShaders => "PRELOAD SHADERS",
-        Action::ResetDefaults => "RESET TO DEFAULTS",
+        Action::SaveAndRestart => "Save & Restart",
+        Action::ExitGame => "Exit Game",
+        Action::PreloadShaders => "Preload Shaders",
+        Action::ResetDefaults => "Reset to Defaults",
         Action::ExportSave => xiaohu_core::i18n::lookup("menu.action.export_save")
-            .unwrap_or("Export save (to Saves folder)"),
+            .unwrap_or("Export Save"),
         Action::ImportSave => xiaohu_core::i18n::lookup("menu.action.import_save")
-            .unwrap_or("Import save (pick from Saves)"),
-        Action::Close => xiaohu_core::i18n::lookup("menu.action.close").unwrap_or("Close menu"),
+            .unwrap_or("Import Save"),
+        Action::Close => xiaohu_core::i18n::lookup("menu.action.close").unwrap_or("Close Menu"),
+    }
+}
+
+fn action_badge(a: Action, confirming: bool) -> &'static str {
+    if confirming {
+        return "Press Again";
+    }
+    match a {
+        Action::SaveAndRestart => "Enter Restarts",
+        Action::ExitGame => "Enter Exits",
+        Action::PreloadShaders => "Enter Runs",
+        Action::ResetDefaults => "Enter Resets",
+        Action::ExportSave => "Enter Exports",
+        Action::ImportSave => "Enter Opens",
+        Action::Close => "Enter Closes",
     }
 }
 
@@ -810,107 +812,201 @@ fn action_about(a: Action) -> &'static str {
     }
 }
 
-fn show_import_picker(s: &State, picker: &ImportPicker) {
-    let mut rows = Vec::new();
-    let title_str = xiaohu_core::i18n::lookup("menu.import.title").unwrap_or("XIAOHU // IMPORT SAVE");
-    rows.push(row(
-        Band::Title,
-        vec![
-            span(1, title_str, Tone::Value),
-            span(COLUMNS.saturating_sub(11), "ESC  BACK", Tone::Dim),
-        ],
-    ));
-    rows.push(row(
-        Band::Plain,
-        vec![span(
-            1,
-            "Select a save archive from Saves (newest first). Current save is backed up before import.",
-            Tone::Dim,
-        )],
-    ));
-    rows.push(row(Band::Rule, Vec::new()));
+/// Splits a localized header title (e.g. `"XIAOHU // SETTINGS"`) into `(brand, title)`.
+fn split_title(raw: &str, fallback_title: &str) -> (String, String) {
+    if let Some((l, r)) = raw.split_once("//") {
+        (l.trim().to_owned(), r.trim().to_owned())
+    } else {
+        ("XIAOHU".to_owned(), fallback_title.to_owned())
+    }
+}
+
+/// Returns which of the 5 Page-0 sections (`0..=4`) owns `selected_flat`.
+fn active_section_index(entries: &[Entry], selected_flat: usize) -> usize {
+    let mut section = 0usize;
+    let mut seen_any = false;
+    for (i, entry) in entries.iter().enumerate() {
+        if i > selected_flat {
+            break;
+        }
+        if matches!(entry, Entry::Section(_)) {
+            if seen_any {
+                section += 1;
+            }
+            seen_any = true;
+        }
+    }
+    section.min(4)
+}
+
+fn sidebar_tabs_for_page(page: usize, active_section: usize) -> Vec<SidebarTab> {
+    if page == 0 {
+        return vec![
+            SidebarTab {
+                icon: MenuIcon::Monitor,
+                line1: "Visual /".to_owned(),
+                line2: Some("Upscaling".to_owned()),
+                active: active_section == 0,
+            },
+            SidebarTab {
+                icon: MenuIcon::Gauge,
+                line1: "Frame Gen /".to_owned(),
+                line2: Some("Performance".to_owned()),
+                active: active_section == 1,
+            },
+            SidebarTab {
+                icon: MenuIcon::Fullscreen,
+                line1: "Display /".to_owned(),
+                line2: Some("Overlays".to_owned()),
+                active: active_section == 2,
+            },
+            SidebarTab {
+                icon: MenuIcon::Mouse,
+                line1: "Controls /".to_owned(),
+                line2: Some("Input".to_owned()),
+                active: active_section == 3,
+            },
+            SidebarTab {
+                icon: MenuIcon::StarGear,
+                line1: "Actions".to_owned(),
+                line2: None,
+                active: active_section == 4,
+            },
+        ];
+    }
+
+    vec![
+        SidebarTab {
+            icon: MenuIcon::Monitor,
+            line1: xiaohu_core::i18n::lookup("menu.page.xiaohu")
+                .unwrap_or("Xiaohu")
+                .to_owned(),
+            line2: Some("Curated".to_owned()),
+            active: page == 0,
+        },
+        SidebarTab {
+            icon: MenuIcon::Eye,
+            line1: xiaohu_core::i18n::text("menu.page.picture").to_owned(),
+            line2: Some("Settings".to_owned()),
+            active: page == 1,
+        },
+        SidebarTab {
+            icon: MenuIcon::KeyList,
+            line1: xiaohu_core::i18n::text("menu.page.untested").to_owned(),
+            line2: Some("Title Opts".to_owned()),
+            active: page == 2,
+        },
+    ]
+}
+
+fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
+    let raw_title = xiaohu_core::i18n::lookup("menu.import.title").unwrap_or("XIAOHU // IMPORT SAVE");
+    let (brand, title) = split_title(raw_title, "IMPORT SAVE");
 
     let back_row = picker.items.len();
     let total = back_row + 1;
+
+    let mut rows = Vec::with_capacity(VISIBLE);
+    rows.push(MenuRow::Section {
+        icon: MenuIcon::Import,
+        title: "SELECT SAVE ARCHIVE (NEWEST FIRST)".to_owned(),
+    });
     if picker.items.is_empty() {
-        rows.push(row(
-            Band::Plain,
-            vec![span(
-                LABEL_AT,
-                xiaohu_core::i18n::lookup("menu.import.empty")
-                    .unwrap_or("No save .zip found yet in Saves folder."),
-                Tone::Dim,
-            )],
-        ));
+        rows.push(MenuRow::Item {
+            icon: MenuIcon::KeyList,
+            label: xiaohu_core::i18n::lookup("menu.import.empty")
+                .unwrap_or("No save .zip found yet in Saves folder.")
+                .to_owned(),
+            selected: false,
+            control: RowControl::Choice {
+                value: "Empty".to_owned(),
+                live: false,
+                amber_dot: false,
+            },
+        });
     }
-    let slots_for_list = if picker.items.is_empty() { VISIBLE - 1 } else { VISIBLE };
-    for slot in 0..slots_for_list {
+    let slots = if picker.items.is_empty() {
+        VISIBLE.saturating_sub(2)
+    } else {
+        VISIBLE.saturating_sub(1)
+    };
+    for slot in 0..slots {
         let idx = picker.top + slot;
         if idx >= total {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
+            break;
         }
         let selected = idx == picker.cursor;
-        let label = if idx == back_row {
-            xiaohu_core::i18n::lookup("menu.import.back").unwrap_or("Back to settings")
+        let is_back = idx == back_row;
+        let label = if is_back {
+            xiaohu_core::i18n::lookup("menu.import.back")
+                .unwrap_or("Back to settings")
+                .to_owned()
         } else {
-            picker.items[idx].as_str()
+            picker.items[idx].clone()
         };
-        let mut spans = vec![span(
-            LABEL_AT,
+        let confirming = !is_back && picker.confirm == Some(idx);
+        let badge = if is_back {
+            "Enter Returns"
+        } else if confirming {
+            "Press Again"
+        } else {
+            "Enter Imports"
+        };
+        rows.push(MenuRow::Item {
+            icon: if is_back { MenuIcon::Close } else { MenuIcon::Import },
             label,
-            if selected { Tone::Heading } else { Tone::Text },
-        )];
-        if selected && idx < back_row {
-            let badge = if picker.confirm == Some(idx) {
-                "ENTER AGAIN"
-            } else {
-                "ENTER IMPORT"
-            };
-            spans.push(span(
-                COLUMNS.saturating_sub(badge.len() as u16 + 2),
-                badge,
-                Tone::Value,
-            ));
-        }
-        rows.push(row(
-            if selected { Band::Selected } else { Band::Plain },
-            spans,
-        ));
+            selected,
+            control: RowControl::Action {
+                badge: badge.to_owned(),
+                confirming,
+            },
+        });
     }
 
-    let note_text = s.menu.note.clone().unwrap_or_else(|| {
-        "Imports stage into import-pending and apply on next start; your game settings stay untouched.".to_owned()
+    let info_text = s.menu.note.clone().unwrap_or_else(|| {
+        "Select a save archive from Saves. Your current save is backed up before staging into import-pending for next start."
+            .to_owned()
     });
-    rows.push(row(
-        Band::Notice {
-            amber: picker.confirm.is_some() || s.menu.note.is_some(),
-        },
-        vec![span(
-            2,
-            note_text,
-            if picker.confirm.is_some() { Tone::Value } else { Tone::Text },
-        )],
-    ));
-    rows.push(row(
-        Band::Footer,
-        vec![span(
-            2,
-            xiaohu_core::i18n::lookup("menu.import.hints")
-                .unwrap_or("Up/Down pick   Enter/A import (twice)   Esc/B back"),
-            Tone::Dim,
-        )],
-    ));
-    overlay::show(Panel {
-        columns: COLUMNS,
+    let info_amber = picker.confirm.is_some() || s.menu.note.is_some();
+
+    MenuView {
+        brand,
+        title,
+        close_keys: "ESC / B".to_owned(),
+        close_label: "BACK".to_owned(),
+        page_badge: Some("SAVES".to_owned()),
+        current_index: picker.cursor + 1,
+        total_items: total,
+        tabs: vec![
+            SidebarTab {
+                icon: MenuIcon::Import,
+                line1: "Import".to_owned(),
+                line2: Some("Save".to_owned()),
+                active: true,
+            },
+            SidebarTab {
+                icon: MenuIcon::Close,
+                line1: "Back".to_owned(),
+                line2: Some("Settings".to_owned()),
+                active: false,
+            },
+        ],
         rows,
-    });
+        scroll_top: picker.top,
+        visible_rows: slots.max(1),
+        total_rows: total,
+        info_text,
+        info_amber,
+        footer_move: ("UP/DOWN".to_owned(), "PICK".to_owned()),
+        footer_change: ("ESC / B".to_owned(), "BACK".to_owned()),
+        footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "IMPORT".to_owned()),
+        footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
+    }
 }
 
-fn show(s: &State) {
+fn build_menu_view(s: &State) -> MenuView {
     if let Some(picker) = s.menu.import_picker.as_ref() {
-        show_import_picker(s, picker);
-        return;
+        return build_import_picker_view(s, picker);
     }
 
     let page = s.menu.page;
@@ -920,274 +1016,495 @@ fn show(s: &State) {
     let selected_flat = sel.get(at_sel).copied().unwrap_or(0);
     let top = s.menu.top[page];
 
-    let mut rows = Vec::new();
-    // 1. Xiaohu obsidian glass header with geometric V-wing emblem + `XIAOHU // SETTINGS` + page tabs.
-    let mut title = vec![span(1, xiaohu_core::i18n::text("menu.title"), Tone::Value)];
-    let page_names = [
-        xiaohu_core::i18n::lookup("menu.page.xiaohu").unwrap_or("Xiaohu"),
-        xiaohu_core::i18n::text("menu.page.picture"),
-        xiaohu_core::i18n::text("menu.page.untested"),
-    ];
-    let tabs_width: u16 = page_names
-        .iter()
-        .map(|name| xiaohu_core::i18n::display_width(name) as u16 + 3)
-        .sum();
-    let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
-    for (i, name) in page_names.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = xiaohu_core::i18n::display_width(&text) as u16 + 1;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    rows.push(row(Band::Title, title));
+    let (brand, title) = split_title(xiaohu_core::i18n::text("menu.title"), "SETTINGS");
+    let active_sec = active_section_index(&entries, selected_flat);
+    let tabs = sidebar_tabs_for_page(page, active_sec);
 
-    let about_page = match page {
-        0 => xiaohu_core::i18n::lookup("menu.page_about.xiaohu")
-            .unwrap_or("Xiaohu v3.0 — Upscaling, Frame Gen, Overlays, DualSense & Saves"),
-        1 => xiaohu_core::i18n::text("menu.page_about.picture"),
-        _ => xiaohu_core::i18n::text("menu.page_about.untested"),
+    let page_badge = match page {
+        0 => None,
+        1 => Some(xiaohu_core::i18n::text("menu.page.picture").to_uppercase()),
+        _ => Some(xiaohu_core::i18n::text("menu.page.untested").to_uppercase()),
     };
-    let counter = format!("{}/{}", at_sel + 1, sel.len().max(1));
-    rows.push(row(
-        Band::Plain,
-        vec![
-            span(2, about_page, Tone::Dim),
-            span(COLUMNS.saturating_sub(counter.len() as u16 + 2), counter, Tone::Dim),
-        ],
-    ));
 
-    // 2. Scrollable rows pane (with amber section headers & glowing toggle switches).
+    let mut rows = Vec::with_capacity(VISIBLE);
     for slot in 0..VISIBLE {
         let flat = top + slot;
         let Some(&entry) = entries.get(flat) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
+            break;
         };
         let selected = flat == selected_flat;
         match entry {
             Entry::Section(sec_key) => {
-                rows.push(row(
-                    Band::Section,
-                    vec![span(1, section_title(sec_key), Tone::Value)],
-                ));
+                rows.push(MenuRow::Section {
+                    icon: section_icon(sec_key),
+                    title: section_title(sec_key).to_owned(),
+                });
             }
             Entry::Opt(o) => {
                 let opt = &s.opts[o];
-                let label_tone = if selected { Tone::Heading } else { Tone::Text };
-                let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
+                let when = opt.when(s.live);
+                let live = matches!(when, When::Now | When::Reset);
+                let pending_restart = !live && opt.wanted != opt.running;
+                let icon = opt_icon(opt.def.key, opt.def.target);
+                let label = setting_label(opt.def).to_owned();
 
-                if opt.is_toggle() {
+                let control = if opt.is_toggle() {
                     let on = opt.toggle_on();
-                    let state_word = if on {
+                    let raw_state = if on {
                         xiaohu_core::i18n::text("menu.choice.on")
                     } else {
                         xiaohu_core::i18n::text("menu.choice.off")
                     };
-                    spans.push(span(
-                        VALUE_AT + 4,
-                        state_word,
-                        if on { Tone::Now } else { Tone::Dim },
-                    ));
-                    let (w, t) = when_text(opt.when(s.live));
-                    spans.push(span(WHEN_AT, w, t));
-                    rows.push(row(
-                        Band::Toggle {
-                            selected,
-                            on,
-                            toggle_col: VALUE_AT,
-                        },
-                        spans,
-                    ));
+                    RowControl::Toggle {
+                        on,
+                        state_label: super::title_case_choice(raw_state),
+                        live,
+                        amber_dot: pending_restart,
+                    }
                 } else {
-                    let val_text = if let Some((text, _)) = &opt.env {
-                        text.clone()
+                    let value = if let Some((text, _)) = &opt.env {
+                        super::title_case_choice(text)
                     } else {
                         opt.display_text(opt.wanted)
                     };
-                    let shown = if selected {
-                        format!("< {val_text} >")
-                    } else {
-                        val_text
-                    };
-                    spans.push(span(VALUE_AT, shown, Tone::Value));
-                    let (w, t) = when_text(opt.when(s.live));
-                    spans.push(span(WHEN_AT, w, t));
-                    rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
-                }
+                    RowControl::Choice {
+                        value,
+                        live,
+                        amber_dot: pending_restart || opt.env.is_some(),
+                    }
+                };
+
+                rows.push(MenuRow::Item {
+                    icon,
+                    label,
+                    selected,
+                    control,
+                });
             }
             Entry::Extra(ex_i) => {
                 let ex = &s.extras[ex_i];
-                let label_tone = if selected { Tone::Heading } else { Tone::Text };
-                let mut spans = vec![span(LABEL_AT, extra_label(ex.def), label_tone)];
-                let (w_lbl, w_tone) = if ex.def.live {
-                    (xiaohu_core::i18n::text("menu.when.now"), Tone::Now)
-                } else {
-                    (xiaohu_core::i18n::text("menu.when.start"), Tone::Later)
-                };
+                let live = ex.def.live;
+                let pending_restart = !live && ex.wanted != ex.running;
+                let icon = extra_icon(ex.def.key);
+                let label = extra_label(ex.def).to_owned();
 
-                if ex.def.is_toggle {
+                let control = if ex.def.is_toggle {
                     let cur = ex.current_live_idx();
                     let on = cur != 0;
-                    spans.push(span(
-                        VALUE_AT + 4,
-                        ex.display_idx(cur),
-                        if on { Tone::Now } else { Tone::Dim },
-                    ));
-                    spans.push(span(WHEN_AT, w_lbl, w_tone));
-                    rows.push(row(
-                        Band::Toggle {
-                            selected,
-                            on,
-                            toggle_col: VALUE_AT,
-                        },
-                        spans,
-                    ));
+                    RowControl::Toggle {
+                        on,
+                        state_label: ex.display_idx(cur),
+                        live,
+                        amber_dot: pending_restart,
+                    }
                 } else {
-                    let val_text = ex.display_idx(ex.wanted);
-                    let shown = if selected {
-                        format!("< {val_text} >")
-                    } else {
-                        val_text
-                    };
-                    spans.push(span(VALUE_AT, shown, Tone::Value));
-                    spans.push(span(WHEN_AT, w_lbl, w_tone));
-                    rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
-                }
+                    RowControl::Choice {
+                        value: ex.display_idx(ex.wanted),
+                        live,
+                        amber_dot: pending_restart || ex.env_fixed.is_some(),
+                    }
+                };
+
+                rows.push(MenuRow::Item {
+                    icon,
+                    label,
+                    selected,
+                    control,
+                });
             }
             Entry::Action(action) => {
-                let label_tone = if selected { Tone::Heading } else { Tone::Value };
-                let mut spans = vec![span(LABEL_AT, action_label(action), label_tone)];
-                if selected {
-                    let badge = if s.menu.confirm_action == Some(action) {
-                        "ENTER AGAIN"
-                    } else {
-                        "ENTER / A"
-                    };
-                    spans.push(span(WHEN_AT, badge, Tone::Value));
-                }
-                rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+                let confirming = s.menu.confirm_action == Some(action);
+                rows.push(MenuRow::Item {
+                    icon: action_icon(action),
+                    label: action_label(action).to_owned(),
+                    selected,
+                    control: RowControl::Action {
+                        badge: action_badge(action, confirming).to_owned(),
+                        confirming,
+                    },
+                });
             }
         }
     }
 
-    // 3. Description + Live status notice card.
+    // Bottom info card text & amber highlight state.
     let selected_entry = entries.get(selected_flat).copied();
-    let (about_text, effect_text, effect_tone, state_line, no_hooks_warn) = match selected_entry {
-        Some(Entry::Opt(o)) => {
-            let opt = &s.opts[o];
-            let no_hooks = s.manager.is_none() && opt.def.target.in_block();
-            let (eff, tone, st) = match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => (
-                    xiaohu_core::i18n::format("menu.effect.env", &[&var, text]),
-                    Tone::Fixed,
-                    String::new(),
-                ),
-                _ => {
-                    let when = opt.when(s.live);
-                    let tone = if matches!(when, When::Now | When::Reset) {
-                        Tone::Now
-                    } else {
-                        Tone::Later
-                    };
-                    let running = if opt.wanted != opt.running && !matches!(when, When::Now | When::Reset) {
-                        xiaohu_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
-                    } else {
-                        super::ours_status(opt.def.target)
-                    };
-                    (file::when_localized(when), tone, running)
-                }
-            };
-            (setting_about(opt.def).to_owned(), eff, tone, st, no_hooks)
-        }
-        Some(Entry::Extra(ex_i)) => {
-            let ex = &s.extras[ex_i];
-            let (eff, tone) = if let Some(val) = &ex.env_fixed {
-                (
-                    xiaohu_core::i18n::format("menu.effect.env", &[&ex.def.victory_var, val]),
-                    Tone::Fixed,
-                )
-            } else if ex.def.live {
-                (xiaohu_core::i18n::text("menu.effect.now").to_owned(), Tone::Now)
-            } else {
-                (
-                    format!("Saves to victory-settings.txt ({}); takes effect at next start.", ex.def.victory_var),
-                    Tone::Later,
-                )
-            };
-            let running = if !ex.def.live && ex.wanted != ex.running {
-                xiaohu_core::i18n::format("menu.status.this_run", &[&ex.display_idx(ex.running)])
-            } else {
-                String::new()
-            };
-            (extra_about(ex.def).to_owned(), eff, tone, running, false)
-        }
-        Some(Entry::Action(a)) => (action_about(a).to_owned(), String::new(), Tone::Dim, String::new(), false),
-        _ => (String::new(), String::new(), Tone::Dim, String::new(), false),
-    };
-
-    let mut about_lines = wrap(&about_text, (COLUMNS - 4) as usize);
-    about_lines.resize(ABOUT_ROWS, String::new());
-    for line in about_lines.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(2, line, Tone::Text)]));
-    }
-
-    let mut effect_lines = wrap(&effect_text, (COLUMNS - 4) as usize);
-    effect_lines.resize(EFFECT_ROWS, String::new());
-    for line in effect_lines.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(2, line, effect_tone)]));
-    }
-
     let restart_pending = s.extras.iter().any(|e| !e.def.live && e.wanted != e.running)
         || s.opts
             .iter()
             .any(|o| o.wanted != o.running && matches!(o.when(s.live), When::Start(_)));
-    let this_run_mismatch = match selected_entry {
-        Some(Entry::Opt(o)) => {
-            let opt = &s.opts[o];
-            opt.wanted != opt.running && !matches!(opt.when(s.live), When::Now | When::Reset)
-        }
-        Some(Entry::Extra(ex_i)) => {
-            let ex = &s.extras[ex_i];
-            !ex.def.live && ex.wanted != ex.running
-        }
-        _ => false,
-    };
-    let state_empty = state_line.is_empty();
-    let notice_line = if no_hooks_warn {
-        xiaohu_core::i18n::text("menu.status.no_hooks").to_owned()
-    } else if let Some(note) = &s.menu.note {
-        note.clone()
-    } else if !state_empty {
-        state_line
-    } else if restart_pending {
-        "Restart required to apply pending changes — select SAVE AND RESTART NOW.".to_owned()
+
+    let (info_text, info_amber) = if let Some(note) = &s.menu.note {
+        (note.clone(), true)
     } else {
-        "Xiaohu v3.0 — Changes auto-save to settings.ini & victory-settings.txt".to_owned()
+        match selected_entry {
+            Some(Entry::Opt(o)) => {
+                let opt = &s.opts[o];
+                let no_hooks = s.manager.is_none() && opt.def.target.in_block();
+                let when = opt.when(s.live);
+                let mismatch = opt.wanted != opt.running && !matches!(when, When::Now | When::Reset);
+                if no_hooks {
+                    (
+                        format!(
+                            "{} {}",
+                            setting_about(opt.def),
+                            xiaohu_core::i18n::text("menu.status.no_hooks")
+                        ),
+                        true,
+                    )
+                } else if let (Some((text, _)), Some(var)) = (&opt.env, opt.def.env) {
+                    (
+                        format!(
+                            "{} {}",
+                            setting_about(opt.def),
+                            xiaohu_core::i18n::format("menu.effect.env", &[&var, text])
+                        ),
+                        true,
+                    )
+                } else if mismatch {
+                    (
+                        format!(
+                            "{} {} {}",
+                            setting_about(opt.def),
+                            xiaohu_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)]),
+                            file::when_localized(when),
+                        ),
+                        true,
+                    )
+                } else {
+                    let status = super::ours_status(opt.def.target);
+                    let suffix = if !status.is_empty() {
+                        status
+                    } else {
+                        file::when_localized(when)
+                    };
+                    (format!("{} {}", setting_about(opt.def), suffix), false)
+                }
+            }
+            Some(Entry::Extra(ex_i)) => {
+                let ex = &s.extras[ex_i];
+                let mismatch = !ex.def.live && ex.wanted != ex.running;
+                if let Some(val) = &ex.env_fixed {
+                    (
+                        format!(
+                            "{} {}",
+                            extra_about(ex.def),
+                            xiaohu_core::i18n::format("menu.effect.env", &[&ex.def.victory_var, val])
+                        ),
+                        true,
+                    )
+                } else if mismatch {
+                    (
+                        format!(
+                            "{} {} Applies at next start — select Save & Restart.",
+                            extra_about(ex.def),
+                            xiaohu_core::i18n::format("menu.status.this_run", &[&ex.display_idx(ex.running)])
+                        ),
+                        true,
+                    )
+                } else {
+                    (extra_about(ex.def).to_owned(), false)
+                }
+            }
+            Some(Entry::Action(a)) => (
+                action_about(a).to_owned(),
+                s.menu.confirm_action.is_some() || (a == Action::SaveAndRestart && restart_pending),
+            ),
+            _ => (
+                "Changes auto-save to victory-settings.txt and settings.ini. Options tagged (Live) apply immediately."
+                    .to_owned(),
+                false,
+            ),
+        }
     };
-    let amber_notice = no_hooks_warn
-        || s.menu.note.is_some()
-        || this_run_mismatch
-        || (state_empty && restart_pending);
-    rows.push(row(
-        Band::Notice { amber: amber_notice },
-        vec![span(
-            2,
-            notice_line,
-            if amber_notice { Tone::Value } else { Tone::Dim },
-        )],
-    ));
 
-    // 4. Bottom keybind footer bar.
-    let hints = "Up/Down select   Left/Right change   Enter/A toggle/run   Tab/LB/RB pages   Esc/F1 close";
-    rows.push(row(Band::Footer, vec![span(2, hints, Tone::Dim)]));
-
-    overlay::show(Panel {
-        columns: COLUMNS,
+    MenuView {
+        brand,
+        title,
+        close_keys: "F1 / ESC / B".to_owned(),
+        close_label: "CLOSE".to_owned(),
+        page_badge,
+        current_index: at_sel + 1,
+        total_items: sel.len().max(1),
+        tabs,
         rows,
-    });
+        scroll_top: top,
+        visible_rows: VISIBLE,
+        total_rows: entries.len().max(1),
+        info_text,
+        info_amber,
+        footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
+        footer_change: ("L/R".to_owned(), "CHANGE".to_owned()),
+        footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "APPLY".to_owned()),
+        footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
+    }
+}
+
+fn show(s: &State) {
+    overlay::show_menu(build_menu_view(s));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use xiaohu_game::settings::SETTINGS;
+
+    fn sample_state() -> State {
+        let mut opts: Vec<super::super::Opt> = SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let set_opt = |opts: &mut [super::super::Opt], key: &str, choice: &str| {
+            if let Some(o) = opts.iter_mut().find(|o| o.def.key == key)
+                && let Some(idx) = o.def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(choice))
+            {
+                o.wanted = Some(idx);
+                o.running = Some(idx);
+            }
+        };
+        set_opt(&mut opts, "upscaler", "dlss");
+        set_opt(&mut opts, "upscaler_mode", "balanced");
+        set_opt(&mut opts, "resolution", "2560x1440");
+        set_opt(&mut opts, "frame_generation", "2x");
+        set_opt(&mut opts, "frame_generator", "dlss");
+        set_opt(&mut opts, "reflex", "on");
+        set_opt(&mut opts, "frame_rate", "60");
+        set_opt(&mut opts, "language", "en");
+
+        let mut extras: Vec<super::super::ExtraOpt> = super::super::EXTRAS
+            .iter()
+            .map(|def| super::super::ExtraOpt {
+                def,
+                wanted: def.default_idx,
+                running: def.default_idx,
+                env_fixed: None,
+            })
+            .collect();
+        let set_extra = |extras: &mut [super::super::ExtraOpt], key: &str, idx: usize| {
+            if let Some(e) = extras.iter_mut().find(|e| e.def.key == key) {
+                e.wanted = idx;
+                e.running = idx;
+            }
+        };
+        set_extra(&mut extras, "ray_tracing", 1); // ON (glowing emerald toggle)
+        set_extra(&mut extras, "fps_pill", 1);    // ON (Live)
+        set_extra(&mut extras, "perf_panel", 0);  // OFF (Live)
+        set_extra(&mut extras, "mnk_mode", 2);    // FoxHound
+
+        let mut menu = Menu::default();
+        menu.open = true;
+        // Focus "Upscaler mode" (item 2) or "Upscaler" (item 1).
+        menu.cursor[0] = 1;
+
+        State {
+            path: PathBuf::from("settings.ini"),
+            file: file::File::parse(""),
+            opts,
+            extras,
+            menu,
+            manager: None,
+            live: true,
+            applied: false,
+        }
+    }
+
+    fn write_png_rgba(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+        let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+        for y in 0..height as usize {
+            raw.push(0u8); // filter type None
+            let start = y * width as usize * 4;
+            raw.extend_from_slice(&rgba[start..start + width as usize * 4]);
+        }
+
+        // Stored-block zlib stream (zero compression complexity, 100% standard PNG).
+        let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut off = 0usize;
+        while off < raw.len() {
+            let chunk = (raw.len() - off).min(65535);
+            let is_last = off + chunk == raw.len();
+            zlib.push(u8::from(is_last));
+            let len = chunk as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(&raw[off..off + chunk]);
+            off += chunk;
+        }
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+        fn crc32_ieee(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let crc = crc32_ieee(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, png)
+    }
+
+    #[test]
+    fn render_menu_preview_smoke() {
+        xiaohu_core::i18n::set_language(Some("en"));
+        let s = sample_state();
+        let view = build_menu_view(&s);
+        assert_eq!(view.tabs.len(), 5);
+        assert!(view.tabs[0].active);
+        assert_eq!(view.rows.len(), VISIBLE);
+        assert_eq!(view.current_index, 2);
+        assert!(view.total_items >= 23);
+
+        let (mw, mh, rgba) = overlay::render_menu_rgba(&view, 1920, 1080);
+        assert!(mw > 900 && mh > 600);
+        assert_eq!(rgba.len(), (mw * mh * 4) as usize);
+
+        if let Ok(out_path) = std::env::var("XIAOHU_MENU_PREVIEW_OUT")
+            && !out_path.trim().is_empty()
+        {
+            write_composited_preview(std::path::Path::new(out_path.trim()), mw, mh, &rgba);
+        }
+
+        if let Ok(out_bottom) = std::env::var("XIAOHU_MENU_PREVIEW_BOTTOM_OUT")
+            && !out_bottom.trim().is_empty()
+        {
+            let mut sb = sample_state();
+            let entries = entries_for_page(&sb, 0);
+            let sel = selectable_rows(&entries);
+            // Focus "Save & Restart" in the Actions section at the bottom.
+            let target_sel = sel.len().saturating_sub(7);
+            sb.menu.cursor[0] = target_sel;
+            sb.menu.top[0] = entries.len().saturating_sub(VISIBLE);
+            let bottom_view = build_menu_view(&sb);
+            let (bw, bh, brgba) = overlay::render_menu_rgba(&bottom_view, 1920, 1080);
+            write_composited_preview(std::path::Path::new(out_bottom.trim()), bw, bh, &brgba);
+        }
+    }
+
+    fn write_composited_preview(path: &std::path::Path, mw: u32, mh: u32, rgba: &[u8]) {
+        // Composite the translucent glass menu onto a subtle dark game-like dusk backdrop.
+        let pad = 28u32;
+        let cw = mw + pad * 2;
+        let ch = mh + pad * 2;
+        let mut canvas = vec![0u8; (cw * ch * 4) as usize];
+        for y in 0..ch {
+            let ny = y as f32 / ch as f32;
+            for x in 0..cw {
+                let nx = x as f32 / cw as f32;
+                let sun = (1.0 - ((nx - 0.16).hypot((ny - 0.14) * 1.4) * 1.8).min(1.0)).powi(2);
+                let dusk = (1.0 - ny).powf(1.5);
+                let r = (18.0 + dusk * 26.0 + sun * 58.0).clamp(0.0, 255.0) as u8;
+                let g = (20.0 + dusk * 20.0 + sun * 38.0).clamp(0.0, 255.0) as u8;
+                let b = (30.0 + dusk * 28.0 + sun * 18.0).clamp(0.0, 255.0) as u8;
+                let i = ((y * cw + x) * 4) as usize;
+                canvas[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        for y in 0..mh {
+            for x in 0..mw {
+                let si = ((y * mw + x) * 4) as usize;
+                let di = (((y + pad) * cw + (x + pad)) * 4) as usize;
+                let sa = u32::from(rgba[si + 3]);
+                let inv = 255 - sa;
+                for c in 0..3 {
+                    canvas[di + c] =
+                        ((u32::from(rgba[si + c]) * sa + u32::from(canvas[di + c]) * inv + 127) / 255) as u8;
+                }
+                canvas[di + 3] = 255;
+            }
+        }
+        write_png_rgba(path, cw, ch, &canvas).expect("write menu preview png");
+    }
+
+    #[test]
+    fn sidebar_tracks_all_five_sections_and_import_picker_renders() {
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        let entries = entries_for_page(&s, 0);
+        let sel = selectable_rows(&entries);
+
+        // Verify each of the 5 sections activates its corresponding sidebar tab.
+        let mut seen = [false; 5];
+        for (idx, &flat) in sel.iter().enumerate() {
+            s.menu.cursor[0] = idx;
+            keep_in_view(&entries, flat, &mut s.menu.top[0]);
+            let view = build_menu_view(&s);
+            let active_tabs: Vec<usize> = view
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(ti, t)| t.active.then_some(ti))
+                .collect();
+            assert_eq!(active_tabs.len(), 1);
+            seen[active_tabs[0]] = true;
+        }
+        assert!(seen.iter().all(|&b| b), "all 5 sidebar tabs must activate: {seen:?}");
+
+        // Verify secondary pages and import picker build & raster cleanly.
+        s.menu.page = 1;
+        let p1 = build_menu_view(&s);
+        assert_eq!(p1.page_badge.as_deref(), Some("PICTURE"));
+        assert!(overlay::render_menu_rgba(&p1, 1920, 1080).0 > 0);
+
+        s.menu.import_picker = Some(ImportPicker {
+            items: vec!["Xiaohu Save 2026-12-05.zip".to_owned()],
+            cursor: 0,
+            top: 0,
+            confirm: Some(0),
+        });
+        let imp = build_menu_view(&s);
+        assert_eq!(imp.title, "IMPORT SAVE");
+        assert!(imp.info_amber);
+        assert!(overlay::render_menu_rgba(&imp, 1920, 1080).0 > 0);
+
+        // Verify CJK locale fallback rasterizes cleanly without panics.
+        s.menu.import_picker = None;
+        s.menu.page = 0;
+        xiaohu_core::i18n::set_language(Some("zh-CN"));
+        let zh = build_menu_view(&s);
+        assert!(overlay::render_menu_rgba(&zh, 1920, 1080).0 > 0);
+        xiaohu_core::i18n::set_language(Some("en"));
+    }
 }
