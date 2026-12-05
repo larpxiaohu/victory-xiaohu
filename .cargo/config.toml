@@ -1,9 +1,11 @@
-[alias]
-xtask = "run --quiet --package xtask --"
+[env]
+# Tracy's client (`xiaohu-tracy`, feature `tracy`) without call stacks: the
+# layer asks for none, and on Windows their set-up loads every module's
+# symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
 
 [target.x86_64-pc-windows-msvc]
 # Xbox Series titles already require AVX2 (Zen 2). Targeting x86-64-v3 enables
 # AVX2, BMI1/2, FMA, F16C, LZCNT, POPCNT, and MOVBE (with zero AVX-512) so every
 # Intel Haswell+ (2013) / AMD Zen 1+ / Intel 12th-15th gen CPU is supported.
-# scripts/cpu-check.ps1 verifies AVX2 before launching victory.exe.
 rustflags = ["-C", "target-cpu=x86-64-v3"]

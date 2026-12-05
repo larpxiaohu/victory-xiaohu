@@ -1,7 +1,7 @@
 @echo off
-rem Xiaohu run report: a short report of the last run and this PC, to paste for whoever helps you. ASCII only.
+rem Xiaohu v3 run report: a short report of the last run and this PC, to paste for whoever helps you. ASCII only.
 rem No user name, computer name or folder paths are in it. Also written to victory-report.txt here and put on
-rem the clipboard. The same as PLAY_FRAMEGEN.cmd report, or R at its mode question.
+rem the clipboard. The same as Xiaohu-Launcher.cmd / PLAY_FRAMEGEN.cmd report, or R at its mode question.
 setlocal
 if not defined VICTORY_REPORT_DETAILS set "VICTORY_REPORT_DETAILS=1"
 set "PS1=%~dp0scripts\report.ps1"

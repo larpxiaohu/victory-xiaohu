@@ -31,13 +31,17 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 # A processor without AVX2 is told why here, instead of the exe crashing at its first instruction.
 & (Join-Path $PSScriptRoot 'cpu-check.ps1'); if ($LASTEXITCODE -eq 3) { exit 3 }
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
-if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
+if (-not (Test-Path $victory)) { $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe" }
+if (-not (Test-Path $victory)) { Write-Host "No target\$Build\victory.exe or target\$Build\victory.exe. Build it first (README.md)."; exit 1 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'
-Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path
-Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+if (-not $env:XIAOHU_GAME_DIR) { $env:XIAOHU_GAME_DIR = Split-Path -Parent $Exe }
+if (-not $env:XIAOHU_DATA_DIR -and $env:LOCALAPPDATA) { $env:XIAOHU_DATA_DIR = Join-Path $env:LOCALAPPDATA 'victory\data' }
+if (-not $env:XIAOHU_CACHE_DIR -and $env:LOCALAPPDATA) { $env:XIAOHU_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'victory\cache' }
+Push-Location (Join-Path $PSScriptRoot '..')
+try { & $victory run --execute $Exe } finally { Pop-Location }
 exit $LASTEXITCODE

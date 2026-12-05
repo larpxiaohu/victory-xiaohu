@@ -1,10 +1,10 @@
-# Xiaohu pre-flight CPU check (before victory.exe starts): does this processor have AVX2?
+# Xiaohu v3.0 pre-flight CPU check (before victory.exe / victory.exe starts): does this processor have AVX2?
 # Release builds target x86-64-v3 (Intel Haswell 2013+ / AMD Ryzen; AVX2, BMI1/2, FMA, F16C, LZCNT, POPCNT, MOVBE),
-# so on an older CPU victory.exe would stop at its first instruction before its own check (run.rs) could say why.
+# so on an older CPU the engine would stop at its first instruction before its own check could say why.
 # Exit 3: no AVX2 (the message is printed; the launcher does not start the exe). Exit 0: AVX2 there, the check
-# could not tell (an unknown never blocks), or VICTORY_SKIP_CPU_CHECK=1 (as in run.rs: a CPU emulator, for example).
+# could not tell (an unknown never blocks), or VICTORY_SKIP_CPU_CHECK=1 / XIAOHU_SKIP_CPU_CHECK=1.
 # Works in PowerShell 7 and in Windows PowerShell 5.1. ASCII only.
-if ($env:VICTORY_SKIP_CPU_CHECK -eq '1') { exit 0 }
+if ($env:VICTORY_SKIP_CPU_CHECK -eq '1' -or $env:XIAOHU_SKIP_CPU_CHECK -eq '1') { exit 0 }
 # Only a shell running natively on an x64 processor is asked (on an ARM PC the exe runs under emulation: unknown).
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { exit 0 }
 $has = $null
@@ -26,7 +26,7 @@ try {
 }
 catch { $has = $null }
 if ($has -eq $false) {
-    Write-Host 'Xiaohu requires a 64-bit processor with AVX2 / x86-64-v3 support (Intel Haswell 2013+ or AMD Ryzen/Zen; some budget models lack AVX2). This PC''s processor does not have AVX2, so Xiaohu cannot start.'
+    Write-Host 'Xiaohu v3.0 requires a 64-bit processor with AVX2 / x86-64-v3 support (Intel Haswell 2013+ or AMD Ryzen/Zen; some budget models lack AVX2). This PC''s processor does not have AVX2, so Xiaohu v3.0 cannot start.'
     exit 3
 }
 exit 0

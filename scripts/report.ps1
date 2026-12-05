@@ -1,11 +1,13 @@
-# Xiaohu run report: REPORT.cmd, Xiaohu-Launcher.cmd and PLAY_FRAMEGEN.cmd report show this report, save victory-report.txt and copy it to the clipboard.
+# Xiaohu v3 run report: REPORT.cmd, Xiaohu-Launcher.cmd and PLAY_FRAMEGEN.cmd report show this report, save victory-report.txt and copy it to the clipboard.
 # Both launchers enable VICTORY_REPORT_DETAILS=1 unless explicitly set. Up to 30 extra lines for an unfinished
 # start or a failed run: startup progress, current SDK files, Application crash records and the final log lines.
 #
-# What it reads: the newest run log (VICTORY_LOG_FILE, else the newest *.log in %LOCALAPPDATA%\victory\logs or in
-# VICTORY_HOME\logs), this PC's readings (scripts\launch-checks.ps1's), and Windows' System event log for graphics
-# driver errors (nvlddmkm), a driver that stopped responding (Display 4101) and unclean restarts (Kernel-Power 41,
-# EventLog 6008) from the run's start to 30 minutes after its end, or to the next run's log if that came sooner.
+# What it reads: the newest run log (VICTORY_LOG_FILE / XIAOHU_LOG_FILE, else the newest *.log in
+# %LOCALAPPDATA%\victory\logs such as xiaohu-v3-*.log or victory-nvidia-*.log, VICTORY_HOME\logs, or
+# %LOCALAPPDATA%\xiaohu\logs / XIAOHU_HOME\logs fallback), this PC's readings (scripts\launch-checks.ps1's or
+# standalone CIM fallback), and Windows' System event log for graphics driver errors (nvlddmkm), a driver that
+# stopped responding (Display 4101) and unclean restarts (Kernel-Power 41, EventLog 6008) from the run's start
+# to 30 minutes after its end, or to the next run's log if that came sooner.
 #
 # Privacy: no user name, no computer name, no e-mail address, no full path (the profile folder shows as
 # %USERPROFILE%, the game's folder as its drive and <game folder>, any other path as its drive and <path>), and
@@ -113,9 +115,9 @@ function Protect-Text([string]$Text, $Ctx) {
         if ($t.StartsWith('Layer:')) {
             $t = $t -replace '[\x00-\x1f\x7f-\x9f\u2028\u2029]', ' '
             if (($t -replace '(?:\\+|/)<(?:path|game folder)>', '') -match '[\\/]') {
-                $t = $t -replace '(VIctory: host GPU failure).*', '$1: <path in message>'
+                $t = $t -replace '((?:VIctory|xiaohu|Xiaohu): host GPU failure).*', '$1: <path in message>'
             }
-            if ($t.Length -gt 300 -and $t -like 'Layer:*VIctory: host GPU failure*') { $t = $t.Substring(0,297) + '...' }
+            if ($t.Length -gt 300 -and $t -match '^Layer:.*(?:VIctory|xiaohu|Xiaohu): host GPU failure') { $t = $t.Substring(0,297) + '...' }
         }
         if ($t.StartsWith('Tail: ')) {
             $t = $t -replace '[\x00-\x1f\x7f-\x9f\u2028\u2029]', ' '
@@ -141,11 +143,19 @@ function Protect-Text([string]$Text, $Ctx) {
 
 # ---- The run's log -------------------------------------------------------------------------------------------
 
-# The newest run log, '' where none.
-function Find-RunLog {
+# The newest run log, '' where none. Searches %LOCALAPPDATA%\victory\logs (xiaohu-v3-*.log, victory-nvidia-*.log, *.log),
+# VICTORY_HOME\logs, and %LOCALAPPDATA%\xiaohu\logs / XIAOHU_HOME\logs fallback.
+function Find-RunLog([string]$LocalAppData = $env:LOCALAPPDATA) {
     $c = @()
-    try { if ($env:VICTORY_LOG_FILE -and (Test-Path -LiteralPath $env:VICTORY_LOG_FILE -PathType Leaf)) { $c += Get-Item -LiteralPath $env:VICTORY_LOG_FILE } } catch { }
-    foreach ($d in @($(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory\logs' }), $(if ($env:VICTORY_HOME) { Join-Path $env:VICTORY_HOME 'logs' }))) {
+    foreach ($envLog in @($env:VICTORY_LOG_FILE, $env:XIAOHU_LOG_FILE)) {
+        try { if ($envLog -and (Test-Path -LiteralPath $envLog -PathType Leaf)) { $c += Get-Item -LiteralPath $envLog } } catch { }
+    }
+    $dirs = @()
+    if ($LocalAppData) { $dirs += (Join-Path $LocalAppData 'victory\logs') }
+    if ($env:VICTORY_HOME) { $dirs += (Join-Path $env:VICTORY_HOME 'logs') }
+    if ($LocalAppData) { $dirs += (Join-Path $LocalAppData 'xiaohu\logs') }
+    if ($env:XIAOHU_HOME) { $dirs += (Join-Path $env:XIAOHU_HOME 'logs') }
+    foreach ($d in ($dirs | Select-Object -Unique)) {
         try { if ($d -and (Test-Path -LiteralPath $d)) { $c += @(Get-ChildItem -LiteralPath $d -Filter *.log -File -ErrorAction SilentlyContinue) } } catch { }
     }
     $newest = $c | Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -162,13 +172,13 @@ function Get-Median([double[]]$v) {
 
 function Read-LayerNote([string]$Line, $At) {
     $note = @{ At = $At; Frames = @(); Code = ''; Module = ''; ForeignImage = $false; Summary = '' }
-    if ($Line.StartsWith('VIctory: host GPU failure')) {
+    if ($Line -match '^(?:VIctory|xiaohu|Xiaohu): host GPU failure') {
         $note.Summary = $Line
         $note.ForeignImage = $Line -match '(?<![\w.-])victory-image-[0-9a-f]{16}\.dll(?![\w.-])'
         return $note
     }
     # locate() reports a bare address when Windows cannot resolve a module.
-    if ($Line -match '^VIctory: unhandled exception (0x[\da-f]{8}) at (?:(.+?)\+(0x[\da-f]+)|(0x[\da-f]+))(?: (\(.*\)|\[.*\]))?$') {
+    if ($Line -match '^(?:VIctory|xiaohu|Xiaohu): unhandled exception (0x[\da-f]{8}) at (?:(.+?)\+(0x[\da-f]+)|(0x[\da-f]+))(?: (\(.*\)|\[.*\]))?$') {
         $note.Code = $Matches[1]; $detail = $Matches[5]
         $location = if ($Matches[2]) {
             $note.Module = ($Matches[2] -split '[\\/]')[-1]
@@ -193,26 +203,36 @@ function Add-LayerFrame($Note, [string]$Line) {
 function Find-LayerNote($From, $To, [string]$Path) {
     if (-not $From -or -not $To) { return }
     try {
-        if (-not $Path) {
-            $root = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-            $Path = Join-Path $root 'data\7952987A\crashes.log'
+        $paths = @()
+        if ($Path) {
+            $paths += $Path
+        } else {
+            $vRoot = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' } else { '' }
+            $lRoot = if ($env:XIAOHU_HOME) { $env:XIAOHU_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'xiaohu' } else { '' }
+            if ($vRoot) { $paths += (Join-Path $vRoot 'data\7952987A\crashes.log') }
+            if ($lRoot) { $paths += (Join-Path $lRoot 'data\7952987A\crashes.log') }
         }
         $start = $From.ToUniversalTime(); $end = $To.ToUniversalTime().AddMinutes(2)
-        $at = $null; $entry = $null; $last = $null
-        foreach ($line in [IO.File]::ReadLines($Path)) {
-            if ($line.StartsWith('unix time ')) {
-                $entry = $null; $at = $null
-                if ($line -match '^unix time (\d{1,11}), process \d+$') {
-                    $stamp = [DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime
-                    if ($stamp -ge $start -and $stamp -le $end) { $at = $stamp }
-                }
-            } elseif ($at) {
-                if ($line -match '^VIctory: (unhandled exception|host GPU failure)') {
-                    $entry = Read-LayerNote $line $at; $last = $entry
-                }
-                $at = $null
-            } elseif ($entry -and $line.StartsWith('  #')) { Add-LayerFrame $entry $line }
-            elseif ($line -notmatch '^  (rax |r8 )') { $entry = $null }
+        $last = $null
+        foreach ($cand in ($paths | Select-Object -Unique)) {
+            if (-not $cand -or -not (Test-Path -LiteralPath $cand -PathType Leaf -ErrorAction SilentlyContinue)) { continue }
+            $at = $null; $entry = $null
+            foreach ($line in [IO.File]::ReadLines($cand)) {
+                if ($line.StartsWith('unix time ')) {
+                    $entry = $null; $at = $null
+                    if ($line -match '^unix time (\d{1,11}), process \d+$') {
+                        $stamp = [DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime
+                        if ($stamp -ge $start -and $stamp -le $end) { $at = $stamp }
+                    }
+                } elseif ($at) {
+                    if ($line -match '^(?:VIctory|xiaohu|Xiaohu): (unhandled exception|host GPU failure)') {
+                        $entry = Read-LayerNote $line $at; $last = $entry
+                    }
+                    $at = $null
+                } elseif ($entry -and $line.StartsWith('  #')) { Add-LayerFrame $entry $line }
+                elseif ($line -notmatch '^  (rax |r8 )') { $entry = $null }
+            }
+            if ($last) { break }
         }
         return $last
     } catch { return }
@@ -278,42 +298,44 @@ function Format-HitchCause([string]$Msg, [double]$WallMs) {
     return "$([int][math]::Round($WallMs)) ms ($($top -join ', '))"
 }
 
-# Top-level VICTORY_*=value switches from a run log's header line, ignoring quoted --set/-More arguments inside
+# Top-level VICTORY_* / XIAOHU_* switches from a run log's header line, ignoring quoted --set/-More arguments inside
 # VICTORY_MENU_ARGS=... so e.g. --set 'VICTORY_DLSS=1' never overwrites VICTORY_DLSS=1 with "1'".
 function Get-HeaderSwitches([string]$Header) {
     $sw = [ordered]@{}
     if (-not $Header) { return $sw }
     $body = if ($Header -match ' switches:\s*(.*)$') { $Matches[1] } else { $Header }
     $unquoted = [regex]::Replace($body, "'(?:[^']|'')*'|""(?:[^""\\]|\\.)*""", ' ')
-    foreach ($m in [regex]::Matches($unquoted, '(?:^|\s)(VICTORY_[A-Z0-9_]+)=(\S*)')) {
+    foreach ($m in [regex]::Matches($unquoted, '(?:^|\s)((?:VICTORY|XIAOHU)_[A-Z0-9_]+)=(\S*)')) {
         $k = $m.Groups[1].Value
         if (-not $sw.Contains($k)) { $sw[$k] = $m.Groups[2].Value }
     }
     return $sw
 }
 
-# Unredacted value of a path switch in a run log's header (handles spaces in paths up to the next VICTORY_*=).
+# Unredacted value of a path switch in a run log's header (handles spaces in paths up to the next VICTORY_*/XIAOHU_*=).
 # Used only internally to check file existence or build privacy contexts; never emitted directly.
 function Get-HeaderPathValue([string]$Header, [string]$Key) {
     if (-not $Header -or -not $Key) { return '' }
-    if ($Header -match (' switches:.*?(?:^|\s)' + [regex]::Escape($Key) + '=(.+?)(?=\s+VICTORY_[A-Z0-9_]+=|$)')) {
+    if ($Header -match (' switches:.*?(?:^|\s)' + [regex]::Escape($Key) + '=(.+?)(?=\s+(?:VICTORY|XIAOHU)_[A-Z0-9_]+=|$)')) {
         return $Matches[1].Trim()
     }
     return ''
 }
 
-# Extracts the title executable path from either play-foxhound.ps1 (-Exe '...') or victory play (VICTORY_MENU_ARGS=play '...').
+# Extracts the title executable path from play-foxhound.ps1 (-Exe '...'), victory play (VICTORY_MENU_ARGS=play '...'),
+# or xiaohu play (XIAOHU_MENU_ARGS=play '...').
 function Get-HeaderExePath([string]$Header) {
     if (-not $Header) { return '' }
     if ($Header -match "-Exe '((?:[^']|'')+)'") { return ($Matches[1] -replace "''", "'") }
-    if ($Header -match "VICTORY_MENU_ARGS=play '((?:[^']|'')+)'") { return ($Matches[1] -replace "''", "'") }
+    if ($Header -match "(?:VICTORY|XIAOHU)_MENU_ARGS=play '((?:[^']|'')+)'") { return ($Matches[1] -replace "''", "'") }
     return ''
 }
 
-# The numbers of one run log (the game's lines; texts as crates\victory-gpu writes them).
+# The numbers of one run log (supports both Xiaohu v2.3 victory_gpu and Xiaohu/Xiaohu v3 xiaohu_gpu lines).
 function Read-RunLog([string]$Path) {
-    $r = @{ Header = ''; First = $null; Last = $null; World = $null; Fps = (New-Object Collections.Generic.List[double]); Shown = (New-Object Collections.Generic.List[double]); FgOn = $false; Over50 = 0; Over100 = 0; Over33 = 0; Micro33To50 = 0; HasHealth = $false
+    $r = @{ Header = ''; First = $null; Last = $null; World = $null; Fps = (New-Object Collections.Generic.List[double]); HostFps = (New-Object Collections.Generic.List[double]); Shown = (New-Object Collections.Generic.List[double]); FgOn = $false; Over50 = 0; Over100 = 0; Over33 = 0; Micro33To50 = 0; HasHealth = $false; HasFrameTimeCounts = $false
         MedianMs = (New-Object Collections.Generic.List[double]); P95Ms = (New-Object Collections.Generic.List[double]); P99Ms = (New-Object Collections.Generic.List[double])
+        StepMedianMs = (New-Object Collections.Generic.List[double]); StepP95Ms = (New-Object Collections.Generic.List[double]); StepMaxMs = 0.0
         Longest = 0.0; Budget = 0; Oom = 0; Dropped = (New-Object Collections.Generic.List[double]); DroppedIndirect = (New-Object Collections.Generic.List[double]); Errors = 0; FirstErrors = @(); Warnings = 0; UniqueWarnings = 0; LastWarnings = @(); Stall = 0; NoProgress = 0
         Adapter = ''; Driver = ''; ExeArg = ''; Lines = 0; InfoLines = 0; WarnLines = 0; LogLevelHint = ''; HeaderAdapter = ''; TextureNoRoom = 0
         Stage = 0; HostCard = ''; Model = ''; Rejected = $false; Closed = $false
@@ -326,32 +348,54 @@ function Read-RunLog([string]$Path) {
         # Hitches & CPU saturation
         WorldHitches = (New-Object Collections.Generic.List[object]); AllHitches = (New-Object Collections.Generic.List[object])
         MinIdleCores = $null; TotalCores = 0.0; MaxBgSteal = 0.0; LowIdleSecs = 0; CpuSecs = 0
-        # FrameGen & Reflex
-        FgRequested = ''; FgChosen = ''; FgReason = ''; FgStatusLast = ''; FgFallback1x = (New-Object Collections.Generic.List[string])
-        ReflexActive = $null; PclActive = $null; ReflexCode = ''; FgDropsCount = 0; FgDropsTotal = 0; FgUntaggedTotal = 0
+        # FrameGen, Upscaler & Reflex
+        UpscalerNote = ''; FgRequested = ''; FgChosen = ''; FgReason = ''; FgStatusLast = ''; FgFallback1x = (New-Object Collections.Generic.List[string])
+        ReflexActive = $null; ReflexBoost = $false; PclActive = $null; ReflexCode = ''; FgDropsCount = 0; FgDropsTotal = 0; FgUntaggedTotal = 0
+        FgSkippedGenTotal = 0; FgSilentDrops = 0; FgShortfallFrames = 0; FgPresentsOn = 0; FgFramesShown = 0
         FsrOn = 0; FsrOff = 0; FsrFailed = 0; FsrNote = ''; VfgNote = ''; VfgGenerated = $false
+        XiaohuFgMode = ''; XiaohuFgGenRate = 0.0; XiaohuFgPresRate = 0.0; XiaohuFgTitleRate = 0.0; XiaohuFgFailRate = 0.0; XiaohuFgNoCamRate = 0.0; XiaohuFgNoInputsRate = 0.0
+        MvfgContexts = 0; MvfgPasses = 0
+        # Frame-wait & card-zone stats (XIAOHU_CARD_TIMES / framewaits.rs)
+        CardGfxMs = (New-Object Collections.Generic.List[double]); CardCmpMs = (New-Object Collections.Generic.List[double])
+        FwSleepMs = (New-Object Collections.Generic.List[double]); FwSleepPlaces = 0; FwSleepTop = ''
+        FwExecMs = (New-Object Collections.Generic.List[double]); FwPresentMs = (New-Object Collections.Generic.List[double]); FwEventSleepMs = (New-Object Collections.Generic.List[double]); FwFenceMaxMs = 0.0
         # Memory / windows / MakeResident / caches
         RamWsPeak = 0; RamWsLast = 0; RamPrivLast = 0; AvailRamMin = [int64]::MaxValue; AvailRamLast = 0
         PageFaultsTotal = [int64]0; PageFaultsPeakDelta = [int64]0
-        VramPeakMB = 0; VramBudgetMB = 0
+        VramPeakMB = 0; VramBudgetMB = 0; Bar1Note = ''
         UnsizedWinPeak = 0; UnsizedWinPeakMB = 0; UnsizedWinLast = 0; UnsizedWinLastMB = 0; HasUnsized = $false
         MakeResidentCount = 0; MakeResidentMs = 0.0; MakeResidentMaxMs = 0.0
-        ShadersWarm = 0; ShadersCold = 0; HasShaderCounts = $false
-        PipesLib = 0; PipesMade = 0; PipeLibStatus = ''; HasPipeCounts = $false
+        ShadersWarm = 0; ShadersCold = 0; HasShaderCounts = $false; ShaderCacheNote = ''
+        PipesLib = 0; PipesMade = 0; PipeLibStatus = ''; HasPipeCounts = $false; PipeBlobFolder = ''; PipeQueuedTotal = 0; PipePreloadMs = 0
         # Ray tracing (DXR)
         RtSeen = $false; RtInit = ''; RtBlasLive = 0; RtBlasMB = 0; RtBlasBudgetMB = 0; RtTlasLive = 0
         RtEvicted = 0; RtEvictedMB = 0; RtRefitDeferred = 0; RtBuildDeferred = 0; RtBacklogFrames = 0; RtWaitingNow = 0
+        # Flicker trace (VICTORY_FLICKER_TRACE)
+        FlickerSeen = $false; FlickerSummaryLast = ''; FlickerTop = @{}
         # Device removed / DRED
         DeviceRemoved = ''; DredState = ''; DredFault = ''; DredBreadcrumb = ''; LastSubmission = '' }
     $stampRe = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+(\S+?):\s(.*)$'
     $ansi = [regex]'\x1b\[[0-9;]*m'
-    # host.rs, the 5-second line: "<fps> fps, ..., <draws> draws/frame, dropped <n> without a host pipeline (<m> being
-    # made) and <k> indirect" (the drops are per frame).
-    $fpsRe = [regex]' fps, .*?, (\d+) draws/frame, dropped ([\d.]+) without a host pipeline \((\d+) being made\) and ([\d.]+) indirect'
-    # frame_times.rs, every second.
+    # v2.3 host.rs 5-second line: "<fps> fps, ..., <draws> draws/frame, dropped <n> without a host pipeline (<m> being made) and <k> indirect"
+    $fpsRe = [regex]'([\d.]+) fps, .*?, (\d+) draws/frame, dropped ([\d.]+) without a host pipeline \((\d+) being made\) and ([\d.]+) indirect'
+    # v3/Xiaohu host.rs 5-second line: "<fps> fps, ..., <draws> draws/frame; dropped per frame: <n> without a host pipeline (<m> being made), <k> indirect executions"
+    $xiaohuFpsRe = [regex]'([\d.]+) fps, .*?, (\d+) draws/frame; dropped per frame: ([\d.]+) without a host pipeline \((\d+) being made\), ([\d.]+) indirect'
+    # v3/Xiaohu host.rs intervals_line (every 5 seconds).
+    $xiaohuIntervalsRe = [regex]'^times between presents over (\d+) frames: shortest [\d.]+ ms, median ([\d.]+), 95th percentile ([\d.]+), 99th ([\d.]+), longest ([\d.]+); change from one to the next: median ([\d.]+) ms, 95th percentile ([\d.]+), largest ([\d.]+)'
+    # v2.3 frame_times.rs, every second.
     $ftRe = [regex]'frame times: (\d+) frames, median ([\d.]+) ms, p95 ([\d.]+), p99 ([\d.]+), longest ([\d.]+)(?:; (\d+) over 50 ms(?:, (\d+) over 100 ms)?)?'
     # streamline.rs: frames shown by frame generation (its own and the rendered ones it presents).
-    $fgRe = [regex]'DLSS Frame Generation: (\d+) presents with it on, (\d+) off, (\d+) frames shown by it(?: \(status (0x[0-9a-fA-F]+)(?:, drops_total=(\d+), untagged=(\d+), reflex=(true|false), pcl=(true|false))?\))?'
+    $fgRe = [regex]'DLSS Frame Generation: (\d+) presents with it on, (\d+) off, (\d+) frames shown by it(?: \(status (0x[0-9a-fA-F]+)(?:, drops_total=(\d+), untagged=(\d+), reflex=(true|false), pcl=(true|false)(?:, skipped_gen=(\d+))?)?\))?'
+    # v3/Xiaohu dlssfg.rs diagnostics report lines.
+    $xiaohuFgStatsRe = [regex]'frame generation ([^:]+): per second ([\d.]+) frames generated by DLSS and ([\d.]+) by FSR, ([\d.]+) presented by it, ([\d.]+) of the title''s frames; per frame of the title [\d.]+ input copies, ([\d.]+) presented as they are for no submitted dispatch, ([\d.]+) for no camera, [\d.]+ read back at once, ([\d.]+) failed with DLSS and ([\d.]+) with FSR'
+    $xiaohuMvfgStatsRe = [regex]'frame generation by MVFG: per second ([\d.]+) frames generated; per frame of the title ([\d.]+) failed; since the start (\d+) contexts made'
+    # v3/Xiaohu framewaits.rs & cardzones.rs (XIAOHU_CARD_TIMES).
+    $fwSleepRe = [regex]"the title's own Sleep calls \(XIAOHU_CARD_TIMES\), per frame over \d+ frames, .*?heaviest of (\d+) places, ([\d.]+) ms in all of them, threads added up\): ([^;]+)"
+    $fwLayerRe = [regex]"the title's frame in the layer \(XIAOHU_CARD_TIMES\), per frame over \d+ frames: its calls as ms inside \(calls a frame, the longest in ms\): (.+?); of the waits for a frame event [\d.]+ a frame slept, ([\d.]+) ms; from the title's signal of a fence to the fence's value: (.+)$"
+    $czTimeRe = [regex]"the card's time by what ran \(XIAOHU_CARD_TIMES\), per frame over \d+ frames: graphics queue ([\d.]+) ms in \d+ kinds, compute queue ([\d.]+) ms in \d+ kinds"
+    # v3/Xiaohu VRAM / hostmem lines.
+    $xiaohuVramRe = [regex]"video memory as the system counts it, .*?: the card's own: budget (\d+) MB, in use (\d+) MB"
+    $xiaohuHostMemRe = [regex]"the card's own memory in use (\d+) of a budget of (\d+)"
     $cpuRe = [regex]'^CPU over ([\d.]+) s wall: process ([\d.]+) CPU-s, system idle ([\d.]+)/([\d.]+) CPU-s'
     $lfRe = [regex]'^long frame ([\d.]+) ms:'
     $unsizedRe = [regex]'windows of title memory outside buffers: \d+ alive \d+ MB .*?of them (\d+) asked for without a length .*? (\d+) MB'
@@ -370,11 +414,11 @@ function Read-RunLog([string]$Path) {
     while ($null -ne ($raw = $reader.ReadLine())) {
         $r.Lines++
         # Fast-skip ultra-high-volume per-frame profiler dumps (can be >60k lines / 70 MB in bench logs).
-        if ($raw.IndexOf('victory_gpu::cpu_counts::wall:') -ge 0 -or $raw.IndexOf('victory_gpu::frame_trace:') -ge 0) { continue }
+        if ($raw.IndexOf('victory_gpu::cpu_counts::wall:') -ge 0 -or $raw.IndexOf('victory_gpu::frame_trace:') -ge 0 -or $raw.IndexOf('TRACE xiaohu_gpu::frame:') -ge 0) { continue }
         $l = if ($raw.IndexOf([char]27) -ge 0) { $ansi.Replace($raw, '') } else { $raw }
         if ($details) {
-            if ($l -match '^# victory exit code: (-?\d+)$') { $r.ExitCode = $Matches[1]; continue }
-            if ($l.StartsWith('VIctory: unhandled exception') -or $l.StartsWith('VIctory: host GPU failure')) {
+            if ($l -match '^# (?:victory|xiaohu|xiaohu) exit code: (-?\d+)$') { $r.ExitCode = $Matches[1]; continue }
+            if ($l -match '^(?:VIctory|xiaohu|Xiaohu): (?:unhandled exception|host GPU failure)') {
                 $r.Layer = Read-LayerNote $l $r.Last
                 $inBlock = $true
                 continue
@@ -413,12 +457,11 @@ function Read-RunLog([string]$Path) {
         # (their union would count the edges twice). Counted below, once the line's time is read.
         $past = 0
         if ($l.IndexOf('Exceeded VRAM budget') -ge 0 -or $l.IndexOf('past its budget') -ge 0) { $past = 1 }
-        elseif ($l.IndexOf("past the card's memory budget") -ge 0) { $past = 2 }
+        elseif ($l.IndexOf("past the card's memory budget") -ge 0 -or $l.IndexOf('passes its budget') -ge 0) { $past = 2 }
         if ($l.IndexOf('8007000E', [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $l.IndexOf('pipeline', [StringComparison]::OrdinalIgnoreCase) -ge 0) { $r.Oom++ }
-        # host\stall.rs's evidence, and host.rs's fence guard ("<who>: host fence at N, target M: no progress for S s").
-        if ($l.IndexOf('card stall evidence:') -ge 0) { $r.Stall++ }
-        # (and its warnings while it waits: "host fence: no progress for S s").
-        elseif ($l.IndexOf('host fence') -ge 0 -and $l.IndexOf('no progress for ') -ge 0) { $r.NoProgress++ }
+        # Stall evidence (v2.3 host\stall.rs & v3/Xiaohu stall.rs) and fence/submission no-progress warnings.
+        if ($l.IndexOf('card stall evidence:') -ge 0 -or ($l.IndexOf('stall: ') -ge 0 -and $l.IndexOf("every thread's stack follows") -ge 0)) { $r.Stall++ }
+        elseif (($l.IndexOf('host fence') -ge 0 -and $l.IndexOf('no progress for ') -ge 0) -or $l.IndexOf('host submission: not finished after 5 s') -ge 0 -or $l.IndexOf('card wait: not ended after 10 s') -ge 0) { $r.NoProgress++ }
         if ($l.Length -lt 28 -or $l[4] -ne '-' -or $l[10] -ne 'T') { continue }
         $m = $stampRe.Match($l)
         if (-not $m.Success) { continue }
@@ -428,10 +471,11 @@ function Read-RunLog([string]$Path) {
         if ($past -eq 1) { $null = $budgetSeconds.Add($m.Groups[1].Value.Substring(0, 19)) }
         elseif ($past -eq 2) { $null = $keptSeconds.Add($m.Groups[1].Value.Substring(0, 19)) }
         $level = $m.Groups[2].Value; $target = $m.Groups[3].Value; $msg = $m.Groups[4].Value
+        $nt = $target -replace '^(?:xiaohu|xiaohu)(_gpu|_hle)?(?=$|::)', 'victory$1'
         if ($level -eq 'INFO') { $r.InfoLines++ } elseif ($level -eq 'WARN') { $r.WarnLines++ }
         if ($msg.IndexOf('textures picked by index: the card has no room for more') -ge 0) { $r.TextureNoRoom++ }
         if ($details) {
-            if ($target -eq 'victory_gpu::host') {
+            if ($nt -eq 'victory_gpu::host') {
                 if ($msg -match '^host device on .* adapter=(.+) own_memory_mb=') {
                     $r.HostCard = $Matches[1]; $r.Stage = [math]::Max(2, $r.Stage)
                 } elseif ($msg -eq 'host device on the software adapter (WARP)') {
@@ -440,29 +484,41 @@ function Read-RunLog([string]$Path) {
                     $r.Model = $Matches[1]; $r.Stage = [math]::Max(3, $r.Stage)
                 } elseif ($msg -match '^host shader model below 6\.6:.*\bmodel=(unknown|\d+\.\d+)') {
                     $r.Model = $Matches[1]; $r.Rejected = $true; $r.Stage = [math]::Max(3, $r.Stage)
-                } elseif ($msg -eq 'host D3D12 device ready') { $r.Stage = [math]::Max(2, $r.Stage) }
-            } elseif ($r.Stage -lt 2 -and $target -eq 'victory_gpu::device' -and $msg.StartsWith('D3D12.X device version=')) { $r.Stage = 2 }
-            elseif ($r.Stage -lt 4 -and $target -eq 'victory_gpu::pipeline' -and $msg.StartsWith('shader translated ')) { $r.Stage = 4 }
-            elseif ($r.Stage -lt 5 -and $target -eq 'victory_gpu::pipeline::host' -and ($msg.StartsWith('host pipeline shaders=') -or $msg -match '^(?:no host pipeline:|host (?:mesh )?pipeline refused)')) { $r.Stage = 5 }
-            elseif ($r.Stage -lt 6 -and $target -eq 'victory_gpu::queue' -and $msg.StartsWith('frame presented ')) { $r.Stage = 6 }
-            elseif ($r.Stage -lt 6 -and ($target -in @('victory_gpu::draw','victory_gpu::texture','victory_gpu::streamline') -or ($target -eq 'streamline' -and $msg.IndexOf('slEvaluateFeature') -ge 0))) { $r.Stage = 6 }
-            elseif ($target -eq 'victory_hle::modules::lifecycle' -and $msg.StartsWith('window closed: suspending the title')) { $r.Closed = $true }
+                } elseif ($msg -eq 'host D3D12 device ready' -or $msg -eq 'host device: D3D12 device made') {
+                    $r.Stage = [math]::Max(2, $r.Stage)
+                } elseif ($r.Stage -lt 3 -and ($msg -match 'host device: (?:mesh shaders|wave lanes)')) {
+                    $r.Stage = 3
+                } elseif ($r.Stage -lt 6 -and $msg -match 'swap chain: presenting to a window') {
+                    $r.Stage = 6
+                }
+            } elseif ($r.Stage -lt 2 -and $nt -eq 'victory_gpu::device' -and ($msg.StartsWith('D3D12.X device version=') -or $msg -match 'device: D3D12\.X device made')) { $r.Stage = 2 }
+            elseif ($r.Stage -lt 4 -and (($nt -eq 'victory_gpu::pipeline' -and $msg.StartsWith('shader translated ')) -or ($nt -eq 'victory_gpu::pipeline::make' -and $msg -match 'pipelines: those of the title''s creations'))) { $r.Stage = 4 }
+            elseif ($r.Stage -lt 5 -and (($nt -eq 'victory_gpu::pipeline::host' -and ($msg.StartsWith('host pipeline shaders=') -or $msg -match '^(?:no host pipeline:|host (?:mesh )?pipeline:? (?:refused|none for this pipeline))')) -or ($nt -eq 'victory_gpu::pipeline::make' -and $msg -match 'pipelines: (?:every queued one is made|the title''s render phases are built)'))) { $r.Stage = 5 }
+            elseif ($r.Stage -lt 6 -and $nt -eq 'victory_gpu::queue' -and $msg.StartsWith('frame presented ')) { $r.Stage = 6 }
+            elseif ($r.Stage -lt 6 -and ($nt -in @('victory_gpu::draw','victory_gpu::texture','victory_gpu::streamline','victory_gpu::dlss','victory_gpu::dlssfg') -or ($target -eq 'streamline' -and $msg.IndexOf('slEvaluateFeature') -ge 0))) { $r.Stage = 6 }
+            elseif ($nt -eq 'victory_hle::modules::lifecycle' -and ($msg.StartsWith('window closed: suspending the title') -or $msg -match 'title: (?:suspending|ending) \(window closed')) { $r.Closed = $true }
         }
-        if ($target -eq 'victory_gpu::pipeline::library' -and $msg -match '^(?:no host pipeline library|host pipeline library (?:loaded|rejected))') {
+        if ($nt -eq 'victory_gpu::pipeline::library' -and $msg -match '^(?:no host pipeline library|host pipeline library (?:loaded|rejected))') {
             $r.Library = $msg
         }
         if ($details) {
-            if ($level -eq 'WARN' -and $target -like 'victory_gpu::*' -and $msg -match '^(no host pipeline:|host (?:mesh )?pipeline refused|a pipeline creation method that is not implemented|shader does not translate)') {
+            if ($level -eq 'WARN' -and $nt -like 'victory_gpu::*' -and $msg -match '^(no host pipeline:|host (?:mesh )?pipeline:? (?:refused|none for this pipeline)|host root signature: refused|a pipeline creation method that is not implemented|shader does not translate)') {
                 $r.PipelineWarnings[$Matches[1]] = $msg
-            } elseif ($target -eq 'victory_gpu::host' -and $msg -match '^dropped [\d.]+/frame without a host pipeline:') {
+            } elseif ($nt -eq 'victory_gpu::host' -and $msg -match '^dropped [\d.]+/frame without a host pipeline:') {
                 $r.PipelineDiag = @(($r.PipelineDiag + $msg) | Select-Object -Last 3)
             }
         }
         # Device-removed / DRED capture (in any ERROR line).
         if ($level -eq 'ERROR') {
             if (-not $r.DeviceRemoved -and $msg -match 'device removed:\s*([^;]+)') { $r.DeviceRemoved = $Matches[1].Trim() }
+            elseif (-not $r.DeviceRemoved -and $msg -match '^device removal:\s*(.+)$' -and $Matches[1] -notmatch '^(?:the process ends in|the line of flights)') { $r.DeviceRemoved = $Matches[1].Trim() }
+            elseif (-not $r.DeviceRemoved -and $msg -match 'host GPU device removed ([^;]+)') { $r.DeviceRemoved = $Matches[1].Trim() }
             if (-not $r.DredState -and $msg -match 'DRED device state ([^;]+)') { $r.DredState = $Matches[1].Trim() }
-            if (-not $r.DredFault -and $msg -match 'page fault at (0x[0-9a-fA-F]+[^;]*)') { $r.DredFault = $Matches[1].Trim() }
+            if (-not $r.DredFault -and $msg -match 'page fault at (0x[0-9a-fA-F]+[^;]*)') {
+                $pf = $Matches[1].Trim()
+                if ($msg -match '; (inside(?: freed)? \[[^\]]+\])') { $pf += " ($($Matches[1]))" }
+                $r.DredFault = $pf
+            }
             if (-not $r.DredBreadcrumb -and $msg -match 'a list stopped at command ([^;]+)') { $r.DredBreadcrumb = $Matches[1].Trim() }
             if (-not $r.LastSubmission -and $msg -match 'last submission: ([^;]+)') { $r.LastSubmission = $Matches[1].Trim() }
             # Distinct texts (numbers aside) with how often each came; cut to length only after Protect-Text.
@@ -482,7 +538,7 @@ function Read-RunLog([string]$Path) {
         }
 
         # Startup build & hardware headers.
-        if ($target -eq 'victory::startup') {
+        if ($nt -eq 'victory::startup') {
             if ($msg -match 'git_rev=(\S+)') { $r.BuildRev = $Matches[1].Trim('"') }
             if ($msg -match 'profile=(\S+)') { $r.BuildProfile = $Matches[1].Trim('"') }
             if ($msg -match 'console=(\S+)') { $r.StartupConsole = $Matches[1].Trim('"') }
@@ -493,7 +549,7 @@ function Read-RunLog([string]$Path) {
             }
             continue
         }
-        if ($target -eq 'victory_gpu::startup') {
+        if ($nt -eq 'victory_gpu::startup') {
             if ($msg.StartsWith('startup hardware:')) {
                 if (-not $r.Adapter -and $msg -match 'adapter="([^"]+)"') { $r.Adapter = $Matches[1] }
                 if (-not $r.HostCard -and $msg -match 'adapter="([^"]+)"') { $r.HostCard = $Matches[1] }
@@ -517,8 +573,8 @@ function Read-RunLog([string]$Path) {
             continue
         }
         # Compact 10-second health summary.
-        if ($target -eq 'victory_gpu::health' -and $msg.StartsWith('health 10s:')) {
-            $r.HasHealth = $true
+        if ($nt -eq 'victory_gpu::health' -and $msg.StartsWith('health 10s:')) {
+            $r.HasHealth = $true; $r.HasFrameTimeCounts = $true
             if ($r.World -and $msg -match '\(>33ms: (\d+) \[33-50ms: (\d+)\]') {
                 $r.Over33 += [int]$Matches[1]
                 $r.Micro33To50 += [int]$Matches[2]
@@ -570,9 +626,10 @@ function Read-RunLog([string]$Path) {
             }
             continue
         }
-        if ($target -eq 'victory_gpu::frame_times') {
+        if ($nt -eq 'victory_gpu::frame_times') {
             $f = $ftRe.Match($msg)
             if ($f.Success) {
+                $r.HasFrameTimeCounts = $true
                 if ($details -and [int]$f.Groups[1].Value -gt 0) { $r.Stage = 6 }
                 $dt = if ($lastFt) { ($at - $lastFt).TotalSeconds } else { 1.0 }
                 $lastFt = $at
@@ -588,7 +645,7 @@ function Read-RunLog([string]$Path) {
             }
             continue
         }
-        if ($target -eq 'victory_gpu::host::long_frames') {
+        if ($nt -eq 'victory_gpu::host::long_frames') {
             if ($msg.StartsWith('long frame ')) {
                 $lm = $lfRe.Match($msg)
                 if ($lm.Success) {
@@ -618,17 +675,70 @@ function Read-RunLog([string]$Path) {
             }
             continue
         }
-        if ($target -eq 'victory_gpu::host') {
+        if ($nt -eq 'victory_gpu::host') {
             if ($msg.IndexOf(' draws/frame, dropped ') -ge 0) {
                 $f = $fpsRe.Match($msg)
                 if ($f.Success) {
-                    if ($details -and [int]$f.Groups[1].Value -gt 0) { $r.Stage = 6 }
-                    if (-not $r.World -and [int]$f.Groups[1].Value -ge 1000) { $r.World = $at }
+                    if ($details -and [int]$f.Groups[2].Value -gt 0) { $r.Stage = 6 }
+                    if (-not $r.World -and [int]$f.Groups[2].Value -ge 1000) { $r.World = $at }
                     if ($r.World) {
-                        $r.Dropped.Add([double]::Parse($f.Groups[2].Value, $inv))
-                        if ($details) { $r.Making.Add(@{ At = $at; Pending = [int]$f.Groups[3].Value }) }
-                        $r.DroppedIndirect.Add([double]::Parse($f.Groups[4].Value, $inv))
+                        $r.HostFps.Add([double]::Parse($f.Groups[1].Value, $inv))
+                        $r.Dropped.Add([double]::Parse($f.Groups[3].Value, $inv))
+                        if ($details) { $r.Making.Add(@{ At = $at; Pending = [int]$f.Groups[4].Value }) }
+                        $r.DroppedIndirect.Add([double]::Parse($f.Groups[5].Value, $inv))
                     }
+                }
+                continue
+            }
+            if ($msg.IndexOf(' draws/frame; dropped per frame: ') -ge 0) {
+                $f = $xiaohuFpsRe.Match($msg)
+                if ($f.Success) {
+                    if ($details -and [int]$f.Groups[2].Value -gt 0) { $r.Stage = 6 }
+                    if (-not $r.World -and [int]$f.Groups[2].Value -ge 1000) { $r.World = $at }
+                    if ($r.World) {
+                        $r.HostFps.Add([double]::Parse($f.Groups[1].Value, $inv))
+                        $r.Dropped.Add([double]::Parse($f.Groups[3].Value, $inv))
+                        if ($details) { $r.Making.Add(@{ At = $at; Pending = [int]$f.Groups[4].Value }) }
+                        $r.DroppedIndirect.Add([double]::Parse($f.Groups[5].Value, $inv))
+                    }
+                }
+                continue
+            }
+            if ($msg.StartsWith('times between presents over ')) {
+                $iv = $xiaohuIntervalsRe.Match($msg)
+                if ($iv.Success) {
+                    if ($details -and [int]$iv.Groups[1].Value -gt 0) { $r.Stage = 6 }
+                    if ($r.World) {
+                        $r.MedianMs.Add([double]::Parse($iv.Groups[2].Value, $inv))
+                        $r.P95Ms.Add([double]::Parse($iv.Groups[3].Value, $inv))
+                        $r.P99Ms.Add([double]::Parse($iv.Groups[4].Value, $inv))
+                        $r.Longest = [math]::Max($r.Longest, [double]::Parse($iv.Groups[5].Value, $inv))
+                        $r.StepMedianMs.Add([double]::Parse($iv.Groups[6].Value, $inv))
+                        $r.StepP95Ms.Add([double]::Parse($iv.Groups[7].Value, $inv))
+                        $r.StepMaxMs = [math]::Max($r.StepMaxMs, [double]::Parse($iv.Groups[8].Value, $inv))
+                    }
+                }
+                continue
+            }
+            if ($msg.IndexOf('video memory as the system counts it,') -ge 0) {
+                $vm = $xiaohuVramRe.Match($msg)
+                if ($vm.Success) {
+                    $bud = [int]$vm.Groups[1].Value; $used = [int]$vm.Groups[2].Value
+                    if ($bud -gt 0) {
+                        $r.VramBudgetMB = $bud
+                        if ($r.StartupDxgiBudgetMB -eq 0) { $r.StartupDxgiBudgetMB = $bud }
+                    }
+                    $r.VramPeakMB = [math]::Max($r.VramPeakMB, $used)
+                }
+                continue
+            }
+            if ($msg.IndexOf('card memory the CPU maps') -ge 0) {
+                if ($msg -match 'way="([^"]+)"') {
+                    $way = $Matches[1]
+                    $mib = if ($msg -match 'cvv_mib=(\d+)') { " ($($Matches[1]) MiB)" } else { '' }
+                    $r.Bar1Note = "$way$mib"
+                } elseif ($msg -match 'supported=false') {
+                    $r.Bar1Note = 'off'
                 }
                 continue
             }
@@ -662,14 +772,179 @@ function Read-RunLog([string]$Path) {
                 continue
             }
         }
-        if ($target -eq 'victory_gpu::copystat' -and $msg -match '^memory: (\d+) MB private \((\d+) MB of it in memory; the PC has (\d+) MB free') {
+        if ($nt -eq 'victory_gpu::hostmem') {
+            $hm = $xiaohuHostMemRe.Match($msg)
+            if ($hm.Success) {
+                $r.VramPeakMB = [math]::Max($r.VramPeakMB, [int]$hm.Groups[1].Value)
+                if ([int]$hm.Groups[2].Value -gt 0) { $r.VramBudgetMB = [int]$hm.Groups[2].Value }
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::cardmem') {
+            if ($msg -match 'card memory: budget (\d+) MB' -and $r.VramBudgetMB -eq 0) { $r.VramBudgetMB = [int]$Matches[1] }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::framewaits') {
+            $fs = $fwSleepRe.Match($msg)
+            if ($fs.Success) {
+                $r.FwSleepPlaces = [math]::Max($r.FwSleepPlaces, [int]$fs.Groups[1].Value)
+                $r.FwSleepMs.Add([double]::Parse($fs.Groups[2].Value, $inv))
+                $topSleep = $fs.Groups[3].Value.Trim()
+                if ($topSleep -match '^(\S+\s+Sleep\(\d+\))\s+[\d.]+\s+calls,\s+([\d.]+)\s+ms') {
+                    $r.FwSleepTop = "$($Matches[1]) $($Matches[2]) ms"
+                } elseif (-not $r.FwSleepTop) { $r.FwSleepTop = $topSleep }
+                continue
+            }
+            $fl = $fwLayerRe.Match($msg)
+            if ($fl.Success) {
+                $callPart = $fl.Groups[1].Value
+                if ($callPart -match 'ExecuteCommandLists ([\d.]+)') { $r.FwExecMs.Add([double]::Parse($Matches[1], $inv)) }
+                if ($callPart -match 'the present ([\d.]+)') { $r.FwPresentMs.Add([double]::Parse($Matches[1], $inv)) }
+                $r.FwEventSleepMs.Add([double]::Parse($fl.Groups[2].Value, $inv))
+                foreach ($fm in [regex]::Matches($fl.Groups[3].Value, '([\d.]+) at most')) {
+                    $r.FwFenceMaxMs = [math]::Max($r.FwFenceMaxMs, [double]::Parse($fm.Groups[1].Value, $inv))
+                }
+                continue
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::cardzones') {
+            $cz = $czTimeRe.Match($msg)
+            if ($cz.Success) {
+                $r.CardGfxMs.Add([double]::Parse($cz.Groups[1].Value, $inv))
+                $r.CardCmpMs.Add([double]::Parse($cz.Groups[2].Value, $inv))
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::pipeline::make') {
+            if ($msg -match 'made=(\d+)\s+loaded_with_blob=(\d+)\s+skipped_with_blob=(\d+)\s+created_without_blob=(\d+)') {
+                $r.HasPipeCounts = $true
+                $r.PipesLib = [int]$Matches[2]
+                $r.PipesMade = [int]$Matches[4]
+                $r.PipeLibStatus = "blobs ($($Matches[1]) queued)"
+            } elseif ($msg -match 'listed=(\d+)\s+queued=(\d+).*?\bms=(\d+)') {
+                $r.PipeQueuedTotal = [int]$Matches[2]
+                $r.PipePreloadMs = [int]$Matches[3]
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::pipeline::blobs') {
+            if ($msg -match 'folder=(blobs-[0-9a-f]+)') { $r.PipeBlobFolder = $Matches[1] }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::shader_cache') {
+            if ($msg -match 'shader cache: cannot be opened') { $r.ShaderCacheNote = 'unopened (translating afresh)' }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::dlss') {
+            if ($msg -match 'DLSS: feature made') {
+                $pq = if ($msg -match 'perf_quality=(\S+)') { $Matches[1] } else { '' }
+                $pr = if ($msg -match 'preset=(\S+)') { $Matches[1] } else { '' }
+                $ren = if ($msg -match 'render=(\d+x\d+)') { $Matches[1] } else { '' }
+                $outRes = if ($msg -match 'output=(\d+x\d+)') { $Matches[1] } else { '' }
+                $uParts = @('DLSS')
+                if ($pq) { $uParts += $pq }
+                if ($pr) { $uParts += "preset $pr" }
+                if ($ren -and $outRes) { $uParts += "$ren->$outRes" }
+                $r.UpscalerNote = ($uParts -join ' ')
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::fsr') {
+            if ($msg -match 'FSR: the title''s upscaler context made') {
+                $runs = if ($msg -match 'runs=(\S+)') { $Matches[1].Trim('"') } else { 'FSR' }
+                $r.UpscalerNote = "FSR ($runs)"
+            } elseif ($msg -match 'FSR: the title''s upscaler context was not made:\s*([^;]+)') {
+                if (-not $r.FsrNote) { $r.FsrNote = $Matches[1].Trim() }
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::mvfg') {
+            if ($msg -match 'MVFG frame generation: (\d+) passes compiled') { $r.MvfgPasses = [int]$Matches[1] }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::reflex') {
+            if ($msg -match 'Reflex: low latency mode on') {
+                $r.ReflexActive = $true
+                if ($msg -match 'boost=true') { $r.ReflexBoost = $true }
+            } elseif ($msg -match 'Reflex: low latency mode off') {
+                $r.ReflexActive = $false
+            } elseif ($msg -match 'Reflex: not available:\s*(.+)$') {
+                $r.ReflexActive = $false
+                $r.ReflexCode = $Matches[1].Trim()
+            } elseif ($msg -match 'Reflex: NvAPI_D3D_SetSleepMode refused') {
+                $r.ReflexActive = $false
+                if ($msg -match 'status=(-?\d+)') { $r.ReflexCode = "status $($Matches[1])" }
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::dlssfg') {
+            if ($msg -match '(DLSS|FSR|MVFG) frame generation: on, (\d+) generated to each frame of the title \((\d+)x\)') {
+                $r.FgOn = $true
+                $r.FgChosen = "$($Matches[1]) $($Matches[3])x"
+                if (-not $r.FgRequested) { $r.FgRequested = 'v3' }
+                if (-not $r.FgReason) { $r.FgReason = 'active' }
+                continue
+            }
+            if ($msg -match 'frame generation: off; the title''s frames are presented as they are') {
+                if (-not $r.FgChosen) { $r.FgChosen = 'off' }
+                continue
+            }
+            if ($msg -match '(DLSS|FSR|MVFG) frame generation: (?:feature|context) made') {
+                $r.FgOn = $true
+                if (-not $r.FgChosen) { $r.FgChosen = $Matches[1] }
+                continue
+            }
+            if ($msg -match '(DLSS|FSR|MVFG) frame generation is off for the rest of the run:\s*([^;]+)') {
+                $fb = "$($Matches[1]) off: $($Matches[2].Trim())"
+                if ($r.FgFallback1x.Count -lt 2 -and -not $r.FgFallback1x.Contains($fb)) { $r.FgFallback1x.Add($fb) }
+                continue
+            }
+            $lfgs = $xiaohuFgStatsRe.Match($msg)
+            if ($lfgs.Success) {
+                $fgMode = $lfgs.Groups[1].Value.Trim()
+                $dlssGen = [double]::Parse($lfgs.Groups[2].Value, $inv)
+                $fsrGen = [double]::Parse($lfgs.Groups[3].Value, $inv)
+                $presRate = [double]::Parse($lfgs.Groups[4].Value, $inv)
+                $titleRate = [double]::Parse($lfgs.Groups[5].Value, $inv)
+                $noInRate = [double]::Parse($lfgs.Groups[6].Value, $inv)
+                $noCamRate = [double]::Parse($lfgs.Groups[7].Value, $inv)
+                $failRate = [double]::Parse($lfgs.Groups[8].Value, $inv) + [double]::Parse($lfgs.Groups[9].Value, $inv)
+                $r.XiaohuFgMode = $fgMode
+                $r.XiaohuFgGenRate = [math]::Max($r.XiaohuFgGenRate, ($dlssGen + $fsrGen))
+                $r.XiaohuFgPresRate = $presRate
+                $r.XiaohuFgTitleRate = $titleRate
+                $r.XiaohuFgNoInputsRate = [math]::Max($r.XiaohuFgNoInputsRate, $noInRate)
+                $r.XiaohuFgNoCamRate = [math]::Max($r.XiaohuFgNoCamRate, $noCamRate)
+                $r.XiaohuFgFailRate = [math]::Max($r.XiaohuFgFailRate, $failRate)
+                if ($fgMode -ne 'off') {
+                    $r.FgOn = $true
+                    if ($r.World -and $presRate -gt 0) { $r.Shown.Add($presRate) }
+                    if ($titleRate -gt 1.0 -and $presRate -le ($titleRate * 1.05)) {
+                        $r.FgSilentDrops += [int][math]::Round($titleRate)
+                    }
+                }
+                continue
+            }
+            $lmv = $xiaohuMvfgStatsRe.Match($msg)
+            if ($lmv.Success) {
+                $mvGen = [double]::Parse($lmv.Groups[1].Value, $inv)
+                $mvFail = [double]::Parse($lmv.Groups[2].Value, $inv)
+                $r.MvfgContexts = [math]::Max($r.MvfgContexts, [int]$lmv.Groups[3].Value)
+                if ($mvGen -gt 0) { $r.XiaohuFgGenRate = [math]::Max($r.XiaohuFgGenRate, $mvGen) }
+                if ($mvFail -gt 0) { $r.XiaohuFgFailRate = [math]::Max($r.XiaohuFgFailRate, $mvFail) }
+                continue
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::copystat' -and $msg -match '^memory: (\d+) MB private \((\d+) MB of it in memory; the PC has (\d+) MB free') {
             $r.RamPrivLast = [int]$Matches[1]
             $ws = [int]$Matches[2]; $av = [int64]$Matches[3]
             $r.RamWsLast = $ws; $r.RamWsPeak = [math]::Max($r.RamWsPeak, $ws)
             $r.AvailRamLast = $av; $r.AvailRamMin = [math]::Min($r.AvailRamMin, $av)
             continue
         }
-        if ($target -eq 'victory_gpu::streamline' -or $target -like 'victory_gpu::streamline::*') {
+        if ($nt -eq 'victory_gpu::streamline' -or $nt -like 'victory_gpu::streamline::*') {
             if ($msg -match 'FG selection: requested=(\S+) chosen=(.+?) reason=(\S+)') {
                 $r.FgRequested = $Matches[1]; $r.FgChosen = $Matches[2]; $r.FgReason = $Matches[3]
                 continue
@@ -689,16 +964,18 @@ function Read-RunLog([string]$Path) {
                 if ($r.FgFallback1x.Count -lt 2 -and -not $r.FgFallback1x.Contains($fb)) { $r.FgFallback1x.Add($fb) }
                 continue
             }
-            if ($target -eq 'victory_gpu::streamline::untagged') {
+            if ($nt -eq 'victory_gpu::streamline::untagged') {
                 if ($msg -match 'showed no generated frame') {
                     if ($msg -match '\btotal=(\d+)') { $r.FgDropsTotal = [math]::Max($r.FgDropsTotal, [int]$Matches[1]) }
                     if ($msg -match '\bcount=(\d+)') { $r.FgDropsCount += [int]$Matches[1] }
+                } elseif ($msg -match 'showed fewer generated frames than requested') {
+                    if ($msg -match '\bskipped_total=(\d+)') { $r.FgSkippedGenTotal = [math]::Max($r.FgSkippedGenTotal, [int]$Matches[1]) }
                 } elseif ($msg -match 'without depth or motion vectors tagged') {
                     if ($msg -match '\btotal=(\d+)') { $r.FgUntaggedTotal = [math]::Max($r.FgUntaggedTotal, [int]$Matches[1]) }
                 }
                 continue
             }
-            if ($target -eq 'victory_gpu::streamline::fsr') {
+            if ($nt -eq 'victory_gpu::streamline::fsr') {
                 if ($msg -match 'is missing; it stays off') { $r.FsrNote = 'DLLs missing' }
                 elseif ($msg -match 'stays off: it needs DLSS') { $r.FsrNote = 'needs DLSS' }
                 elseif ($msg -match 'context was not made') { $r.FsrNote = 'context creation failed' }
@@ -713,27 +990,42 @@ function Read-RunLog([string]$Path) {
             if ($f.Success) {
                 $el = if ($lastFg) { ($at - $lastFg).TotalSeconds } else { 0 }
                 $lastFg = $at
-                if ([int]$f.Groups[1].Value -gt 0) { $r.FgOn = $true }
-                if ($r.World -and $el -gt 0 -and [int]$f.Groups[1].Value -gt 0) { $r.Shown.Add([double]$f.Groups[3].Value / $el) }
+                $onCount = [int]$f.Groups[1].Value
+                $shownCount = [int]$f.Groups[3].Value
+                if ($onCount -gt 0) {
+                    $r.FgOn = $true
+                    $r.FgPresentsOn += $onCount
+                    $r.FgFramesShown += $shownCount
+                    # When VRAM is exhausted, Streamline can return success while silently producing
+                    # zero generated frames (shown <= on) or fewer than 2x (< 2 * on). Count those
+                    # lost generated frames even if drops_total logged 0.
+                    if ($shownCount -le $onCount) {
+                        $r.FgSilentDrops += $onCount
+                    } elseif ($shownCount -lt ($onCount * 2)) {
+                        $r.FgSilentDrops += (($onCount * 2) - $shownCount)
+                    }
+                }
+                if ($r.World -and $el -gt 0 -and $onCount -gt 0) { $r.Shown.Add([double]$shownCount / $el) }
                 if ($f.Groups[4].Success) { $r.FgStatusLast = $f.Groups[4].Value }
                 if ($f.Groups[5].Success) { $r.FgDropsTotal = [math]::Max($r.FgDropsTotal, [int]$f.Groups[5].Value) }
                 if ($f.Groups[6].Success) { $r.FgUntaggedTotal = [math]::Max($r.FgUntaggedTotal, [int]$f.Groups[6].Value) }
                 if ($f.Groups[7].Success) { $r.ReflexActive = ($f.Groups[7].Value -eq 'true') }
                 if ($f.Groups[8].Success) { $r.PclActive = ($f.Groups[8].Value -eq 'true') }
+                if ($f.Groups[9].Success) { $r.FgSkippedGenTotal = [math]::Max($r.FgSkippedGenTotal, [int]$f.Groups[9].Value) }
                 continue
             }
             if (-not $r.Adapter -and $msg -match 'Streamline loaded .*adapter="([^"]+)"') { $r.Adapter = $Matches[1] }
             if (-not $r.Driver -and $msg -match 'driver (\d+\.\d+)') { $r.Driver = $Matches[1] }
             continue
         }
-        if ($target -eq 'victory_gpu::host::vfg') {
+        if ($nt -eq 'victory_gpu::host::vfg') {
             if ($msg -match 'NVIDIA VFG generated frames presented') { $r.VfgGenerated = $true; $r.FgOn = $true }
             elseif ($msg -match 'Could not start NVIDIA VFG worker') { $r.VfgNote = 'start failed (1X fallback)' }
             elseif ($msg -match 'NVIDIA VFG stopped; presenting rendered frames') { $r.VfgNote = 'stopped (1X fallback)' }
             elseif ($msg -match 'NVIDIA VFG pair exceeded 500 ms') { if (-not $r.VfgNote) { $r.VfgNote = '500ms timeout (1X fallback)' } }
             continue
         }
-        if ($target -eq 'victory_gpu::hwrt' -or $msg.StartsWith('hardware RT') -or $msg.StartsWith('hardware DXR 1.1') -or $msg.StartsWith('VICTORY_HW_RT=')) {
+        if ($nt -eq 'victory_gpu::hwrt' -or $msg.StartsWith('hardware RT') -or $msg.StartsWith('hardware DXR 1.1') -or $msg.StartsWith('VICTORY_HW_RT=')) {
             $r.RtSeen = $true
             if ($msg -match 'hardware DXR 1\.1 RT manager initialized') { $r.RtInit = 'DXR 1.1 active' }
             elseif ($msg -match 'lacks DXR 1\.1') { $r.RtInit = 'GPU lacks DXR 1.1' }
@@ -753,6 +1045,22 @@ function Read-RunLog([string]$Path) {
             }
             continue
         }
+        if ($nt -eq 'victory_gpu::flicker_trace') {
+            $r.FlickerSeen = $true
+            if ($msg.StartsWith('flicker trace summary ')) {
+                $r.FlickerSummaryLast = $msg
+            } elseif ($msg -match '^flicker trace rank #\d+: (buf=0x[0-9a-fA-F]+\+\S+) .*?tw=\[clashes=(\d+) bytes=(\d+) .*?(?:cw_dirty=(\d+) )?.*?\] haz=\[tot=(\d+)[^\]]*\](?: stale=\[d=(\d+))?') {
+                $bk = $Matches[1]
+                $cw = if ($Matches[4]) { [int64]$Matches[4] } else { 0 }
+                $st = if ($Matches[6]) { [int64]$Matches[6] } else { 0 }
+                $score = [int64]$Matches[2] * 64 + $st * 96 + $cw * 32 + [int64]$Matches[5]
+                $prev = $r.FlickerTop[$bk]
+                if ($null -eq $prev -or $score -ge $prev.Score) {
+                    $r.FlickerTop[$bk] = [pscustomobject]@{ Score = $score; Line = ($msg -replace '^flicker trace rank #\d+:\s*', '') }
+                }
+            }
+            continue
+        }
     }
     }
     finally { $reader.Dispose() }
@@ -764,7 +1072,9 @@ function Read-RunLog([string]$Path) {
     $r.ExeArg = Get-HeaderExePath $r.Header
     $hSw = Get-HeaderSwitches $r.Header
     if ($hSw.Contains('VICTORY_LOG')) { $r.LogLevelHint = $hSw['VICTORY_LOG'] }
+    elseif ($hSw.Contains('XIAOHU_LOG')) { $r.LogLevelHint = $hSw['XIAOHU_LOG'] }
     if ($hSw.Contains('VICTORY_ADAPTER')) { $r.HeaderAdapter = Get-HeaderPathValue $r.Header 'VICTORY_ADAPTER' }
+    elseif ($hSw.Contains('XIAOHU_ADAPTER')) { $r.HeaderAdapter = Get-HeaderPathValue $r.Header 'XIAOHU_ADAPTER' }
     return $r
 }
 
@@ -797,9 +1107,8 @@ function Get-ModeText([string]$Header) {
 }
 
 # This fork's version, '' where none is found (never throws): git describe where the folder is a clone; else, in a
-# copy from the zip, HOW-TO-RUN.md's third line ("This folder is **<name>, stable v1.7** (1 Dec 2026)") or FORK.md's
-# heading ("## What it changes (stable v1.7, 1 Dec 2026)"): only "stable vX.Y" and the date are taken; else the
-# newest release named in docs\STABLE-V1.md.
+# copy from a public zip, RELEASE\MANIFEST.txt's header ("# Xiaohu v3.0 (5 Dec 2026)" and optional "# source: ..."),
+# HOW-TO-RUN.md's opening lines, FORK.md's heading, or the newest release named in docs\STABLE-V1.md.
 function Get-ForkVersion([string]$Root = $repo) {
     try {
         if ((Test-Path -LiteralPath (Join-Path $Root '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -808,16 +1117,47 @@ function Get-ForkVersion([string]$Root = $repo) {
         }
     }
     catch { }
+    try {
+        $manifest = Join-Path $Root 'RELEASE\MANIFEST.txt'
+        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+            $hdr = @(Get-Content -LiteralPath $manifest -TotalCount 4 -Encoding UTF8)
+            $title = ''
+            $commit = ''
+            foreach ($line in $hdr) {
+                if (-not $title -and $line -match '^#\s+((?:Xiaohu|VIctory(?:-NVIDIA)?|Xiaohu)[A-Za-z0-9 ._(),+-]{1,70})$') {
+                    $cand = $Matches[1].Trim()
+                    if ($cand -notmatch '[\\/]|@') { $title = $cand }
+                } elseif (-not $commit -and $line -match '^#\s+source:\s*(?:tag\s+([A-Za-z0-9._-]+),?\s*)?(?:commit\s+([0-9a-f]{7,40}))') {
+                    $shortSha = $Matches[2].Substring(0, [math]::Min(7, $Matches[2].Length))
+                    $commit = if ($Matches[1]) { "$($Matches[1]) ($shortSha)" } else { "commit $shortSha" }
+                }
+            }
+            if ($title) {
+                if ($commit -and $title -notmatch [regex]::Escape($commit)) { return "$title [$commit]" }
+                return $title
+            }
+            if ($commit) { return $commit }
+        }
+    }
+    catch { }
     $verRe = '(?i)stable[ -]v(\d+(?:\.\d+)*)'
+    $xiaohuRe = '(?i)\b(Xiaohu\s+v\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?)'
     $dateRe = '\b(\d{1,2} [A-Z][a-z]{2,8} \d{4})\b'
     try {
         $how = Join-Path $Root 'HOW-TO-RUN.md'
         if (Test-Path -LiteralPath $how) {
-            $third = @(Get-Content -LiteralPath $how -TotalCount 3 -Encoding UTF8)
-            if ($third.Count -ge 3 -and $third[2] -match $verRe) {
-                $v = "stable v$($Matches[1])"
-                if ($third[2] -match $dateRe) { $v += " ($($Matches[1]))" }
-                return $v
+            $head = @(Get-Content -LiteralPath $how -TotalCount 5 -Encoding UTF8)
+            foreach ($hl in $head) {
+                if ($hl -match $verRe) {
+                    $v = "stable v$($Matches[1])"
+                    if ($hl -match $dateRe) { $v += " ($($Matches[1]))" }
+                    return $v
+                }
+                if ($hl -match $xiaohuRe) {
+                    $v = $Matches[1]
+                    if ($hl -match $dateRe) { $v += " ($($Matches[1]))" }
+                    return $v
+                }
             }
         }
     }
@@ -867,11 +1207,12 @@ function Read-CrashRecord([string]$Provider, [xml]$Xml) {
         if ($data.EventName -eq 'APPCRASH') { $code = $data.P7; $offset = $data.P8 }
         else { $code = $data.P8; $offset = $data.P7 }
     } else { return }
-    if ([IO.Path]::GetFileName($app) -ne 'victory.exe') { return }
+    $appLeaf = [IO.Path]::GetFileName($app)
+    if ($appLeaf -notin @('victory.exe','victory.exe','xiaohu.exe')) { return }
     $leaf = [IO.Path]::GetFileName($module)
     if ($leaf -notmatch '^[\w.-]+\.(dll|exe)$') { $leaf = 'unknown' }
     $hex = { param($v) if ($v -match '^(?:0x)?([0-9a-f]{1,16})$') { '0x' + $Matches[1].ToUpperInvariant() } else { 'unknown' } }
-    return @{ Module = $leaf; Code = (& $hex $code); Offset = (& $hex $offset); Provider = $Provider }
+    return @{ App = $appLeaf; Module = $leaf; Code = (& $hex $code); Offset = (& $hex $offset); Provider = $Provider }
 }
 
 function Get-RunCrash($From, $To, $NextStart) {
@@ -973,7 +1314,12 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
             if ($present -gt $bestPresent) { $bestPresent = $present }
             if ($bestPresent -eq $slFiles.Count) { break }
         }
-        $sdk = "NVIDIA $bestPresent/$($slFiles.Count) files | AMD FSR 3 $(if (Test-FsrFiles (Get-FsrDir $repo)) { 'present' } else { 'missing or incomplete' })"
+        $fsrPresent = if (Get-Command Test-FsrFiles -ErrorAction SilentlyContinue) {
+            Test-FsrFiles (Get-FsrDir $repo)
+        } else {
+            Test-Path -LiteralPath (Join-Path $repo 'amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll') -PathType Leaf
+        }
+        $sdk = "NVIDIA $bestPresent/$($slFiles.Count) files | AMD FSR 3 $(if ($fsrPresent) { 'present' } else { 'missing or incomplete' })"
     } catch { }
     "Files now: D3D12Core.dll $runtime | $sdk"
     if ($Run.Header -match '\bcard8=(on|off)\b') { "Profile:   8 GB profile $($Matches[1])" }
@@ -989,14 +1335,16 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         "$($record.Provider): $($record.Module), exception $($record.Code), fault offset $($record.Offset)"
     }
     if ($Crash.Status) { "Application log: $($Crash.Status)" }
-    elseif (-not $Crash.Records.Count) { 'Application log: no matching victory.exe crash' }
+    elseif (-not $Crash.Records.Count) { 'Application log: no matching victory.exe/victory.exe crash' }
     $record = $Crash.Records | Where-Object { $_.Provider -eq 'Application Error' } | Select-Object -First 1
     if (-not $record) { $record = $Crash.Records | Select-Object -First 1 }
-    $tagged = '^victory-image-[\da-f]{16}-p[\da-f]{8}\.dll$'
+    $tagged = '^(?:victory|xiaohu|xiaohu)-image-[\da-f]{16}(?:-p[\da-f]{8})?\.dll$'
     $foreign = $layer.ForeignImage -or @(@($layer) + $Crash.Records | Where-Object { $_.Module -match $untaggedImage }).Count -gt 0
     $fault = if ($layer.Code) { $layer } else { $record }
     $early = $fault.At -and $Run.First -and $fault.At.ToUniversalTime() -ge $Run.First -and
         $fault.At.ToUniversalTime() -le $Run.First.AddSeconds(15)
+    $gpuRemovedText = if ($Run.DeviceRemoved) { $Run.DeviceRemoved } elseif ($layer -and $layer.Summary -match 'host GPU failure') { $layer.Summary } else { '' }
+    $appName = if ($record -and $record.App) { $record.App } else { 'victory.exe' }
     $verdict = if ($foreign) { "this crash record is from another build of the program, not from this folder's victory.exe" }
         elseif ($early -and $fault.Code -eq '0x80000003' -and $fault.Module -match $tagged) {
             if ($fault.Offset -match '^0x0*2219650$' -and $Run.Header -match '^# console=series-s\b' -and $Run.Stage -eq 6 -and -not $Run.World) {
@@ -1007,17 +1355,17 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         }
         elseif ($fault -and $fault.Module -eq 'amdxc64.dll') { "the shader compiler of the card's driver crashed ($($fault.Module))" }
         elseif ($fault -and $fault.Module -eq 'nvwgf2umx.dll') { "the NVIDIA graphics driver crashed ($($fault.Module))" }
-        elseif ($fault.Code -eq '0xc0000005' -and $fault.Module -and $fault.Module -notin @('victory.exe','unknown') -and $fault.Module -notlike 'victory-image-*') {
+        elseif ($fault.Code -eq '0xc0000005' -and $fault.Module -and $fault.Module -notin @('victory.exe','victory.exe','xiaohu.exe','unknown') -and $fault.Module -notmatch '^(?:victory|xiaohu|xiaohu)-image-') {
             "access violation in $($fault.Module) ($($fault.Code))"
         }
         elseif ($record -and $record.Code -eq '0x8007000E') { 'ran out of memory (0x8007000E)' }
-        elseif ($layer.Code) { "victory.exe crashed ($($layer.Code))" }
-        elseif ($record) { "victory.exe crashed in $($record.Module) ($($record.Code))" }
-        elseif ($Run.DeviceRemoved -match '0x887A0006') { 'GPU device hung / TDR (DXGI_ERROR_DEVICE_HUNG 0x887A0006)' }
-        elseif ($Run.DeviceRemoved -match '0x887A0005') { 'GPU device removed (DXGI_ERROR_DEVICE_REMOVED 0x887A0005)' }
-        elseif ($Run.DeviceRemoved -match '0x887A0007') { 'GPU device reset (DXGI_ERROR_DEVICE_RESET 0x887A0007)' }
-        elseif ($Run.DeviceRemoved -match '0x887A0020') { 'GPU driver internal error (DXGI_ERROR_DRIVER_INTERNAL_ERROR 0x887A0020)' }
-        elseif ($Run.DeviceRemoved) { "host GPU device removed ($($Run.DeviceRemoved))" }
+        elseif ($layer.Code) { "$appName crashed ($($layer.Code))" }
+        elseif ($record) { "$appName crashed in $($record.Module) ($($record.Code))" }
+        elseif ($gpuRemovedText -match '0x887A0006|DXGI_ERROR_DEVICE_HUNG') { 'GPU device hung / TDR (DXGI_ERROR_DEVICE_HUNG 0x887A0006)' }
+        elseif ($gpuRemovedText -match '0x887A0005|DXGI_ERROR_DEVICE_REMOVED') { 'GPU device removed (DXGI_ERROR_DEVICE_REMOVED 0x887A0005)' }
+        elseif ($gpuRemovedText -match '0x887A0007|DXGI_ERROR_DEVICE_RESET') { 'GPU device reset (DXGI_ERROR_DEVICE_RESET 0x887A0007)' }
+        elseif ($gpuRemovedText -match '0x887A0020|DXGI_ERROR_DRIVER_INTERNAL_ERROR') { 'GPU driver internal error (DXGI_ERROR_DRIVER_INTERNAL_ERROR 0x887A0020)' }
+        elseif ($gpuRemovedText) { "host GPU device removed ($gpuRemovedText)" }
         elseif ($Run.Rejected -and $Windows -match 'Windows 10' -and $core -eq $false) { "Windows 10 without Microsoft's newer Direct3D 12 runtime: double-click Get-D3D12.cmd" }
         elseif ($Run.Rejected) { 'Direct3D 12 rejected the required shader model or root signature' }
         elseif ($Run.Closed) { 'closed by the user' }
@@ -1041,7 +1389,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
     $out = New-Object System.Collections.Generic.List[string]
     $say = { param($s) if ($s) { $out.Add($s) } }
     $gb = { param($mb) ([double]$mb / 1024).ToString('0.#', $inv) }
-    & $say "Xiaohu run report, made $((Get-Date).ToString('yyyy-MM-dd HH:mm', $inv)) (no names or paths in it)"
+    & $say "Xiaohu v3 run report, made $((Get-Date).ToString('yyyy-MM-dd HH:mm', $inv)) (no names or paths in it)"
 
     $run = $null
     if ($LogPath) { try { $run = Read-RunLog $LogPath } catch { $run = $null } }
@@ -1074,12 +1422,37 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
             if ($h) { & $say "GPU scheduling (hardware-accelerated): $(@{ on = 'on'; default = 'default (on in Windows 11)'; off = 'off' }[$h])" }
         }
         catch { }
+    } else {
+        try {
+            $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 3 -ErrorAction Stop
+            if ($os -and $os.TotalVisibleMemorySize -gt 0) {
+                $ramMB = [int64]($os.TotalVisibleMemorySize / 1024)
+                $comMB = [int64]($os.TotalVirtualMemorySize / 1024)
+                & $say "Memory:    RAM $(& $gb $ramMB) GB; RAM and page files together (commit limit) about $(& $gb $comMB) GB"
+            }
+            $pf = @(Get-CimInstance Win32_PageFileUsage -OperationTimeoutSec 3 -ErrorAction SilentlyContinue)
+            if ($pf.Count) {
+                $pages = @($pf | ForEach-Object {
+                    if ($_.Name -match '^([A-Za-z]:)') {
+                        $drv = $Matches[1]
+                        $freeStr = ''
+                        try {
+                            $di = [IO.DriveInfo]::new($drv)
+                            if ($di.IsReady) { $freeStr = " ($(& $gb ($di.AvailableFreeSpace / 1MB)) GB free)" }
+                        } catch { }
+                        "$drv$freeStr"
+                    }
+                } | Where-Object { $_ } | Select-Object -Unique)
+                if ($pages.Count) { & $say "Page file: on $($pages -join ', ')" }
+            }
+        }
+        catch { }
     }
     try {
         # Resolve (Name, DedicatedMB, DriverVersion) atomically from the same adapter so hybrid AMD iGPU + NVIDIA
         # dGPU laptops never report the iGPU name/driver with the dGPU's VRAM.
         $loggedName = if ($run -and $run.Adapter) { $run.Adapter } elseif ($run -and $run.HostCard -and $run.HostCard -ne 'WARP') { $run.HostCard } else { '' }
-        $adapterHint = if ($loggedName) { $loggedName } elseif ($run -and $run.HeaderAdapter) { $run.HeaderAdapter } else { $env:VICTORY_ADAPTER }
+        $adapterHint = if ($loggedName) { $loggedName } elseif ($run -and $run.HeaderAdapter) { $run.HeaderAdapter } elseif ($env:VICTORY_ADAPTER) { $env:VICTORY_ADAPTER } else { $env:XIAOHU_ADAPTER }
         $selected = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapterHint } else { $null }
         $name = ''; $mb = [int64]0; $cardDrv = ''
         if ($loggedName) {
@@ -1109,10 +1482,22 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
     try {
         $ver = Get-ForkVersion
         $build = if ($run -and $run.Header -match 'build=(\S+)') { $Matches[1] } elseif ($run -and $run.BuildProfile) { $run.BuildProfile } else { 'release' }
-        $exe = Join-Path $repo "target\$build\victory.exe"
-        $hash = if (Test-Path -LiteralPath $exe) { (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.Substring(0, 8) } else { '' }
+        $exeCands = @(
+            (Join-Path $repo "target\$build\victory.exe"),
+            (Join-Path $repo "target\$build\victory.exe")
+        )
+        if ($build -ne 'release') {
+            $exeCands += @(
+                (Join-Path $repo 'target\release\victory.exe'),
+                (Join-Path $repo 'target\release\victory.exe')
+            )
+        }
+        $exeCands += @((Join-Path $repo 'victory.exe'), (Join-Path $repo 'victory.exe'))
+        $exeFound = $exeCands | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf -ErrorAction SilentlyContinue } | Select-Object -First 1
+        $exeName = if ($exeFound) { Split-Path -Leaf $exeFound } else { '' }
+        $hash = if ($exeFound) { (Get-FileHash -LiteralPath $exeFound -Algorithm SHA256).Hash.Substring(0, 8) } else { '' }
         $logBuild = if ($run -and $run.BuildRev) { ", log build $($run.BuildRev)$(if ($run.BuildProfile) { " ($($run.BuildProfile))" })" } else { '' }
-        if ($ver -or $hash -or $logBuild) { & $say "Fork:      $(if ($ver) { $ver } else { 'version not known' })$(if ($hash) { ", victory.exe SHA-256 $hash" })$logBuild" }
+        if ($ver -or $hash -or $logBuild) { & $say "Fork:      $(if ($ver) { $ver } else { 'version not known' })$(if ($hash) { ", $exeName SHA-256 $hash" })$logBuild" }
     }
     catch { }
 
@@ -1149,17 +1534,24 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
         }
         catch { }
         try {
-            $fps = Get-Median $run.Fps
+            $fpsSamples = if ($run.Fps.Count -gt 0) { $run.Fps } else { $run.HostFps }
+            $fps = Get-Median $fpsSamples
             if ($null -ne $fps) {
                 $shown = Get-Median $run.Shown
                 $shownText = if ($null -ne $shown) { "$($shown.ToString('0.0', $inv)) shown (frame generation)" } elseif ($run.FgOn) { 'shown not measured' } else { 'the same shown (no frame generation)' }
                 $medMs = Get-Median $run.MedianMs; $p95Ms = Get-Median $run.P95Ms; $p99Ms = Get-Median $run.P99Ms
                 $msTail = if ($null -ne $medMs -and $null -ne $p99Ms) { " (median $($medMs.ToString('0.0', $inv)) ms, p95 $($p95Ms.ToString('0.0', $inv)), p99 $($p99Ms.ToString('0.0', $inv)))" } else { '' }
                 & $say "Frames:    median $($fps.ToString('0.0', $inv)) rendered a second, $shownText$msTail, over $($after.ToString('0.0', $inv)) min in the world"
-                $per = if ($after -gt 0.1) { ($run.Over50 / $after).ToString('0.0', $inv) } else { "$($run.Over50)" }
-                $microPart = if ($run.HasHealth) { "33-50ms: $($run.Micro33To50) (>33ms: $($run.Over33)); " } else { '' }
-                $over100Part = if ($run.Over100 -gt 0 -or $run.HasHealth) { ", $($run.Over100) over 100 ms" } else { '' }
-                & $say "Slow:      $microPart$per frames over 50 ms a minute ($($run.Over50) in all$over100Part); the longest $($run.Longest.ToString('0', $inv)) ms"
+                if ($run.HasFrameTimeCounts) {
+                    $per = if ($after -gt 0.1) { ($run.Over50 / $after).ToString('0.0', $inv) } else { "$($run.Over50)" }
+                    $microPart = if ($run.HasHealth) { "33-50ms: $($run.Micro33To50) (>33ms: $($run.Over33)); " } else { '' }
+                    $over100Part = if ($run.Over100 -gt 0 -or $run.HasHealth) { ", $($run.Over100) over 100 ms" } else { '' }
+                    & $say "Slow:      $microPart$per frames over 50 ms a minute ($($run.Over50) in all$over100Part); the longest $($run.Longest.ToString('0', $inv)) ms"
+                } elseif ($run.Longest -gt 0.0) {
+                    $stepP95 = Get-Median $run.StepP95Ms
+                    $stepTail = if ($null -ne $stepP95) { "; frame-to-frame step p95 $($stepP95.ToString('0.0', $inv)) ms, max $($run.StepMaxMs.ToString('0.0', $inv)) ms" } else { '' }
+                    & $say "Slow:      longest $($run.Longest.ToString('0', $inv)) ms$stepTail"
+                }
             }
         }
         catch { }
@@ -1173,6 +1565,26 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
         & $say 'World:     not measurable (0 INFO lines in log; VICTORY_LOG=warn/error suppressed 5-second frame stats)'
     }
     else { & $say 'World:     not reached in this log (no 5-second line with 1000 draws or more)' }
+    try {
+        $fwParts = @()
+        $gfxMed = Get-Median $run.CardGfxMs; $cmpMed = Get-Median $run.CardCmpMs
+        if ($null -ne $gfxMed) { $fwParts += "card gfx $($gfxMed.ToString('0.0', $inv)) ms / cmp $(if ($null -ne $cmpMed) { $cmpMed.ToString('0.0', $inv) } else { '0.0' }) ms" }
+        $slpMed = Get-Median $run.FwSleepMs
+        if ($null -ne $slpMed) {
+            $topNote = if ($run.FwSleepTop) { ", top $($run.FwSleepTop)" } else { '' }
+            $fwParts += "title Sleep $($slpMed.ToString('0.00', $inv)) ms/frame ($($run.FwSleepPlaces) places$topNote)"
+        }
+        $execMed = Get-Median $run.FwExecMs; $presMed = Get-Median $run.FwPresentMs; $evMed = Get-Median $run.FwEventSleepMs
+        if ($null -ne $execMed -or $null -ne $presMed -or $null -ne $evMed -or $run.FwFenceMaxMs -gt 0) {
+            $ly = @()
+            if ($null -ne $execMed) { $ly += "exec $($execMed.ToString('0.00', $inv)) ms" }
+            if ($null -ne $presMed) { $ly += "present $($presMed.ToString('0.00', $inv)) ms" }
+            if ($null -ne $evMed) { $ly += "event sleep $($evMed.ToString('0.00', $inv)) ms" }
+            if ($run.FwFenceMaxMs -gt 0) { $ly += "fence max $($run.FwFenceMaxMs.ToString('0.0', $inv)) ms" }
+            $fwParts += "layer: $($ly -join ', ')"
+        }
+        if ($fwParts.Count -gt 0) { & $say "FrameWait: $($fwParts -join '; ')" }
+    } catch { }
     try {
         $hitchPool = @(if ($run.WorldHitches.Count -gt 0) { $run.WorldHitches } else { $run.AllHitches })
         if ($hitchPool.Count -gt 0) {
@@ -1189,30 +1601,60 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
     } catch { }
     try {
         $fgParts = @()
-        if ($run.FgChosen) { $fgParts += "$($run.FgChosen) (requested=$($run.FgRequested), reason=$($run.FgReason))" }
+        if ($run.UpscalerNote) { $fgParts += "upscaler=$($run.UpscalerNote)" }
+        if ($run.FgChosen) {
+            if ($run.FgRequested -and $run.FgRequested -ne 'v3') { $fgParts += "$($run.FgChosen) (requested=$($run.FgRequested), reason=$($run.FgReason))" }
+            else { $fgParts += "$($run.FgChosen)" }
+        }
         elseif ($run.FgOn) { $fgParts += 'active' }
         elseif ($run.VfgNote) { $fgParts += "VFG ($($run.VfgNote))" }
         elseif ($run.FsrNote) { $fgParts += "FSR 3 ($($run.FsrNote))" }
         if ($null -ne $run.ReflexActive -or $null -ne $run.PclActive) {
-            $rStr = if ($null -eq $run.ReflexActive) { '?' } elseif ($run.ReflexActive) { 'on' } else { "off$(if ($run.ReflexCode) { " (code $($run.ReflexCode))" })" }
-            $pStr = if ($null -eq $run.PclActive) { '?' } elseif ($run.PclActive) { 'on' } else { 'off' }
-            $fgParts += "Reflex=$rStr PCL=$pStr"
+            $rStr = if ($null -eq $run.ReflexActive) { '?' } elseif ($run.ReflexActive) { if ($run.ReflexBoost) { 'on+boost' } else { 'on' } } else { "off$(if ($run.ReflexCode) { " (code $($run.ReflexCode))" })" }
+            if ($null -ne $run.PclActive) {
+                $pStr = if ($run.PclActive) { 'on' } else { 'off' }
+                $fgParts += "Reflex=$rStr PCL=$pStr"
+            } else {
+                $fgParts += "Reflex=$rStr"
+            }
         }
         if ($run.FgStatusLast -and $run.FgStatusLast -ne '0x0') { $fgParts += "status=$($run.FgStatusLast)" }
         if ($run.FgFallback1x.Count -gt 0) { $fgParts += "1X fallback: $($run.FgFallback1x -join '; ')" }
         if ($run.FsrOn -gt 0 -or $run.FsrFailed -gt 0) { $fgParts += "FSR presents=$($run.FsrOn) on/$($run.FsrOff) off ($($run.FsrFailed) failed)" }
         if ($run.VfgGenerated -or $run.VfgNote) { $fgParts += "VFG=$(if ($run.VfgNote) { $run.VfgNote } else { 'generated' })" }
-        if ($run.FgDropsTotal -gt 0 -or $run.FgUntaggedTotal -gt 0 -or $run.FgOn) {
-            $fgParts += "gen-frame drops=$($run.FgDropsTotal)$(if ($run.FgUntaggedTotal -gt 0) { " (untagged=$($run.FgUntaggedTotal))" })"
+        if ($run.MvfgPasses -gt 0 -or $run.MvfgContexts -gt 0) {
+            $mvParts = @()
+            if ($run.MvfgPasses -gt 0) { $mvParts += "$($run.MvfgPasses) passes" }
+            if ($run.MvfgContexts -gt 0) { $mvParts += "$($run.MvfgContexts) ctx" }
+            $fgParts += "MVFG ($($mvParts -join ', '))"
+        }
+        if ($run.XiaohuFgFailRate -gt 0 -or $run.XiaohuFgNoCamRate -gt 0 -or $run.XiaohuFgNoInputsRate -gt 0) {
+            $diagParts = @()
+            if ($run.XiaohuFgFailRate -gt 0) { $diagParts += "fail $($run.XiaohuFgFailRate.ToString('0.00', $inv))/f" }
+            if ($run.XiaohuFgNoCamRate -gt 0) { $diagParts += "no-cam $($run.XiaohuFgNoCamRate.ToString('0.00', $inv))/f" }
+            if ($run.XiaohuFgNoInputsRate -gt 0) { $diagParts += "no-in $($run.XiaohuFgNoInputsRate.ToString('0.00', $inv))/f" }
+            $fgParts += "diag: $($diagParts -join ', ')"
+        }
+        $effectiveFgDrops = [math]::Max($run.FgDropsTotal, $run.FgSilentDrops)
+        $effectiveFgSkipped = [math]::Max($run.FgSkippedGenTotal, $effectiveFgDrops)
+        if ($effectiveFgDrops -gt 0 -or $effectiveFgSkipped -gt 0 -or $run.FgUntaggedTotal -gt 0 -or $run.FgOn) {
+            $dropDetail = "gen-frame drops=$effectiveFgDrops"
+            if ($run.FgUntaggedTotal -gt 0) { $dropDetail += " (untagged=$($run.FgUntaggedTotal))" }
+            if ($run.FgSilentDrops -gt $run.FgDropsTotal) { $dropDetail += " (silent/VRAM=$($run.FgSilentDrops))" }
+            if ($effectiveFgSkipped -gt $effectiveFgDrops) { $dropDetail += " (skipped_gen=$effectiveFgSkipped)" }
+            $fgParts += $dropDetail
         }
         if ($fgParts.Count -gt 0) { & $say "FrameGen:  $($fgParts -join '; ')" }
     } catch { }
     try {
         $cacheParts = @()
         if ($run.ShaderKey) { $cacheParts += "key=$($run.ShaderKey)" }
+        if ($run.PipeBlobFolder) { $cacheParts += "blobs=$($run.PipeBlobFolder)" }
         if ($run.HasShaderCounts) { $cacheParts += "shaders=$($run.ShadersWarm) warm/$($run.ShadersCold) cold" }
+        if ($run.ShaderCacheNote) { $cacheParts += "shader-cache=$($run.ShaderCacheNote)" }
         if ($run.HasPipeCounts) { $cacheParts += "pipelines=$($run.PipesLib) lib/$($run.PipesMade) made" }
         if ($run.PipeLibStatus) { $cacheParts += "host-pipelines.bin=$($run.PipeLibStatus)" }
+        if ($run.PipeQueuedTotal -gt 0 -and $run.PipePreloadMs -gt 0) { $cacheParts += "preload=$($run.PipeQueuedTotal) in $($run.PipePreloadMs) ms" }
         if ($cacheParts.Count -gt 0) { & $say "Cache:     $($cacheParts -join '; ')" }
     } catch { }
     if ($details) {
@@ -1228,7 +1670,8 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
     }
     try {
         $vramTail = if ($run.VramPeakMB -gt 0 -and $run.VramBudgetMB -gt 0) { "; peak VRAM $($run.VramPeakMB)/$($run.VramBudgetMB) MB" } else { '' }
-        & $say "Memory:    the card's memory past its budget in $($run.Budget) s of the run; $($run.Oom) pipelines refused for want of memory (0x8007000E)$vramTail"
+        $barTail = if ($run.Bar1Note) { "; BAR1=$($run.Bar1Note)" } else { '' }
+        & $say "Memory:    the card's memory past its budget in $($run.Budget) s of the run; $($run.Oom) pipelines refused for want of memory (0x8007000E)$vramTail$barTail"
     } catch { }
     try {
         $rmParts = @()
@@ -1262,6 +1705,18 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
             }
             if ($run.RtSwitches.Count -gt 0) { $rtParts += "switches: $($run.RtSwitches -join ' ')" }
             & $say "RayTrace:  $($rtParts -join '; ')"
+        }
+    } catch { }
+    try {
+        if ($run.FlickerSeen) {
+            if ($run.FlickerSummaryLast) { & $say "Flicker:   $($run.FlickerSummaryLast)" }
+            else { & $say "Flicker:   VICTORY_FLICKER_TRACE enabled (no ranked hazards logged)" }
+            $topFl = @($run.FlickerTop.Values | Sort-Object Score -Descending | Select-Object -First 5)
+            $ri = 0
+            foreach ($tf in $topFl) {
+                $ri++
+                & $say "           #$ri $($tf.Line)"
+            }
         }
     } catch { }
     try {
@@ -1361,7 +1816,7 @@ function Invoke-Report {
     $lines = @(Get-ReportLines $path "$game" | ForEach-Object {
             $p = Protect-Text $_ $ctx
             if ($p -match '^(Tail: |Launcher: |Library: |Pipeline warning: |Pipeline detail: )' -and $p.Length -gt 160) { $p.Substring(0,157) + '...' }
-            elseif ($p -match '^(GPU fault: |Config: |Hitches: )' -and $p.Length -gt 240) { $p.Substring(0,237) + '...' }
+            elseif ($p -match '^(GPU fault: |Config: |Hitches: |FrameWait: )' -and $p.Length -gt 240) { $p.Substring(0,237) + '...' }
             elseif ($p -and $p.StartsWith('           ') -and $p.Length -gt 120) { $p.Substring(0, 117) + '...' } else { $p }
         } | Where-Object { $null -ne $_ } | Select-Object -First 70)
     $lines | ForEach-Object { Write-Host $_ }
@@ -1419,7 +1874,10 @@ function Invoke-SelfTest {
         "Tail: $repo\Sam Placeholder\name.bin",
         'Tail: /home/Sam Placeholder/Desktop/name.bin',
         'Tail: opening "Sam Placeholder/Driver Cache/name.bin"',
-        'C:\x.txt: the message stays'
+        'C:\x.txt: the message stays',
+        # Xiaohu v3 / Xiaohu paths and crash lines
+        "$env:LOCALAPPDATA\xiaohu\logs\xiaohu-v3-20261205.log and C:\Users\$user\Desktop\Stuff\target\release\victory.exe",
+        "Layer:     xiaohu: host GPU failure: failed opening C:\Users\$user\Documents\Sam Stuff\x.dat on $pc"
     )
     # Each word that must not come out, looked for on its own.
     $secret = @($user, $pc, 'Jane', 'jane.example', 'Desktop', 'Some Games', 'My Copy', 'Users\', 'Users/', 'AppData\',
@@ -1462,7 +1920,7 @@ function Invoke-SelfTest {
         $report = @(Invoke-Report)
         $env:VICTORY_GAME_DIR = $savedName
         $all = $report -join "`n"
-        $need = @('Xiaohu run report', '0 / 7 / 3', 'indirect: median 9', 'Library:   host pipeline library loaded', 'Pipeline warning: no host pipeline: test', 'Pipeline detail: dropped 8.1/frame', '4 ERROR lines', 'Stall:     card stall evidence', '1 pipelines refused', 'past its budget in 1 s', 'Frames:', 'E:\<game folder>', 'D:\<path>')
+        $need = @('Xiaohu v3 run report', '0 / 7 / 3', 'indirect: median 9', 'Library:   host pipeline library loaded', 'Pipeline warning: no host pipeline: test', 'Pipeline detail: dropped 8.1/frame', '4 ERROR lines', 'Stall:     card stall evidence', '1 pipelines refused', 'past its budget in 1 s', 'Frames:', 'E:\<game folder>', 'D:\<path>')
         foreach ($n in $need) { if ($all.IndexOf($n) -lt 0) { $bad++; Write-Host "MISSING in the report: $n" } }
         foreach ($n in @($ctxNames + $secret)) {
             if ($all.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $bad++; Write-Host "LEAK in the report: $n" }
@@ -1656,39 +2114,59 @@ function Invoke-SelfTest {
         }
         if ($extReport.Count -gt 70) { throw "extended report length exceeded ($($extReport.Count))" }
 
+        # Silent VRAM FG drop test: Streamline returns status 0x0 and drops_total=0 while producing
+        # 0 generated frames (shown <= presents_on) or reporting skipped_gen > drops_total.
+        $silentRows = @(
+            "# console=series-s build=release switches: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_X=2",
+            "$(& $st 2)  INFO victory_gpu::streamline: FG selection: requested=auto chosen=DLSS-G reason=dlss_g_supported",
+            "$(& $st 10)  INFO victory_gpu::host: 25.0 fps, 40.0 ms/frame (10.0 preparing: copies 4.0 ms 2.0 MB, textures 1.0 ms 1.0 MB; 2.0 on the GPU; 1.0 copying back 1.0 MB), 3500 draws/frame, dropped 0 without a host pipeline (0 being made) and 0 indirect (0 of all these left out on purpose: x)",
+            "$(& $st 12)  INFO victory_gpu::streamline: DLSS Frame Generation: 30 presents with it on, 0 off, 30 frames shown by it (status 0x0, drops_total=0, untagged=0, reflex=true, pcl=true)",
+            "$(& $st 14)  INFO victory_gpu::streamline: DLSS Frame Generation: 20 presents with it on, 0 off, 0 frames shown by it (status 0x0, drops_total=0, untagged=0, reflex=true, pcl=true, skipped_gen=65)"
+        )
+        [IO.File]::WriteAllLines($logPath, $silentRows, [Text.UTF8Encoding]::new($false))
+        $silentRep = (@(Invoke-Report)) -join "`n"
+        if ($silentRep.IndexOf('gen-frame drops=50 (silent/VRAM=50) (skipped_gen=65)') -lt 0) {
+            throw "silent VRAM FG drop reporting wrong: $silentRep"
+        }
+
         # Dual-GPU AMD iGPU + NVIDIA dGPU atomic selection test (Ryzen 9 9955HX3D + RTX 5090 Laptop 24 GB).
-        . (Join-Path $PSScriptRoot 'launch-checks.ps1')
-        $dualLaptop = @(
-            [pscustomobject]@{ Name = 'AMD Radeon(TM) 610M'; DedicatedMB = [int64]2048; DriverVersion = '32.0.21045.29003'; HasMonitor = $true },
-            [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 5090 Laptop GPU'; DedicatedMB = [int64]24463; DriverVersion = '32.0.15.7283'; HasMonitor = $false }
-        )
-        $picked = Select-BestCard $dualLaptop '' 0
-        if (-not $picked -or $picked.Name -ne 'NVIDIA GeForce RTX 5090 Laptop GPU' -or $picked.DedicatedMB -ne 24463 -or $picked.DriverVersion -ne '32.0.15.7283' -or $picked.IsIntegrated) {
-            throw "dual-GPU laptop selected wrong card: $($picked | ConvertTo-Json -Compress)"
+        $lcPath = Join-Path $PSScriptRoot 'launch-checks.ps1'
+        if (Test-Path -LiteralPath $lcPath -PathType Leaf) {
+            . $lcPath
+            $dualLaptop = @(
+                [pscustomobject]@{ Name = 'AMD Radeon(TM) 610M'; DedicatedMB = [int64]2048; DriverVersion = '32.0.21045.29003'; HasMonitor = $true },
+                [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 5090 Laptop GPU'; DedicatedMB = [int64]24463; DriverVersion = '32.0.15.7283'; HasMonitor = $false }
+            )
+            $picked = Select-BestCard $dualLaptop '' 0
+            if (-not $picked -or $picked.Name -ne 'NVIDIA GeForce RTX 5090 Laptop GPU' -or $picked.DedicatedMB -ne 24463 -or $picked.DriverVersion -ne '32.0.15.7283' -or $picked.IsIntegrated) {
+                throw "dual-GPU laptop selected wrong card: $($picked | ConvertTo-Json -Compress)"
+            }
+            if (Test-CardWithoutDlss $picked.Name) { throw 'RTX 5090 Laptop mistakenly flagged as no-DLSS' }
+            $pickedNamed = Select-BestCard $dualLaptop '610M' 0
+            if (-not $pickedNamed -or $pickedNamed.Name -ne 'AMD Radeon(TM) 610M' -or $pickedNamed.DedicatedMB -ne 2048 -or $pickedNamed.DriverVersion -ne '32.0.21045.29003') {
+                throw 'VICTORY_ADAPTER override mixed card fields'
+            }
+            # Capped 32-bit DWORD (-1) on NVIDIA dGPU with nvidia-smi fallback must beat 512 MB iGPU.
+            $cappedLaptop = @(
+                [pscustomobject]@{ Name = 'AMD Radeon(TM) 610M'; DedicatedMB = [int64]512; DriverVersion = '32.0.21045.29003'; HasMonitor = $true },
+                [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 5090 Laptop GPU'; DedicatedMB = [int64]-1; DriverVersion = '32.0.15.7283'; HasMonitor = $false }
+            )
+            $pickedSmi = Select-BestCard $cappedLaptop '' 24463
+            if (-not $pickedSmi -or $pickedSmi.Name -ne 'NVIDIA GeForce RTX 5090 Laptop GPU' -or $pickedSmi.DedicatedMB -ne 24463) {
+                throw 'capped DWORD NVIDIA dGPU with nvidia-smi fallback failed'
+            }
+            # Desktop dual-dGPU preserves monitor preference (RTX 5070 with monitor beats RTX 5060 Ti without monitor).
+            $desktopDual = @(
+                [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 5070'; DedicatedMB = [int64]12288; DriverVersion = '32.0.15.7283'; HasMonitor = $true },
+                [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 5060 Ti'; DedicatedMB = [int64]16384; DriverVersion = '32.0.15.7283'; HasMonitor = $false }
+            )
+            if ((Select-BestCard $desktopDual '' 0).Name -ne 'NVIDIA GeForce RTX 5070') { throw 'desktop dual-dGPU monitor rule broke' }
+            # APU-only handheld/laptop still resolves its Radeon 780M cleanly.
+            $apuOnly = @([pscustomobject]@{ Name = 'AMD Radeon(TM) 780M'; DedicatedMB = [int64]4096; DriverVersion = '32.0.21045.29003'; HasMonitor = $true })
+            if ((Select-BestCard $apuOnly '' 0).Name -ne 'AMD Radeon(TM) 780M') { throw 'APU-only selection broke' }
+        } else {
+            Write-Host 'note: launch-checks.ps1 absent in this tree; skipped dual-GPU Select-BestCard unit tests'
         }
-        if (Test-CardWithoutDlss $picked.Name) { throw 'RTX 5090 Laptop mistakenly flagged as no-DLSS' }
-        $pickedNamed = Select-BestCard $dualLaptop '610M' 0
-        if (-not $pickedNamed -or $pickedNamed.Name -ne 'AMD Radeon(TM) 610M' -or $pickedNamed.DedicatedMB -ne 2048 -or $pickedNamed.DriverVersion -ne '32.0.21045.29003') {
-            throw 'VICTORY_ADAPTER override mixed card fields'
-        }
-        # Capped 32-bit DWORD (-1) on NVIDIA dGPU with nvidia-smi fallback must beat 512 MB iGPU.
-        $cappedLaptop = @(
-            [pscustomobject]@{ Name = 'AMD Radeon(TM) 610M'; DedicatedMB = [int64]512; DriverVersion = '32.0.21045.29003'; HasMonitor = $true },
-            [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 5090 Laptop GPU'; DedicatedMB = [int64]-1; DriverVersion = '32.0.15.7283'; HasMonitor = $false }
-        )
-        $pickedSmi = Select-BestCard $cappedLaptop '' 24463
-        if (-not $pickedSmi -or $pickedSmi.Name -ne 'NVIDIA GeForce RTX 5090 Laptop GPU' -or $pickedSmi.DedicatedMB -ne 24463) {
-            throw 'capped DWORD NVIDIA dGPU with nvidia-smi fallback failed'
-        }
-        # Desktop dual-dGPU preserves monitor preference (RTX 5070 with monitor beats RTX 5060 Ti without monitor).
-        $desktopDual = @(
-            [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 5070'; DedicatedMB = [int64]12288; DriverVersion = '32.0.15.7283'; HasMonitor = $true },
-            [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 5060 Ti'; DedicatedMB = [int64]16384; DriverVersion = '32.0.15.7283'; HasMonitor = $false }
-        )
-        if ((Select-BestCard $desktopDual '' 0).Name -ne 'NVIDIA GeForce RTX 5070') { throw 'desktop dual-dGPU monitor rule broke' }
-        # APU-only handheld/laptop still resolves its Radeon 780M cleanly.
-        $apuOnly = @([pscustomobject]@{ Name = 'AMD Radeon(TM) 780M'; DedicatedMB = [int64]4096; DriverVersion = '32.0.21045.29003'; HasMonitor = $true })
-        if ((Select-BestCard $apuOnly '' 0).Name -ne 'AMD Radeon(TM) 780M') { throw 'APU-only selection broke' }
 
         # Synthetic 105-min dual-GPU victory-nvidia-play-*.log fixture (VICTORY_LOG=warn, Turkish 0x8007000E,
         # VICTORY_MENU_ARGS containing --set 'VICTORY_DLSS=1', and NVIDIA files stored in VICTORY_HOME).
@@ -1740,20 +2218,128 @@ function Invoke-SelfTest {
             $env:VICTORY_HOME = $savedHome2
             $env:VICTORY_STREAMLINE_DIR = $savedSl2
         }
+
+        # Xiaohu v3 / Xiaohu log fixture: xiaohu_gpu::host 5s + times between presents, framewaits + cardzones,
+        # DLSS + MVFG 2x + Reflex boost + silent FG drop, pipeline::make/blobs, hostmem VRAM over-budget,
+        # BAR1 GPU_UPLOAD, stall, DRED/TDR DXGI_ERROR_DEVICE_HUNG, victory.exe WER record, and Find-RunLog fallback.
+        $v3Log = Join-Path $dir 'xiaohu-v3-20261205-200000.log'
+        $v3Rows = @(
+            "# console=series-x build=release switches: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality XIAOHU_CARD_TIMES=1 VICTORY_MENU_ARGS=play '$fakeGame\game_scarlett_master.exe' --res '1440'",
+            "$(& $st 1)  INFO xiaohu_gpu::host: host device: D3D12 device made",
+            "$(& $st 1)  INFO xiaohu_gpu::host: supported=true way=`"GPU_UPLOAD`" card memory the CPU maps",
+            "$(& $st 2)  INFO xiaohu_gpu::pipeline::blobs: folder=blobs-abcdef0123456789 build=1 interface_key=2 cache_uuid=3 pipeline blobs: this host's entries (vkd3d-proton's build, its shader interface key and the driver's cache UUID)",
+            "$(& $st 2)  INFO xiaohu_gpu::pipeline::make: listed=1500 queued=1480 quad_mask_variants=12 without_a_stored_shader=0 ms=420 pipelines: those of the title's creations in earlier runs are queued",
+            "$(& $st 3)  INFO xiaohu_gpu::pipeline::make: made=1480 loaded_with_blob=1450 skipped_with_blob=10 created_without_blob=20 pipelines: every queued one is made, the title gets its input",
+            "$(& $st 4)  INFO xiaohu_gpu::dlss: render=1706x960 output=2560x1440 perf_quality=Quality preset=K flags=0x1 DLSS: feature made",
+            "$(& $st 4)  INFO xiaohu_gpu::mvfg: ms=18 MVFG frame generation: 5 passes compiled",
+            "$(& $st 4)  INFO xiaohu_gpu::dlssfg: generated_each=1 MVFG frame generation: on, 1 generated to each frame of the title (2x)",
+            "$(& $st 4)  INFO xiaohu_gpu::reflex: boost=true Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says",
+            "$(& $st 5)  INFO xiaohu_gpu::host: width=2560 height=1440 format=24 tearing=true swap chain: presenting to a window",
+            "$(& $st 5) DEBUG xiaohu_gpu::host: video memory as the system counts it, right after the swap chain is made: the card's own: budget 11200 MB, in use 8200 MB, 0 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16000 MB, in use 500 MB, 0 MB could still be reserved, 0 MB reserved",
+            "$(& $st 10)  INFO xiaohu_gpu::host: 58.5 fps, 17.1 ms/frame (3.2 ms preparing: copies 1.1 ms 2.0 MB; 5.0 ms on the GPU; 0.4 ms copying back 0.2 MB), 3200 draws/frame; dropped per frame: 1 without a host pipeline (0 being made), 2 indirect executions",
+            "$(& $st 10)  INFO xiaohu_gpu::host: times between presents over 290 frames: shortest 14.0 ms, median 17.1, 95th percentile 19.5, 99th 22.8, longest 41.2; change from one to the next: median 0.5 ms, 95th percentile 2.1, largest 9.4",
+            "$(& $st 10)  INFO xiaohu_gpu::cardzones: the card's time by what ran (XIAOHU_CARD_TIMES), per frame over 290 frames: graphics queue 8.40 ms in 12 kinds, compute queue 1.30 ms in 4 kinds, 0.0 marks not taken (list full)",
+            "$(& $st 10)  INFO xiaohu_gpu::framewaits: the title's own Sleep calls (XIAOHU_CARD_TIMES), per frame over 290 frames, by the place in the title's image that called (the return address; the heaviest of 9 places, 4.25 ms in all of them, threads added up): +0x1234 Sleep(0) 10.0 calls, 2.500 ms asleep, 0.200 ms between the calls of a loop; +0x5678 Sleep(1) 1.0 calls, 1.500 ms asleep, 0.000 ms between the calls of a loop",
+            "$(& $st 10)  INFO xiaohu_gpu::framewaits: the title's frame in the layer (XIAOHU_CARD_TIMES), per frame over 290 frames: its calls as ms inside (calls a frame, the longest in ms): ExecuteCommandLists 1.15 (10.0, 0.42); the present 0.85 (1.0, 2.10); of the waits for a frame event 0.9 a frame slept, 3.40 ms; from the title's signal of a fence to the fence's value: 0x1234 2.0 a frame, 3.10 ms on average, 7.60 at most",
+            "$(& $st 15) DEBUG xiaohu_gpu::dlssfg:   frame generation by MVFG: per second 58.0 frames generated; per frame of the title 0.02 failed; since the start 1 contexts made",
+            "$(& $st 15) DEBUG xiaohu_gpu::dlssfg:   frame generation MVFG 2x: per second 0.0 frames generated by DLSS and 0.0 by FSR, 58.5 presented by it, 58.5 of the title's frames; per frame of the title 1.00 input copies, 0.00 presented as they are for no submitted dispatch, 0.01 for no camera, 0.00 read back at once, 0.00 failed with DLSS and 0.00 with FSR",
+            "$(& $st 20) DEBUG xiaohu_gpu::hostmem: the layer's memory on the host device, MB, as the card's use passes its budget: on the card 9000: a 9000; free in the layer's heaps there 100 (of it in the streamed textures' heaps 50); in the PC's memory 1000: b 1000; free in the layer's heaps there 50; the system's count: the card's own memory in use 11400 of a budget of 11200, the PC's shared with the card in use 600 of 16000",
+            "$(& $st 25)  WARN xiaohu_gpu::stall: stall: no frame for 10 s; every thread's stack follows (said once)",
+            "$(& $st 26) ERROR xiaohu_gpu::host: host GPU device removed after a submission of 3 lists; device removed: DXGI_ERROR_DEVICE_HUNG (0x887A0006); page fault at 0xcafebabe; inside [`"stream_tex`"]; a list stopped at command 5 of 20 (op 12)"
+        )
+        [IO.File]::WriteAllLines($v3Log, $v3Rows, (New-Object Text.UTF8Encoding($false)))
+        $script:Log = $v3Log; $script:GameDir = ''; $script:NoSave = $true; $script:ExtraNames = @('Jane Example')
+        $v3Rep = @(Invoke-Report)
+        $v3All = $v3Rep -join "`n"
+        $v3Need = @(
+            'Xiaohu v3 run report',
+            'median 58.5 rendered a second',
+            'median 17.1 ms, p95 19.5, p99 22.8',
+            'Slow:      longest 41 ms; frame-to-frame step p95 2.1 ms, max 9.4 ms',
+            'FrameWait: card gfx 8.4 ms / cmp 1.3 ms; title Sleep 4.25 ms/frame (9 places, top +0x1234 Sleep(0) 2.500 ms); layer: exec 1.15 ms, present 0.85 ms, event sleep 3.40 ms, fence max 7.6 ms',
+            'upscaler=DLSS Quality preset K 1706x960->2560x1440',
+            'MVFG 2x',
+            'Reflex=on+boost',
+            'MVFG (5 passes, 1 ctx)',
+            'gen-frame drops=58 (silent/VRAM=58)',
+            'blobs=blobs-abcdef0123456789',
+            'pipelines=1450 lib/20 made',
+            'preload=1480 in 420 ms',
+            'past its budget in 1 s',
+            'peak VRAM 11400/11200 MB; BAR1=GPU_UPLOAD',
+            'Stall:     card stall evidence written (1 lines)',
+            'GPU fault: reason: DXGI_ERROR_DEVICE_HUNG (0x887A0006); page fault: 0xcafebabe (inside ["stream_tex"]); stopped: 5 of 20 (op 12)',
+            'Verdict:   GPU device hung / TDR (DXGI_ERROR_DEVICE_HUNG 0x887A0006)'
+        )
+        foreach ($n in $v3Need) { if ($v3All.IndexOf($n) -lt 0) { $bad++; Write-Host "MISSING in v3 report: $n" } }
+        foreach ($n in @($ctxNames + ($secret | Where-Object { $_ -ne 'Thing' }))) {
+            if ($v3All.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $bad++; Write-Host "LEAK in v3 report: $n" }
+        }
+        if ($v3Rep.Count -gt 70) { throw "v3 report length exceeded ($($v3Rep.Count))" }
+        # victory.exe WER record and untagged xiaohu-image-*.dll (standard in clean-Xiaohu) must not trigger foreign-build verdict.
+        $xiaohuWer = Read-CrashRecord 'Windows Error Reporting' ($werXml.Replace('victory.exe','victory.exe'))
+        if (-not $xiaohuWer -or $xiaohuWer.App -ne 'victory.exe' -or $xiaohuWer.Module -ne 'amdxc64.dll') { throw 'victory.exe WER record missed' }
+        $v3Run = Read-RunLog $v3Log
+        $v3Run.DeviceRemoved = ''
+        $v3Run.Layer = Read-LayerNote 'xiaohu: unhandled exception 0xc0000005 at xiaohu-image-b99f876b74d4a77f.dll+0x123' $t
+        $xiaohuFail = @(Get-FailureLines $v3Run $none 'release' '')
+        if ($xiaohuFail -like '*another build of the program*') { throw 'xiaohu-image falsely flagged as foreign build' }
+        if ($xiaohuFail -notcontains 'Verdict:   victory.exe crashed (0xc0000005)') { throw "unexpected xiaohu-image verdict: $($xiaohuFail -like 'Verdict:*')" }
+        # Find-RunLog discovery: victory\logs (xiaohu-v3-*.log) and xiaohu\logs fallback.
+        $fakeLocal = Join-Path $dir 'fake-local'
+        $vLogDir = Join-Path $fakeLocal 'victory\logs'
+        $lLogDir = Join-Path $fakeLocal 'xiaohu\logs'
+        New-Item -ItemType Directory -Force $lLogDir | Out-Null
+        $lLogFile = Join-Path $lLogDir 'xiaohu-fallback.log'
+        [IO.File]::WriteAllText($lLogFile, 'fallback')
+        $savedVLogFile = $env:VICTORY_LOG_FILE; $savedLLogFile = $env:XIAOHU_LOG_FILE; $savedVHome = $env:VICTORY_HOME; $savedLHome = $env:XIAOHU_HOME
+        try {
+            $env:VICTORY_LOG_FILE = ''; $env:XIAOHU_LOG_FILE = ''; $env:VICTORY_HOME = ''; $env:XIAOHU_HOME = ''
+            if ((Find-RunLog $fakeLocal) -ne $lLogFile) { throw 'Find-RunLog xiaohu\logs fallback failed' }
+            New-Item -ItemType Directory -Force $vLogDir | Out-Null
+            $xLogFile = Join-Path $vLogDir 'xiaohu-v3-20261205-200500.log'
+            [IO.File]::WriteAllText($xLogFile, 'v3')
+            (Get-Item -LiteralPath $xLogFile).LastWriteTime = (Get-Date).AddMinutes(1)
+            if ((Find-RunLog $fakeLocal) -ne $xLogFile) { throw 'Find-RunLog victory\logs xiaohu-v3 discovery failed' }
+        } finally {
+            $env:VICTORY_LOG_FILE = $savedVLogFile; $env:XIAOHU_LOG_FILE = $savedLLogFile; $env:VICTORY_HOME = $savedVHome; $env:XIAOHU_HOME = $savedLHome
+        }
     }
     catch { $bad++; Write-Host "self-test failed: $($_.Exception.Message)" }
     finally { try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
-    # The version in a copy from the zip (no clone, no docs folder): HOW-TO-RUN.md's third line, else FORK.md.
+    # The version in a copy from the zip (no clone, no docs folder): RELEASE\MANIFEST.txt, HOW-TO-RUN.md, FORK.md, plus victory.exe SHA-256 fallback.
     $zip = Join-Path ([IO.Path]::GetTempPath()) ("victory-report-zip-" + [guid]::NewGuid().ToString('N'))
     try {
-        foreach ($k in 'how', 'fork', 'none') { New-Item -ItemType Directory -Force (Join-Path $zip $k) | Out-Null }
+        foreach ($k in 'how', 'how3', 'fork', 'manifest', 'none') { New-Item -ItemType Directory -Force (Join-Path $zip $k) | Out-Null }
         [IO.File]::WriteAllLines((Join-Path $zip 'how\HOW-TO-RUN.md'), @('# How to run it', '', 'This folder is **Some Name, stable v1.7** (1 Dec 2026), for testing.'))
+        [IO.File]::WriteAllLines((Join-Path $zip 'how3\HOW-TO-RUN.md'), @('# Xiaohu v3.0 (5 Dec 2026)', '', 'Extract the zip and run Xiaohu-Launcher.cmd.'))
         [IO.File]::WriteAllLines((Join-Path $zip 'fork\FORK.md'), @('# Some Name', '', '## What it changes (stable v1.7.1, 2 Dec 2026)', 'text'))
-        $want = @{ how = 'stable v1.7 (1 Dec 2026)'; fork = 'stable v1.7.1 (2 Dec 2026)'; none = '' }
+        New-Item -ItemType Directory -Force (Join-Path $zip 'manifest\RELEASE') | Out-Null
+        [IO.File]::WriteAllLines((Join-Path $zip 'manifest\RELEASE\MANIFEST.txt'), @(
+            '# Xiaohu v3.0 (5 Dec 2026)',
+            '# source: tag v3.0, commit 1234567890abcdef',
+            '# program: target\release\victory.exe SHA-256 00000000'
+        ))
+        $want = @{
+            how = 'stable v1.7 (1 Dec 2026)'
+            how3 = 'Xiaohu v3.0 (5 Dec 2026)'
+            fork = 'stable v1.7.1 (2 Dec 2026)'
+            manifest = 'Xiaohu v3.0 (5 Dec 2026) [v3.0 (1234567)]'
+            none = ''
+        }
         foreach ($k in $want.Keys) {
             $got = Get-ForkVersion (Join-Path $zip $k)
             if ($got -ne $want[$k]) { $bad++; Write-Host "version in a '$k' copy: '$got', wanted '$($want[$k])'" } else { Write-Host "ok: version in a '$k' copy: '$got'" }
         }
+        # Verify victory.exe SHA-256 fallback in Fork: line when target\release\victory.exe is absent.
+        $xiaohuBinDir = Join-Path $zip 'manifest\target\release'
+        New-Item -ItemType Directory -Force $xiaohuBinDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $xiaohuBinDir 'victory.exe'), 'fake-xiaohu-binary')
+        $forkLines = & { $repo = Join-Path $zip 'manifest'; @(Get-ReportLines '' '') }
+        $forkLine = @($forkLines -like 'Fork:*') | Select-Object -First 1
+        if (-not $forkLine -or $forkLine -notlike '*Xiaohu v3.0 (5 Dec 2026)*victory.exe SHA-256*') {
+            $bad++; Write-Host "Fork line victory.exe/MANIFEST test failed: $forkLine"
+        } else { Write-Host "ok: $forkLine" }
     }
     catch { $bad++; Write-Host "version test failed: $($_.Exception.Message)" }
     finally { try { Remove-Item -LiteralPath $zip -Recurse -Force -ErrorAction SilentlyContinue } catch { } }

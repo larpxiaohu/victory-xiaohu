@@ -1,0 +1,1509 @@
+//! Xiaohu v3.0 settings for the title (`xiaohu_game::settings`) and Xiaohu
+//! overlay/upscaler/controller extensions:
+//! - Reads and writes `settings.ini` beside the saves AND syncs Xiaohu
+//!   options to `victory-settings.txt` (preserving all other `VICTORY_*` keys).
+//! - Accepts `VICTORY_*` environment variables alongside `XIAOHU_*`.
+//! - Hosts the Xiaohu modern glass settings menu ([`menu`]) and save
+//!   export/import ([`save_share`]).
+
+mod file;
+mod menu;
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use xiaohu_game::hooks::SettingsManager;
+use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+
+pub use menu::{
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, is_open,
+};
+
+/// An option's value: one of its choices, or `None`, the title's/layer's own default.
+type Pick = Option<usize>;
+
+struct Opt {
+    def: &'static Setting,
+    wanted: Pick,
+    running: Pick,
+    queued: Option<Pick>,
+    title: Option<f64>,
+    env: Option<(String, f64)>,
+}
+
+/// A Xiaohu v3.0 user-facing setting hosted cleanly alongside Xiaohu's
+/// `xiaohu_game::settings::SETTINGS` (e.g. DLSS preset, 1 Hz FPS pill,
+/// DualSense icons/triggers, Mouse & Keyboard mode).
+pub(super) struct ExtraDef {
+    pub(super) key: &'static str,
+    pub(super) victory_var: &'static str,
+    pub(super) xiaohu_var: Option<&'static str>,
+    pub(super) label_key: &'static str,
+    pub(super) label_fallback: &'static str,
+    pub(super) about_key: &'static str,
+    pub(super) about_fallback: &'static str,
+    /// `(ini_value, victory_txt_value, display_fallback)`
+    pub(super) choices: &'static [(&'static str, &'static str, &'static str)],
+    pub(super) default_idx: usize,
+    pub(super) live: bool,
+    pub(super) is_toggle: bool,
+}
+
+pub(super) const EXTRAS: &[ExtraDef] = &[
+    ExtraDef {
+        key: "dlss_preset",
+        victory_var: "VICTORY_DLSS_PRESET",
+        xiaohu_var: Some("XIAOHU_DLSS_PRESET"),
+        label_key: "setting.dlss_preset.label",
+        label_fallback: "DLSS preset",
+        about_key: "setting.dlss_preset.about",
+        about_fallback: "DLSS Super Resolution neural model preset: AUTO, K (fast Transformer), E (fastest CNN), F (CNN), J, M, or L. Saved to victory-settings.txt; takes effect at next start.",
+        choices: &[
+            ("auto", "", "AUTO"),
+            ("k", "k", "K (Fast Trans)"),
+            ("e", "e", "E (CNN Fast)"),
+            ("f", "f", "F (CNN)"),
+            ("j", "j", "J (Trans)"),
+            ("m", "m", "M (Trans 2)"),
+            ("l", "l", "L (Trans 2)"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "ray_tracing",
+        victory_var: "VICTORY_HW_RT",
+        xiaohu_var: Some("XIAOHU_HW_RT"),
+        label_key: "setting.ray_tracing.label",
+        label_fallback: "Ray Tracing",
+        about_key: "setting.ray_tracing.about",
+        about_fallback: "Hardware-accelerated DXR ray tracing on supported GPUs. Off by default; saved to victory-settings.txt and takes effect at next start.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: 0,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "fps_pill",
+        victory_var: "VICTORY_FPS_LINE",
+        xiaohu_var: None,
+        label_key: "setting.fps_pill.label",
+        label_fallback: "Corner FPS pill (1 Hz)",
+        about_key: "setting.fps_pill.about",
+        about_fallback: "Sleek obsidian + amber corner FPS and Frame Generation pill refreshed once per second (0.000 ms GPU cost while closed). Takes effect immediately.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: 1,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "perf_panel",
+        victory_var: "VICTORY_PANEL",
+        xiaohu_var: Some("XIAOHU_PERF_OVERLAY"),
+        label_key: "setting.perf_panel.label",
+        label_fallback: "Perf telemetry panel (F9)",
+        about_key: "setting.perf_panel.about",
+        about_fallback: "Full Xiaohu performance telemetry panel in the top-left corner (frametime graph, 1%/0.1% lows, GPU%, VRAM pools, pipelines). F9 toggles it too.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: 0,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "mnk_mode",
+        victory_var: "VICTORY_MNK",
+        xiaohu_var: None,
+        label_key: "setting.mnk_mode.label",
+        label_fallback: "Mouse & keyboard",
+        about_key: "setting.mnk_mode.about",
+        about_fallback: "Mouse and keyboard input backend: off, on (standard), FoxHound (raw mouse curve + F2 controls), or Mapper (F4 profiles). Saved to victory-settings.txt; takes effect at next start.",
+        choices: &[
+            ("off", "", "off"),
+            ("on", "1", "on"),
+            ("foxhound", "foxhound", "FoxHound"),
+            ("mapper", "mapper", "Mapper"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "ds5_icons",
+        victory_var: "VICTORY_DS5_ICONS",
+        xiaohu_var: None,
+        label_key: "setting.ds5_icons.label",
+        label_fallback: "DualSense button icons",
+        about_key: "setting.ds5_icons.about",
+        about_fallback: "Show PlayStation DualSense button prompts instead of Xbox icons (off, on, or auto when a DualSense pad is detected). Takes effect at next start.",
+        choices: &[("off", "", "off"), ("on", "1", "on"), ("auto", "auto", "auto")],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "ds5_triggers",
+        victory_var: "VICTORY_DS5_TRIGGERS",
+        xiaohu_var: Some("XIAOHU_DS_TRIGGERS"),
+        label_key: "setting.ds5_triggers.label",
+        label_fallback: "DualSense adaptive triggers",
+        about_key: "setting.ds5_triggers.about",
+        about_fallback: "PS5 DualSense adaptive trigger resistance over USB or Bluetooth (off, on, test fixed, or demo presets). Takes effect at next start.",
+        choices: &[
+            ("off", "", "off"),
+            ("on", "1", "on"),
+            ("test", "2", "Test (Fixed)"),
+            ("demo", "3", "Demo (Presets)"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+];
+
+pub(super) struct ExtraOpt {
+    pub(super) def: &'static ExtraDef,
+    pub(super) wanted: usize,
+    pub(super) running: usize,
+    pub(super) env_fixed: Option<String>,
+}
+
+impl ExtraOpt {
+    pub(super) fn display_idx(&self, idx: usize) -> String {
+        let (_, _, disp) = self.def.choices[idx.min(self.def.choices.len() - 1)];
+        match disp {
+            "off" => xiaohu_core::i18n::text("menu.choice.off").to_owned(),
+            "on" => xiaohu_core::i18n::text("menu.choice.on").to_owned(),
+            "auto" => xiaohu_core::i18n::text("menu.choice.auto").to_owned(),
+            other => other.to_owned(),
+        }
+    }
+
+    pub(super) fn current_live_idx(&self) -> usize {
+        match self.def.key {
+            "fps_pill" => usize::from(xiaohu_gpu::overlay::perf::pill_enabled()),
+            "perf_panel" => usize::from(xiaohu_gpu::overlay::perf::stats_open()),
+            _ => self.wanted,
+        }
+    }
+}
+
+fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
+    let t = raw.trim();
+    def.choices.iter().position(|&(ini, vic, disp)| {
+        ini.eq_ignore_ascii_case(t)
+            || (!vic.is_empty() && vic.eq_ignore_ascii_case(t))
+            || (vic.is_empty() && t.is_empty())
+            || disp.eq_ignore_ascii_case(t)
+    })
+}
+
+fn apply_extra(def: &ExtraDef, idx: usize) {
+    match def.key {
+        "fps_pill" => xiaohu_gpu::overlay::perf::set_pill_enabled(idx != 0),
+        "perf_panel" => xiaohu_gpu::overlay::perf::set_stats_open(idx != 0),
+        _ => {}
+    }
+}
+
+/// Syncs Xiaohu's existing setting key to its `victory-settings.txt` counterpart
+/// when one exists, preserving full launcher backwards compatibility.
+pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
+    let pairs: Vec<(&str, String)> = match key {
+        "upscaler" => match pick_text {
+            Some("off") => vec![
+                ("VICTORY_UPSCALER", "off".to_owned()),
+                ("VICTORY_MENU_DLSS", "off".to_owned()),
+                ("VICTORY_PC_FSR", String::new()),
+            ],
+            Some("fsr") => vec![
+                ("VICTORY_UPSCALER", "fsr".to_owned()),
+                ("VICTORY_PC_FSR", "1".to_owned()),
+            ],
+            Some("dlss") => vec![
+                ("VICTORY_UPSCALER", "dlss".to_owned()),
+                ("VICTORY_PC_FSR", String::new()),
+            ],
+            _ => vec![
+                ("VICTORY_UPSCALER", String::new()),
+                ("VICTORY_PC_FSR", String::new()),
+            ],
+        },
+        "upscaler_mode" => {
+            let v = match pick_text {
+                Some("ultra performance") => "ultraperformance",
+                Some(t) => t,
+                None => "",
+            };
+            vec![("VICTORY_MENU_DLSS", v.to_owned())]
+        }
+        "upscaler_sharpening" => {
+            let v = match pick_text {
+                None | Some("off") => "",
+                Some("1") => "1.0",
+                Some(t) => t,
+            };
+            vec![("VICTORY_NIS_SHARPEN", v.to_owned())]
+        }
+        "resolution" => {
+            let menu_res = match pick_text {
+                Some("3840x2160") => "4k",
+                Some("2560x1440") => "1440",
+                Some("1920x1080") => "1080",
+                Some("1664x936") => "936",
+                Some("1280x720") => "720",
+                _ => "",
+            };
+            let full_res = pick_text.unwrap_or("");
+            vec![
+                ("VICTORY_MENU_RES", menu_res.to_owned()),
+                ("VICTORY_RESOLUTION", full_res.to_owned()),
+            ]
+        }
+        "frame_generation" => {
+            let v = match pick_text {
+                None => "",
+                Some("off") => "0",
+                Some("2x") => "2",
+                Some("3x") => "3",
+                Some("4x") => "4",
+                Some("5x") => "5",
+                Some("6x") => "6",
+                Some(t) => t,
+            };
+            vec![("VICTORY_MENU_FRAMEGEN", v.to_owned())]
+        }
+        "frame_generator" => {
+            let v = pick_text.unwrap_or("auto");
+            vec![("VICTORY_MENU_FG_TYPE", v.to_owned())]
+        }
+        "frame_rate" => vec![("VICTORY_MENU_FPS", pick_text.unwrap_or("").to_owned())],
+        "reflex" => vec![("VICTORY_REFLEX", pick_text.unwrap_or("").to_owned())],
+        _ => Vec::new(),
+    };
+    for (var, val) in pairs {
+        if let Err(e) = file::victory_txt::update(var, &val) {
+            tracing::debug!("settings: victory-settings.txt not updated for {var} ({e})");
+        }
+    }
+}
+
+/// Maps a `XIAOHU_*` environment variable name to its backwards-compatible
+/// `VICTORY_*` alias (read alongside `XIAOHU_*`).
+fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
+    match xiaohu_var {
+        "XIAOHU_LANGUAGE" => Some("VICTORY_LANGUAGE"),
+        "XIAOHU_RESOLUTION" => Some("VICTORY_RESOLUTION"),
+        "XIAOHU_FRAME_RATE" => Some("VICTORY_FRAME_RATE"),
+        "XIAOHU_UPSCALER" => Some("VICTORY_UPSCALER"),
+        "XIAOHU_UPSCALER_SCALE" => Some("VICTORY_UPSCALER_SCALE"),
+        "XIAOHU_SHARPENING" => Some("VICTORY_NIS_SHARPEN"),
+        "XIAOHU_EXPOSURE" => Some("VICTORY_EXPOSURE"),
+        "XIAOHU_FRAME_GENERATION" => Some("VICTORY_FRAME_GENERATION"),
+        "XIAOHU_FRAME_GENERATOR" => Some("VICTORY_FRAME_GENERATOR"),
+        "XIAOHU_REFLEX" => Some("VICTORY_REFLEX"),
+        "XIAOHU_TEXTURE_DETAIL" => Some("VICTORY_TEXTURE_DETAIL"),
+        "XIAOHU_CVV" => Some("VICTORY_CVV"),
+        "XIAOHU_FIRST_PERSON" => Some("VICTORY_FIRST_PERSON"),
+        _ => None,
+    }
+}
+
+impl Opt {
+    fn written(&self) -> Option<f64> {
+        self.env
+            .as_ref()
+            .map(|e| e.1)
+            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+    }
+
+    fn when(&self, live: bool) -> When {
+        match self.def.when {
+            When::Now | When::Reset if !live && self.def.target.in_block() => {
+                When::Start("no hook of the condition of the settings manager's update")
+            }
+            When::Reset
+                if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale)
+                    && !xiaohu_gpu::dlss::live() =>
+            {
+                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+            }
+            w => w,
+        }
+    }
+
+    fn text(&self, pick: Pick) -> String {
+        match pick {
+            Some(i) => self.def.choices[i].text.to_owned(),
+            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None => match self.title {
+                Some(v) => format!("title ({})", self.number(v)),
+                None => "title".to_owned(),
+            },
+        }
+    }
+
+    /// Display text for the Xiaohu glass overlay menu (localised).
+    fn display_text(&self, pick: Pick) -> String {
+        match pick {
+            Some(i) => display_choice(self.def.target, self.def.choices[i].text),
+            None if let Some(ours) = self.def.target.layer_default() => {
+                let default_word = xiaohu_core::i18n::text("menu.value.default");
+                let ours_label = match self.def.target {
+                    Target::Upscaler | Target::FrameGenerator => {
+                        xiaohu_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
+                    }
+                    _ => display_choice(self.def.target, ours),
+                };
+                format!("{default_word} ({ours_label})")
+            }
+            None => {
+                let title_word = xiaohu_core::i18n::text("menu.value.title");
+                match self.title {
+                    Some(v) => format!("{title_word} ({})", self.number(v)),
+                    None => title_word.to_owned(),
+                }
+            }
+        }
+    }
+
+    /// True when this option is a pure off/on boolean toggle switch.
+    fn is_toggle(&self) -> bool {
+        self.def.choices.len() == 2
+            && self.def.choices[0].text == "off"
+            && self.def.choices[1].text == "on"
+    }
+
+    /// Effective boolean state for a toggle switch option.
+    fn toggle_on(&self) -> bool {
+        match self.wanted {
+            Some(i) => self.def.choices[i].value != 0.0,
+            None => self
+                .title
+                .map(|v| v != 0.0)
+                .unwrap_or_else(|| self.def.target.layer_default() == Some("on")),
+        }
+    }
+
+    fn number(&self, v: f64) -> String {
+        if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
+            return c.text.to_owned();
+        }
+        if let Target::OutputSize { .. } = self.def.target {
+            let (w, h) = size_of(v);
+            return format!("{w}x{h}");
+        }
+        let t = format!("{v:.3}");
+        t.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+struct State {
+    path: PathBuf,
+    file: file::File,
+    opts: Vec<Opt>,
+    extras: Vec<ExtraOpt>,
+    menu: menu::Menu,
+    manager: Option<&'static SettingsManager>,
+    live: bool,
+    applied: bool,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static QUEUED: AtomicBool = AtomicBool::new(false);
+
+fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn parse(s: &Setting, value: &str) -> Option<Pick> {
+    if value.eq_ignore_ascii_case("default") {
+        return Some(None);
+    }
+    if let Some(i) = s
+        .choices
+        .iter()
+        .position(|c| c.text.eq_ignore_ascii_case(value))
+    {
+        return Some(Some(i));
+    }
+    let n = value.parse::<f64>().ok()?;
+    s.choices
+        .iter()
+        .position(|c| (c.value - n).abs() < 1e-4)
+        .map(Some)
+}
+
+/// The environment's value for `s`, checking both `XIAOHU_*` and `VICTORY_*`.
+fn env(s: &Setting) -> Option<(String, f64)> {
+    let var = s.env?;
+    let (used_var, text) = match std::env::var(var) {
+        Ok(t) if !t.trim().is_empty() => (var, t),
+        _ => {
+            let alias = victory_env_alias(var)?;
+            let t = std::env::var(alias).ok()?;
+            if t.trim().is_empty() {
+                return None;
+            }
+            (alias, t)
+        }
+    };
+    let value = match s.target {
+        Target::UpscalerScale => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::Field { .. } => text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|r| (1..=1000).contains(r))
+            .map(f64::from),
+        Target::Upscaler | Target::FrameGenerator => match text.trim() {
+            "0" if s.target == Target::Upscaler => Some(0.0),
+            "1" => Some(1.0),
+            "2" => Some(2.0),
+            "3" if s.target == Target::FrameGenerator => Some(3.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::Sharpening => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+        },
+        Target::Exposure => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
+        },
+        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::FrameGeneration => match text.trim() {
+            "0" => Some(0.0),
+            "1" | "2" => Some(1.0),
+            "3" => Some(2.0),
+            "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            "2" if s.target == Target::TextureDetail => Some(2.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::Language => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
+                Some(-1.0)
+            } else {
+                xiaohu_core::i18n::language_tag(trimmed)
+                    .and_then(|tag| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(tag)))
+                    .map(|c| c.value)
+            }
+        }
+    };
+    match value {
+        Some(v) => Some((text.trim().to_owned(), v)),
+        None => {
+            tracing::warn!("settings: {used_var}={text} is not a value this option takes, not used");
+            None
+        }
+    }
+}
+
+fn ours(target: Target, value: Option<f64>) {
+    use xiaohu_gpu::reflex::{self, Mode};
+    match target {
+        Target::Reflex => reflex::set(match value {
+            Some(0.0) => Mode::Off,
+            Some(2.0) => Mode::Boost,
+            _ => Mode::On,
+        }),
+        Target::FrameGeneration => {
+            xiaohu_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+        }
+        Target::Upscaler => xiaohu_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+        Target::UpscalerScale => xiaohu_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::Sharpening => xiaohu_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Exposure => xiaohu_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::FrameGenerator => xiaohu_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::TextureDetail => xiaohu_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::NvapiCvv => xiaohu_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Language => {
+            const LANG_TAGS: [&str; 9] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"];
+            let tag = match value {
+                Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
+                _ => None,
+            };
+            xiaohu_core::i18n::set_language(tag);
+        }
+        Target::Field { .. } | Target::OutputSize { .. } => {}
+    }
+}
+
+fn display_choice(target: Target, text: &str) -> String {
+    if target == Target::Language {
+        return xiaohu_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    let key = match text {
+        "off" => Some("menu.choice.off"),
+        "on" => Some("menu.choice.on"),
+        "low" => Some("menu.choice.low"),
+        "medium" => Some("menu.choice.medium"),
+        "high" => Some("menu.choice.high"),
+        "ultra" => Some("menu.choice.ultra"),
+        "quality" => Some("menu.choice.quality"),
+        "balanced" => Some("menu.choice.balanced"),
+        "performance" => Some("menu.choice.performance"),
+        "ultra performance" => Some("menu.choice.ultra_performance"),
+        "boost" => Some("menu.choice.boost"),
+        "full" => Some("menu.choice.full"),
+        "1 level down" => Some("menu.choice.1_level_down"),
+        "2 levels down" => Some("menu.choice.2_levels_down"),
+        "auto" => Some("menu.choice.auto"),
+        _ => None,
+    };
+    key.map_or_else(|| text.to_owned(), |k| xiaohu_core::i18n::text(k).to_owned())
+}
+
+fn ours_status(target: Target) -> String {
+    match target {
+        Target::Reflex => xiaohu_gpu::reflex::status(),
+        Target::FrameGeneration => xiaohu_gpu::dlssfg::status(),
+        Target::Upscaler | Target::UpscalerScale => xiaohu_gpu::dlss::status(),
+        Target::Sharpening => xiaohu_gpu::sharpen::status(),
+        Target::Exposure => xiaohu_gpu::planes::exposure_status(),
+        Target::FrameGenerator => xiaohu_gpu::dlssfg::status(),
+        Target::TextureDetail => xiaohu_gpu::cardmem::texture_drop_status(),
+        Target::NvapiCvv => xiaohu_gpu::nvapi::status(),
+        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+    }
+}
+
+fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    let new = path.with_extension("ini.new");
+    std::fs::write(&new, text)?;
+    std::fs::rename(&new, path)
+}
+
+/// Returns the explicitly requested output resolution `(width, height)` from
+/// `XIAOHU_RESOLUTION` / `VICTORY_RESOLUTION` or `settings.ini`, or `None` when
+/// left at default.
+pub fn requested_resolution() -> Option<(u32, u32)> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    for o in &s.opts {
+        if matches!(o.def.target, Target::OutputSize { .. }) {
+            let val = o
+                .env
+                .as_ref()
+                .map(|(_, v)| *v)
+                .or_else(|| o.running.map(|i| o.def.choices[i].value));
+            if let Some(v) = val {
+                return Some(size_of(v));
+            }
+        }
+    }
+    None
+}
+
+pub fn load(path: PathBuf) {
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let text = file::default_text();
+            match save(&path, &text) {
+                Ok(()) => println!(
+                    "settings       {} written with its defaults",
+                    path.display()
+                ),
+                Err(e) => tracing::warn!(
+                    "settings: {} not written ({e}), the defaults are used",
+                    path.display()
+                ),
+            }
+            text
+        }
+        Err(e) => {
+            tracing::warn!(
+                "settings: {} not read ({e}), the defaults are used",
+                path.display()
+            );
+            String::new()
+        }
+    };
+    let file = file::File::parse(&text);
+    let mut opts: Vec<Opt> = SETTINGS
+        .iter()
+        .map(|def| Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: env(def),
+        })
+        .collect();
+
+    // Seed Xiaohu extension controls from defaults, then settings.ini [xiaohu],
+    // then victory-settings.txt, then env (`XIAOHU_*` / `VICTORY_*`).
+    // Never lock options in the F1 menu — env only seeds the starting value.
+    let victory_map = file::victory_txt::read_all();
+    let mut extras: Vec<ExtraOpt> = EXTRAS
+        .iter()
+        .map(|def| ExtraOpt {
+            def,
+            wanted: def.default_idx,
+            running: def.default_idx,
+            env_fixed: None,
+        })
+        .collect();
+
+    for line in file.strays() {
+        tracing::warn!(
+            "settings: {} line {line}: not a `key = value` line, ignored",
+            path.display()
+        );
+    }
+    for e in file.entries() {
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) {
+            match parse(o.def, e.value) {
+                Some(pick) => o.wanted = pick,
+                None => tracing::warn!(
+                    "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
+                    path.display(),
+                    e.line,
+                    e.value,
+                    e.key,
+                    file::values(o.def)
+                ),
+            }
+            continue;
+        }
+        if let Some(ex) = extras.iter_mut().find(|ex| ex.def.key == e.key) {
+            if ex.env_fixed.is_none()
+                && let Some(idx) = parse_extra(ex.def, e.value)
+            {
+                ex.wanted = idx;
+                ex.running = idx;
+            }
+            continue;
+        }
+        tracing::warn!(
+            "settings: {} line {}: unknown key `{}`, ignored",
+            path.display(),
+            e.line,
+            e.key
+        );
+    }
+
+    for ex in &mut extras {
+        if let Some((_, val)) = victory_map.iter().rev().find(|(k, _)| k == ex.def.victory_var) {
+            if val.trim().is_empty() {
+                ex.wanted = ex.def.default_idx;
+                ex.running = ex.def.default_idx;
+            } else if let Some(idx) = parse_extra(ex.def, val) {
+                ex.wanted = idx;
+                ex.running = idx;
+            } else if ex.def.key == "ray_tracing" {
+                ex.wanted = 0;
+                ex.running = 0;
+            }
+        }
+        let env_val = ex
+            .def
+            .xiaohu_var
+            .and_then(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var(ex.def.victory_var)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if let Some(v) = env_val {
+            if ex.def.key == "ray_tracing" {
+                let idx = usize::from(v.trim() == "1");
+                ex.wanted = idx;
+                ex.running = idx;
+            } else if let Some(idx) = parse_extra(ex.def, &v) {
+                ex.wanted = idx;
+                ex.running = idx;
+            }
+        }
+    }
+
+    for o in &mut opts {
+        // Seed initial F1 menu choice from launcher/env overrides so the menu displays
+        // the real active value AND remains freely editable live (never locked by env).
+        if let Some((ref raw, v)) = o.env
+            && let Some(idx) = o.def.choices.iter().position(|c| {
+                (c.value - v).abs() < 1e-3 || c.text.eq_ignore_ascii_case(raw)
+            })
+        {
+            o.wanted = Some(idx);
+            o.env = None;
+        }
+        o.running = o.wanted;
+        if o.def.target != Target::Language || o.written().is_some() {
+            ours(o.def.target, o.written());
+        }
+    }
+    for ex in &extras {
+        if ex.def.live {
+            apply_extra(ex.def, ex.wanted);
+        }
+    }
+
+    let set: Vec<String> = opts
+        .iter()
+        .filter(|o| o.wanted.is_some())
+        .map(|o| format!("{}={}", o.def.key, o.text(o.wanted)))
+        .collect();
+    let fixed: Vec<String> = opts
+        .iter()
+        .filter_map(|o| {
+            o.env
+                .as_ref()
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+        })
+        .collect();
+    println!(
+        "settings       {}: {}{}",
+        path.display(),
+        if set.is_empty() {
+            "every option at default (the title's own values)".to_owned()
+        } else {
+            format!(
+                "{} of {} options set: {}",
+                set.len(),
+                opts.len(),
+                set.join(", ")
+            )
+        },
+        if fixed.is_empty() {
+            String::new()
+        } else {
+            format!("; fixed by the environment: {}", fixed.join(", "))
+        }
+    );
+    for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        let given = match (&o.env, o.running) {
+            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (None, None) => "the title's own, its saved setting".to_owned(),
+        };
+        println!("resolution     the title's output size this run: {given}");
+    }
+    *state() = Some(State {
+        path,
+        file,
+        opts,
+        extras,
+        menu: menu::Menu::default(),
+        manager: None,
+        live: false,
+        applied: false,
+    });
+}
+
+pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    if let Some(s) = state().as_mut() {
+        s.manager = Some(manager);
+        s.live = live;
+    }
+    #[cfg(feature = "diagnostics")]
+    if live {
+        let _ = count::TABLE.set(manager);
+        xiaohu_gpu::on_report(count::report);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+mod count {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use xiaohu_game::hooks::SettingsManager;
+
+    pub(super) static TABLE: OnceLock<&'static SettingsManager> = OnceLock::new();
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static PENDING: AtomicU64 = AtomicU64::new(0);
+    static RESTART: AtomicU64 = AtomicU64::new(0);
+    static WAITING: AtomicU64 = AtomicU64::new(0);
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    static GIVEN: AtomicU64 = AtomicU64::new(0);
+    static UNCHANGED: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) unsafe fn entered(manager: usize) {
+        CALLS.fetch_add(1, Relaxed);
+        let Some(m) = TABLE.get() else { return };
+        // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+        let (pending, restart) = unsafe {
+            (
+                ((manager + m.pending_flag_at) as *const u8).read() != 0,
+                ((manager + m.restart_flag_at) as *const u8).read() != 0,
+            )
+        };
+        PENDING.fetch_add(u64::from(pending), Relaxed);
+        RESTART.fetch_add(u64::from(restart), Relaxed);
+    }
+
+    pub(super) fn asked() {
+        ASKED.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn waiting() {
+        WAITING.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn held() {
+        HELD.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn given(changed: bool) {
+        GIVEN.fetch_add(1, Relaxed);
+        UNCHANGED.fetch_add(u64::from(!changed), Relaxed);
+    }
+
+    pub(super) fn report() {
+        let take = |c: &AtomicU64| c.swap(0, Relaxed);
+        let (calls, asked) = (take(&CALLS), take(&ASKED));
+        let (pending, restart) = (take(&PENDING), take(&RESTART));
+        let (waiting, held) = (take(&WAITING), take(&HELD));
+        let (given, unchanged) = (take(&GIVEN), take(&UNCHANGED));
+        let queued = super::QUEUED.load(Relaxed);
+        if calls == 0 && given == 0 && !queued {
+            return;
+        }
+        tracing::debug!(
+            "settings manager's update since the last report: {calls} calls, at entry the pending flag set in \
+             {pending} and the restart flag in {restart}; its condition asked {asked} times, {waiting} with a \
+             change of ours waiting, {held} of them held by a flag; {given} sets given ({unchanged} taken as no \
+             change); a change of ours waiting now: {}",
+            if queued { "yes" } else { "no" }
+        );
+    }
+}
+
+unsafe fn read(block: *const u8, at: usize, kind: Kind) -> f64 {
+    // SAFETY: inside the block, by the caller and the table.
+    unsafe {
+        let p = block.add(at);
+        match kind {
+            Kind::Bool => f64::from(p.read()),
+            Kind::U32 => f64::from(p.cast::<u32>().read_unaligned()),
+            Kind::I32 => f64::from(p.cast::<i32>().read_unaligned()),
+            Kind::F32 => f64::from(p.cast::<f32>().read_unaligned()),
+        }
+    }
+}
+
+unsafe fn write(block: *mut u8, at: usize, kind: Kind, v: f64) {
+    // SAFETY: inside the block, by the caller and the table.
+    unsafe {
+        let p = block.add(at);
+        match kind {
+            Kind::Bool => p.write(u8::from(v != 0.0)),
+            Kind::U32 => p.cast::<u32>().write_unaligned(v as u32),
+            Kind::I32 => p.cast::<i32>().write_unaligned(v as i32),
+            Kind::F32 => p.cast::<f32>().write_unaligned(v as f32),
+        }
+    }
+}
+
+unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+    // SAFETY: the caller's block; the offsets lie inside it (the table).
+    unsafe {
+        match target {
+            Target::Field { at, kind } => Some(read(block, at, kind)),
+            Target::OutputSize { width_at, height_at } => Some(size(
+                read(block, width_at, Kind::U32) as u32,
+                read(block, height_at, Kind::U32) as u32,
+            )),
+            Target::UpscalerScale
+            | Target::Reflex
+            | Target::Upscaler
+            | Target::Sharpening
+            | Target::Exposure
+            | Target::FrameGeneration
+            | Target::FrameGenerator
+            | Target::TextureDetail
+            | Target::NvapiCvv
+            | Target::FirstPerson
+            | Target::Language => None,
+        }
+    }
+}
+
+unsafe fn put(block: *mut u8, target: Target, v: f64) {
+    // SAFETY: the caller's block; the offsets lie inside it (the table).
+    unsafe {
+        match target {
+            Target::Field { at, kind } => write(block, at, kind, v),
+            Target::OutputSize { width_at, height_at } => {
+                let (w, h) = size_of(v);
+                write(block, width_at, Kind::U32, f64::from(w));
+                write(block, height_at, Kind::U32, f64::from(h));
+                if (w, h) != (3840, 2160) {
+                    write(block, 0x638, Kind::Bool, 1.0);
+                    write(block, 0x63C, Kind::U32, 3840.0);
+                    write(block, 0x640, Kind::U32, 2160.0);
+                }
+            }
+            Target::UpscalerScale
+            | Target::Reflex
+            | Target::Upscaler
+            | Target::Sharpening
+            | Target::Exposure
+            | Target::FrameGeneration
+            | Target::FrameGenerator
+            | Target::TextureDetail
+            | Target::NvapiCvv
+            | Target::FirstPerson
+            | Target::Language => {}
+        }
+    }
+}
+
+/// # Safety
+/// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
+/// writable, and not read by another thread meanwhile.
+pub unsafe fn applying(block: *mut u8) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let first = !s.applied;
+    s.applied = true;
+    let mut ours = Vec::new();
+    for o in &mut s.opts {
+        // SAFETY: the caller's block.
+        let Some(was) = (unsafe { get(block, o.def.target) }) else {
+            continue;
+        };
+        match o.written() {
+            None => o.title = Some(was),
+            Some(v) => {
+                if first {
+                    o.title = Some(was);
+                }
+                // SAFETY: as above, and writable (the caller).
+                unsafe { put(block, o.def.target, v) };
+                if first {
+                    ours.push(format!(
+                        "{} {} (the title's {})",
+                        o.def.key,
+                        o.number(v),
+                        o.number(was)
+                    ));
+                }
+                if o.def.env == Some("XIAOHU_FRAME_RATE") && o.env.is_some() && was != v {
+                    println!(
+                        "frame rate     the title's settings held a cap of {was} frames a second: made {v}"
+                    );
+                }
+            }
+        }
+    }
+    if first {
+        println!(
+            "settings       the title's first settings apply: {}",
+            if ours.is_empty() {
+                "nothing of ours in it".to_owned()
+            } else {
+                format!("ours put in: {}", ours.join(", "))
+            }
+        );
+    }
+}
+
+/// # Safety
+/// `manager` must be the title's settings manager.
+#[cfg(feature = "diagnostics")]
+pub unsafe fn updating(manager: usize) {
+    // SAFETY: the caller's.
+    unsafe { count::entered(manager) };
+}
+
+/// # Safety
+/// `manager` must be the title's settings manager, at the entry of its
+/// update's condition.
+pub unsafe fn asking(manager: usize) {
+    #[cfg(feature = "diagnostics")]
+    count::asked();
+    if !QUEUED.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    count::waiting();
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(m) = s.manager else { return };
+    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy {
+        #[cfg(feature = "diagnostics")]
+        count::held();
+        return;
+    }
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: the manager's current block, BLOCK_SIZE bytes; written only on this thread.
+    unsafe {
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
+    };
+    let mut given = Vec::new();
+    for o in &mut s.opts {
+        let Some(pick) = o.queued.take() else {
+            continue;
+        };
+        o.running = pick;
+        if o.def.target.in_block()
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+        {
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            unsafe { put(block, o.def.target, v) };
+            given.push(format!("{}={}", o.def.key, o.number(v)));
+        }
+    }
+    QUEUED.store(false, Ordering::Release);
+    drop(guard);
+    if given.is_empty() {
+        return;
+    }
+    // SAFETY: the manager's vtable and its set slot (the table).
+    let changed = unsafe {
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize)
+    };
+    #[cfg(feature = "diagnostics")]
+    count::given(changed & 1 != 0);
+    println!(
+        "settings       given at once to the title's settings manager ({}): {}{}",
+        thread(),
+        given.join(", "),
+        if changed & 1 != 0 {
+            ""
+        } else {
+            "; it took no change"
+        }
+    );
+    drop(copy);
+}
+
+fn thread() -> String {
+    // SAFETY: a plain query.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    format!("thread {id}")
+}
+
+/// Clean-room save export/import helper for the Xiaohu F1 settings menu.
+/// Exports `<data>\<title>\{saves,storage}` (excluding `SettingsProfileSettings*`)
+/// into a `.zip` under `Saves` beside the game executable, and stages imports
+/// safely into `import-pending` after backing up the current save.
+pub(super) mod save_share {
+    use std::io;
+    use std::path::{Component, Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const PARTS: [&str; 2] = ["saves", "storage"];
+    const NEEDED: &str = "saves";
+    const PENDING: &str = "import-pending";
+    const SETTINGS_PREFIX: &str = "SettingsProfileSettings";
+    const MAX_UNPACK_BYTES: u64 = 1 << 30;
+
+    fn is_settings(name: &str) -> bool {
+        name.starts_with(SETTINGS_PREFIX)
+    }
+
+    fn data_dir() -> Option<PathBuf> {
+        if let Some(v) = std::env::var_os("VICTORY_SAVE_DATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(v));
+        }
+        let saves = crate::runtime::title().saves();
+        saves.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
+    }
+
+    fn share_dir() -> Option<PathBuf> {
+        if let Some(v) = std::env::var_os("VICTORY_SAVE_SHARE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(v));
+        }
+        if let Some(base) = crate::runtime::main_image()
+            && let Some(exe) = crate::runtime::image_path(base)
+            && let Some(dir) = exe.parent()
+        {
+            return Some(dir.join("Saves"));
+        }
+        data_dir().map(|d| d.join("Saves"))
+    }
+
+    /// UTC timestamp safe for Windows file names (`YYYY-MM-DD HH-MM-SS`).
+    fn stamp() -> String {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+        // Howard Hinnant civil-from-days algorithm.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if mo <= 2 { y + 1 } else { y };
+        format!("{y:04}-{mo:02}-{d:02} {h:02}-{m:02}-{s:02}")
+    }
+
+    fn collect_files(root: &Path, rel: &Path, out: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            if is_settings(name_str) {
+                continue;
+            }
+            let path = entry.path();
+            let next = rel.join(name_str);
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                collect_files(&path, &next, out)?;
+            } else if ft.is_file() {
+                let key = next.to_string_lossy().replace('\\', "/");
+                out.push((key, std::fs::read(&path)?));
+            }
+        }
+        Ok(())
+    }
+
+    fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> io::Result<()> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let crc = zlib_rs::crc32::crc32(0, data);
+            let mut comp_buf = vec![0u8; zlib_rs::compress_bound(data.len())];
+            let cfg = zlib_rs::DeflateConfig {
+                window_bits: -15,
+                ..zlib_rs::DeflateConfig::new(6)
+            };
+            let (packed, rc) = zlib_rs::compress_slice(&mut comp_buf, data, cfg);
+            let (method, body): (u16, &[u8]) =
+                if rc == zlib_rs::ReturnCode::Ok && packed.len() < data.len() {
+                    (8, packed)
+                } else {
+                    (0, data.as_slice())
+                };
+            let offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let comp_len = body.len() as u32;
+            let orig_len = data.len() as u32;
+
+            // Local file header.
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&comp_len.to_le_bytes());
+            out.extend_from_slice(&orig_len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(body);
+
+            // Central directory entry.
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&comp_len.to_le_bytes());
+            central.extend_from_slice(&orig_len.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        // End of central directory.
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = dest.with_extension("zip.new");
+        std::fs::write(&tmp, &out)?;
+        std::fs::rename(&tmp, dest)
+    }
+
+    fn inflate_raw(packed: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+        let mut state = zlib_rs::Inflate::new(false, 15);
+        let mut out = vec![0u8; expected_len.max(1)];
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        loop {
+            if out_pos == expected_len {
+                let mut extra = [0u8; 1];
+                let status = state
+                    .decompress(&packed[in_pos..], &mut extra, zlib_rs::InflateFlush::NoFlush)
+                    .ok()?;
+                if status == zlib_rs::Status::StreamEnd && state.total_out() as usize == expected_len {
+                    out.truncate(expected_len);
+                    return Some(out);
+                }
+                return None;
+            }
+            let status = state
+                .decompress(&packed[in_pos..], &mut out[out_pos..], zlib_rs::InflateFlush::NoFlush)
+                .ok()?;
+            in_pos = state.total_in() as usize;
+            out_pos = state.total_out() as usize;
+            match status {
+                zlib_rs::Status::StreamEnd => {
+                    return (out_pos == expected_len).then(|| {
+                        out.truncate(expected_len);
+                        out
+                    });
+                }
+                zlib_rs::Status::Ok => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    fn read_zip(bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg);
+        let eocd = bytes
+            .windows(4)
+            .rposition(|w| w == 0x0605_4b50u32.to_le_bytes())
+            .ok_or_else(|| bad("not a valid zip archive"))?;
+        if eocd + 22 > bytes.len() {
+            return Err(bad("truncated zip end record"));
+        }
+        let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let u32_at = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let count = usize::from(u16_at(eocd + 10));
+        let mut pos = u32_at(eocd + 16) as usize;
+        let mut entries = Vec::with_capacity(count);
+        let mut total_bytes = 0u64;
+
+        for _ in 0..count {
+            if pos + 46 > bytes.len() || u32_at(pos) != 0x0201_4b50 {
+                return Err(bad("corrupt zip central directory"));
+            }
+            let method = u16_at(pos + 10);
+            let crc = u32_at(pos + 16);
+            let comp_len = u32_at(pos + 20) as usize;
+            let orig_len = u32_at(pos + 24) as usize;
+            let name_len = usize::from(u16_at(pos + 28));
+            let extra_len = usize::from(u16_at(pos + 30));
+            let comment_len = usize::from(u16_at(pos + 32));
+            let local_off = u32_at(pos + 42) as usize;
+            if pos + 46 + name_len + extra_len + comment_len > bytes.len() {
+                return Err(bad("truncated zip entry"));
+            }
+            let name = std::str::from_utf8(&bytes[pos + 46..pos + 46 + name_len])
+                .map_err(|_| bad("non-utf8 zip entry name"))?
+                .to_owned();
+            pos += 46 + name_len + extra_len + comment_len;
+
+            if name.ends_with('/') {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(orig_len as u64);
+            if total_bytes > MAX_UNPACK_BYTES {
+                return Err(bad("save zip exceeds size limit"));
+            }
+            if local_off + 30 > bytes.len() || u32_at(local_off) != 0x0403_4b50 {
+                return Err(bad("corrupt local header"));
+            }
+            let l_name = usize::from(u16_at(local_off + 26));
+            let l_extra = usize::from(u16_at(local_off + 28));
+            let data_start = local_off + 30 + l_name + l_extra;
+            if data_start + comp_len > bytes.len() {
+                return Err(bad("truncated entry data"));
+            }
+            let body = &bytes[data_start..data_start + comp_len];
+            let data = match method {
+                0 => body.to_vec(),
+                8 => inflate_raw(body, orig_len).ok_or_else(|| bad("deflate decode failed"))?,
+                _ => return Err(bad("unsupported zip compression method")),
+            };
+            if zlib_rs::crc32::crc32(0, &data) != crc {
+                return Err(bad("crc mismatch in save zip"));
+            }
+            entries.push((name, data));
+        }
+        Ok(entries)
+    }
+
+    fn normalize_save_entry(raw_name: &str) -> Option<PathBuf> {
+        let parts: Vec<&str> = raw_name
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if parts.iter().any(|&p| p == ".." || is_settings(p)) {
+            return None;
+        }
+        let start = parts
+            .iter()
+            .position(|&p| PARTS.iter().any(|&want| p.eq_ignore_ascii_case(want)))?;
+        let mut out = PathBuf::new();
+        for p in &parts[start..] {
+            out.push(p);
+        }
+        (!out.as_os_str().is_empty()
+            && out.components().all(|c| matches!(c, Component::Normal(_))))
+        .then_some(out)
+    }
+
+    /// Exports the current title's `saves` and `storage` to a timestamped `.zip`
+    /// in `Saves`. Returns the created file name on success.
+    pub(crate) fn export_save() -> Result<String, String> {
+        let data = data_dir().ok_or_else(|| "save data folder unavailable".to_owned())?;
+        let share = share_dir().ok_or_else(|| "Saves folder unavailable".to_owned())?;
+        let mut entries = Vec::new();
+        for part in PARTS {
+            let dir = data.join(part);
+            if dir.is_dir() {
+                collect_files(&dir, Path::new(part), &mut entries)
+                    .map_err(|e| format!("read {part} failed: {e}"))?;
+            }
+        }
+        if entries.is_empty() {
+            return Err("no save files found yet".to_owned());
+        }
+        let file_name = format!("Xiaohu Save {}.zip", stamp());
+        let dest = share.join(&file_name);
+        write_zip(&dest, &entries).map_err(|e| format!("write zip failed: {e}"))?;
+        println!("save_share     exported {} files -> {}", entries.len(), dest.display());
+        Ok(file_name)
+    }
+
+    /// Lists `.zip` save archives and folders in `Saves`, newest first.
+    pub(crate) fn list_imports() -> Vec<String> {
+        let Some(share) = share_dir() else { return Vec::new() };
+        let Ok(rd) = std::fs::read_dir(&share) else { return Vec::new() };
+        let mut items: Vec<(SystemTime, String)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                let p = e.path();
+                let is_zip = p.is_file()
+                    && p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+                if !is_zip && !p.is_dir() {
+                    return None;
+                }
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                Some((mtime, name))
+            })
+            .collect();
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        items.into_iter().map(|(_, n)| n).collect()
+    }
+
+    /// Backs up current saves, then stages `name` from `Saves` into
+    /// `<data>\<title>\import-pending` to apply cleanly at the next start.
+    pub(crate) fn stage_import(name: &str) -> Result<String, String> {
+        let data = data_dir().ok_or_else(|| "save data folder unavailable".to_owned())?;
+        let share = share_dir().ok_or_else(|| "Saves folder unavailable".to_owned())?;
+        let src = share.join(name);
+        if !src.exists() {
+            return Err(format!("{name} not found in Saves"));
+        }
+
+        // Collect entries from zip or folder.
+        let raw_entries: Vec<(String, Vec<u8>)> = if src.is_file() {
+            let bytes = std::fs::read(&src).map_err(|e| format!("read zip failed: {e}"))?;
+            read_zip(&bytes).map_err(|e| format!("invalid zip: {e}"))?
+        } else {
+            let mut out = Vec::new();
+            collect_files(&src, Path::new(""), &mut out)
+                .map_err(|e| format!("read folder failed: {e}"))?;
+            out
+        };
+
+        let normalized: Vec<(PathBuf, Vec<u8>)> = raw_entries
+            .into_iter()
+            .filter_map(|(k, v)| normalize_save_entry(&k).map(|p| (p, v)))
+            .collect();
+        let has_saves = normalized.iter().any(|(p, _)| {
+            p.components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(NEEDED))
+        });
+        if !has_saves {
+            return Err("archive contains no saves/ folder".to_owned());
+        }
+
+        // Back up current save before staging.
+        let mut backup_entries = Vec::new();
+        for part in PARTS {
+            let dir = data.join(part);
+            if dir.is_dir() {
+                let _ = collect_files(&dir, Path::new(part), &mut backup_entries);
+            }
+        }
+        if !backup_entries.is_empty() {
+            let backup_path = share.join(format!("backup before import {}.zip", stamp()));
+            let _ = write_zip(&backup_path, &backup_entries);
+        }
+
+        let pending = data.join(PENDING);
+        if pending.exists() {
+            let _ = std::fs::remove_dir_all(&pending);
+        }
+        std::fs::create_dir_all(&pending).map_err(|e| format!("create import-pending: {e}"))?;
+        for (rel, bytes) in &normalized {
+            let dst = pending.join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+            }
+            std::fs::write(&dst, bytes).map_err(|e| format!("write failed: {e}"))?;
+        }
+        println!("save_share     staged {} files from {} into {}", normalized.len(), name, pending.display());
+        Ok(format!("Staged {name} ({} files) — applies on next start", normalized.len()))
+    }
+}

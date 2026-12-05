@@ -1,0 +1,349 @@
+//! Xiaohu v3.0 startup hardware & driver health advisor.
+//!
+//! Checks (read-only, sub-millisecond, no admin required):
+//! 1. Physical RAM and primary hardware GPU VRAM detection (for automatic
+//!    `<20 GB` RAM and `<8.5 GB` / `10 GB` VRAM safe defaults, leaving
+//!    `32 GB` / `12+ GB` PCs completely untouched).
+//! 2. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
+//!    which can cause `0x887A0005` Device Lost crashes.
+//! 3. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//!
+//! Set `XIAOHU_NO_ADVISOR=1` (or `VICTORY_NO_ADVISOR=1`) to silence advisor warnings.
+
+/// PCs with less than 20 GiB physical RAM automatically enable safe 16 GB RAM defaults.
+pub const RAM_16GB_BELOW_MB: u64 = 20_480;
+
+/// GPUs with less than 8.5 GiB dedicated VRAM (6 GB / 8 GB cards) enable 8 GB safe defaults.
+pub const VRAM_8GB_BELOW_MB: u64 = 8_704;
+
+/// Upper bound (inclusive) for 10 GB VRAM cards (e.g. RTX 3080 10 GB), leaving
+/// 12 GB+ cards (e.g. RTX 4070 12,010 MB) completely untouched.
+pub const VRAM_10GB_MAX_MB: u64 = 10_500;
+
+/// Hardware snapshot detected at startup.
+#[derive(Debug, Default, Clone)]
+pub struct HardwareInfo {
+    /// Total physical system RAM in MiB.
+    pub ram_mb: Option<u64>,
+    /// Primary discrete/hardware GPU adapter name.
+    pub gpu_name: Option<String>,
+    /// Primary hardware GPU dedicated VRAM in MiB.
+    pub vram_mb: Option<u64>,
+}
+
+/// GPU VRAM tier classification for safe defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VramTier {
+    /// 12 GB+ (or unknown) VRAM: untouched Xiaohu defaults.
+    Standard,
+    /// 10 GB VRAM tier (`8.5..=10.5 GB`, e.g. RTX 3080 10 GB).
+    Card10Gb,
+    /// `<8.5 GB` VRAM tier (6 GB / 8 GB cards, or `--card-8gb`).
+    Card8Gb,
+}
+
+/// Whether 16 GB RAM safe defaults should activate:
+/// `--no-ram-16gb` always disables, `--ram-16gb` always enables, otherwise
+/// auto-enables strictly when detected RAM is `< 20,480 MB` (leaving 32 GB+ untouched).
+pub fn ram_16gb_active(force_on: bool, force_off: bool, ram_mb: Option<u64>) -> bool {
+    !force_off && (force_on || ram_mb.is_some_and(|mb| mb > 0 && mb < RAM_16GB_BELOW_MB))
+}
+
+/// Classifies the GPU VRAM tier:
+/// `--no-card-8gb` always yields `Standard`; `--card-8gb` yields `Card8Gb`;
+/// otherwise `< 8,704 MB` -> `Card8Gb`, `8,704..=10,500 MB` -> `Card10Gb`,
+/// and `> 10,500 MB` (12+ GB) -> `Standard`.
+pub fn vram_tier(force_8gb: bool, force_off: bool, vram_mb: Option<u64>) -> VramTier {
+    if force_off {
+        return VramTier::Standard;
+    }
+    if force_8gb {
+        return VramTier::Card8Gb;
+    }
+    match vram_mb {
+        Some(mb) if mb > 0 && mb < VRAM_8GB_BELOW_MB => VramTier::Card8Gb,
+        Some(mb) if (VRAM_8GB_BELOW_MB..=VRAM_10GB_MAX_MB).contains(&mb) => VramTier::Card10Gb,
+        _ => VramTier::Standard,
+    }
+}
+
+/// Detects physical RAM and primary hardware GPU VRAM (read-only, sub-millisecond).
+#[cfg(windows)]
+pub fn detect_hardware() -> HardwareInfo {
+    let ram_mb = query_total_ram_mb();
+    let (gpu_name, vram_mb) = query_primary_gpu()
+        .map(|(n, mb)| (Some(n), Some(mb)))
+        .unwrap_or((None, None));
+    HardwareInfo {
+        ram_mb,
+        gpu_name,
+        vram_mb,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_hardware() -> HardwareInfo {
+    HardwareInfo::default()
+}
+
+#[cfg(windows)]
+fn query_total_ram_mb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: properly sized MEMORYSTATUSEX output struct.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPhys == 0 {
+        return None;
+    }
+    Some(status.ullTotalPhys >> 20)
+}
+
+#[cfg(windows)]
+fn query_primary_gpu() -> Option<(String, u64)> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: [u32; 2],
+        flags: u32,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<DxgiAdapterDesc1>() == 312);
+
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    // IID_IDXGIFactory1 = {770aae78-f26f-4dba-a829-253c83d1b387}
+    const IID_IDXGIFACTORY1: [u8; 16] = [
+        0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3,
+        0x87,
+    ];
+
+    type CreateDxgiFactory1Fn =
+        unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+
+    let dll_name: Vec<u16> = "dxgi.dll".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated system DLL name.
+    let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+
+    let preferred = std::env::var("XIAOHU_ADAPTER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("VICTORY_ADAPTER")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    let result = (|| -> Option<(String, u64)> {
+        // SAFETY: standard dxgi.dll export.
+        let proc = unsafe { GetProcAddress(module, c"CreateDXGIFactory1".as_ptr().cast()) }?;
+        let create_factory: CreateDxgiFactory1Fn = unsafe { std::mem::transmute(proc) };
+
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        if unsafe { create_factory(&IID_IDXGIFACTORY1, &mut factory) } < 0 || factory.is_null() {
+            return None;
+        }
+
+        let factory_vtbl = unsafe { *(factory as *const *const *const c_void) };
+        let factory_release: ReleaseFn = unsafe { std::mem::transmute(*factory_vtbl.add(2)) };
+        let enum_adapters1: EnumAdapters1Fn =
+            unsafe { std::mem::transmute(*factory_vtbl.add(12)) };
+
+        let mut best: Option<(String, u64)> = None;
+        let mut matched: Option<(String, u64)> = None;
+
+        for idx in 0..32u32 {
+            let mut adapter: *mut c_void = std::ptr::null_mut();
+            let hr = unsafe { enum_adapters1(factory, idx, &mut adapter) };
+            if hr < 0 || adapter.is_null() {
+                break;
+            }
+            let adapter_vtbl = unsafe { *(adapter as *const *const *const c_void) };
+            let adapter_release: ReleaseFn = unsafe { std::mem::transmute(*adapter_vtbl.add(2)) };
+            let get_desc1: GetDesc1Fn = unsafe { std::mem::transmute(*adapter_vtbl.add(10)) };
+
+            let mut desc: DxgiAdapterDesc1 = unsafe { std::mem::zeroed() };
+            let ok = unsafe { get_desc1(adapter, &mut desc) } >= 0;
+            unsafe { adapter_release(adapter) };
+
+            if !ok || (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 {
+                continue;
+            }
+            let end = desc
+                .description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.description.len());
+            let name = String::from_utf16_lossy(&desc.description[..end])
+                .trim()
+                .to_owned();
+            let vram_mb = (desc.dedicated_video_memory as u64) >> 20;
+            if let Some(ref want) = preferred
+                && matched.is_none()
+                && name.to_ascii_lowercase().contains(want)
+            {
+                matched = Some((name.clone(), vram_mb));
+            }
+            if best.as_ref().is_none_or(|(_, mb)| vram_mb > *mb) {
+                best = Some((name, vram_mb));
+            }
+        }
+
+        unsafe { factory_release(factory) };
+        matched.or(best)
+    })();
+
+    // SAFETY: balanced FreeLibrary for our LoadLibraryW handle after all COM objects were released.
+    unsafe { FreeLibrary(module) };
+    result
+}
+
+#[cfg(windows)]
+pub fn check() {
+    let silenced = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
+    if silenced("XIAOHU_NO_ADVISOR") || silenced("VICTORY_NO_ADVISOR") {
+        return;
+    }
+
+    // 1. NVIDIA shader heap check
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "victory.exe".to_owned());
+    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own)
+        && heap_mb.is_none_or(|mb| mb < 1024)
+    {
+        eprintln!("[Xiaohu advisor] {}", xiaohu_core::i18n::text("advisor.nv_heap_warn"));
+        let fix_hint = xiaohu_core::i18n::text("advisor.nv_heap_fix").replace(
+            "xiaohu.exe nv-profile --mb 2048",
+            "victory.exe nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)",
+        );
+        eprintln!("[Xiaohu advisor] {fix_hint}");
+    }
+
+    // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
+    if let Some((configured, rated)) = check_ram_below_rated() {
+        eprintln!(
+            "[Xiaohu advisor] {}",
+            xiaohu_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated])
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn check() {}
+
+/// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
+/// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
+/// meaningfully below its rated speed (e.g., 2133 vs 3200 MT/s).
+#[cfg(windows)]
+fn check_ram_below_rated() -> Option<(u16, u16)> {
+    const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+    unsafe extern "system" {
+        fn GetSystemFirmwareTable(
+            provider: u32,
+            id: u32,
+            buf: *mut u8,
+            size: u32,
+        ) -> u32;
+    }
+    let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
+    if size < 16 || size > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let got = unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr(), size) };
+    if got < 16 {
+        return None;
+    }
+    // RawSMBIOSData header is 8 bytes; table data starts at offset 8.
+    let data = &buf[8..got as usize];
+    let mut i = 0usize;
+    let mut worst: Option<(u16, u16)> = None;
+    while i + 4 <= data.len() {
+        let kind = data[i];
+        let len = data[i + 1] as usize;
+        if len < 4 || i + len > data.len() {
+            break;
+        }
+        // SMBIOS Type 17: Memory Device
+        // Offset 0x0C: Size (u16, 0 = empty slot)
+        // Offset 0x15: Speed (rated MT/s, u16)
+        // Offset 0x20: Configured Memory Speed (MT/s, u16, SMBIOS 2.7+)
+        if kind == 17 && len >= 0x22 {
+            let mem_size = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
+            let rated = u16::from_le_bytes([data[i + 0x15], data[i + 0x16]]);
+            let configured = u16::from_le_bytes([data[i + 0x20], data[i + 0x21]]);
+            if mem_size != 0
+                && rated >= 2400
+                && rated < 20000
+                && configured >= 1600
+                && configured + 200 < rated
+            {
+                worst = Some(match worst {
+                    Some((c, r)) if c <= configured => (c, r),
+                    _ => (configured, rated),
+                });
+            }
+        }
+        // Advance past formatted area + double-NUL string section
+        let mut j = i + len;
+        while j + 1 < data.len() {
+            if data[j] == 0 && data[j + 1] == 0 {
+                j += 2;
+                break;
+            }
+            j += 1;
+        }
+        i = j;
+    }
+    worst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ram_16gb_detection_leaves_32gb_untouched() {
+        assert!(ram_16gb_active(false, false, Some(16_384)));
+        assert!(ram_16gb_active(false, false, Some(15_900)));
+        assert!(!ram_16gb_active(false, false, Some(20_480)));
+        assert!(!ram_16gb_active(false, false, Some(32_768)));
+        assert!(!ram_16gb_active(false, false, None));
+        assert!(ram_16gb_active(true, false, Some(32_768)));
+        assert!(!ram_16gb_active(true, true, Some(16_384)));
+    }
+
+    #[test]
+    fn vram_tier_classifies_8gb_10gb_and_leaves_12gb_plus_untouched() {
+        assert_eq!(vram_tier(false, false, Some(6_144)), VramTier::Card8Gb);
+        assert_eq!(vram_tier(false, false, Some(8_151)), VramTier::Card8Gb);
+        assert_eq!(vram_tier(false, false, Some(10_076)), VramTier::Card10Gb);
+        assert_eq!(vram_tier(false, false, Some(10_240)), VramTier::Card10Gb);
+        assert_eq!(vram_tier(false, false, Some(12_010)), VramTier::Standard);
+        assert_eq!(vram_tier(false, false, Some(16_384)), VramTier::Standard);
+        assert_eq!(vram_tier(false, false, Some(24_576)), VramTier::Standard);
+        assert_eq!(vram_tier(false, false, None), VramTier::Standard);
+        assert_eq!(vram_tier(true, false, Some(24_576)), VramTier::Card8Gb);
+        assert_eq!(vram_tier(true, true, Some(8_151)), VramTier::Standard);
+    }
+}

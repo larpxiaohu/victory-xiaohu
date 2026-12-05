@@ -1,0 +1,1641 @@
+//! Which of the host's processors the title runs on.
+//!
+//! The console is uniform: eight cores of one kind with two hardware
+//! threads each, seven of them the title's, which are the fourteen
+//! processors its masks count. The title places its threads by those
+//! numbers with `SetThreadGroupAffinity`, its only placement call (the five
+//! recording threads share 8 to 12). On the console that only keeps groups
+//! of threads apart; it says nothing about which of a host's cores are the
+//! better ones, and a host has kinds: cores with a larger shared cache
+//! (dual-CCD AMD Ryzen X3D), or cores of a faster class (Intel 12th–15th gen
+//! / Core Ultra hybrid P-cores, compute-tile E-cores, and SoC LP-E cores).
+//!
+//! Configuration environment variables (Xiaohu `VICTORY_*` aliases supported
+//! alongside `XIAOHU_*`):
+//! - `XIAOHU_CORES` / `VICTORY_CORES`:
+//!   - `fast` (default): binds the title's threads and the layer's frame
+//!     threads to the host's better cores ([`better`]), leaving pipeline
+//!     compiles, writers, storage, XMA, and host libraries on all of the
+//!     process's processors, and drops restrictive console masks.
+//!   - `hybrid`: Intel hybrid P-core / compute-tile E-core soft CpuSet
+//!     placement (same as `VICTORY_HYBRID_PCORE=1` on hybrid CPUs).
+//!   - `title`: translates each console processor `0..13` 1:1 to a distinct
+//!     host core of the fastest class (or drops masks if fewer than 14 exist).
+//!   - `free`: nothing is bound and console masks are dropped.
+//! - `VICTORY_HYBRID_PCORE=1`: on hybrid CPUs (multiple `EfficiencyClass`
+//!   tiers, e.g. Core Ultra 9 185H 6P+8E+2LP-E, i9-14900K 8P+16E, Core Ultra
+//!   7 265K 8P+12E), activates soft `SetThreadSelectedCpuSets` P-core
+//!   placement for frame/title threads, compute-tile (P+E, never LP-E)
+//!   placement for new title threads, and Xbox mask remapping onto primary
+//!   P-cores + all compute-tile E-cores (`VICTORY_HYBRID_TITLE_AFFINITY` =
+//!   `remap` | `free` | `keep`). No-op override on homogeneous desktop CPUs.
+//! - `VICTORY_TITLE_UNPACK_AFFINITY`: alias for `fast` (`1`/`on`/`true`/`fast`),
+//!   `title`, `free`, or `off`/`0` (disables core binding unless overridden).
+//! - `VICTORY_X3D_CCD_PIN=1`: ensures dual-CCD Ryzen X3D placement selects
+//!   CCD0 (largest L3 cache, or first LLC group when VBS/HVCI reports uniform
+//!   L3 cache sizes).
+#![allow(non_snake_case)]
+// Title code calls this through its import table, passing pointers the real
+// API would trust.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Mutex, Once, OnceLock};
+
+use crate::modules::files::host;
+use crate::{HleModule, hle_export};
+
+/// `GROUP_AFFINITY`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+/// Processors the console gives a title, numbered from 0.
+const CONSOLE_PROCESSORS: usize = 14;
+
+/// One logical processor record parsed from Windows `SYSTEM_CPU_SET_INFORMATION`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuSetEntry {
+    pub id: u32,
+    pub group: u16,
+    pub logical_processor: u8,
+    pub core_index: u8,
+    pub last_level_cache: u8,
+    pub efficiency_class: u8,
+}
+
+/// Classified host CPU topology from `GetSystemCpuSetInformation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpuTopology {
+    /// True when multiple distinct `EfficiencyClass` values exist (Intel
+    /// 12th–15th gen / Core Ultra P-cores + E-cores [+ LP-E cores], or hybrid AMD).
+    pub is_hybrid: bool,
+    /// True on homogeneous CPUs (single `EfficiencyClass`) or empty fallback.
+    pub is_non_hybrid: bool,
+    /// CpuSet IDs of the highest `EfficiencyClass` (all logical P-core threads).
+    /// Empty when `is_non_hybrid`.
+    pub p_core_sets: Vec<u32>,
+    /// One primary logical processor CpuSet ID per physical P-core (lowest LP
+    /// index per `(group, core_index)`). Empty when `is_non_hybrid`.
+    pub p_core_primary_sets: Vec<u32>,
+    /// CpuSet IDs of the E-core tier (excluding ultra-slow LP-E cores when 3
+    /// tiers or a separate SoC-tile LLC exist). Empty when `is_non_hybrid`.
+    pub e_core_sets: Vec<u32>,
+    /// CpuSet IDs of the lowest LP-E tier (e.g. Meteor Lake SoC-tile cores).
+    /// Empty on 2-tier hybrid and non-hybrid CPUs.
+    pub lpe_core_sets: Vec<u32>,
+    /// Combined P-core + E-core CpuSet IDs (strictly excluding LP-E cores).
+    /// Empty when `is_non_hybrid`.
+    pub compute_tile_sets: Vec<u32>,
+    /// Group-0 logical processor indices for each tier (ordered ascending).
+    pub p_core_lps: Vec<u8>,
+    pub p_core_primary_lps: Vec<u8>,
+    pub e_core_lps: Vec<u8>,
+    pub lpe_core_lps: Vec<u8>,
+    /// Physical core count in the P tier (on non-hybrid, total physical cores).
+    pub p_core_physical_count: usize,
+    /// Physical core count in the E tier (0 on non-hybrid).
+    pub e_core_physical_count: usize,
+    /// Physical core count in the LP-E tier (0 on 2-tier and non-hybrid).
+    pub lpe_core_physical_count: usize,
+    /// Total logical processors reported.
+    pub logical_count: usize,
+    /// Distinct `EfficiencyClass` values found, sorted descending (fastest first).
+    pub efficiency_classes: Vec<u8>,
+}
+
+/// Classified dual-CCD topology for uniform-class multi-LLC CPUs (e.g. Ryzen 9 X3D).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CcdTopology {
+    /// True only when `EfficiencyClass` is uniform AND there are >= 2 distinct
+    /// group-0 `LastLevelCacheIndex` groups (multi-CCD AMD).
+    pub is_dual_ccd: bool,
+    /// True when `RelationCache` confirmed asymmetric L3 sizes (e.g. 96 MiB vs 32 MiB).
+    pub asymmetric_l3: bool,
+    /// Group-0 LP bitmask of CCD0 (larger-L3 / 3D V-Cache LLC group, else first LLC group).
+    pub ccd0_mask: u64,
+    /// Group-0 LP bitmask of CCD1 (all other LLC groups).
+    pub ccd1_mask: u64,
+    /// CpuSet IDs on CCD0.
+    pub ccd0_sets: Vec<u32>,
+    /// One primary logical processor CpuSet ID per physical core on CCD0.
+    pub ccd0_primary_sets: Vec<u32>,
+    /// CpuSet IDs on CCD1.
+    pub ccd1_sets: Vec<u32>,
+    /// Total logical processors observed in group 0.
+    pub logical_count: usize,
+}
+
+/// How `SetThreadGroupAffinity` behaves in hybrid P-core/E-core mode
+/// (`VICTORY_HYBRID_TITLE_AFFINITY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleAffinityMode {
+    /// Remap Xbox `0..13` masks onto primary physical P-cores + all
+    /// compute-tile E-cores, never touching LP-E cores (default).
+    Remap,
+    /// Drop the title's hard console affinity masks and let Windows schedule freely.
+    Free,
+    /// Pass the title's original affinity masks straight through unchanged.
+    Keep,
+}
+
+/// Windows SDK `SYSTEM_CPU_SET_INFORMATION` layout (32 bytes on x86-64).
+#[repr(C)]
+struct RawSystemCpuSetInformation {
+    size: u32,
+    info_type: i32,
+    id: u32,
+    group: u16,
+    logical_processor_index: u8,
+    core_index: u8,
+    last_level_cache_index: u8,
+    numa_node_index: u8,
+    efficiency_class: u8,
+    all_flags: u8,
+    scheduling_class: u32,
+    allocation_tag: u64,
+}
+
+const _: () = assert!(size_of::<RawSystemCpuSetInformation>() == 32);
+
+/// `CPU_SET_INFORMATION_TYPE::CpuSetInformation`.
+const CPU_SET_INFORMATION: i32 = 0;
+
+type GetSystemCpuSetInformationFn =
+    extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32;
+type SetThreadSelectedCpuSetsFn = extern "system" fn(*mut c_void, *const u32, u32) -> i32;
+
+fn get_system_cpu_set_information_fn() -> Option<GetSystemCpuSetInformationFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = (*FN.get_or_init(|| {
+        crate::host::function("kernel32.dll", "GetSystemCpuSetInformation")
+    }))?;
+    // SAFETY: `kernel32.dll!GetSystemCpuSetInformation` has this exact ABI.
+    Some(unsafe { std::mem::transmute::<usize, GetSystemCpuSetInformationFn>(addr) })
+}
+
+fn set_thread_selected_cpu_sets_fn() -> Option<SetThreadSelectedCpuSetsFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = (*FN.get_or_init(|| {
+        crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets")
+    }))?;
+    // SAFETY: `kernel32.dll!SetThreadSelectedCpuSets` has this exact ABI.
+    Some(unsafe { std::mem::transmute::<usize, SetThreadSelectedCpuSetsFn>(addr) })
+}
+
+/// Queries Windows `GetSystemCpuSetInformation` for the current process and
+/// returns all `CpuSetInformation` entries.
+pub fn query_system_cpu_sets() -> Vec<CpuSetEntry> {
+    let Some(query) = get_system_cpu_set_information_fn() else {
+        return Vec::new();
+    };
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let mut bytes = 0u32;
+    query(std::ptr::null_mut(), 0, &mut bytes, process, 0);
+    if bytes == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    if query(buffer.as_mut_ptr().cast(), bytes, &mut bytes, process, 0) == 0 {
+        return Vec::new();
+    }
+    let total = bytes as usize;
+    let base = buffer.as_ptr().cast::<u8>();
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + size_of::<RawSystemCpuSetInformation>() <= total {
+        // SAFETY: `at + size_of::<RawSystemCpuSetInformation>() <= total` inside `buffer`,
+        // read unaligned in case a future Windows build emits non-8-byte record sizes.
+        let info = unsafe { base.add(at).cast::<RawSystemCpuSetInformation>().read_unaligned() };
+        if info.size == 0 || at + info.size as usize > total {
+            break;
+        }
+        if info.info_type == CPU_SET_INFORMATION {
+            out.push(CpuSetEntry {
+                id: info.id,
+                group: info.group,
+                logical_processor: info.logical_processor_index,
+                core_index: info.core_index,
+                last_level_cache: info.last_level_cache_index,
+                efficiency_class: info.efficiency_class,
+            });
+        }
+        at += info.size as usize;
+    }
+    out
+}
+
+fn physical_core_count(entries: &[&CpuSetEntry]) -> usize {
+    let cores: BTreeSet<(u16, u8)> = entries.iter().map(|e| (e.group, e.core_index)).collect();
+    cores.len()
+}
+
+fn primary_per_core(entries: &[&CpuSetEntry]) -> (Vec<u32>, Vec<u8>) {
+    let mut by_core: BTreeMap<(u16, u8), &CpuSetEntry> = BTreeMap::new();
+    for &entry in entries {
+        by_core
+            .entry((entry.group, entry.core_index))
+            .and_modify(|cur| {
+                if entry.logical_processor < cur.logical_processor {
+                    *cur = entry;
+                }
+            })
+            .or_insert(entry);
+    }
+    let mut primaries: Vec<&CpuSetEntry> = by_core.into_values().collect();
+    primaries.sort_by_key(|e| (e.group, e.logical_processor, e.id));
+    let ids = primaries.iter().map(|e| e.id).collect();
+    let lps = primaries
+        .iter()
+        .filter(|e| e.group == 0)
+        .map(|e| e.logical_processor)
+        .collect();
+    (ids, lps)
+}
+
+/// Pure topology classifier operating on parsed `CpuSetEntry` records.
+///
+/// Classification rules:
+/// - Empty or single `EfficiencyClass`: `is_non_hybrid = true`.
+/// - 3+ distinct `EfficiencyClass` values (e.g. Intel Core Ultra 9 185H with
+///   P=2, E=1, LP-E=0): highest = P-cores, middle = E-cores, lowest = LP-E
+///   (strictly excluded from `e_core_sets` and `compute_tile_sets`).
+/// - 2 distinct `EfficiencyClass` values:
+///   - Highest = P-cores.
+///   - If the lower class splits into entries sharing `(group, last_level_cache)`
+///     with P-cores AND entries on a disjoint LLC (SoC-tile LP-E cores on OS
+///     builds reporting 2 efficiency classes), shared-LLC entries are
+///     `e_core_sets` and disjoint-LLC entries are `lpe_core_sets`.
+///   - Otherwise (standard 2-tier such as i9-14900K / Core Ultra 7 265K),
+///     all lower-class entries are `e_core_sets` and `lpe_core_sets` is empty.
+pub fn classify_topology(entries: &[CpuSetEntry]) -> CpuTopology {
+    if entries.is_empty() {
+        return CpuTopology {
+            is_hybrid: false,
+            is_non_hybrid: true,
+            p_core_sets: Vec::new(),
+            p_core_primary_sets: Vec::new(),
+            e_core_sets: Vec::new(),
+            lpe_core_sets: Vec::new(),
+            compute_tile_sets: Vec::new(),
+            p_core_lps: Vec::new(),
+            p_core_primary_lps: Vec::new(),
+            e_core_lps: Vec::new(),
+            lpe_core_lps: Vec::new(),
+            p_core_physical_count: 0,
+            e_core_physical_count: 0,
+            lpe_core_physical_count: 0,
+            logical_count: 0,
+            efficiency_classes: Vec::new(),
+        };
+    }
+
+    let classes: Vec<u8> = entries
+        .iter()
+        .map(|e| e.efficiency_class)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    let all_refs: Vec<&CpuSetEntry> = entries.iter().collect();
+    if classes.len() <= 1 {
+        let phys = physical_core_count(&all_refs);
+        return CpuTopology {
+            is_hybrid: false,
+            is_non_hybrid: true,
+            p_core_sets: Vec::new(),
+            p_core_primary_sets: Vec::new(),
+            e_core_sets: Vec::new(),
+            lpe_core_sets: Vec::new(),
+            compute_tile_sets: Vec::new(),
+            p_core_lps: Vec::new(),
+            p_core_primary_lps: Vec::new(),
+            e_core_lps: Vec::new(),
+            lpe_core_lps: Vec::new(),
+            p_core_physical_count: phys,
+            e_core_physical_count: 0,
+            lpe_core_physical_count: 0,
+            logical_count: entries.len(),
+            efficiency_classes: classes,
+        };
+    }
+
+    let p_class = classes[0];
+    let mut p_entries: Vec<&CpuSetEntry> = entries
+        .iter()
+        .filter(|e| e.efficiency_class == p_class)
+        .collect();
+    p_entries.sort_by_key(|e| (e.group, e.logical_processor, e.id));
+
+    let (mut e_entries, mut lpe_entries): (Vec<&CpuSetEntry>, Vec<&CpuSetEntry>) =
+        if classes.len() >= 3 {
+            let lpe_class = *classes.last().expect("len >= 3");
+            let e_list = entries
+                .iter()
+                .filter(|e| e.efficiency_class < p_class && e.efficiency_class > lpe_class)
+                .collect();
+            let lpe_list = entries
+                .iter()
+                .filter(|e| e.efficiency_class == lpe_class)
+                .collect();
+            (e_list, lpe_list)
+        } else {
+            let p_llcs: BTreeSet<(u16, u8)> = p_entries
+                .iter()
+                .map(|e| (e.group, e.last_level_cache))
+                .collect();
+            let lower: Vec<&CpuSetEntry> = entries
+                .iter()
+                .filter(|e| e.efficiency_class < p_class)
+                .collect();
+            let (same_llc, other_llc): (Vec<&CpuSetEntry>, Vec<&CpuSetEntry>) = lower
+                .iter()
+                .copied()
+                .partition(|e| p_llcs.contains(&(e.group, e.last_level_cache)));
+            if !same_llc.is_empty() && !other_llc.is_empty() {
+                (same_llc, other_llc)
+            } else {
+                (lower, Vec::new())
+            }
+        };
+
+    e_entries.sort_by_key(|e| (e.group, e.logical_processor, e.id));
+    lpe_entries.sort_by_key(|e| (e.group, e.logical_processor, e.id));
+
+    let p_core_sets: Vec<u32> = p_entries.iter().map(|e| e.id).collect();
+    let e_core_sets: Vec<u32> = e_entries.iter().map(|e| e.id).collect();
+    let lpe_core_sets: Vec<u32> = lpe_entries.iter().map(|e| e.id).collect();
+    let (p_core_primary_sets, p_core_primary_lps) = primary_per_core(&p_entries);
+
+    let mut compute_tile_sets = Vec::with_capacity(p_core_sets.len() + e_core_sets.len());
+    compute_tile_sets.extend_from_slice(&p_core_sets);
+    compute_tile_sets.extend_from_slice(&e_core_sets);
+
+    let p_core_lps = p_entries
+        .iter()
+        .filter(|e| e.group == 0)
+        .map(|e| e.logical_processor)
+        .collect();
+    let e_core_lps = e_entries
+        .iter()
+        .filter(|e| e.group == 0)
+        .map(|e| e.logical_processor)
+        .collect();
+    let lpe_core_lps = lpe_entries
+        .iter()
+        .filter(|e| e.group == 0)
+        .map(|e| e.logical_processor)
+        .collect();
+
+    CpuTopology {
+        is_hybrid: true,
+        is_non_hybrid: false,
+        p_core_sets,
+        p_core_primary_sets,
+        e_core_sets,
+        lpe_core_sets,
+        compute_tile_sets,
+        p_core_lps,
+        p_core_primary_lps,
+        e_core_lps,
+        lpe_core_lps,
+        p_core_physical_count: physical_core_count(&p_entries),
+        e_core_physical_count: physical_core_count(&e_entries),
+        lpe_core_physical_count: physical_core_count(&lpe_entries),
+        logical_count: entries.len(),
+        efficiency_classes: classes,
+    }
+}
+
+/// Pure dual-CCD classifier operating on group-0 `CpuSetEntry` records and
+/// `RelationCache` L3 `(size_bytes, group0_mask)` records.
+pub fn classify_ccd_topology(entries: &[CpuSetEntry], l3_caches: &[(u64, u64)]) -> CcdTopology {
+    let g0: Vec<&CpuSetEntry> = entries.iter().filter(|e| e.group == 0).collect();
+    let logical_count = g0.len();
+    let empty = CcdTopology {
+        is_dual_ccd: false,
+        asymmetric_l3: false,
+        ccd0_mask: 0,
+        ccd1_mask: 0,
+        ccd0_sets: Vec::new(),
+        ccd0_primary_sets: Vec::new(),
+        ccd1_sets: Vec::new(),
+        logical_count,
+    };
+    if g0.is_empty() {
+        return empty;
+    }
+    let classes: BTreeSet<u8> = g0.iter().map(|e| e.efficiency_class).collect();
+    if classes.len() != 1 {
+        // Hybrid CPU (multiple efficiency classes), not a uniform dual-CCD AMD CPU.
+        return empty;
+    }
+
+    let mut by_llc: BTreeMap<u8, Vec<&CpuSetEntry>> = BTreeMap::new();
+    for entry in g0 {
+        by_llc.entry(entry.last_level_cache).or_default().push(entry);
+    }
+    if by_llc.len() < 2 {
+        return empty;
+    }
+
+    // Match each LLC group against reported L3 cache sizes to pick the larger-L3
+    // (3D V-Cache) CCD even if BIOS enumerates it second.
+    let mut llc_sizes: Vec<(u8, u64, u64)> = Vec::with_capacity(by_llc.len());
+    for (&llc, members) in &by_llc {
+        let mask = members
+            .iter()
+            .filter(|e| e.logical_processor < 64)
+            .fold(0u64, |m, e| m | (1u64 << e.logical_processor));
+        let size = l3_caches
+            .iter()
+            .filter(|&&(_, cmask)| cmask & mask != 0)
+            .map(|&(sz, _)| sz)
+            .max()
+            .unwrap_or(0);
+        llc_sizes.push((llc, size, mask));
+    }
+    let min_sz = llc_sizes.iter().map(|x| x.1).min().unwrap_or(0);
+    let max_sz = llc_sizes.iter().map(|x| x.1).max().unwrap_or(0);
+    let asymmetric_l3 = max_sz > 0 && max_sz != min_sz;
+
+    let ccd0_llc = if asymmetric_l3 {
+        llc_sizes
+            .iter()
+            .find(|x| x.1 == max_sz)
+            .map(|x| x.0)
+            .unwrap_or(llc_sizes[0].0)
+    } else {
+        llc_sizes[0].0
+    };
+
+    let mut ccd0_entries: Vec<&CpuSetEntry> = by_llc.remove(&ccd0_llc).unwrap_or_default();
+    let mut ccd1_entries: Vec<&CpuSetEntry> = by_llc.into_values().flatten().collect();
+    ccd0_entries.sort_by_key(|e| (e.logical_processor, e.id));
+    ccd1_entries.sort_by_key(|e| (e.logical_processor, e.id));
+
+    let ccd0_mask = ccd0_entries
+        .iter()
+        .filter(|e| e.logical_processor < 64)
+        .fold(0u64, |m, e| m | (1u64 << e.logical_processor));
+    let ccd1_mask = ccd1_entries
+        .iter()
+        .filter(|e| e.logical_processor < 64)
+        .fold(0u64, |m, e| m | (1u64 << e.logical_processor));
+    let ccd0_sets = ccd0_entries.iter().map(|e| e.id).collect();
+    let (ccd0_primary_sets, _) = primary_per_core(&ccd0_entries);
+    let ccd1_sets = ccd1_entries.iter().map(|e| e.id).collect();
+
+    CcdTopology {
+        is_dual_ccd: true,
+        asymmetric_l3,
+        ccd0_mask,
+        ccd1_mask,
+        ccd0_sets,
+        ccd0_primary_sets,
+        ccd1_sets,
+        logical_count,
+    }
+}
+
+/// Cached host CPU topology.
+pub fn topology() -> &'static CpuTopology {
+    static TOPO: OnceLock<CpuTopology> = OnceLock::new();
+    TOPO.get_or_init(|| classify_topology(&query_system_cpu_sets()))
+}
+
+/// Cached dual-CCD topology for uniform-class multi-LLC AMD CPUs.
+pub fn ccd_topology() -> &'static CcdTopology {
+    static CCD: OnceLock<CcdTopology> = OnceLock::new();
+    CCD.get_or_init(|| classify_ccd_topology(&query_system_cpu_sets(), &l3_caches()))
+}
+
+/// Opt-in Intel hybrid P-core / E-core switch (`VICTORY_HYBRID_PCORE=1`).
+pub fn hybrid_pcore_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_HYBRID_PCORE").is_some_and(|v| v == "1")
+            || std::env::var_os("XIAOHU_HYBRID_PCORE").is_some_and(|v| v == "1")
+    })
+}
+
+/// Opt-in dual-CCD AMD X3D switch (`VICTORY_X3D_CCD_PIN=1`).
+pub fn x3d_ccd_pin_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_X3D_CCD_PIN").is_some_and(|v| v == "1")
+            || std::env::var_os("XIAOHU_X3D_CCD_PIN").is_some_and(|v| v == "1")
+    })
+}
+
+/// Parses `VICTORY_HYBRID_TITLE_AFFINITY` (`remap` default, `free`, `keep`).
+fn parse_title_affinity_mode(raw: Option<&str>) -> TitleAffinityMode {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("free") => TitleAffinityMode::Free,
+        Some(v) if v.eq_ignore_ascii_case("keep") => TitleAffinityMode::Keep,
+        _ => TitleAffinityMode::Remap,
+    }
+}
+
+fn title_affinity_mode() -> TitleAffinityMode {
+    static MODE: OnceLock<TitleAffinityMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_title_affinity_mode(
+            std::env::var("VICTORY_HYBRID_TITLE_AFFINITY")
+                .or_else(|_| std::env::var("XIAOHU_HYBRID_TITLE_AFFINITY"))
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Applies soft `SetThreadSelectedCpuSets` to `thread` (never touches hard
+/// affinity masks, so Windows may spill over under load with zero deadlock risk).
+fn apply_selected_cpu_sets(thread: *mut c_void, sets: &[u32]) -> bool {
+    if sets.is_empty() {
+        return false;
+    }
+    let Some(set_fn) = set_thread_selected_cpu_sets_fn() else {
+        return false;
+    };
+    set_fn(thread, sets.as_ptr(), sets.len() as u32) != 0
+}
+
+/// Softly prefers P-cores on the calling thread when hybrid mode is active.
+pub fn prefer_p_cores() -> bool {
+    if mode() != Mode::Hybrid {
+        return false;
+    }
+    let topo = topology();
+    topo.is_hybrid && apply_selected_cpu_sets(current_thread(), &topo.p_core_sets)
+}
+
+/// Softly prefers primary physical P-core threads (one per physical P-core,
+/// minimizing SMT contention) on the calling thread when hybrid mode is active.
+pub fn prefer_submit_p_cores() -> bool {
+    if mode() != Mode::Hybrid {
+        return false;
+    }
+    let topo = topology();
+    if !topo.is_hybrid {
+        return false;
+    }
+    let target = if topo.p_core_physical_count >= 4 && !topo.p_core_primary_sets.is_empty() {
+        topo.p_core_primary_sets.as_slice()
+    } else {
+        topo.p_core_sets.as_slice()
+    };
+    apply_selected_cpu_sets(current_thread(), target)
+}
+
+/// Softly hints background / shader-compile / sweep / I/O threads onto
+/// compute-tile E-cores (strictly excluding LP-E cores) on hybrid CPUs, or
+/// CCD1 on dual-CCD X3D CPUs when `VICTORY_X3D_CCD_PIN=1` is active.
+pub fn hint_e_cores() -> bool {
+    let topo = topology();
+    if mode() == Mode::Hybrid && topo.is_hybrid && topo.e_core_sets.len() >= 2 {
+        return apply_selected_cpu_sets(current_thread(), &topo.e_core_sets);
+    }
+    if x3d_ccd_pin_enabled() {
+        let ccd = ccd_topology();
+        if ccd.is_dual_ccd && !ccd.ccd1_sets.is_empty() {
+            return apply_selected_cpu_sets(current_thread(), &ccd.ccd1_sets);
+        }
+    }
+    false
+}
+
+/// Pure Xbox title `SetThreadGroupAffinity` mask remapper for hybrid CPUs.
+///
+/// The Xbox Series X title pins threads to console processors `0..13` (`0x3FFF`):
+/// - Single-core pins (`mask.count_ones() == 1`, e.g. main `1<<0`, render
+///   `1<<1`, time-critical audio `1<<13`): mapped 1-to-1 through
+///   `[p_core_primary_lps, p_core_smt_lps, e_core_lps, lpe_core_lps]` so
+///   single-core pins stay dedicated to one core and low indices land on
+///   distinct physical P-cores.
+/// - Multi-core worker pools (`mask.count_ones() >= 2`, e.g. `0x00FF`, `0x1F00`,
+///   `0x3F00`):
+///   - Bits `< p_core_physical_count` map to primary physical P-core LPs.
+///   - Bits `>= p_core_physical_count` spread across ALL compute-tile E-cores
+///     (`e_core_lps`, strictly excluding LP-E cores!).
+/// - Non-hybrid CPUs (`!topo.is_hybrid`): returns `mask` unchanged.
+pub fn remap_title_affinity_mask_for(topo: &CpuTopology, mask: usize) -> usize {
+    if !topo.is_hybrid || mask == 0 {
+        return mask;
+    }
+    let mut single_order = Vec::with_capacity(
+        topo.p_core_lps.len() + topo.e_core_lps.len() + topo.lpe_core_lps.len(),
+    );
+    single_order.extend_from_slice(&topo.p_core_primary_lps);
+    for &lp in &topo.p_core_lps {
+        if !topo.p_core_primary_lps.contains(&lp) {
+            single_order.push(lp);
+        }
+    }
+    single_order.extend_from_slice(&topo.e_core_lps);
+    single_order.extend_from_slice(&topo.lpe_core_lps);
+
+    if single_order.is_empty() {
+        return mask;
+    }
+
+    if mask.count_ones() == 1 {
+        let i = mask.trailing_zeros() as usize;
+        let to = single_order.get(i).copied().map_or(i, usize::from);
+        return if to < usize::BITS as usize {
+            1usize << to
+        } else {
+            mask
+        };
+    }
+
+    let all_e_mask = topo
+        .e_core_lps
+        .iter()
+        .filter(|&&lp| u32::from(lp) < usize::BITS)
+        .fold(0usize, |m, &lp| m | (1usize << lp));
+    let p_slots = topo.p_core_primary_lps.len();
+
+    let mut out = 0usize;
+    for i in 0..usize::BITS as usize {
+        if mask & (1usize << i) == 0 {
+            continue;
+        }
+        if i < p_slots {
+            let lp = topo.p_core_primary_lps[i] as usize;
+            if lp < usize::BITS as usize {
+                out |= 1usize << lp;
+            }
+        } else if all_e_mask != 0 && i < single_order.len() {
+            out |= all_e_mask;
+        } else {
+            let to = single_order.get(i).copied().map_or(i, usize::from);
+            if to < usize::BITS as usize {
+                out |= 1usize << to;
+            }
+        }
+    }
+    if out != 0 { out } else { mask }
+}
+
+/// Runtime Xbox title affinity mask remapper.
+pub fn remap_title_affinity_mask(mask: usize) -> usize {
+    if mode() != Mode::Hybrid {
+        return mask;
+    }
+    remap_title_affinity_mask_for(topology(), mask)
+}
+
+/// Why the host has no core for each console processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoCores {
+    /// The host would not describe its cores.
+    NotTold,
+    /// Its processors are in more than one group: a thread's mask names
+    /// processors of one group only.
+    Groups,
+    /// It has this many cores of its fastest kind, fewer than the console
+    /// has processors.
+    Few(usize),
+}
+
+/// The host's cores of its fastest kind in the host's order, as the mask of
+/// each core's processors: the first [`CONSOLE_PROCESSORS`] of them, one
+/// for each console processor.
+fn cores() -> &'static Result<[u64; CONSOLE_PROCESSORS], NoCores> {
+    static CORES: OnceLock<Result<[u64; CONSOLE_PROCESSORS], NoCores>> = OnceLock::new();
+    CORES.get_or_init(|| {
+        let cores = host_cores();
+        match &cores {
+            Ok(cores) => tracing::info!(
+                "thread placement: a console processor is a host core; console processors 0 to {} are the host's \
+                 processors {}",
+                CONSOLE_PROCESSORS - 1,
+                cores.iter().map(|&core| listed(core)).collect::<Vec<_>>().join(", ")
+            ),
+            Err(why) => tracing::info!(
+                "thread placement: the host has no core for each of the console's {CONSOLE_PROCESSORS} processors \
+                 ({}); the title's placement of its threads is not passed on",
+                match why {
+                    NoCores::NotTold => "it would not describe its cores".to_owned(),
+                    NoCores::Groups => "its processors are in more than one group".to_owned(),
+                    NoCores::Few(cores) => format!("it has {cores} cores of its fastest kind"),
+                }
+            ),
+        }
+        cores
+    })
+}
+
+/// `RelationProcessorCore`.
+const CORE: u32 = 0;
+/// `RelationCache`.
+const CACHE: u32 = 2;
+
+/// The host's description of itself by `relation`
+/// (`GetLogicalProcessorInformationEx`): of each entry, its bytes.
+fn described(relation: u32) -> Option<Vec<Vec<u8>>> {
+    let describe = host!("kernel32.dll", "GetLogicalProcessorInformationEx": extern "system" fn(u32, *mut u8, *mut u32) -> i32);
+    let mut len = 0u32;
+    describe(relation, std::ptr::null_mut(), &mut len);
+    // (In 8-byte words: the entries hold 8-byte masks.)
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    if len == 0 || describe(relation, words.as_mut_ptr().cast(), &mut len) == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
+    let mut entries = Vec::new();
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let size = word(&bytes, at + 4, 4) as usize;
+        if size < 8 || at + size > bytes.len() {
+            return None;
+        }
+        if word(&bytes, at, 4) as u32 == relation {
+            entries.push(bytes[at..at + size].to_vec());
+        }
+        at += size;
+    }
+    Some(entries)
+}
+
+/// The `n` bytes of `bytes` at `at` as a number.
+fn word(bytes: &[u8], at: usize, n: usize) -> u64 {
+    bytes[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
+}
+
+/// The host's cores: of each, its efficiency class and its processors.
+fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
+    /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` of a core with one group:
+    /// relationship and size, flags, efficiency class, 20 reserved bytes,
+    /// the group count at 30, the group's mask at 32 and its number at 40.
+    const ENTRY: usize = 48;
+    let mut found = Vec::new();
+    for entry in described(CORE).ok_or(NoCores::NotTold)? {
+        if entry.len() < ENTRY {
+            return Err(NoCores::NotTold);
+        }
+        if word(&entry, 30, 2) != 1 || word(&entry, 40, 2) != 0 {
+            return Err(NoCores::Groups);
+        }
+        found.push((entry[9], word(&entry, 32, 8)));
+    }
+    Ok(found)
+}
+
+/// Group-0 L3 caches reported by `RelationCache` as `(size_bytes, lp_mask)`.
+fn l3_caches() -> Vec<(u64, u64)> {
+    /// A cache's entry: its level at 8, its size at 12, its processors'
+    /// mask at 40 and their group at 48.
+    const ENTRY: usize = 56;
+    described(CACHE)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
+        .collect()
+}
+
+/// Pure selector for [`better`] given `(efficiency_class, lp_mask)` cores and
+/// L3 `(size_bytes, lp_mask)` caches.
+fn select_better_mask(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    let fast = cores
+        .iter()
+        .filter(|core| core.0 == fastest)
+        .fold(0u64, |all, core| all | core.1);
+    let over_fast: Vec<(u64, u64)> = caches
+        .iter()
+        .copied()
+        .filter(|cache| cache.1 & fast != 0)
+        .collect();
+    let largest = over_fast.iter().map(|cache| cache.0).max();
+    let under = over_fast
+        .iter()
+        .filter(|cache| Some(cache.0) == largest)
+        .fold(0u64, |all, cache| all | cache.1);
+    Some(if under & fast != 0 { under & fast } else { fast })
+}
+
+/// The host's better cores, as a mask of their processors: of its cores of
+/// the fastest class, those under the largest third-level cache where the
+/// sizes of those caches differ (a processor with the stacked cache on one
+/// half of its cores), else all of that class. `None` where the host does
+/// not describe its cores or has several processor groups.
+fn better() -> Option<u64> {
+    let cores = classed_cores().ok()?;
+    let caches = l3_caches();
+    select_better_mask(&cores, &caches)
+}
+
+/// What `XIAOHU_CORES` / `VICTORY_CORES` / `VICTORY_HYBRID_PCORE` /
+/// `VICTORY_TITLE_UNPACK_AFFINITY` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Fast,
+    Hybrid,
+    Title,
+    Free,
+}
+
+/// Pure mode resolution across `XIAOHU_CORES` / `VICTORY_CORES`,
+/// `VICTORY_HYBRID_PCORE`, and `VICTORY_TITLE_UNPACK_AFFINITY`.
+fn resolve_mode(
+    cores_env: Option<&str>,
+    unpack_env: Option<&str>,
+    hybrid_pcore: bool,
+    cpu_is_hybrid: bool,
+) -> Mode {
+    if let Some(raw) = cores_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("title") {
+            return Mode::Title;
+        }
+        if raw.eq_ignore_ascii_case("free") {
+            return Mode::Free;
+        }
+        if raw.eq_ignore_ascii_case("hybrid") {
+            return if cpu_is_hybrid { Mode::Hybrid } else { Mode::Fast };
+        }
+        if raw.eq_ignore_ascii_case("fast") {
+            return Mode::Fast;
+        }
+        tracing::warn!(
+            value = raw,
+            "thread placement: XIAOHU_CORES/VICTORY_CORES is none of fast, hybrid, title and free; fast is used"
+        );
+        return Mode::Fast;
+    }
+
+    if hybrid_pcore && cpu_is_hybrid {
+        return Mode::Hybrid;
+    }
+
+    if let Some(raw) = unpack_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("title") {
+            return Mode::Title;
+        }
+        if raw.eq_ignore_ascii_case("free")
+            || raw == "0"
+            || raw.eq_ignore_ascii_case("off")
+            || raw.eq_ignore_ascii_case("false")
+        {
+            return Mode::Free;
+        }
+        if raw == "1"
+            || raw.eq_ignore_ascii_case("on")
+            || raw.eq_ignore_ascii_case("true")
+            || raw.eq_ignore_ascii_case("fast")
+        {
+            return Mode::Fast;
+        }
+        tracing::warn!(
+            value = raw,
+            "thread placement: VICTORY_TITLE_UNPACK_AFFINITY unrecognized; fast is used"
+        );
+    }
+
+    Mode::Fast
+}
+
+/// The mode, read when first asked ([`start`]).
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let cores_env = std::env::var("XIAOHU_CORES")
+            .or_else(|_| std::env::var("VICTORY_CORES"))
+            .ok();
+        let unpack_env = std::env::var("VICTORY_TITLE_UNPACK_AFFINITY").ok();
+        let cpu_is_hybrid = topology().is_hybrid;
+        let m = resolve_mode(
+            cores_env.as_deref(),
+            unpack_env.as_deref(),
+            hybrid_pcore_enabled(),
+            cpu_is_hybrid,
+        );
+        if m == Mode::Free {
+            tracing::info!("thread placement: free mode; nothing is bound");
+        }
+        m
+    })
+}
+
+/// Reads the mode and, in [`Mode::Fast`] or [`Mode::Hybrid`], configures
+/// processor placement and registers the layer's frame-thread hook. Called
+/// once, before any title code runs.
+pub fn start() {
+    let m = mode();
+    let topo = topology();
+    let ccd = ccd_topology();
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            mode = ?m,
+            hybrid = topo.is_hybrid,
+            p_cores = topo.p_core_physical_count,
+            e_cores = topo.e_core_physical_count,
+            lpe_cores = topo.lpe_core_physical_count,
+            dual_ccd = ccd.is_dual_ccd,
+            asymmetric_l3 = ccd.asymmetric_l3,
+            hybrid_pcore = hybrid_pcore_enabled(),
+            x3d_ccd_pin = x3d_ccd_pin_enabled(),
+            "Xiaohu thread placement initialized"
+        );
+    });
+    if m == Mode::Hybrid && topo.is_hybrid {
+        tracing::info!(
+            p_lps = ?topo.p_core_lps,
+            e_lps = ?topo.e_core_lps,
+            lpe_lps = ?topo.lpe_core_lps,
+            title_affinity = ?title_affinity_mode(),
+            "thread placement: Intel hybrid P-core/E-core soft CpuSet placement active (LP-E excluded)"
+        );
+        xiaohu_gpu::on_frame_thread(frame_thread);
+        #[cfg(feature = "diagnostics")]
+        xiaohu_gpu::on_report(report);
+        return;
+    }
+    if bound_to().is_some() {
+        xiaohu_gpu::on_frame_thread(frame_thread);
+        #[cfg(feature = "diagnostics")]
+        xiaohu_gpu::on_report(report);
+    }
+}
+
+/// Current process affinity mask (group 0), queried once on demand.
+fn process_affinity_mask() -> Option<usize> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        return None;
+    }
+    Some(allowed)
+}
+
+/// The processors the title's threads and the layer's frame threads are
+/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
+/// within the process's processors, where they are fewer than those;
+/// otherwise none, and nothing is bound with hard affinity.
+fn bound_to() -> Option<usize> {
+    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
+    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+}
+
+fn chosen() -> Option<usize> {
+    let Some(allowed) = process_affinity_mask() else {
+        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+        return None;
+    };
+    let mut best = better();
+    // Under VBS/HVCI or BIOS configs where dual-CCD L3 sizes read as equal,
+    // honor explicit `VICTORY_X3D_CCD_PIN=1` by targeting CCD0.
+    if x3d_ccd_pin_enabled() {
+        let ccd = ccd_topology();
+        if ccd.is_dual_ccd && ccd.ccd0_mask != 0 {
+            let current_subset = best.is_some_and(|b| {
+                let w = b & allowed as u64;
+                w != 0 && w != allowed as u64
+            });
+            if !current_subset {
+                best = Some(ccd.ccd0_mask);
+            }
+        }
+    }
+    let Some(better) = best else {
+        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+        return None;
+    };
+    // (Inside what the process was started with.)
+    let wanted = better & allowed as u64;
+    if wanted == 0 || wanted == allowed as u64 {
+        tracing::info!(
+            processors = listed(allowed as u64),
+            "thread placement: the host's cores are all alike to the process; nothing is bound"
+        );
+        return None;
+    }
+    tracing::info!(
+        bound = listed(wanted),
+        free = listed(allowed as u64),
+        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
+         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
+         libraries' threads) runs on all of the process's processors"
+    );
+    Some(wanted as usize)
+}
+
+/// Whose a bound thread is.
+#[derive(Clone, Copy)]
+enum Side {
+    Title,
+    Layer,
+}
+
+/// Threads bound so far: the title's, the layer's frame threads; and binds
+/// the host refused.
+static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Binds `thread` to [`bound_to`]'s processors, if any.
+fn bind(thread: *mut c_void, side: Side) {
+    let Some(mask) = bound_to() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if set(thread, mask) == 0 {
+        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
+            );
+        }
+        return;
+    }
+    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+fn current_thread() -> *mut c_void {
+    host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
+}
+
+/// Binds the calling thread, one that runs title code, where the title's
+/// threads run (the module's text). Called first by such a thread.
+pub fn title_thread() {
+    if mode() == Mode::Hybrid {
+        let topo = topology();
+        if topo.is_hybrid && apply_selected_cpu_sets(current_thread(), &topo.p_core_sets) {
+            BOUND_THREADS[Side::Title as usize].fetch_add(1, Relaxed);
+        }
+        return;
+    }
+    bind(current_thread(), Side::Title);
+}
+
+/// [`title_thread`] for a thread of the layer's that does a frame's work
+/// (`xiaohu_gpu::on_frame_thread`).
+fn frame_thread() {
+    if mode() == Mode::Hybrid {
+        let topo = topology();
+        if topo.is_hybrid {
+            let target = if topo.p_core_physical_count >= 4 && !topo.p_core_primary_sets.is_empty()
+            {
+                topo.p_core_primary_sets.as_slice()
+            } else {
+                topo.p_core_sets.as_slice()
+            };
+            if apply_selected_cpu_sets(current_thread(), target) {
+                BOUND_THREADS[Side::Layer as usize].fetch_add(1, Relaxed);
+            }
+        }
+        return;
+    }
+    bind(current_thread(), Side::Layer);
+}
+
+/// The report's line, when threads were bound since the last one.
+#[cfg(feature = "diagnostics")]
+fn report() {
+    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said == now {
+        return;
+    }
+    *said = now;
+    tracing::debug!(
+        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
+         {} binds refused",
+        now[0],
+        now[1],
+        now[2]
+    );
+}
+
+/// `CREATE_SUSPENDED`.
+const CREATE_SUSPENDED: u32 = 4;
+
+/// A title image's new thread, bound where the title's threads run (the
+/// module's text) before it runs: created suspended, bound, then let go
+/// unless the title asked for it suspended.
+pub extern "system" fn CreateThread(
+    attributes: *const c_void,
+    stack: usize,
+    start: *const c_void,
+    parameter: *mut c_void,
+    flags: u32,
+    id: *mut u32,
+) -> *mut c_void {
+    let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    if mode() == Mode::Hybrid {
+        let topo = topology();
+        if !topo.is_hybrid || topo.compute_tile_sets.is_empty() {
+            return create(attributes, stack, start, parameter, flags, id);
+        }
+        let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+        if thread.is_null() {
+            return thread;
+        }
+        // Softly keep title threads on the compute tile (P+E, excluding ultra-slow
+        // SoC LP-E cores) without hard-caging so worker pools can unlock E-cores.
+        if apply_selected_cpu_sets(thread, &topo.compute_tile_sets) {
+            BOUND_THREADS[Side::Title as usize].fetch_add(1, Relaxed);
+        }
+        if flags & CREATE_SUSPENDED == 0 {
+            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        }
+        return thread;
+    }
+    if bound_to().is_none() {
+        return create(attributes, stack, start, parameter, flags, id);
+    }
+    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    if thread.is_null() {
+        return thread;
+    }
+    bind(thread, Side::Title);
+    if flags & CREATE_SUSPENDED == 0 {
+        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    }
+    thread
+}
+
+/// Clamps a remapped affinity mask against the process's allowed affinity mask
+/// so `SetThreadGroupAffinity` / `SetThreadAffinityMask` never fails with
+/// `ERROR_INVALID_PARAMETER` if the process was started with a restricted mask.
+fn clamp_to_process(mask: usize) -> usize {
+    match process_affinity_mask() {
+        Some(allowed) if (mask & allowed) != 0 => mask & allowed,
+        _ => mask,
+    }
+}
+
+/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
+/// module's text; the answer is the mask the thread is taken to have, the
+/// better cores); in [`Mode::Hybrid`] remapped onto compute-tile cores when
+/// `remap` is active; in other modes the host's call as it is.
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    static SAID: Once = Once::new();
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if mode() == Mode::Hybrid {
+        let topo = topology();
+        if topo.is_hybrid {
+            match title_affinity_mode() {
+                TitleAffinityMode::Keep => return set(thread, mask),
+                TitleAffinityMode::Free => {
+                    return process_affinity_mask().unwrap_or(mask);
+                }
+                TitleAffinityMode::Remap => {
+                    let m = if mask != 0 && (mask as u64) >> CONSOLE_PROCESSORS == 0 {
+                        clamp_to_process(remap_title_affinity_mask_for(topo, mask))
+                    } else {
+                        mask
+                    };
+                    return set(thread, m);
+                }
+            }
+        }
+    }
+    match bound_to() {
+        Some(bound) => {
+            SAID.call_once(|| {
+                tracing::debug!(
+                    asked = listed(mask as u64),
+                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
+                )
+            });
+            bound
+        }
+        None => set(thread, mask),
+    }
+}
+
+fn select_physical_cores(found: &[(u8, u64)]) -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
+    // On a host with two kinds of core, the faster kind (the higher class).
+    let fastest = found.iter().map(|core| core.0).max().ok_or(NoCores::NotTold)?;
+    let mut masks: Vec<u64> = found
+        .iter()
+        .filter(|core| core.0 == fastest && core.1 != 0)
+        .map(|core| core.1)
+        .collect();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() < CONSOLE_PROCESSORS {
+        return Err(NoCores::Few(masks.len()));
+    }
+    Ok(std::array::from_fn(|k| masks[k]))
+}
+
+fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
+    let found = classed_cores()?;
+    select_physical_cores(&found)
+}
+
+/// The processors of `mask` as text: "8-12", "0-7, 13".
+fn listed(mask: u64) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut n = 0;
+    while n < 64 {
+        if mask >> n & 1 == 0 {
+            n += 1;
+            continue;
+        }
+        let first = n;
+        while n < 64 && mask >> n & 1 == 1 {
+            n += 1;
+        }
+        out.push(if n - 1 == first { format!("{first}") } else { format!("{first}-{}", n - 1) });
+    }
+    out.join(", ")
+}
+
+/// What the layer does with a mask the title places a thread with, in
+/// [`Mode::Title`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    /// A mask of console processors: these host processors.
+    Host(u64),
+    /// A mask of console processors on a host with no core for each: the
+    /// thread is not placed.
+    Dropped,
+    /// Not console processors (no processor, or one past the console's:
+    /// the title's mask of "all", which it makes from the host's own
+    /// count): to the host as it is.
+    AsItIs,
+}
+
+fn unpack_console_mask(
+    cores: &Result<[u64; CONSOLE_PROCESSORS], NoCores>,
+    mask: u64,
+) -> Placed {
+    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
+        return Placed::AsItIs;
+    }
+    match cores {
+        Ok(cores) => Placed::Host(
+            (0..CONSOLE_PROCESSORS)
+                .filter(|k| mask >> k & 1 == 1)
+                .fold(0, |host, k| host | cores[k]),
+        ),
+        Err(_) => Placed::Dropped,
+    }
+}
+
+fn placed(mask: u64) -> Placed {
+    unpack_console_mask(cores(), mask)
+}
+
+/// Says each mask of console processors the title places threads with once,
+/// with what became of it.
+fn said(mask: u64, host: Option<u64>, done: bool) {
+    static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.contains(&mask) {
+        return;
+    }
+    said.push(mask);
+    match host {
+        Some(host) => tracing::debug!(
+            console = listed(mask),
+            host = listed(host),
+            accepted = done,
+            "thread placement: the title places a thread on console processors; it runs on the host's"
+        ),
+        None => tracing::debug!(console = listed(mask), "thread placement: the title places a thread on console processors; not passed on"),
+    }
+}
+
+/// The title's placement of a thread: not passed on, remapped for hybrid
+/// P-core/E-core CPUs, or translated from the console's processors to the
+/// host's, by the mode (the module's text).
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
+    if affinity.is_null() {
+        return set(thread, affinity, previous);
+    }
+    // SAFETY: the title passes a `GROUP_AFFINITY`.
+    let mut asked = unsafe { affinity.read_unaligned() };
+    if mode() == Mode::Hybrid {
+        let topo = topology();
+        if topo.is_hybrid {
+            return match title_affinity_mode() {
+                TitleAffinityMode::Keep => set(thread, affinity, previous),
+                TitleAffinityMode::Free => {
+                    said(asked.mask as u64, None, true);
+                    if previous.is_null() {
+                        return 1;
+                    }
+                    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+                    get(thread, previous)
+                }
+                TitleAffinityMode::Remap => {
+                    if asked.group == 0 {
+                        let raw = asked.mask;
+                        let mapped = clamp_to_process(remap_title_affinity_mask_for(topo, raw));
+                        if mapped != 0 && mapped != raw {
+                            asked.mask = mapped;
+                        }
+                        let done = set(thread, &asked, previous);
+                        said(raw as u64, Some(asked.mask as u64), done != 0);
+                        done
+                    } else {
+                        set(thread, affinity, previous)
+                    }
+                }
+            };
+        }
+    }
+    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    match placed {
+        Placed::AsItIs => set(thread, affinity, previous),
+        Placed::Host(mask) => {
+            // (The group as the title has it: it reads the thread's own
+            // first, and the cores are all of group 0.)
+            let host = GroupAffinity { mask: mask as usize, ..asked };
+            let done = set(thread, &host, previous);
+            said(asked.mask as u64, Some(mask), done != 0);
+            done
+        }
+        Placed::Dropped => {
+            said(asked.mask as u64, None, true);
+            if previous.is_null() {
+                return 1;
+            }
+            // What the thread has, as the call would have told it.
+            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+            get(thread, previous)
+        }
+    }
+}
+
+pub(crate) fn module() -> HleModule {
+    HleModule {
+        name: "placement",
+        dlls: &[
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-processtopology-*",
+            "api-ms-win-core-processthreads-*",
+        ],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_ultra_9_185h_3tier() -> Vec<CpuSetEntry> {
+        let mut out = Vec::with_capacity(22);
+        for lp in 0..12u8 {
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: lp / 2,
+                last_level_cache: 0,
+                efficiency_class: 2,
+            });
+        }
+        for e in 0..8u8 {
+            let lp = 12 + e;
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: 6 + e,
+                last_level_cache: 0,
+                efficiency_class: 1,
+            });
+        }
+        for lpe in 0..2u8 {
+            let lp = 20 + lpe;
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: 14 + lpe,
+                last_level_cache: 1,
+                efficiency_class: 0,
+            });
+        }
+        out
+    }
+
+    fn synthetic_i9_14900k() -> Vec<CpuSetEntry> {
+        let mut out = Vec::with_capacity(32);
+        for lp in 0..16u8 {
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: lp / 2,
+                last_level_cache: 0,
+                efficiency_class: 1,
+            });
+        }
+        for e in 0..16u8 {
+            let lp = 16 + e;
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: 8 + e,
+                last_level_cache: 0,
+                efficiency_class: 0,
+            });
+        }
+        out
+    }
+
+    fn synthetic_ultra_7_265k() -> Vec<CpuSetEntry> {
+        const FAST: [u8; 8] = [0, 1, 6, 7, 8, 9, 18, 19];
+        (0..20u8)
+            .map(|lp| CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: lp,
+                last_level_cache: 0,
+                efficiency_class: u8::from(FAST.contains(&lp)),
+            })
+            .collect()
+    }
+
+    fn synthetic_ryzen_9955hx3d() -> Vec<CpuSetEntry> {
+        (0..32u8)
+            .map(|lp| CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: lp / 2,
+                last_level_cache: if lp < 16 { 0 } else { 16 },
+                efficiency_class: 0,
+            })
+            .collect()
+    }
+
+    fn synthetic_ryzen_9800x3d() -> Vec<CpuSetEntry> {
+        (0..16u8)
+            .map(|lp| CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: lp / 2,
+                last_level_cache: 0,
+                efficiency_class: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mode_resolution_composes_xiaohu_and_victory_aliases() {
+        // Default is Fast.
+        assert_eq!(resolve_mode(None, None, false, false), Mode::Fast);
+        assert_eq!(resolve_mode(None, None, false, true), Mode::Fast);
+        // VICTORY_HYBRID_PCORE=1 activates Hybrid on hybrid CPUs only.
+        assert_eq!(resolve_mode(None, None, true, true), Mode::Hybrid);
+        assert_eq!(resolve_mode(None, None, true, false), Mode::Fast);
+        // VICTORY_HYBRID_PCORE=1 still wins on hybrid CPUs when VICTORY_TITLE_UNPACK_AFFINITY=0.
+        assert_eq!(resolve_mode(None, Some("0"), true, true), Mode::Hybrid);
+        // Explicit VICTORY_TITLE_UNPACK_AFFINITY modes.
+        assert_eq!(resolve_mode(None, Some("1"), false, false), Mode::Fast);
+        assert_eq!(resolve_mode(None, Some("title"), false, false), Mode::Title);
+        assert_eq!(resolve_mode(None, Some("free"), false, false), Mode::Free);
+        assert_eq!(resolve_mode(None, Some("0"), false, false), Mode::Free);
+        // Explicit XIAOHU_CORES / VICTORY_CORES overrides everything.
+        assert_eq!(resolve_mode(Some("free"), Some("1"), true, true), Mode::Free);
+        assert_eq!(resolve_mode(Some("title"), None, true, true), Mode::Title);
+        assert_eq!(resolve_mode(Some("hybrid"), None, false, true), Mode::Hybrid);
+        assert_eq!(resolve_mode(Some("hybrid"), None, false, false), Mode::Fast);
+        assert_eq!(parse_title_affinity_mode(None), TitleAffinityMode::Remap);
+        assert_eq!(parse_title_affinity_mode(Some("free")), TitleAffinityMode::Free);
+        assert_eq!(parse_title_affinity_mode(Some("KEEP")), TitleAffinityMode::Keep);
+    }
+
+    #[test]
+    fn ultra_9_185h_3tier_and_2class_llc_split_exclude_lpe() {
+        let topo = classify_topology(&synthetic_ultra_9_185h_3tier());
+        assert!(topo.is_hybrid);
+        assert_eq!(topo.p_core_physical_count, 6);
+        assert_eq!(topo.e_core_physical_count, 8);
+        assert_eq!(topo.lpe_core_physical_count, 2);
+        assert_eq!(topo.p_core_primary_lps, vec![0, 2, 4, 6, 8, 10]);
+        assert_eq!(topo.e_core_sets, (268..276).collect::<Vec<_>>());
+        assert_eq!(topo.lpe_core_sets, vec![276, 277]);
+        assert_eq!(topo.compute_tile_sets.len(), 20);
+
+        let all_e: usize = (12..20).fold(0, |m, lp| m | (1 << lp));
+        let all_p_primary: usize = [0, 2, 4, 6, 8, 10].iter().fold(0, |m, &lp| m | (1 << lp));
+        let lpe_mask: usize = (1 << 20) | (1 << 21);
+        assert_eq!(remap_title_affinity_mask_for(&topo, 0x1F00), all_e);
+        assert_eq!(remap_title_affinity_mask_for(&topo, 0x3F00), all_e);
+        assert_eq!(remap_title_affinity_mask_for(&topo, 0x00FF), all_p_primary | all_e);
+        assert_eq!(remap_title_affinity_mask_for(&topo, 0x00FF) & lpe_mask, 0);
+        assert_eq!(remap_title_affinity_mask_for(&topo, 1 << 0), 1 << 0);
+        assert_eq!(remap_title_affinity_mask_for(&topo, 1 << 1), 1 << 2);
+        assert_eq!(remap_title_affinity_mask_for(&topo, 1 << 13).count_ones(), 1);
+        assert_eq!(remap_title_affinity_mask_for(&topo, 1 << 13) & lpe_mask, 0);
+
+        // 2-class Windows reporting with disjoint LLC for SoC LP-E.
+        let mut two_class = synthetic_ultra_9_185h_3tier();
+        for e in &mut two_class {
+            e.efficiency_class = if e.efficiency_class == 2 { 1 } else { 0 };
+        }
+        let topo2 = classify_topology(&two_class);
+        assert!(topo2.is_hybrid);
+        assert_eq!(topo2.e_core_physical_count, 8);
+        assert_eq!(topo2.lpe_core_physical_count, 2);
+        assert_eq!(topo2.lpe_core_sets, vec![276, 277]);
+    }
+
+    #[test]
+    fn i9_14900k_and_ultra_7_265k_remap_cleanly() {
+        let t14 = classify_topology(&synthetic_i9_14900k());
+        assert!(t14.is_hybrid);
+        assert_eq!(t14.p_core_physical_count, 8);
+        assert_eq!(t14.e_core_physical_count, 16);
+        let p_primary: usize = (0..8).fold(0, |m, c| m | (1 << (c * 2)));
+        let all_e: usize = (16..32).fold(0, |m, lp| m | (1 << lp));
+        assert_eq!(remap_title_affinity_mask_for(&t14, 0x00FF), p_primary);
+        assert_eq!(remap_title_affinity_mask_for(&t14, 0x1F00), all_e);
+
+        let t265 = classify_topology(&synthetic_ultra_7_265k());
+        assert!(t265.is_hybrid);
+        assert_eq!(t265.p_core_primary_lps, vec![0, 1, 6, 7, 8, 9, 18, 19]);
+        let expected_p: usize = [0, 1, 6, 7, 8, 9, 18, 19].iter().fold(0, |m, &p| m | (1 << p));
+        let expected_e: usize = [2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 17]
+            .iter()
+            .fold(0, |m, &p| m | (1 << p));
+        assert_eq!(remap_title_affinity_mask_for(&t265, 0x00FF), expected_p);
+        assert_eq!(remap_title_affinity_mask_for(&t265, 0x3F00), expected_e);
+    }
+
+    #[test]
+    fn dual_ccd_x3d_and_single_ccd_classification() {
+        let sets = synthetic_ryzen_9955hx3d();
+        let asym = [(96 << 20, 0x0000_FFFFu64), (32 << 20, 0xFFFF_0000u64)];
+        let ccd = classify_ccd_topology(&sets, &asym);
+        assert!(ccd.is_dual_ccd);
+        assert!(ccd.asymmetric_l3);
+        assert_eq!(ccd.ccd0_mask, 0x0000_FFFF);
+        assert_eq!(ccd.ccd1_mask, 0xFFFF_0000);
+        assert_eq!(ccd.ccd0_primary_sets.len(), 8);
+
+        // Swapped BIOS enumeration (96 MiB on second LLC group): still picks 96 MiB as CCD0.
+        let swapped = [(32 << 20, 0x0000_FFFFu64), (96 << 20, 0xFFFF_0000u64)];
+        let ccd_swapped = classify_ccd_topology(&sets, &swapped);
+        assert!(ccd_swapped.is_dual_ccd);
+        assert!(ccd_swapped.asymmetric_l3);
+        assert_eq!(ccd_swapped.ccd0_mask, 0xFFFF_0000);
+        assert_eq!(ccd_swapped.ccd1_mask, 0x0000_FFFF);
+
+        // Uniform L3 under VBS/HVCI still detects dual CCD for explicit VICTORY_X3D_CCD_PIN=1.
+        let uniform = [(32 << 20, 0x0000_FFFFu64), (32 << 20, 0xFFFF_0000u64)];
+        let ccd_uni = classify_ccd_topology(&sets, &uniform);
+        assert!(ccd_uni.is_dual_ccd);
+        assert!(!ccd_uni.asymmetric_l3);
+        assert_eq!(ccd_uni.ccd0_mask, 0x0000_FFFF);
+
+        // Single-CCD Ryzen 9800X3D is neither hybrid nor dual-CCD.
+        let s9800 = synthetic_ryzen_9800x3d();
+        assert!(!classify_topology(&s9800).is_hybrid);
+        assert!(!classify_ccd_topology(&s9800, &[(96 << 20, 0xFFFF)]).is_dual_ccd);
+
+        // select_better_mask picks CCD0 on dual-CCD X3D.
+        let cores_16c: Vec<(u8, u64)> = (0..16).map(|c| (0u8, 0b11u64 << (2 * c))).collect();
+        assert_eq!(select_better_mask(&cores_16c, &asym), Some(0x0000_FFFF));
+
+        // Console mask unpacking on 16c vs 8c.
+        let mapped_16 = select_physical_cores(&cores_16c);
+        assert_eq!(unpack_console_mask(&mapped_16, 0x1F00), Placed::Host(0x03FF_0000));
+        let cores_8c: Vec<(u8, u64)> = (0..8).map(|c| (0u8, 0b11u64 << (2 * c))).collect();
+        let mapped_8 = select_physical_cores(&cores_8c);
+        assert_eq!(mapped_8, Err(NoCores::Few(8)));
+        assert_eq!(unpack_console_mask(&mapped_8, 0x1F00), Placed::Dropped);
+        assert_eq!(listed(0x1F00), "8-12");
+    }
+
+    #[test]
+    fn live_host_cpu_sets_never_mutate_process_affinity() {
+        let before = process_affinity_mask().expect("process affinity mask");
+        let entries = query_system_cpu_sets();
+        assert!(!entries.is_empty(), "host OS must report CPU sets");
+        let topo = classify_topology(&entries);
+        assert_eq!(topo.is_hybrid, !topo.is_non_hybrid);
+        assert_eq!(topo.logical_count, entries.len());
+        let after = process_affinity_mask().expect("process affinity mask");
+        assert_eq!(before, after);
+    }
+}

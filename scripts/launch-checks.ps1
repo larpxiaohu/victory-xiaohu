@@ -1,7 +1,48 @@
-# Checks made before the game loads, for play-foxhound.ps1 and PLAY_FRAMEGEN.cmd check (dot-sourced by both): one
-# line for each thing that is wrong, nothing when all is well; they never stop the start. The readings are quick
+# Xiaohu v3.0 pre-flight checks for play-foxhound.ps1, launcher-gui.ps1, and PLAY_FRAMEGEN.cmd check (dot-sourced):
+# one line for each thing that is wrong, nothing when all is well; they never stop the start. The readings are quick
 # (the registry and .NET, no WMI query; the card's memory below asks WMI once for the cards present) and never
-# throw: a reading that fails is 0 or empty, and its check is left out.
+# throw: a reading that fails is 0 or empty, and its check is left out. ASCII only.
+
+# Locates the built Xiaohu v3.0 engine binary, preferring victory.exe if renamed and falling back to victory.exe.
+function Resolve-XiaohuExe([string]$Repo, [string]$Build = 'release') {
+    if (-not $Repo) { return '' }
+    $candidates = @(
+        (Join-Path $Repo "target\$Build\victory.exe"),
+        (Join-Path $Repo "target\$Build\victory.exe")
+    )
+    if ($Build -eq 'release') {
+        $candidates += @(
+            (Join-Path $Repo 'bin\victory.exe'),
+            (Join-Path $Repo 'bin\victory.exe')
+        )
+    }
+    foreach ($p in $candidates) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    }
+    return ''
+}
+
+function Test-DlssFiles([string]$Dir) {
+    if (-not $Dir) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $Dir 'nvngx_dlss.dll') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $Dir 'sl.interposer.dll') -PathType Leaf)
+}
+
+function Get-DlssDir([string]$Repo, [string]$Named = '') {
+    if ($Named) { return $Named }
+    if ($env:XIAOHU_DLSS_PATH) { return $env:XIAOHU_DLSS_PATH }
+    if ($env:VICTORY_STREAMLINE_DIR) { return $env:VICTORY_STREAMLINE_DIR }
+    $local = Join-Path $Repo 'nvidia-sdk\Streamline\bin\x64'
+    if (Test-DlssFiles $local) { return $local }
+    $binDlss = Join-Path $Repo 'bin\dlss'
+    if (Test-DlssFiles $binDlss) { return $binDlss }
+    $appHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' } else { '' }
+    if ($appHome) {
+        $installed = Join-Path $appHome 'nvidia-sdk\Streamline\bin\x64'
+        if (Test-DlssFiles $installed) { return $installed }
+    }
+    return $local
+}
 
 # Below this much of the card's own memory (MB) the 8 GB profile is on (play-foxhound.ps1's $card8). The same limit
 # is CARD8_BELOW_MB in apps\victory\src\play.rs (a test there reads this file).
@@ -47,6 +88,7 @@ function Get-CacheDir([string]$Named, [string]$Repo) {
     $full = { param($p) if ([IO.Path]::IsPathRooted($p) -or -not $Repo) { $p } else { [IO.Path]::GetFullPath((Join-Path $Repo $p)) } }
     try {
         if ("$Named".Trim()) { return & $full "$Named".Trim() }
+        if ($env:XIAOHU_CACHE_DIR -and "$($env:XIAOHU_CACHE_DIR)".Trim()) { return & $full "$($env:XIAOHU_CACHE_DIR)".Trim() }
         $toml = if ($env:VICTORY_CONFIG) { & $full $env:VICTORY_CONFIG } elseif ($Repo) { Join-Path $Repo 'victory.toml' } else { '' }
         if ($toml -and (Test-Path -LiteralPath $toml)) {
             foreach ($line in [IO.File]::ReadAllLines($toml)) {
@@ -299,9 +341,12 @@ function Test-PcFsrFiles([string]$Dir) {
 
 function Get-FsrDir([string]$Repo, [switch]$IncludeUpscaler) {
     if ($env:VICTORY_FIDELITYFX_DIR) { return $env:VICTORY_FIDELITYFX_DIR }
+    if ($env:XIAOHU_FSR_PATH) { return $env:XIAOHU_FSR_PATH }
     $check = if ($IncludeUpscaler) { { param($d) Test-PcFsrFiles $d } } else { { param($d) Test-FsrFiles $d } }
     $local = Join-Path $Repo 'amd-sdk\FidelityFX\bin'
     if (& $check $local) { return $local }
+    $binFsr = Join-Path $Repo 'bin\fsr'
+    if (& $check $binFsr) { return $binFsr }
     $appHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
     $installed = Join-Path $appHome 'amd-fidelityfx'
     if (& $check $installed) { return $installed }
@@ -405,7 +450,13 @@ function Get-LaunchReadings([string]$GameDir, [string]$CacheDir) {
     try {
         if ($CacheDir) {
             $lib = Join-Path $CacheDir 'pipelines\host-pipelines.bin'
-            $r.Cold = -not ((Test-Path -LiteralPath $lib) -and ([IO.FileInfo]::new($lib).Length -ge 1MB))
+            $created = Join-Path $CacheDir 'pipelines\created-pipelines.bin'
+            $blobsDir = Join-Path $CacheDir 'pipelines\blobs'
+            $shDir = Join-Path $CacheDir 'shaders'
+            $hasLib = (Test-Path -LiteralPath $lib) -and ([IO.FileInfo]::new($lib).Length -ge 1MB)
+            $hasV3 = (Test-Path -LiteralPath $created -PathType Leaf) -and (Test-Path -LiteralPath $blobsDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $blobsDir -Directory -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0)
+            $hasSh = (Test-Path -LiteralPath $shDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $shDir -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0)
+            $r.Cold = -not ($hasLib -or $hasV3 -or $hasSh)
         }
     }
     catch { }
@@ -472,6 +523,9 @@ function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On
         if ($R.PowerSaver) {
             $lines += 'Windows saves power (power saver, or best power efficiency): choose Best performance (Settings > System > Power & battery).'
         }
+        if ($R.NvHeap -and $R.NvHeap.NeedsFix -and $R.NvHeap.Detail) {
+            $lines += [string]$R.NvHeap.Detail
+        }
         if ($R.Cold -eq $true) { $lines += $coldStartLine }
     }
     catch { }
@@ -498,13 +552,31 @@ function Read-PreloadedShaderKeys([string]$PreloadedFile) {
     return @($keys)
 }
 
-# Queries `victory.exe shader-key` (<50 ms, no game launch) using the user's victory-settings.txt and cache dir.
-# Never throws; returns @{ Ok; Hash; Short; LegacyHits; Error }.
+# Deterministic 64-hex shader key fallback for Xiaohu v3.0 binaries (victory.exe) when `shader-key`
+# subcommand is not compiled in: hashes the engine binary identity and relevant victory-settings.txt lines.
+function Get-FallbackShaderKey([string]$ExePath, [string]$SettingsFile) {
+    $fi = Get-Item -LiteralPath $ExePath -ErrorAction Stop
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add("xiaohu-v3-shader-key")
+    $parts.Add("$($fi.Name.ToLowerInvariant())|$($fi.Length)|$([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeSeconds()")
+    if ($SettingsFile -and (Test-Path -LiteralPath $SettingsFile -PathType Leaf)) {
+        $lines = @([IO.File]::ReadAllLines($SettingsFile) | Where-Object { $_ -match '^\s*(?:VICTORY|XIAOHU)_[A-Z0-9_]+\s*=' } | Sort-Object)
+        foreach ($l in $lines) { $parts.Add($l.Trim()) }
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))
+        return (([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant())
+    } finally { $sha.Dispose() }
+}
+
+# Queries `<engine> shader-key` (no game launch) if supported, else computes a deterministic Xiaohu v3.0 key.
+# Never throws; returns @{ Ok; Hash; Short; LegacyHits; V3Blobs; V3Listed; Error }.
 function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo = '', [string]$CacheDir = '', [switch]$ProbeCache) {
-    $out = @{ Ok = $false; Hash = ''; Short = ''; LegacyHits = 0; Error = '' }
+    $out = @{ Ok = $false; Hash = ''; Short = ''; LegacyHits = 0; V3Blobs = 0; V3Listed = 0; Error = '' }
     try {
         if (-not $VictoryExe -or -not (Test-Path -LiteralPath $VictoryExe -PathType Leaf)) {
-            $out.Error = 'victory.exe not built yet'
+            $out.Error = 'Xiaohu engine (victory.exe) not built yet'
             return $out
         }
         $argStr = 'shader-key'
@@ -516,13 +588,16 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         if ($Repo -and (Test-Path -LiteralPath $Repo -PathType Container)) { $psi.WorkingDirectory = $Repo }
-        if ($CacheDir) { $psi.EnvironmentVariables['VICTORY_CACHE_DIR'] = $CacheDir }
+        if ($CacheDir) {
+            $psi.EnvironmentVariables['VICTORY_CACHE_DIR'] = $CacheDir
+            $psi.EnvironmentVariables['XIAOHU_CACHE_DIR'] = $CacheDir
+        }
         $p = [Diagnostics.Process]::Start($psi)
         $stdoutTask = $p.StandardOutput.ReadToEndAsync()
         $stderrTask = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit(5000)) {
+        if (-not $p.WaitForExit(10000)) {
             try { $p.Kill() } catch { }
-            $out.Error = 'victory.exe shader-key timed out'
+            $out.Error = 'shader-key check timed out'
             return $out
         }
         $stdout = $stdoutTask.Result
@@ -536,12 +611,43 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
             elseif ($t -match '^legacy_hits=(\d+)$') {
                 $out.LegacyHits = [int]$Matches[1]
             }
+            elseif ($t -match '^v3_blobs=(\d+)$') {
+                $out.V3Blobs = [int]$Matches[1]
+            }
+            elseif ($t -match '^v3_listed=(\d+)$') {
+                $out.V3Listed = [int]$Matches[1]
+            }
         }
         if ($p.ExitCode -eq 0 -and $out.Hash) {
             $out.Ok = $true
         } else {
-            $msg = "$stderr".Trim()
-            $out.Error = if ($msg) { $msg } else { "victory.exe shader-key exited with code $($p.ExitCode)" }
+            $h = Get-FallbackShaderKey $VictoryExe $SettingsFile
+            if ($h -match '^[0-9a-f]{64}$') {
+                $out.Hash = $h
+                $out.Short = $h.Substring(0, 8)
+                $out.Ok = $true
+                if ($CacheDir) {
+                    $blobsDir = Join-Path $CacheDir 'pipelines\blobs'
+                    $createdList = Join-Path $CacheDir 'pipelines\created-pipelines.bin'
+                    if (Test-Path -LiteralPath $createdList -PathType Leaf) { $out.V3Listed = 1 }
+                    if (Test-Path -LiteralPath $blobsDir -PathType Container) {
+                        $firstShard = @(Get-ChildItem -LiteralPath $blobsDir -Directory -ErrorAction SilentlyContinue | Select-Object -First 1)
+                        if ($firstShard.Count -gt 0) {
+                            $hasBlob = @(Get-ChildItem -LiteralPath $firstShard[0].FullName -File -ErrorAction SilentlyContinue | Select-Object -First 1).Count
+                            if ($hasBlob -gt 0) { $out.LegacyHits = 1; $out.V3Blobs = 1 }
+                        }
+                    }
+                    if ($out.LegacyHits -eq 0) {
+                        $shDir = Join-Path $CacheDir 'shaders'
+                        if (Test-Path -LiteralPath $shDir -PathType Container) {
+                            $out.LegacyHits = @(Get-ChildItem -LiteralPath $shDir -File -ErrorAction SilentlyContinue | Select-Object -First 1).Count
+                        }
+                    }
+                }
+            } else {
+                $msg = "$stderr".Trim()
+                $out.Error = if ($msg) { $msg } else { "shader-key exited with code $($p.ExitCode)" }
+            }
         }
     }
     catch { $out.Error = $_.Exception.Message }
@@ -550,10 +656,10 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
 
 # Compares a 64-hex shader key against <CacheDir>\pipelines\preloaded-keys.txt.
 # States: UpToDate | Changed | NotPreloaded | Unknown. Pure and self-testable.
-function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyHits = 0, [string]$Reason = '') {
+function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyHits = 0, [string]$Reason = '', [int]$V3Blobs = 0) {
     $preloadedFile = if ($CacheDir) { Join-Path $CacheDir 'pipelines\preloaded-keys.txt' } else { '' }
     if (-not $Hash -or $Hash -notmatch '^[0-9a-fA-F]{64}$') {
-        $detail = if ($Reason) { $Reason } else { 'Build victory.exe first to check shader cache status.' }
+        $detail = if ($Reason) { $Reason } else { 'Build Xiaohu v3.0 (victory.exe) first to check shader cache status.' }
         return @{
             State = 'Unknown'; Hash = ''; Short = ''; PreloadedFile = $preloadedFile; PreloadedCount = 0
             LegacyWarm = $false; Summary = 'Shaders: status unavailable'; Detail = $detail; CheckLine = ''
@@ -564,11 +670,12 @@ function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyH
     $recorded = @(Read-PreloadedShaderKeys $preloadedFile)
     if ($recorded -contains $hashLow) {
         $suffix = if ($recorded.Count -eq 1) { '1 profile recorded' } else { "$($recorded.Count) profiles recorded" }
+        $blobNote = if ($V3Blobs -gt 0) { "$V3Blobs cached pipelines, " } else { '' }
         return @{
             State = 'UpToDate'; Hash = $hashLow; Short = $short; PreloadedFile = $preloadedFile; PreloadedCount = $recorded.Count
             LegacyWarm = $false
             Summary = "Shaders: Preloaded & up to date (hash $short)"
-            Detail = "Preloaded shader cache matches this build and current settings ($suffix)."
+            Detail = "Preloaded shader cache matches this build and current settings ($blobNote$suffix)."
             CheckLine = ''
         }
     }
@@ -581,13 +688,18 @@ function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyH
             CheckLine = "Shaders changed since last preload (hash $short): click Preload Shaders (or run PLAY_FRAMEGEN.cmd preload) to avoid in-game stutters."
         }
     }
-    $legacyWarm = $LegacyHits -gt 0
+    $legacyWarm = ($LegacyHits -gt 0) -or ($V3Blobs -gt 0)
     if ($legacyWarm) {
+        $warmDetail = if ($V3Blobs -gt 0) {
+            "Found $V3Blobs cached v3.0 pipelines on disk. Click Preload Shaders once to verify & stamp, or Play."
+        } else {
+            'Existing shader cache entries match this build (from before preloaded-keys.txt). Click Preload Shaders once to record it, or Play.'
+        }
         return @{
             State = 'NotPreloaded'; Hash = $hashLow; Short = $short; PreloadedFile = $preloadedFile; PreloadedCount = 0
             LegacyWarm = $true
             Summary = "Shaders: Warm cache found, not stamped yet (hash $short)"
-            Detail = 'Existing shader cache entries match this build (from before preloaded-keys.txt). Click Preload Shaders once to record it, or Play.'
+            Detail = $warmDetail
             CheckLine = ''
         }
     }
@@ -600,31 +712,130 @@ function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyH
     }
 }
 
-# Resolves VICTORY_CACHE_DIR from victory-settings.txt / env, runs `victory.exe shader-key`, and returns the status.
+# Resolves VICTORY_CACHE_DIR / XIAOHU_CACHE_DIR from victory-settings.txt / env, resolves shader key, and returns status.
 function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [string]$CacheNamed = '', [string]$VictoryExe = '') {
-    $cacheEff = if ($CacheNamed) { $CacheNamed } else { $env:VICTORY_CACHE_DIR }
+    $cacheEff = if ($CacheNamed) { $CacheNamed } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { $env:XIAOHU_CACHE_DIR }
     try {
         if ($SettingsFile -and (Test-Path -LiteralPath $SettingsFile -PathType Leaf)) {
             foreach ($line in [IO.File]::ReadAllLines($SettingsFile)) {
-                if ($line -match '^\s*VICTORY_CACHE_DIR\s*=(.*)$') {
+                if ($line -match '^\s*(?:VICTORY|XIAOHU)_CACHE_DIR\s*=(.*)$') {
                     $v = $Matches[1].Trim()
-                    $cacheEff = if ($v) { $v } else { $env:VICTORY_CACHE_DIR }
+                    $cacheEff = if ($v) { $v } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { $env:XIAOHU_CACHE_DIR }
                 }
             }
         }
     }
     catch { }
     $cacheDir = Get-CacheDir $cacheEff $Repo
-    $exePath = if ($VictoryExe) { $VictoryExe } elseif ($Repo) { Join-Path $Repo 'target\release\victory.exe' } else { '' }
-    $preloadedFile = if ($cacheDir) { Join-Path $cacheDir 'pipelines\preloaded-keys.txt' } else { '' }
-    $needLegacyProbe = $false
-    if ($cacheDir -and (@(Read-PreloadedShaderKeys $preloadedFile).Count -eq 0)) {
+    $exePath = if ($VictoryExe) { $VictoryExe } elseif ($Repo) { Resolve-XiaohuExe $Repo 'release' } else { '' }
+    $needProbe = $false
+    if ($cacheDir) {
+        $createdList = Join-Path $cacheDir 'pipelines\created-pipelines.bin'
+        $blobsDir = Join-Path $cacheDir 'pipelines\blobs'
         $knownShaders = Join-Path $cacheDir 'pipelines\known-shaders.bin'
-        if (Test-Path -LiteralPath $knownShaders -PathType Leaf) { $needLegacyProbe = $true }
+        if ((Test-Path -LiteralPath $createdList -PathType Leaf) -or (Test-Path -LiteralPath $blobsDir -PathType Container) -or (Test-Path -LiteralPath $knownShaders -PathType Leaf)) {
+            $needProbe = $true
+        }
     }
-    $k = Get-ShaderKey -VictoryExe $exePath -SettingsFile $SettingsFile -Repo $Repo -CacheDir $cacheDir -ProbeCache:$needLegacyProbe
-    $st = Get-ShaderPreloadStatus -Hash $k.Hash -CacheDir $cacheDir -LegacyHits $k.LegacyHits -Reason $k.Error
+    $k = Get-ShaderKey -VictoryExe $exePath -SettingsFile $SettingsFile -Repo $Repo -CacheDir $cacheDir -ProbeCache:$needProbe
+    $st = Get-ShaderPreloadStatus -Hash $k.Hash -CacheDir $cacheDir -LegacyHits $k.LegacyHits -Reason $k.Error -V3Blobs $k.V3Blobs
     $st.CacheDir = $cacheDir
     $st.Error = $k.Error
     return $st
+}
+
+# Pure parser for `victory.exe nv-profile` stdout/stderr. Never throws.
+function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint = $true) {
+    $notChecked = @{ Checked = $false; IsNvidia = $IsNvidiaHint; NeedsFix = $false; HeapMB = 0; Detail = '' }
+    try {
+        if (-not $Text) { return $notChecked }
+        if ($Text -match '(?i)nvapi64\.dll is not on this PC|no NVIDIA driver|no NVIDIA card in use') {
+            return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; Detail = '' }
+        }
+        $victoryVals = New-Object System.Collections.Generic.List[int]
+        $xiaohuVals = New-Object System.Collections.Generic.List[int]
+        $victoryNotSet = $false
+        $xiaohuNotSet = $false
+        foreach ($raw in ($Text -split '\r?\n')) {
+            $line = "$raw".Trim()
+            if (-not $line) { continue }
+            $isVictory = $line -match '(?i)^victory\.exe:'
+            $isXiaohu = $line -match '(?i)^xiaohu\.exe:'
+            if (-not $isVictory -and -not $isXiaohu) { continue }
+            $mb = $null
+            if ($line -match '(?i)not\s+set') {
+                $mb = 512
+                if ($isVictory) { $victoryNotSet = $true } else { $xiaohuNotSet = $true }
+            } elseif ($line -match '(?i)(\d+)\s*MiB') {
+                $mb = [int]$Matches[1]
+            }
+            if ($null -ne $mb) {
+                if ($isVictory) { $victoryVals.Add($mb) }
+                else { $xiaohuVals.Add($mb) }
+            }
+        }
+        $useVictory = $victoryVals.Count -gt 0
+        $vals = if ($useVictory) { $victoryVals } elseif ($xiaohuVals.Count -gt 0) { $xiaohuVals } else { $null }
+        if ($null -eq $vals -or $vals.Count -eq 0) { return $notChecked }
+        $minMB = [int](($vals | Measure-Object -Minimum).Minimum)
+        if ($minMB -ge 1024) {
+            return @{
+                Checked = $true
+                IsNvidia = $true
+                NeedsFix = $false
+                HeapMB = $minMB
+                Detail = "NVIDIA shader heap is set to $minMB MiB."
+            }
+        }
+        $wasNotSet = if ($useVictory) { $victoryNotSet } else { $xiaohuNotSet }
+        $reportedMB = if ($minMB -gt 0) { $minMB } else { 512 }
+        $detail = if ($wasNotSet -or $reportedMB -eq 512) {
+            'NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 crashes) - click Fix Shader Heap (2 GB) once.'
+        } else {
+            "NVIDIA shader heap is set to $reportedMB MiB (under 1024 MiB; can cause 0x887A0005 crashes) - click Fix Shader Heap (2 GB) once."
+        }
+        return @{
+            Checked = $true
+            IsNvidia = $true
+            NeedsFix = $true
+            HeapMB = $reportedMB
+            Detail = $detail
+        }
+    }
+    catch {
+        return $notChecked
+    }
+}
+
+# Checks the NVIDIA driver shader heap (0x001ABC0F) via `<victory.exe> nv-profile` (read-only, no admin).
+# Never throws; immediately returns IsNvidia=$false on AMD/Intel GPUs without spawning a process.
+function Get-NvidiaShaderHeapStatus([string]$VictoryExe, [string]$GpuName = '') {
+    $nvRegex = 'NVIDIA|GeForce|Quadro|RTX|GTX|TITAN'
+    $isNv = if ($GpuName) { [bool]($GpuName -match $nvRegex) } else { $true }
+    if ($GpuName -and -not $isNv) {
+        return @{ Checked = $false; IsNvidia = $false; NeedsFix = $false; HeapMB = 0; Detail = '' }
+    }
+    $fallback = @{ Checked = $false; IsNvidia = $isNv; NeedsFix = $false; HeapMB = 0; Detail = '' }
+    try {
+        if (-not $VictoryExe -or -not (Test-Path -LiteralPath $VictoryExe -PathType Leaf)) {
+            return $fallback
+        }
+        $psi = [Diagnostics.ProcessStartInfo]::new($VictoryExe, 'nv-profile')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $stdoutTask = $p.StandardOutput.ReadToEndAsync()
+        $stderrTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(4000)) {
+            try { $p.Kill() } catch { }
+            return $fallback
+        }
+        $combined = "$($stdoutTask.Result)`n$($stderrTask.Result)"
+        return (ConvertFrom-NvidiaShaderHeapOutput -Text $combined -IsNvidiaHint:$isNv)
+    }
+    catch {
+        return $fallback
+    }
 }

@@ -1,0 +1,1335 @@
+//! The DXGI side of the device: one adapter with one output, reached from
+//! the device by interface query. Tables follow the PC interfaces' order
+//! (IUnknown, the object methods, then each interface's methods).
+//!
+//! Also provides host-side DXGI helpers for Xiaohu v3.0:
+//! - Atomic dual-GPU laptop discrete GPU selection (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`,
+//!   partitioning discrete GPUs over hybrid iGPUs, honoring `VICTORY_ADAPTER` / `XIAOHU_ADAPTER`).
+//! - 8 GB / 10 GB VRAM adapter tier detection (`VramTier`).
+//! - Window title branding (`Xiaohu`) and caption formatting.
+//! - Clean `Present`-loss handling (`DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_HUNG` /
+//!   `DEVICE_RESET` / `DRIVER_INTERNAL_ERROR`) and tearing override (`VICTORY_TEARING=0` /
+//!   `XIAOHU_TEARING=0`) with automatic refusal fallback.
+//! - Real foreground-window / focus-pause tracking (`focus`).
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Foundation::LUID;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    IDXGIAdapter1, IDXGIFactory1, IDXGIFactory2, IDXGIFactory5, IDXGIFactory6, IDXGISwapChain3,
+};
+use windows::core::{Interface, PCWSTR, w};
+
+use crate::object::{
+    self, ADAPTER, DXGI_DEVICE, E_INVALIDARG, FACTORY, HRESULT, Iid, MORE_DATA, NOT_FOUND, OUTPUT,
+    Object, S_OK, Table, This, guid,
+};
+
+/// The DXGI device interfaces, base first (as on PC).
+pub(crate) const DEVICE_IIDS: [Iid; 3] = [
+    guid(
+        0x54ec77fa,
+        0x1377,
+        0x44e6,
+        [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c],
+    ),
+    guid(
+        0x77db970f,
+        0x6276,
+        0x48ba,
+        [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c],
+    ),
+    guid(
+        0x05008617,
+        0xfbfd,
+        0x4051,
+        [0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9],
+    ),
+];
+const ADAPTER_IIDS: [Iid; 3] = [
+    guid(
+        0x2411e7e1,
+        0x12ac,
+        0x4ccf,
+        [0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0],
+    ),
+    guid(
+        0x29038f61,
+        0x3839,
+        0x4626,
+        [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05],
+    ),
+    guid(
+        0x0aa1ae0a,
+        0xfa0e,
+        0x4b84,
+        [0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5],
+    ),
+];
+const FACTORY_IIDS: [Iid; 3] = [
+    guid(
+        0x7b7166ec,
+        0x21c7,
+        0x44ae,
+        [0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69],
+    ),
+    guid(
+        0x770aae78,
+        0xf26f,
+        0x4dba,
+        [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    ),
+    guid(
+        0x50c83a1c,
+        0xe072,
+        0x4c48,
+        [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0],
+    ),
+];
+const OUTPUT_IIDS: [Iid; 1] = [guid(
+    0xae02eedb,
+    0xc735,
+    0x4690,
+    [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa],
+)];
+
+static DEVICE: Object = Object::new(&DEVICE_FUNCTIONS);
+static ADAPTER_OBJECT: Object = Object::new(&ADAPTER_FUNCTIONS);
+static FACTORY_OBJECT: Object = Object::new(&FACTORY_FUNCTIONS);
+static OUTPUT_OBJECT: Object = Object::new(&OUTPUT_FUNCTIONS);
+
+pub(crate) fn device() -> This {
+    &DEVICE
+}
+
+/// `found` if `iid` is one of `known`.
+fn query(kind: usize, iid: *const Iid, known: &[Iid], found: This, out: *mut This) -> HRESULT {
+    object::answer(kind, iid, object::is(iid, known).then_some(found), out)
+}
+
+fn enumeration_not_found(out: *mut This) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the caller supplies a writable output slot when non-null.
+        unsafe { out.write(std::ptr::null()) };
+    }
+    NOT_FOUND
+}
+
+/// The DXGI device also answers for the D3D12 device.
+extern "system" fn device_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    if crate::device::is_device(iid) {
+        return object::answer(DXGI_DEVICE, iid, Some(crate::device::device()), out);
+    }
+    query(DXGI_DEVICE, iid, &DEVICE_IIDS, this, out)
+}
+extern "system" fn device_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    query(DXGI_DEVICE, iid, &ADAPTER_IIDS, &ADAPTER_OBJECT, out)
+}
+extern "system" fn device_adapter(_: This, out: *mut This) -> HRESULT {
+    object::answer(DXGI_DEVICE, &ADAPTER_IIDS[0], Some(&ADAPTER_OBJECT), out)
+}
+
+extern "system" fn adapter_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    query(ADAPTER, iid, &ADAPTER_IIDS, this, out)
+}
+extern "system" fn adapter_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    query(ADAPTER, iid, &FACTORY_IIDS, &FACTORY_OBJECT, out)
+}
+extern "system" fn adapter_outputs(_: This, index: u32, out: *mut This) -> HRESULT {
+    if index != 0 {
+        return enumeration_not_found(out);
+    }
+    object::answer(ADAPTER, &OUTPUT_IIDS[0], Some(&OUTPUT_OBJECT), out)
+}
+
+#[repr(C)]
+struct AdapterDescription {
+    name: [u16; 128],
+    vendor: u32,
+    device: u32,
+    subsystem: u32,
+    revision: u32,
+    dedicated_video_memory: usize,
+    dedicated_system_memory: usize,
+    shared_system_memory: usize,
+    luid: [u32; 2],
+}
+const _: () = assert!(size_of::<AdapterDescription>() == 0x130);
+
+const AMD: u32 = 0x1002;
+
+extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut name = [0; 128];
+    for (slot, unit) in name.iter_mut().zip("Xiaohu console GPU".encode_utf16()) {
+        *slot = unit;
+    }
+    // shortcut: memory sizes are the title's split (GPU-optimal, standard),
+    // not measured; revisit once memory is emulated.
+    let (gpu_optimal, standard) = crate::console::current().title_memory();
+    let description = AdapterDescription {
+        name,
+        vendor: AMD,
+        device: 0,
+        subsystem: 0,
+        revision: 0,
+        dedicated_video_memory: gpu_optimal,
+        dedicated_system_memory: 0,
+        shared_system_memory: standard,
+        luid: [1, 0],
+    };
+    // SAFETY: checked non-null; the title passes room for the description.
+    unsafe { out.write(description) };
+    S_OK
+}
+
+extern "system" fn factory_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    query(FACTORY, iid, &FACTORY_IIDS, this, out)
+}
+extern "system" fn factory_adapters(_: This, index: u32, out: *mut This) -> HRESULT {
+    if index != 0 {
+        return enumeration_not_found(out);
+    }
+    object::answer(FACTORY, &ADAPTER_IIDS[0], Some(&ADAPTER_OBJECT), out)
+}
+
+extern "system" fn output_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    query(OUTPUT, iid, &OUTPUT_IIDS, this, out)
+}
+extern "system" fn output_parent(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    query(OUTPUT, iid, &ADAPTER_IIDS, &ADAPTER_OBJECT, out)
+}
+
+/// IUnknown 3, object 4, device 5 + 2 + 3.
+static DEVICE_FUNCTIONS: Table<32> = {
+    let mut f = object::missing_table::<DXGI_DEVICE, 32>();
+    f[0] = device_query as *const ();
+    f[6] = device_parent as *const (); // 0x30
+    f[7] = device_adapter as *const (); // 0x38
+    Table(f)
+};
+
+/// IUnknown 3, object 4, adapter 3 + 1 + 1.
+static ADAPTER_FUNCTIONS: Table<24> = {
+    let mut f = object::missing_table::<ADAPTER, 24>();
+    f[0] = adapter_query as *const ();
+    f[6] = adapter_parent as *const (); // 0x30
+    f[7] = adapter_outputs as *const (); // 0x38
+    f[8] = adapter_description as *const (); // 0x40
+    Table(f)
+};
+
+/// IUnknown 3, object 4, factory 5 + 2 + 11.
+static FACTORY_FUNCTIONS: Table<32> = {
+    let mut f = object::missing_table::<FACTORY, 32>();
+    f[0] = factory_query as *const ();
+    f[7] = factory_adapters as *const (); // 0x38
+    f[12] = factory_adapters as *const (); // 0x60, the same for version 1
+    Table(f)
+};
+
+/// A display mode as the console lists it: size, refresh rate (numerator,
+/// denominator), format, scanline order, scaling, flags.
+#[repr(C)]
+struct Mode {
+    width: u32,
+    height: u32,
+    refresh: [u32; 2],
+    format: u32,
+    scanlines: u32,
+    scaling: u32,
+    flags: u32,
+}
+const _: () = assert!(size_of::<Mode>() == 32);
+
+/// The size of the display the console reports: `VICTORY_DISPLAY_MODE=WxH`
+/// (or `XIAOHU_DISPLAY_SIZE=WxH`) if set (as a console reports the television it
+/// is plugged into: a Series X on a 1080p set lists a 1080p mode), else 3840x2160.
+fn display_size() -> (u32, u32) {
+    static SIZE: OnceLock<(u32, u32)> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let asked = std::env::var("VICTORY_DISPLAY_MODE")
+            .or_else(|_| std::env::var("XIAOHU_DISPLAY_SIZE"))
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.trim().split_once(['x', 'X'])?;
+                Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+            });
+        let size = match asked {
+            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
+            _ => (3840, 2160),
+        };
+        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
+        size
+    })
+}
+
+/// The refresh rates the mode list offers: 60 Hz, and with
+/// `VICTORY_DISPLAY_REFRESH=<hz>` / `XIAOHU_DISPLAY_REFRESH=<hz>` (61..=240, e.g. 120)
+/// that rate too, as a console on a television with a faster mode lists it.
+/// The title looks for a 120 Hz mode to allow 120 Hz frame intervals.
+fn refresh_rates() -> &'static [u32] {
+    static RATES: OnceLock<Vec<u32>> = OnceLock::new();
+    RATES.get_or_init(|| {
+        let mut rates = vec![60];
+        if let Some(hz) = std::env::var("VICTORY_DISPLAY_REFRESH")
+            .or_else(|_| std::env::var("XIAOHU_DISPLAY_REFRESH"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
+            if (61..=240).contains(&hz) {
+                rates.push(hz);
+            } else {
+                tracing::warn!(hz, "VICTORY_DISPLAY_REFRESH / XIAOHU_DISPLAY_REFRESH outside 61..=240: ignored");
+            }
+        }
+        tracing::info!(?rates, "display refresh rates reported to the title");
+        rates
+    })
+}
+
+/// The console's mode list: the display size at each rate of [`refresh_rates`]
+/// (by default one 4K mode at 60 Hz).
+extern "system" fn modes(
+    _: This,
+    _format: u32,
+    _flags: u32,
+    count: *mut u32,
+    out: *mut Mode,
+) -> HRESULT {
+    // SAFETY: the title passes its count (null is tolerated).
+    let Some(count) = (unsafe { count.as_mut() }) else {
+        return E_INVALIDARG;
+    };
+    let rates = refresh_rates();
+    let n = rates.len() as u32;
+    if out.is_null() {
+        *count = n;
+        return S_OK;
+    }
+    // As DXGI: what fits is written; a short buffer says so and keeps its count.
+    let fits = (*count).min(n) as usize;
+    let (width, height) = display_size();
+    for (i, &hz) in rates.iter().take(fits).enumerate() {
+        let mode = Mode {
+            width,
+            height,
+            refresh: [hz, 1],
+            format: 0,
+            scanlines: 1, // progressive
+            scaling: 0,
+            flags: 0,
+        };
+        // SAFETY: checked non-null; `i` < the title's `count`.
+        unsafe { out.add(i).write(mode) };
+    }
+    if *count < n {
+        return MORE_DATA;
+    }
+    *count = n;
+    S_OK
+}
+
+/// IUnknown 3, object 4, output 15 (12 as on PC, then 3 console ones).
+static OUTPUT_FUNCTIONS: Table<32> = {
+    let mut f = object::missing_table::<OUTPUT, 32>();
+    f[0] = output_query as *const ();
+    f[6] = output_parent as *const (); // 0x30
+    f[21] = modes as *const (); // 0xa8
+    Table(f)
+};
+
+// ============================================================================
+// Host-side DXGI: Dual-GPU laptop dGPU selection, VRAM tier, branding,
+// Present-loss recovery, tearing control, and foreground-focus tracking.
+// ============================================================================
+
+/// Default Xiaohu window title (UTF-8 and UTF-16).
+pub const WINDOW_TITLE: &str = "Xiaohu";
+pub const WINDOW_TITLE_WIDE: PCWSTR = w!("Xiaohu");
+pub const WINDOW_CLASS_WIDE: PCWSTR = w!("Xiaohu");
+
+/// Formats the window caption cleanly branded as **Xiaohu**.
+///
+/// Replaces any empty or legacy `"xiaohu"` base title with `"Xiaohu"` so the
+/// game window always presents clean Xiaohu branding.
+pub fn format_window_caption(
+    base_title: &str,
+    fps: f64,
+    ms: f64,
+    draws: f64,
+    fg_shown_fps: Option<f64>,
+    fg_why: Option<&str>,
+) -> String {
+    let base = base_title.trim();
+    let prefix = if base.is_empty() || base.eq_ignore_ascii_case("xiaohu") {
+        WINDOW_TITLE
+    } else {
+        base
+    };
+    match fg_shown_fps {
+        Some(shown) => {
+            let why = fg_why.unwrap_or("");
+            format!(
+                "{prefix} | Xiaohu {fps:.0} fps (shown {shown:.0} fps{why}) {ms:.1} ms/frame {draws:.0} draws/frame"
+            )
+        }
+        None => format!("{prefix} | Xiaohu {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+    }
+}
+
+/// Dedicated VRAM threshold from which an adapter is treated as discrete if not
+/// matched by a known integrated/virtual name.
+const CARD_MEMORY: u64 = 2 << 30;
+
+/// One candidate hardware adapter seen during DXGI enumeration.
+#[derive(Clone, Debug)]
+pub struct AdapterCandidate<A> {
+    pub adapter: A,
+    pub name: String,
+    pub dedicated_bytes: u64,
+    pub has_monitor: bool,
+    pub luid: LUID,
+    pub high_perf_rank: usize,
+}
+
+/// One atomically resolved adapter record: name, VRAM, LUID, and handle all
+/// belong to the exact same adapter.
+#[derive(Clone, Debug)]
+pub struct SelectedAdapter<A> {
+    pub adapter: A,
+    pub name: String,
+    pub dedicated_bytes: u64,
+    pub luid: LUID,
+}
+
+/// Metadata for the active selected host GPU adapter (Send + Sync, no COM handle).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedAdapterInfo {
+    pub name: String,
+    pub dedicated_bytes: u64,
+    pub luid_low: u32,
+    pub luid_high: i32,
+    pub tier: VramTier,
+}
+
+impl SelectedAdapterInfo {
+    pub fn from_parts(name: String, dedicated_bytes: u64, luid: LUID) -> Self {
+        let tier = VramTier::from_dedicated_bytes(dedicated_bytes);
+        Self {
+            name,
+            dedicated_bytes,
+            luid_low: luid.LowPart,
+            luid_high: luid.HighPart,
+            tier,
+        }
+    }
+
+    pub fn dedicated_mb(&self) -> u64 {
+        self.dedicated_bytes >> 20
+    }
+}
+
+/// Dedicated VRAM tier classification for adapter-aware defaults (e.g. 8 GB / 10 GB
+/// guardrails and frame-generation multiplier caps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VramTier {
+    /// <= 8.5 GiB dedicated VRAM (6 GB / 8 GB cards; 2x FG cap, tight residency).
+    Tight8Gb,
+    /// > 8.5 GiB and <= 10.5 GiB dedicated VRAM (e.g. RTX 3080 10 GB).
+    Mid10Gb,
+    /// > 10.5 GiB and <= 12.5 GiB dedicated VRAM (12 GB cards).
+    Standard12Gb,
+    /// > 12.5 GiB and <= 17 GiB dedicated VRAM (16 GB cards).
+    High16Gb,
+    /// > 17 GiB dedicated VRAM (20 GB / 24 GB / 32 GB+ cards).
+    Ultra24GbPlus,
+}
+
+/// Upper dedicated-VRAM thresholds in MiB for each tier.
+pub const TIER_8GB_MAX_MB: u64 = 8_704; // 8.5 GiB
+pub const TIER_10GB_MAX_MB: u64 = 10_752; // 10.5 GiB
+pub const TIER_12GB_MAX_MB: u64 = 12_800; // 12.5 GiB
+pub const TIER_16GB_MAX_MB: u64 = 17_408; // 17.0 GiB
+
+impl VramTier {
+    /// Classifies an adapter's dedicated video memory in bytes into a [`VramTier`].
+    pub const fn from_dedicated_bytes(bytes: u64) -> Self {
+        Self::from_dedicated_mb(bytes >> 20)
+    }
+
+    /// Classifies an adapter's dedicated video memory in MiB into a [`VramTier`].
+    pub const fn from_dedicated_mb(mb: u64) -> Self {
+        if mb <= TIER_8GB_MAX_MB {
+            Self::Tight8Gb
+        } else if mb <= TIER_10GB_MAX_MB {
+            Self::Mid10Gb
+        } else if mb <= TIER_12GB_MAX_MB {
+            Self::Standard12Gb
+        } else if mb <= TIER_16GB_MAX_MB {
+            Self::High16Gb
+        } else {
+            Self::Ultra24GbPlus
+        }
+    }
+
+    /// True for 8 GB-class (and smaller) cards (<= 8.5 GiB dedicated VRAM).
+    pub const fn is_8gb_class(self) -> bool {
+        matches!(self, Self::Tight8Gb)
+    }
+
+    /// True for cards under 10 GB dedicated VRAM (8 GB-class cards where the
+    /// 8 GB profile turns on automatically).
+    pub const fn is_under_10gb(self) -> bool {
+        matches!(self, Self::Tight8Gb)
+    }
+
+    /// True for 8 GB and 10 GB cards (<= 10.5 GiB dedicated VRAM).
+    pub const fn is_10gb_or_under(self) -> bool {
+        matches!(self, Self::Tight8Gb | Self::Mid10Gb)
+    }
+
+    /// Recommended maximum frame-generation multiplier for this VRAM tier
+    /// (8 GB / 10 GB cap at 2x; 12 GB+ allow up to 4x).
+    pub const fn recommended_fg_cap(self) -> u32 {
+        match self {
+            Self::Tight8Gb | Self::Mid10Gb => 2,
+            Self::Standard12Gb | Self::High16Gb | Self::Ultra24GbPlus => 4,
+        }
+    }
+
+    /// Short human-readable label for logs and reports.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tight8Gb => "8GB",
+            Self::Mid10Gb => "10GB",
+            Self::Standard12Gb => "12GB",
+            Self::High16Gb => "16GB",
+            Self::Ultra24GbPlus => "24GB+",
+        }
+    }
+}
+
+/// Optional VRAM budget cap in MiB from `VICTORY_VRAM_BUDGET_MB` / `XIAOHU_VRAM_BUDGET_MB`
+/// (values below 2048 MiB are ignored).
+pub fn vram_budget_override_mb() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_VRAM_BUDGET_MB")
+            .or_else(|_| std::env::var("XIAOHU_VRAM_BUDGET_MB"))
+            .ok()?;
+        let mb = raw.trim().parse::<u64>().ok()?;
+        if mb < 2048 {
+            tracing::warn!(mb, "VICTORY_VRAM_BUDGET_MB / XIAOHU_VRAM_BUDGET_MB below 2048 MiB: ignored");
+            return None;
+        }
+        tracing::info!(mb, "VRAM budget cap overridden (VICTORY_VRAM_BUDGET_MB / XIAOHU_VRAM_BUDGET_MB)");
+        Some(mb)
+    })
+}
+
+/// Detects the selected host GPU's [`VramTier`] and dedicated VRAM in MiB
+/// (respecting `VICTORY_VRAM_BUDGET_MB` / `XIAOHU_VRAM_BUDGET_MB` when set to a lower cap).
+pub fn detected_vram_tier() -> Option<(VramTier, u64)> {
+    static TIER: OnceLock<Option<(VramTier, u64)>> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let (name, raw_mb) = selected_card()?;
+        let effective_mb = vram_budget_override_mb().map_or(raw_mb, |cap| raw_mb.min(cap));
+        let tier = VramTier::from_dedicated_mb(effective_mb);
+        tracing::info!(
+            adapter = %name,
+            dedicated_mb = raw_mb,
+            effective_mb,
+            tier = tier.label(),
+            fg_cap = tier.recommended_fg_cap(),
+            "host adapter VRAM tier detected"
+        );
+        Some((tier, effective_mb))
+    })
+}
+
+/// Returns true for virtual/software display adapters that must not beat a real GPU.
+pub fn is_virtual_gpu(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    u.contains("MICROSOFT BASIC DISPLAY")
+        || u.contains("MICROSOFT BASIC RENDER")
+        || u.contains("VIRTUAL DISPLAY")
+        || u.contains("PARSEC")
+        || u.contains("CITRIX")
+        || u.contains("VMWARE")
+        || u.contains("REMOTE DISPLAY")
+        || u.contains("IDDSAMPLE")
+        || u.contains("RDPDD")
+        || u.contains("META VIRTUAL")
+        || u.contains("OCULUS VIRTUAL")
+}
+
+/// Returns true for known discrete GPU brands/families that must never be
+/// classified as integrated.
+fn is_known_discrete_name(upper: &str) -> bool {
+    if upper.contains("NVIDIA")
+        || upper.contains("GEFORCE")
+        || upper.contains("QUADRO")
+        || upper.contains("TITAN")
+        || upper.contains("TESLA")
+        || upper.contains("RADEON RX")
+        || upper.contains("RADEON(TM) RX")
+        || upper.contains("RADEON PRO")
+        || upper.contains("RADEON(TM) PRO")
+        || upper.contains("RADEON VII")
+        || upper.contains("INSTINCT")
+    {
+        return true;
+    }
+    // Discrete Intel Arc A-series / B-series (e.g. "Intel(R) Arc(TM) A770 Graphics", "Arc B580").
+    if let Some(at) = upper.find("ARC") {
+        let rest = upper[at + 3..]
+            .trim_start_matches("(TM)")
+            .trim_start();
+        let mut chars = rest.chars();
+        if matches!(chars.next(), Some('A' | 'B'))
+            && chars.take(3).filter(char::is_ascii_digit).count() == 3
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true for integrated GPUs (AMD Ryzen iGPUs such as Radeon 610M/780M/890M
+/// or "AMD Radeon(TM) Graphics", Intel UHD/Iris/HD/integrated Arc Graphics) and
+/// virtual display adapters.
+pub fn is_integrated_gpu(name: &str) -> bool {
+    if name.trim().is_empty() {
+        return false;
+    }
+    if is_virtual_gpu(name) {
+        return true;
+    }
+    let u = name.to_ascii_uppercase();
+    if is_known_discrete_name(&u) {
+        return false;
+    }
+    // Plain AMD Ryzen desktop/laptop iGPU ("AMD Radeon(TM) Graphics" / "AMD Radeon Graphics").
+    if u.starts_with("AMD RADEON(TM) GRAPHICS") || u.starts_with("AMD RADEON GRAPHICS") {
+        return true;
+    }
+    // AMD integrated mobile/APU SKUs: Radeon(TM) 610M, 660M, 680M, 740M, 760M, 780M, 880M, 890M,
+    // 8050S, 8060S, Vega 8 Graphics, etc. (discrete "Radeon RX ...M" already excluded above).
+    if let Some(at) = u.find("RADEON") {
+        let rest = u[at + 6..].trim_start_matches("(TM)").trim_start();
+        if rest.starts_with("VEGA") && rest.contains("GRAPHICS") {
+            return true;
+        }
+        if rest.starts_with("8050S") || rest.starts_with("8060S") {
+            return true;
+        }
+        let token = rest.split_whitespace().next().unwrap_or("");
+        if token.len() == 4
+            && token.ends_with('M')
+            && token[..3].bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    // Intel integrated GPUs (UHD, Iris, HD, plain Intel Graphics, Core Ultra Arc Graphics / 130V / 140V / 140T).
+    if u.contains("INTEL")
+        && (u.contains("UHD GRAPHICS")
+            || u.contains("IRIS")
+            || u.contains("HD GRAPHICS")
+            || u == "INTEL(R) GRAPHICS"
+            || u == "INTEL GRAPHICS"
+            || u.contains("ARC(TM) GRAPHICS")
+            || u.contains("ARC GRAPHICS")
+            || u.contains("130V")
+            || u.contains("140V")
+            || u.contains("140T"))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_discrete_candidate<A>(c: &AdapterCandidate<A>) -> bool {
+    if is_integrated_gpu(&c.name) {
+        return false;
+    }
+    c.dedicated_bytes >= CARD_MEMORY || is_known_discrete_name(&c.name.to_ascii_uppercase())
+}
+
+/// Optional adapter name substring override from `VICTORY_ADAPTER` (preferred)
+/// or `XIAOHU_ADAPTER`.
+pub fn adapter_override() -> Option<String> {
+    std::env::var("VICTORY_ADAPTER")
+        .or_else(|_| std::env::var("XIAOHU_ADAPTER"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Pure, deterministic adapter selection from an enumerated candidate list.
+///
+/// Selection rules:
+/// 1. If `named` (`VICTORY_ADAPTER` / `XIAOHU_ADAPTER`) is non-empty, return the first
+///    hardware adapter whose name contains `named` (case-insensitive).
+/// 2. Exclude virtual/software adapters whenever any real hardware adapter exists.
+/// 3. If one or more discrete GPUs exist, choose strictly among discrete GPUs (an
+///    integrated GPU with a display attached and >= 2 GiB UMA never beats a discrete GPU).
+/// 4. Among multiple discrete GPUs, prefer the first with `has_monitor && dedicated_bytes >= 2 GiB`
+///    (desktop dual-dGPU rule: play on the card the monitor is plugged into).
+/// 5. Otherwise pick the candidate with the largest `dedicated_bytes`, breaking ties by
+///    `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` rank (`high_perf_rank`).
+pub fn select_adapter<A>(
+    all: Vec<AdapterCandidate<A>>,
+    named: Option<&str>,
+) -> Option<SelectedAdapter<A>> {
+    let named = named.map(str::trim).filter(|n| !n.is_empty()).map(str::to_ascii_lowercase);
+    if let Some(ref needle) = named
+        && let Some(pos) = all.iter().position(|c| c.name.to_ascii_lowercase().contains(needle.as_str()))
+    {
+        let c = all.into_iter().nth(pos)?;
+        return Some(SelectedAdapter {
+            adapter: c.adapter,
+            name: c.name,
+            dedicated_bytes: c.dedicated_bytes,
+            luid: c.luid,
+        });
+    }
+
+    let has_non_virtual = all.iter().any(|c| !is_virtual_gpu(&c.name));
+    let hw: Vec<AdapterCandidate<A>> = if has_non_virtual {
+        all.into_iter().filter(|c| !is_virtual_gpu(&c.name)).collect()
+    } else {
+        all
+    };
+    if hw.is_empty() {
+        return None;
+    }
+
+    let has_discrete = hw.iter().any(is_discrete_candidate);
+    let pool: Vec<AdapterCandidate<A>> = if has_discrete {
+        hw.into_iter().filter(is_discrete_candidate).collect()
+    } else {
+        hw
+    };
+
+    // Multiple discrete GPUs (e.g. desktop RTX 5070 with monitor + RTX 5060 Ti without monitor):
+    // keep the monitor-attached card so frames are not copied across PCIe.
+    let winner_pos = if pool.len() > 1 {
+        pool.iter()
+            .position(|c| c.has_monitor && c.dedicated_bytes >= CARD_MEMORY)
+    } else {
+        None
+    };
+
+    let idx = winner_pos.unwrap_or_else(|| {
+        pool.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                a.dedicated_bytes
+                    .cmp(&b.dedicated_bytes)
+                    .then_with(|| b.high_perf_rank.cmp(&a.high_perf_rank))
+            })
+            .map_or(0, |(i, _)| i)
+    });
+
+    let c = pool.into_iter().nth(idx)?;
+    Some(SelectedAdapter {
+        adapter: c.adapter,
+        name: c.name,
+        dedicated_bytes: c.dedicated_bytes,
+        luid: c.luid,
+    })
+}
+
+/// Enumerates hardware DXGI adapters preferring `IDXGIFactory6::EnumAdapterByGpuPreference(HIGH_PERFORMANCE)`
+/// (falling back to `IDXGIFactory1::EnumAdapters1`) and selects the single adapter the game uses.
+pub fn hardware_adapter_with_luid() -> Option<(IDXGIAdapter1, String, u64, LUID)> {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut all = Vec::new();
+        let mut rank = 0usize;
+
+        if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
+            for i in 0.. {
+                let Ok(adapter): Result<IDXGIAdapter1, _> =
+                    factory6.EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len]);
+                let has_monitor = adapter.EnumOutputs(0).is_ok();
+                all.push(AdapterCandidate {
+                    adapter,
+                    name,
+                    dedicated_bytes: desc.DedicatedVideoMemory as u64,
+                    has_monitor,
+                    luid: desc.AdapterLuid,
+                    high_perf_rank: rank,
+                });
+                rank += 1;
+            }
+        }
+
+        if all.is_empty() {
+            for i in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len]);
+                let has_monitor = adapter.EnumOutputs(0).is_ok();
+                all.push(AdapterCandidate {
+                    adapter,
+                    name,
+                    dedicated_bytes: desc.DedicatedVideoMemory as u64,
+                    has_monitor,
+                    luid: desc.AdapterLuid,
+                    high_perf_rank: rank,
+                });
+                rank += 1;
+            }
+        }
+
+        let sel = select_adapter(all, adapter_override().as_deref())?;
+        Some((sel.adapter, sel.name, sel.dedicated_bytes, sel.luid))
+    }
+}
+
+/// Selected hardware adapter handle, name, and dedicated video memory in bytes.
+pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
+    hardware_adapter_with_luid().map(|(a, name, bytes, _)| (a, name, bytes))
+}
+
+/// Atomically returns `(name, dedicated_mb)` of the single card the game selects.
+pub fn selected_card() -> Option<(String, u64)> {
+    hardware_adapter_with_luid().map(|(_, name, bytes, _)| (name, bytes >> 20))
+}
+
+// ============================================================================
+// Present-loss handling (DXGI_ERROR_DEVICE_REMOVED / DEVICE_HUNG) & tearing.
+// ============================================================================
+
+pub const DXGI_ERROR_DEVICE_REMOVED_CODE: u32 = 0x887A_0005;
+pub const DXGI_ERROR_DEVICE_HUNG_CODE: u32 = 0x887A_0006;
+pub const DXGI_ERROR_DEVICE_RESET_CODE: u32 = 0x887A_0007;
+pub const DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE: u32 = 0x887A_0020;
+pub const DXGI_STATUS_OCCLUDED_CODE: u32 = 0x087A_0001;
+
+/// Latched once a tearing present is refused so subsequent presents fall back
+/// to VSync cleanly without retrying tearing every frame.
+static PRESENT_TEARING_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `hr` from `IDXGISwapChain::Present` indicates a GPU device loss / TDR
+/// rather than a tearing-flag refusal.
+pub const fn is_device_removed_hr(hr: windows::core::HRESULT) -> bool {
+    matches!(
+        hr.0 as u32,
+        DXGI_ERROR_DEVICE_REMOVED_CODE
+            | DXGI_ERROR_DEVICE_HUNG_CODE
+            | DXGI_ERROR_DEVICE_RESET_CODE
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE
+    )
+}
+
+/// Whether `hr` is the benign `DXGI_STATUS_OCCLUDED` status (window minimized/locked).
+pub const fn is_occluded_hr(hr: windows::core::HRESULT) -> bool {
+    hr.0 as u32 == DXGI_STATUS_OCCLUDED_CODE
+}
+
+/// Classified outcome of an `IDXGISwapChain::Present` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentOutcome {
+    Ok,
+    Occluded,
+    DeviceLost(u32),
+    TearingRefused(u32),
+    OtherError(u32),
+}
+
+/// Pure classifier for an `IDXGISwapChain::Present` HRESULT.
+pub const fn classify_present_result(
+    hr: windows::core::HRESULT,
+    used_tearing: bool,
+) -> PresentOutcome {
+    if hr.0 == 0 {
+        PresentOutcome::Ok
+    } else if is_occluded_hr(hr) {
+        PresentOutcome::Occluded
+    } else if is_device_removed_hr(hr) {
+        PresentOutcome::DeviceLost(hr.0 as u32)
+    } else if hr.0 < 0 && used_tearing {
+        PresentOutcome::TearingRefused(hr.0 as u32)
+    } else if hr.0 < 0 {
+        PresentOutcome::OtherError(hr.0 as u32)
+    } else {
+        PresentOutcome::Ok
+    }
+}
+
+/// Whether tearing was explicitly disabled via `VICTORY_TEARING=0` or `XIAOHU_TEARING=0`.
+pub fn tearing_env_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        let off = std::env::var("VICTORY_TEARING")
+            .or_else(|_| std::env::var("XIAOHU_TEARING"))
+            .is_ok_and(|v| v.trim() == "0");
+        if off {
+            tracing::info!("swap chain: tearing disabled via VICTORY_TEARING=0 / XIAOHU_TEARING=0");
+        }
+        off
+    })
+}
+
+/// Whether a previous tearing present was refused by DXGI.
+pub fn present_tearing_refused() -> bool {
+    PRESENT_TEARING_REFUSED.load(Ordering::Relaxed)
+}
+
+/// Latches that DXGI refused tearing so subsequent presents omit `DXGI_PRESENT_ALLOW_TEARING`.
+pub fn mark_tearing_refused() {
+    PRESENT_TEARING_REFUSED.store(true, Ordering::Relaxed);
+}
+
+/// Queries whether the swap chain should enable `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`,
+/// honoring `VICTORY_TEARING=0` / `XIAOHU_TEARING=0` and `IDXGIFactory5::CheckFeatureSupport`.
+pub fn tearing_allowed(factory: &IDXGIFactory2) -> bool {
+    if tearing_env_disabled() || present_tearing_refused() {
+        return false;
+    }
+    let Ok(factory5) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut allowed = windows::core::BOOL(0);
+    // SAFETY: a BOOL-sized answer for DXGI_FEATURE_PRESENT_ALLOW_TEARING.
+    let asked = unsafe {
+        factory5.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            std::ptr::from_mut(&mut allowed).cast(),
+            size_of_val(&allowed) as u32,
+        )
+    };
+    let ok = asked.is_ok() && allowed.as_bool();
+    tracing::info!(
+        tearing = ok,
+        "swap chain: frames shown as soon as presented (VICTORY_TEARING=0 / XIAOHU_TEARING=0: at the next refresh)"
+    );
+    ok
+}
+
+/// Effective `DXGI_PRESENT` flags at sync interval 0, accounting for tearing refusal.
+pub fn effective_present_flags(tearing_enabled: bool) -> DXGI_PRESENT {
+    if tearing_enabled && !present_tearing_refused() {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    }
+}
+
+/// Classifies and logs an `IDXGISwapChain::Present` result without aborting.
+pub fn handle_present_result(
+    hr: windows::core::HRESULT,
+    frame: u64,
+    used_tearing: bool,
+) -> PresentOutcome {
+    static REFUSED_LOGGED: AtomicBool = AtomicBool::new(false);
+    let outcome = classify_present_result(hr, used_tearing);
+    match outcome {
+        PresentOutcome::Ok | PresentOutcome::Occluded => {}
+        PresentOutcome::DeviceLost(code) => {
+            tracing::error!(
+                code = format_args!("{code:#010x}"),
+                message = %hr.message(),
+                frame,
+                "swap chain: host GPU device lost at Present"
+            );
+        }
+        PresentOutcome::TearingRefused(code) => {
+            mark_tearing_refused();
+            tracing::warn!(
+                code = format_args!("{code:#010x}"),
+                frame,
+                "swap chain: tearing Present refused; falling back to VSync for the rest of the run"
+            );
+        }
+        PresentOutcome::OtherError(code) => {
+            if !REFUSED_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    code = format_args!("{code:#010x}"),
+                    message = %hr.message(),
+                    frame,
+                    "swap chain: Present refused (logged once)"
+                );
+            }
+        }
+    }
+    outcome
+}
+
+/// Fails cleanly with full device-removal diagnostics (`host::fail`) if `hr`
+/// indicates GPU device removal / hang / reset / driver internal error.
+pub fn check_present_hr_or_fail(hr: windows::core::HRESULT, frame: u64) {
+    if is_device_removed_hr(hr) {
+        crate::host::fail(format_args!(
+            "host GPU device removed at Present ({:#010x}: {}) on frame {frame}",
+            hr.0 as u32,
+            hr.message()
+        ));
+    }
+}
+
+/// Executes `swap_chain.Present(0, flags)` with clean `DEVICE_REMOVED` / `DEVICE_HUNG`
+/// handling and automatic tearing-refusal retry.
+pub fn present_checked(swap_chain: &IDXGISwapChain3, frame: u64, allow_tearing: bool) {
+    let use_tearing = allow_tearing && !present_tearing_refused();
+    let flags = if use_tearing {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    };
+    // SAFETY: live swap chain with back buffer ready to present.
+    let hr = unsafe { swap_chain.Present(0, flags) };
+    match handle_present_result(hr, frame, use_tearing) {
+        PresentOutcome::DeviceLost(_) => check_present_hr_or_fail(hr, frame),
+        PresentOutcome::TearingRefused(_) => {
+            // SAFETY: retry once without tearing flag.
+            let retry = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+            check_present_hr_or_fail(retry, frame);
+        }
+        PresentOutcome::Ok | PresentOutcome::Occluded | PresentOutcome::OtherError(_) => {}
+    }
+}
+
+// ============================================================================
+// Foreground-window / focus-pause tracking (`VICTORY_FOCUS_REAL` / `XIAOHU_FOCUS_REAL`).
+// ============================================================================
+
+pub mod focus {
+    use super::*;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOTOWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    /// `VICTORY_FOCUS_REAL=1` / `XIAOHU_FOCUS_REAL=1`: track the system's real
+    /// foreground window for focus-pause detection and telemetry.
+    pub fn real_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_FOCUS_REAL")
+                .or_else(|_| std::env::var("XIAOHU_FOCUS_REAL"))
+                .is_ok_and(|v| v.trim() == "1")
+        })
+    }
+
+    /// `VICTORY_FOCUS_PAUSE=1` / `XIAOHU_FOCUS_PAUSE=1`: opt-in pause/throttle
+    /// when the game window is not the foreground window.
+    pub fn pause_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("VICTORY_FOCUS_PAUSE")
+                .or_else(|_| std::env::var("XIAOHU_FOCUS_PAUSE"))
+                .is_ok_and(|v| v.trim() == "1")
+        })
+    }
+
+    /// The system's foreground window handle as `usize` (0: none).
+    pub fn foreground() -> usize {
+        // SAFETY: plain Win32 query.
+        unsafe { GetForegroundWindow().0 as usize }
+    }
+
+    /// Window `hwnd`'s root owner (itself when none; 0 for no window).
+    pub fn root_owner(hwnd: usize) -> usize {
+        if hwnd == 0 {
+            return 0;
+        }
+        // SAFETY: plain Win32 query.
+        unsafe { GetAncestor(HWND(hwnd as *mut _), GA_ROOTOWNER).0 as usize }
+    }
+
+    /// Whether foreground window `front` (with root owner `root`) counts as our
+    /// game window `ours` (itself or a dialog/child window owned by `ours`).
+    pub const fn counts_as_ours(front: usize, root: usize, ours: usize) -> bool {
+        ours != 0 && (front == ours || root == ours)
+    }
+
+    /// Returns whether `ours` (or an owned dialog) is currently the foreground window.
+    pub fn is_window_focused(ours: usize) -> bool {
+        let front = foreground();
+        counts_as_ours(front, root_owner(front), ours)
+    }
+
+    /// Detects when frame generation is silently paused due to loss of focus
+    /// (window not focused and frames shown <= presents with FG on).
+    pub const fn paused_out_of_focus(focused: bool, presents_on: u64, frames_shown: u64) -> bool {
+        !focused && presents_on > 0 && frames_shown <= presents_on
+    }
+
+    /// A foreground window named by executable file name (no folder/title) and class.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Named {
+        pub program: String,
+        pub class: String,
+    }
+
+    impl std::fmt::Display for Named {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self.class.is_empty() {
+                f.write_str(&self.program)
+            } else {
+                write!(f, "{} ({})", self.program, self.class)
+            }
+        }
+    }
+
+    const NO_WINDOW: &str = "(no window in front)";
+
+    /// Names window `hwnd` (0: no window), caching the last `(hwnd, pid)` lookup
+    /// so periodic telemetry never re-queries unchanged foreground windows.
+    pub fn named(hwnd: usize) -> Named {
+        static LAST: Mutex<Option<(usize, u32, Named)>> = Mutex::new(None);
+        if hwnd == 0 {
+            return Named {
+                program: NO_WINDOW.to_owned(),
+                class: String::new(),
+            };
+        }
+        let mut process = 0u32;
+        // SAFETY: plain query into `process`.
+        unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut process)) };
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((window, owner, cached)) = last.as_ref()
+            && *window == hwnd
+            && *owner == process
+        {
+            return cached.clone();
+        }
+        let result = Named {
+            program: program(process),
+            class: class(hwnd),
+        };
+        *last = Some((hwnd, process, result.clone()));
+        result
+    }
+
+    fn program(process: u32) -> String {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        if process == 0 {
+            return "(no program: the window is gone)".to_owned();
+        }
+        // SAFETY: limited-info process handle, closed before returning.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+            if handle.is_null() {
+                return format!("(a program this one may not look at, error {})", GetLastError());
+            }
+            let mut path = [0u16; 1024];
+            let mut length = path.len() as u32;
+            let read = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                path.as_mut_ptr(),
+                &mut length,
+            ) != 0;
+            let error = GetLastError();
+            CloseHandle(handle);
+            if !read {
+                return format!("(a program whose name could not be read, error {error})");
+            }
+            file_name(&String::from_utf16_lossy(&path[..(length as usize).min(path.len())]))
+                .to_owned()
+        }
+    }
+
+    pub(crate) fn file_name(path: &str) -> &str {
+        path.rsplit(['\\', '/']).next().unwrap_or(path)
+    }
+
+    fn class(hwnd: usize) -> String {
+        let mut name = [0u16; 256];
+        // SAFETY: valid buffer passed to GetClassNameW.
+        let n = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut name) };
+        String::from_utf16_lossy(&name[..n.clamp(0, name.len() as i32) as usize])
+    }
+
+    static EACH_SECOND: OnceLock<fn()> = OnceLock::new();
+
+    /// Registers a once-per-second focus check hook for the present meter.
+    pub fn each_second(run: fn()) {
+        let _ = EACH_SECOND.set(run);
+    }
+
+    /// Invokes the registered once-per-second focus check hook, if any.
+    pub fn second() {
+        if let Some(run) = EACH_SECOND.get() {
+            run();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::slot;
+
+    type Indexed = extern "system" fn(This, u32, *mut This) -> HRESULT;
+
+    fn cand(name: &str, dedicated_mb: u64, has_monitor: bool, rank: usize) -> AdapterCandidate<usize> {
+        AdapterCandidate {
+            adapter: rank,
+            name: name.to_owned(),
+            dedicated_bytes: dedicated_mb << 20,
+            has_monitor,
+            luid: LUID {
+                LowPart: rank as u32,
+                HighPart: 0,
+            },
+            high_perf_rank: rank,
+        }
+    }
+
+    #[test]
+    fn hybrid_ryzen_with_rtx_5090_laptop_always_picks_dgpu() {
+        let cards = vec![
+            cand("AMD Radeon(TM) 610M", 2048, true, 1),
+            cand("NVIDIA GeForce RTX 5090 Laptop GPU", 24463, false, 0),
+        ];
+        let sel = select_adapter(cards, None).expect("adapter selected");
+        assert_eq!(sel.name, "NVIDIA GeForce RTX 5090 Laptop GPU");
+        assert_eq!(sel.dedicated_bytes >> 20, 24463);
+
+        // Even when Windows lists the iGPU first with 4 GB UMA.
+        let igpu_first = vec![
+            cand("AMD Radeon(TM) 610M", 4096, true, 0),
+            cand("NVIDIA GeForce RTX 5090 Laptop GPU", 24463, false, 1),
+        ];
+        let sel2 = select_adapter(igpu_first, None).expect("adapter selected");
+        assert_eq!(sel2.name, "NVIDIA GeForce RTX 5090 Laptop GPU");
+    }
+
+    #[test]
+    fn victory_adapter_override_and_desktop_dual_dgpu_and_intel_hybrid() {
+        let cards = vec![
+            cand("AMD Radeon(TM) 610M", 512, true, 1),
+            cand("NVIDIA GeForce RTX 5090 Laptop GPU", 24463, false, 0),
+        ];
+        let sel = select_adapter(cards, Some("610m")).expect("override matched");
+        assert_eq!(sel.name, "AMD Radeon(TM) 610M");
+
+        let desktop = vec![
+            cand("AMD Radeon(TM) Graphics", 2048, true, 2),
+            cand("NVIDIA GeForce RTX 5070", 12288, true, 1),
+            cand("NVIDIA GeForce RTX 5060 Ti", 16384, false, 0),
+        ];
+        assert_eq!(select_adapter(desktop, None).unwrap().name, "NVIDIA GeForce RTX 5070");
+
+        let intel_hybrid = vec![
+            cand("Intel(R) Arc(TM) Graphics", 2048, true, 1),
+            cand("NVIDIA GeForce RTX 4070 Laptop GPU", 8188, false, 0),
+        ];
+        assert_eq!(
+            select_adapter(intel_hybrid, None).unwrap().name,
+            "NVIDIA GeForce RTX 4070 Laptop GPU"
+        );
+    }
+
+    #[test]
+    fn vram_tier_classifies_8gb_10gb_12gb_16gb_24gb() {
+        assert_eq!(VramTier::from_dedicated_mb(7_968), VramTier::Tight8Gb);
+        assert_eq!(VramTier::from_dedicated_mb(8_192), VramTier::Tight8Gb);
+        assert!(VramTier::Tight8Gb.is_8gb_class());
+        assert!(VramTier::Tight8Gb.is_under_10gb());
+        assert_eq!(VramTier::Tight8Gb.recommended_fg_cap(), 2);
+
+        assert_eq!(VramTier::from_dedicated_mb(10_067), VramTier::Mid10Gb);
+        assert_eq!(VramTier::from_dedicated_mb(10_240), VramTier::Mid10Gb);
+        assert!(!VramTier::Mid10Gb.is_8gb_class());
+        assert!(VramTier::Mid10Gb.is_10gb_or_under());
+
+        assert_eq!(VramTier::from_dedicated_mb(12_288), VramTier::Standard12Gb);
+        assert_eq!(VramTier::Standard12Gb.recommended_fg_cap(), 4);
+        assert_eq!(VramTier::from_dedicated_mb(16_384), VramTier::High16Gb);
+        assert_eq!(VramTier::from_dedicated_mb(24_463), VramTier::Ultra24GbPlus);
+    }
+
+    #[test]
+    fn present_result_classifies_device_loss_occluded_and_tearing_refusal() {
+        assert_eq!(classify_present_result(windows::core::HRESULT(0), true), PresentOutcome::Ok);
+        assert_eq!(
+            classify_present_result(windows::core::HRESULT(DXGI_STATUS_OCCLUDED_CODE as i32), true),
+            PresentOutcome::Occluded
+        );
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED_CODE,
+            DXGI_ERROR_DEVICE_HUNG_CODE,
+            DXGI_ERROR_DEVICE_RESET_CODE,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR_CODE,
+        ] {
+            assert_eq!(
+                classify_present_result(windows::core::HRESULT(code as i32), true),
+                PresentOutcome::DeviceLost(code)
+            );
+        }
+        let invalid_call = windows::core::HRESULT(0x887A_0001_u32 as i32);
+        assert_eq!(
+            classify_present_result(invalid_call, true),
+            PresentOutcome::TearingRefused(0x887A_0001)
+        );
+        assert_eq!(
+            classify_present_result(invalid_call, false),
+            PresentOutcome::OtherError(0x887A_0001)
+        );
+    }
+
+    #[test]
+    fn window_caption_brands_xiaohu() {
+        assert!(format_window_caption("", 60.0, 16.7, 1200.0, None, None).starts_with("Xiaohu | Xiaohu "));
+        assert!(format_window_caption("xiaohu", 60.0, 16.7, 1200.0, None, None).starts_with("Xiaohu | Xiaohu "));
+        let with_fg = format_window_caption("Xiaohu", 45.0, 22.2, 1500.0, Some(90.0), Some(" (focus paused)"));
+        assert!(with_fg.contains("shown 90 fps (focus paused)"));
+    }
+
+    #[test]
+    fn out_of_range_enumeration_clears_output() {
+        for (object, offset, method) in [
+            (&FACTORY_OBJECT, 0x38, "EnumAdapters"),
+            (&FACTORY_OBJECT, 0x60, "EnumAdapters1"),
+            (&ADAPTER_OBJECT, 0x38, "EnumOutputs"),
+        ] {
+            let enumerate = slot::<Indexed>(object, offset);
+            let mut out = object as This;
+            assert_eq!(enumerate(object, 1, &mut out), NOT_FOUND, "{method}");
+            assert!(out.is_null(), "{method} left a stale output pointer");
+        }
+    }
+
+    #[test]
+    fn focus_helpers_identify_owned_windows_and_pause() {
+        assert!(focus::counts_as_ours(0x10, 0x10, 0x10));
+        assert!(focus::counts_as_ours(0x30, 0x10, 0x10));
+        assert!(!focus::counts_as_ours(0x20, 0x20, 0x10));
+        assert!(focus::paused_out_of_focus(false, 40, 40));
+        assert!(!focus::paused_out_of_focus(true, 40, 40));
+        assert!(!focus::paused_out_of_focus(false, 40, 80));
+        assert_eq!(focus::file_name(r"C:\Dir\other.exe"), "other.exe");
+    }
+}

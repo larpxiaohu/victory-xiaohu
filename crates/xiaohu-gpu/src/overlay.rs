@@ -1,0 +1,1792 @@
+//! Xiaohu v3.0 Modern Glass Overlay Renderer.
+//!
+//! Draws panels over the presented frame:
+//! - The Xiaohu settings menu (`Place::Middle`, `xiaohu_hle::settings`) rendered
+//!   as a translucent obsidian + warm amber glass panel with subpixel SDF
+//!   rounded corners, geometric Xiaohu V-wing emblem, glowing emerald/slate
+//!   toggle switches, and hardware alpha-blending (`OverlayBlitter`, lazily
+//!   initialized ONLY when the settings menu is opened).
+//! - The sleek compact 1 Hz corner FPS + FG pill or full performance panel
+//!   (`Place::Corner`, [`perf`]), copied directly with `CopyTextureRegion`
+//!   (zero barriers, zero shaders, `0.000 ms` GPU overhead while menu is closed).
+//! - Pipeline compilation progress (`Place::Top`, `crate::pipeline`).
+//!
+//! When no panel is shown, present reads one atomic flag (`SHOWN`) and does
+//! nothing; nothing runs on recording threads.
+
+mod font;
+pub mod perf;
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// The colour of a span of text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Heading,
+    Text,
+    Dim,
+    /// A value as it stands (Xiaohu warm amber-gold).
+    Value,
+    /// A value fixed elsewhere (by the environment) or warning.
+    Fixed,
+    /// "Takes effect at once" / active live badge (glowing emerald).
+    Now,
+    /// "Takes effect at the next start" / advisory note (warm gold).
+    Later,
+    /// A colour of its own (e.g., performance panel memory pools).
+    Rgb([u8; 3]),
+}
+
+/// What a row is, which sets its height and its glass styling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Band {
+    Plain,
+    /// The panel's title row (Xiaohu V-wing emblem + `XIAOHU // SETTINGS`).
+    Title,
+    /// Category section header with warm amber accent bar and hairline underline.
+    Section,
+    /// The row the cursor is on (rounded glowing amber gradient highlight card).
+    Selected,
+    /// A setting row with a real SDF glowing emerald/slate toggle switch at
+    /// `toggle_col`, rendered with an amber highlight card when `selected`.
+    Toggle { selected: bool, on: bool, toggle_col: u16 },
+    /// Compact Xiaohu 1 Hz corner FPS + FG glass pill (obsidian gradient +
+    /// glowing warm amber left accent bar + hairline borders).
+    Pill,
+    /// Rounded bottom description / live-status notice card.
+    Notice { amber: bool },
+    /// Bottom keybind footer bar with subtle top divider.
+    Footer,
+    /// A thin row with a subtle hairline divider across.
+    Rule,
+    /// A bar graph across the row, oldest bar first, newest against the right
+    /// margin: each bar's height (255 = full row) and colour. Spans ignored.
+    Bars(Vec<(u8, Tone)>),
+    /// A row of two lines' height whose first span is drawn at twice the size;
+    /// the other spans stand on its baseline.
+    Head,
+    /// A thin bar across the row, `thick` pixels high before scaling, a pixel
+    /// below the row's top: dim track, coloured segments from the left
+    /// (length in 65,535ths of the track), and an optional light mark at `mark`.
+    Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
+}
+
+/// Text at a column of the panel's grid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Span {
+    pub column: u16,
+    pub text: String,
+    pub tone: Tone,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub band: Band,
+    pub spans: Vec<Span>,
+}
+
+/// A panel: rows of spans on a grid `columns` characters wide (what is past
+/// the edge is clipped).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Panel {
+    pub columns: u16,
+    pub rows: Vec<Row>,
+}
+
+/// A place a panel is drawn at, each with a slot of its own:
+/// - `Middle`: settings menu ([`show`]) — translucent obsidian glass via blitter
+/// - `Corner`: 1 Hz FPS pill or F9 perf panel ([`show_in_corner`])
+/// - `Top`: pipeline compilation progress ([`show_at_top`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Middle = 0,
+    Corner = 1,
+    Top = 2,
+}
+
+const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+
+struct Slot {
+    shown: AtomicBool,
+    panel: Mutex<Option<(u64, Panel)>>,
+}
+
+static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+/// Whether any panel shows: the one thing present reads while none does.
+static SHOWN: AtomicBool = AtomicBool::new(false);
+static CHANGING: Mutex<()> = Mutex::new(());
+static NUMBER: AtomicU64 = AtomicU64::new(0);
+
+fn put(place: Place, panel: Panel) {
+    let slot = &SLOTS[place as usize];
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    slot.shown.store(true, Ordering::Release);
+    SHOWN.store(true, Ordering::Release);
+}
+
+fn take_away(place: Place) {
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    SLOTS[place as usize].shown.store(false, Ordering::Release);
+    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+}
+
+/// Shows `panel` in the middle from the next present on, in place of the one
+/// shown there.
+pub fn show(panel: Panel) {
+    put(Place::Middle, panel);
+}
+
+/// Shows no panel in the middle from the next present on.
+pub fn hide() {
+    take_away(Place::Middle);
+}
+
+/// Shows `panel` in the top left corner from the next present on.
+pub(crate) fn show_in_corner(panel: Panel) {
+    put(Place::Corner, panel);
+}
+
+/// Shows no panel in the corner from the next present on.
+pub(crate) fn hide_corner() {
+    take_away(Place::Corner);
+}
+
+/// Shows `panel` in the middle of the top from the next present on.
+pub(crate) fn show_at_top(panel: Panel) {
+    put(Place::Top, panel);
+}
+
+/// Shows no panel at the top from the next present on.
+pub(crate) fn hide_top() {
+    take_away(Place::Top);
+}
+
+/// Whether any panel is currently shown.
+pub(crate) fn shown() -> bool {
+    SHOWN.load(Ordering::Acquire)
+}
+
+/// A cell of the grid before scaling: 12 x 18 logical pixels.
+const CELL_W: u32 = 12;
+const GLYPH_H: u32 = 18;
+/// Row heights before scaling, and panel margin.
+const ROW_H: u32 = 26;
+const TITLE_H: u32 = 42;
+const SECTION_H: u32 = 24;
+const PILL_H: u32 = 30;
+const NOTICE_H: u32 = 24;
+const FOOTER_H: u32 = 30;
+const RULE_H: u32 = 10;
+const MARGIN: u32 = 22;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    scale: f32,
+    margin: u32,
+    row: u32,
+    /// True for translucent obsidian glass with rounded corners & golden bloom (`Place::Middle`).
+    glass: bool,
+    /// True for compact 1 Hz corner FPS + FG pill (full-bleed obsidian + amber left accent).
+    pill: bool,
+    /// Outer margin reserved for golden outer halo when `glass == true`.
+    halo_pad: u32,
+}
+
+impl Look {
+    fn menu(scale: u32) -> Look {
+        Look {
+            scale: scale as f32,
+            margin: MARGIN,
+            row: ROW_H,
+            glass: true,
+            pill: false,
+            halo_pad: 10,
+        }
+    }
+
+    fn corner(scale: f32, pill: bool) -> Look {
+        if pill {
+            Look {
+                scale,
+                margin: 12,
+                row: PILL_H,
+                glass: false,
+                pill: true,
+                halo_pad: 0,
+            }
+        } else {
+            Look {
+                scale,
+                margin: 14,
+                row: 22,
+                glass: false,
+                pill: false,
+                halo_pad: 0,
+            }
+        }
+    }
+
+    fn px(&self, v: u32) -> u32 {
+        (v as f32 * self.scale).round() as u32
+    }
+}
+
+// Xiaohu Obsidian + Warm Amber Glass Palette.
+const BACKGROUND: [u8; 4] = [14, 18, 26, 255];
+const BORDER_SLATE: [u8; 4] = [62, 74, 96, 235];
+const RULE_COL: [u8; 4] = [56, 66, 86, 175];
+const AMBER_RULE: [u8; 4] = [126, 92, 42, 185];
+const MARK: [u8; 4] = [252, 214, 112, 255];
+
+fn tone(t: Tone) -> [u8; 3] {
+    match t {
+        Tone::Heading => [252, 254, 255],
+        Tone::Text => [224, 232, 244],
+        Tone::Dim => [146, 158, 180],
+        Tone::Value => [255, 204, 72],
+        Tone::Fixed => [248, 162, 58],
+        Tone::Now => [72, 228, 134],
+        Tone::Later => [246, 188, 72],
+        Tone::Rgb(colour) => colour,
+    }
+}
+
+fn is_bold_tone(t: Tone, band: &Band) -> bool {
+    matches!(t, Tone::Heading | Tone::Value | Tone::Now)
+        || matches!(band, Band::Title | Band::Section | Band::Selected | Band::Pill | Band::Head)
+        || matches!(band, Band::Toggle { selected: true, .. })
+}
+
+fn row_height(band: &Band, look: &Look) -> u32 {
+    match band {
+        Band::Title => TITLE_H,
+        Band::Section => SECTION_H,
+        Band::Pill => PILL_H,
+        Band::Notice { .. } => NOTICE_H,
+        Band::Footer => FOOTER_H,
+        Band::Rule => RULE_H,
+        Band::Bars(_) | Band::Head => 2 * look.row,
+        Band::Meter { thick, .. } => u32::from(*thick) + 3,
+        Band::Plain | Band::Selected | Band::Toggle { .. } => look.row,
+    }
+}
+
+fn top(panel: &Panel, look: &Look) -> u32 {
+    if look.pill {
+        0
+    } else if panel.rows.first().is_some_and(|r| r.band == Band::Title) {
+        look.halo_pad + 4
+    } else {
+        look.halo_pad + look.margin
+    }
+}
+
+fn size(panel: &Panel, look: &Look) -> (u32, u32) {
+    if look.pill {
+        // Left amber bar (4) + left/right padding + text columns.
+        let width = 4 + 2 * look.margin + u32::from(panel.columns) * CELL_W;
+        let height = panel.rows.iter().map(|r| row_height(&r.band, look)).sum::<u32>().max(PILL_H);
+        return (width, height);
+    }
+    let width = 2 * (look.halo_pad + look.margin) + u32::from(panel.columns) * CELL_W;
+    let bottom_pad = if panel.rows.last().is_some_and(|r| r.band == Band::Footer) {
+        look.halo_pad + 6
+    } else {
+        look.halo_pad + look.margin
+    };
+    let height = top(panel, look)
+        + bottom_pad
+        + panel.rows.iter().map(|r| row_height(&r.band, look)).sum::<u32>();
+    (width, height)
+}
+
+/// Largest whole scale at which the menu's panel fits the output; 0 if it does not fit at 1.
+fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
+    let (w, h) = size(panel, &Look::menu(1));
+    let mut s = (height / 1080).max(1);
+    while s > 0 && (w * s > width || h * s > height) {
+        s -= 1;
+    }
+    s
+}
+
+/// A panel drawn: `width` x `height` pixels, straight RGBA, rows top to bottom.
+pub(crate) struct Picture {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<[u8; 4]>,
+    /// True when the picture contains transparent corners / translucent glass
+    /// meant to be alpha-blended onto the live back buffer.
+    pub(crate) alpha_blend: bool,
+}
+
+// ---------------------------------------------------------------------------
+// SDF Glass Canvas Primitives (ported cleanly from Xiaohu v2.3.1 glass UI)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+#[inline]
+fn sd_triangle(px: f32, py: f32, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> f32 {
+    let e0 = (p1.0 - p0.0, p1.1 - p0.1);
+    let e1 = (p2.0 - p1.0, p2.1 - p1.1);
+    let e2 = (p0.0 - p2.0, p0.1 - p2.1);
+    let v0 = (px - p0.0, py - p0.1);
+    let v1 = (px - p1.0, py - p1.1);
+    let v2 = (px - p2.0, py - p2.1);
+    let clamp01 = |t: f32| t.clamp(0.0, 1.0);
+    let t0 = clamp01((v0.0 * e0.0 + v0.1 * e0.1) / (e0.0 * e0.0 + e0.1 * e0.1).max(1e-6));
+    let t1 = clamp01((v1.0 * e1.0 + v1.1 * e1.1) / (e1.0 * e1.0 + e1.1 * e1.1).max(1e-6));
+    let t2 = clamp01((v2.0 * e2.0 + v2.1 * e2.1) / (e2.0 * e2.0 + e2.1 * e2.1).max(1e-6));
+    let pq0 = (v0.0 - e0.0 * t0, v0.1 - e0.1 * t0);
+    let pq1 = (v1.0 - e1.0 * t1, v1.1 - e1.1 * t1);
+    let pq2 = (v2.0 - e2.0 * t2, v2.1 - e2.1 * t2);
+    let s = (e0.0 * e2.1 - e0.1 * e2.0).signum();
+    let d0 = (pq0.0 * pq0.0 + pq0.1 * pq0.1, s * (v0.0 * e0.1 - v0.1 * e0.0));
+    let d1 = (pq1.0 * pq1.0 + pq1.1 * pq1.1, s * (v1.0 * e1.1 - v1.1 * e1.0));
+    let d2 = (pq2.0 * pq2.0 + pq2.1 * pq2.1, s * (v2.0 * e2.1 - v2.1 * e2.0));
+    let d_sq = d0.0.min(d1.0).min(d2.0);
+    let d_s = d0.1.min(d1.1).min(d2.1);
+    -d_sq.sqrt() * d_s.signum()
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    [
+        lerp_u8(a[0], b[0], t),
+        lerp_u8(a[1], b[1], t),
+        lerp_u8(a[2], b[2], t),
+        lerp_u8(a[3], b[3], t),
+    ]
+}
+
+struct Canvas<'a> {
+    pixels: &'a mut [[u8; 4]],
+    width: i32,
+    height: i32,
+}
+
+impl<'a> Canvas<'a> {
+    #[inline]
+    fn blend_px(&mut self, x: i32, y: i32, src: [u8; 4]) {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height || src[3] == 0 {
+            return;
+        }
+        let idx = (y * self.width + x) as usize;
+        let dst = self.pixels[idx];
+        let sa = u32::from(src[3]);
+        if sa == 255 || dst[3] == 0 {
+            self.pixels[idx] = src;
+            return;
+        }
+        let da = u32::from(dst[3]);
+        if da == 255 {
+            let inv = 255 - sa;
+            self.pixels[idx] = [
+                ((u32::from(src[0]) * sa + u32::from(dst[0]) * inv + 127) / 255) as u8,
+                ((u32::from(src[1]) * sa + u32::from(dst[1]) * inv + 127) / 255) as u8,
+                ((u32::from(src[2]) * sa + u32::from(dst[2]) * inv + 127) / 255) as u8,
+                255,
+            ];
+            return;
+        }
+        let da_rem = (da * (255 - sa) + 127) / 255;
+        let out_a = sa + da_rem;
+        if out_a == 0 {
+            return;
+        }
+        let half = out_a / 2;
+        self.pixels[idx] = [
+            ((u32::from(src[0]) * sa + u32::from(dst[0]) * da_rem + half) / out_a) as u8,
+            ((u32::from(src[1]) * sa + u32::from(dst[1]) * da_rem + half) / out_a) as u8,
+            ((u32::from(src[2]) * sa + u32::from(dst[2]) * da_rem + half) / out_a) as u8,
+            out_a.min(255) as u8,
+        ];
+    }
+
+    #[inline]
+    fn blend_cov(&mut self, x: i32, y: i32, col: [u8; 4], cov: f32) {
+        if cov <= 0.002 {
+            return;
+        }
+        let a = (f32::from(col[3]) * cov.clamp(0.0, 1.0)).round() as u8;
+        if a > 0 {
+            self.blend_px(x, y, [col[0], col[1], col[2], a]);
+        }
+    }
+
+    fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
+        let x0 = x0.clamp(0, self.width);
+        let x1 = x1.clamp(0, self.width);
+        let y0 = y0.clamp(0, self.height);
+        let y1 = y1.clamp(0, self.height);
+        if x0 >= x1 || y0 >= y1 || col[3] == 0 {
+            return;
+        }
+        if col[3] == 255 {
+            for y in y0..y1 {
+                let row = (y * self.width) as usize;
+                self.pixels[row + x0 as usize..row + x1 as usize].fill(col);
+            }
+            return;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_px(x, y, col);
+            }
+        }
+    }
+
+    fn round_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        fill: [u8; 4],
+        border_w: f32,
+        border_col: [u8; 4],
+    ) {
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+        let (cx, cy, hx, hy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, w * 0.5, h * 0.5);
+        let ix0 = (x0 - 1.0).floor().max(0.0) as i32;
+        let iy0 = (y0 - 1.0).floor().max(0.0) as i32;
+        let ix1 = (x1 + 1.0).ceil().min(self.width as f32) as i32;
+        let iy1 = (y1 + 1.0).ceil().min(self.height as f32) as i32;
+        let inset = r.max(border_w) + 2.0;
+        let (core_x0, core_x1) = ((x0 + inset).ceil() as i32, (x1 - inset).floor() as i32);
+        let (core_y0, core_y1) = ((y0 + inset).ceil() as i32, (y1 - inset).floor() as i32);
+        let has_core = core_x0 < core_x1 && core_y0 < core_y1;
+
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            let in_core_y = has_core && y >= core_y0 && y < core_y1;
+            let mut x = ix0;
+            while x < ix1 {
+                if in_core_y && x == core_x0 {
+                    if fill[3] > 0 {
+                        self.fill_rect(core_x0, y, core_x1, y + 1, fill);
+                    }
+                    x = core_x1;
+                    continue;
+                }
+                let px = x as f32 + 0.5;
+                let d = sd_round_rect(px, py, cx, cy, hx, hy, r);
+                if d < 0.5 {
+                    let c_out = (0.5 - d).clamp(0.0, 1.0);
+                    if border_w > 0.0 && border_col[3] > 0 {
+                        let c_in = (0.5 - (d + border_w)).clamp(0.0, 1.0);
+                        if fill[3] > 0 && c_in > 0.002 {
+                            self.blend_cov(x, y, fill, c_in);
+                        }
+                        let c_bd = (c_out - c_in).max(0.0);
+                        if c_bd > 0.002 {
+                            self.blend_cov(x, y, border_col, c_bd);
+                        }
+                    } else if fill[3] > 0 {
+                        self.blend_cov(x, y, fill, c_out);
+                    }
+                }
+                x += 1;
+            }
+        }
+    }
+
+    fn round_rect_hgrad(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        left_fill: [u8; 4],
+        right_fill: [u8; 4],
+        border_w: f32,
+        border_col: [u8; 4],
+    ) {
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+        let (cx, cy, hx, hy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, w * 0.5, h * 0.5);
+        let ix0 = (x0 - 1.0).floor().max(0.0) as i32;
+        let iy0 = (y0 - 1.0).floor().max(0.0) as i32;
+        let ix1 = (x1 + 1.0).ceil().min(self.width as f32) as i32;
+        let iy1 = (y1 + 1.0).ceil().min(self.height as f32) as i32;
+        let inset = r.max(border_w) + 2.0;
+        let (core_x0, core_x1) = ((x0 + inset).ceil() as i32, (x1 - inset).floor() as i32);
+        let (core_y0, core_y1) = ((y0 + inset).ceil() as i32, (y1 - inset).floor() as i32);
+        let has_core = core_x0 < core_x1 && core_y0 < core_y1;
+
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            let in_core_y = has_core && y >= core_y0 && y < core_y1;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let t = ((px - x0) / w).clamp(0.0, 1.0);
+                let fill = lerp_rgba(left_fill, right_fill, t);
+                if in_core_y && x >= core_x0 && x < core_x1 {
+                    self.blend_px(x, y, fill);
+                    continue;
+                }
+                let d = sd_round_rect(px, py, cx, cy, hx, hy, r);
+                if d < 0.5 {
+                    let c_out = (0.5 - d).clamp(0.0, 1.0);
+                    if border_w > 0.0 && border_col[3] > 0 {
+                        let c_in = (0.5 - (d + border_w)).clamp(0.0, 1.0);
+                        if c_in > 0.002 {
+                            self.blend_cov(x, y, fill, c_in);
+                        }
+                        let c_bd = (c_out - c_in).max(0.0);
+                        if c_bd > 0.002 {
+                            self.blend_cov(x, y, border_col, c_bd);
+                        }
+                    } else {
+                        self.blend_cov(x, y, fill, c_out);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
+        let ix0 = (cx - r - 1.0).floor().max(0.0) as i32;
+        let iy0 = (cy - r - 1.0).floor().max(0.0) as i32;
+        let ix1 = (cx + r + 1.0).ceil().min(self.width as f32) as i32;
+        let iy1 = (cy + r + 1.0).ceil().min(self.height as f32) as i32;
+        for y in iy0..iy1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in ix0..ix1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let d = (dx * dx + dy * dy).sqrt() - r;
+                if d < 0.5 {
+                    self.blend_cov(x, y, col, 0.5 - d);
+                }
+            }
+        }
+    }
+
+    fn glow_dot(&mut self, cx: f32, cy: f32, r: f32, halo: f32, col: [u8; 4]) {
+        let pad = r + halo + 1.0;
+        let ix0 = (cx - pad).floor().max(0.0) as i32;
+        let iy0 = (cy - pad).floor().max(0.0) as i32;
+        let ix1 = (cx + pad).ceil().min(self.width as f32) as i32;
+        let iy1 = (cy + pad).ceil().min(self.height as f32) as i32;
+        for y in iy0..iy1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in ix0..ix1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let d = (dx * dx + dy * dy).sqrt() - r;
+                if d < 0.5 {
+                    self.blend_cov(x, y, col, 0.5 - d);
+                } else if d < halo {
+                    let t = (1.0 - d / halo).clamp(0.0, 1.0);
+                    let a = (t * t * 110.0).round() as u8;
+                    if a > 0 {
+                        self.blend_px(x, y, [col[0], col[1], col[2], a]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_triangle(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), col: [u8; 4]) {
+        let ix0 = (p0.0.min(p1.0).min(p2.0) - 1.5).floor().max(0.0) as i32;
+        let iy0 = (p0.1.min(p1.1).min(p2.1) - 1.5).floor().max(0.0) as i32;
+        let ix1 = (p0.0.max(p1.0).max(p2.0) + 1.5).ceil().min(self.width as f32) as i32;
+        let iy1 = (p0.1.max(p1.1).max(p2.1) + 1.5).ceil().min(self.height as f32) as i32;
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let d = sd_triangle(px, py, p0, p1, p2);
+                if d < 0.5 {
+                    self.blend_cov(x, y, col, 0.5 - d);
+                }
+            }
+        }
+    }
+
+    /// Xiaohu translucent obsidian glass panel: soft golden outer halo,
+    /// obsidian charcoal glass (`alpha ~234`) with warm Xiaohu top/emblem/bottom
+    /// ambient glow, and metallic brushed-gold rim border.
+    fn draw_obsidian_glass_panel(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, s: f32) {
+        let (w, h) = (x1 - x0, y1 - y0);
+        let (cx, cy, hx, hy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, w * 0.5, h * 0.5);
+        let border_w = (1.6 * s).max(1.0);
+        let halo_r = (8.5 * s).max(4.0);
+
+        let ix0 = (x0 - halo_r - 1.0).floor().max(0.0) as i32;
+        let iy0 = (y0 - halo_r - 1.0).floor().max(0.0) as i32;
+        let ix1 = (x1 + halo_r + 1.0).ceil().min(self.width as f32) as i32;
+        let iy1 = (y1 + halo_r + 1.0).ceil().min(self.height as f32) as i32;
+
+        let inset = r + border_w + 2.0;
+        let (core_x0, core_x1) = ((x0 + inset).ceil() as i32, (x1 - inset).floor() as i32);
+        let (core_y0, core_y1) = ((y0 + inset).ceil() as i32, (y1 - inset).floor() as i32);
+
+        let panel_fill = |px: f32, py: f32| -> [u8; 4] {
+            let nx = ((px - x0) / w).clamp(0.0, 1.0);
+            let ny = ((py - y0) / h).clamp(0.0, 1.0);
+            let top_glow =
+                (1.0 - (ny * 5.5).min(1.0)).powi(2) * (0.45 + 0.55 * (1.0 - ((nx - 0.30).abs() * 2.2).min(1.0)));
+            let emb_dx = (nx - 0.08) * 3.8;
+            let emb_dy = (ny - 0.05) * 6.0;
+            let emb_glow = (1.0 - (emb_dx * emb_dx + emb_dy * emb_dy).min(1.0)).powi(2) * 0.65;
+            let bot_glow = ((ny - 0.84) / 0.16).clamp(0.0, 1.0).powi(2) * 0.30;
+            let warm = (top_glow + emb_glow + bot_glow).min(1.0);
+            [
+                (13.0 + warm * 24.0 + (1.0 - ny) * 3.0).min(255.0) as u8,
+                (17.0 + warm * 15.0 + (1.0 - ny) * 3.0).min(255.0) as u8,
+                (25.0 + warm * 4.0 + (1.0 - ny) * 4.0).min(255.0) as u8,
+                234,
+            ]
+        };
+
+        let border_color = |px: f32, py: f32| -> [u8; 4] {
+            let nx = ((px - x0) / w).clamp(0.0, 1.0);
+            let ny = ((py - y0) / h).clamp(0.0, 1.0);
+            let top_edge = (1.0 - (ny * 8.0).min(1.0)).powi(2);
+            let bot_edge = ((ny - 0.88) / 0.12).clamp(0.0, 1.0).powi(2);
+            let top_spec = top_edge * (1.0 - ((nx - 0.50).abs() * 2.1).min(1.0)).powi(2);
+            let shine = (top_edge * 0.72 + bot_edge * 0.52 + top_spec * 0.45).clamp(0.0, 1.0);
+            [
+                lerp_u8(172, 255, shine),
+                lerp_u8(126, 214, shine),
+                lerp_u8(62, 122, shine),
+                lerp_u8(182, 248, shine),
+            ]
+        };
+
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            let ny = ((py - y0) / h).clamp(0.0, 1.0);
+            let in_core_y = y >= core_y0 && y < core_y1;
+            let row = (y * self.width) as usize;
+            if in_core_y && ny > 0.22 && ny < 0.84 {
+                let lift = (1.0 - ny) * 3.0;
+                let flat = [(13.0 + lift) as u8, (17.0 + lift) as u8, (25.0 + (1.0 - ny) * 4.0) as u8, 234];
+                let mut x = ix0;
+                while x < ix1 {
+                    if x == core_x0 && core_x0 < core_x1 {
+                        self.pixels[row + core_x0 as usize..row + core_x1 as usize].fill(flat);
+                        x = core_x1;
+                        continue;
+                    }
+                    let px = x as f32 + 0.5;
+                    let d = sd_round_rect(px, py, cx, cy, hx, hy, r);
+                    if d <= halo_r {
+                        if d > 0.5 {
+                            let t = (1.0 - d / halo_r).clamp(0.0, 1.0);
+                            let a = (t * t * 20.0).round() as u8;
+                            if a > 0 {
+                                self.blend_px(x, y, [248, 174, 52, a]);
+                            }
+                        } else {
+                            let c_out = (0.5 - d).clamp(0.0, 1.0);
+                            let c_in = (0.5 - (d + border_w)).clamp(0.0, 1.0);
+                            if c_in > 0.002 {
+                                self.blend_cov(x, y, flat, c_in);
+                            }
+                            let c_bd = (c_out - c_in).max(0.0);
+                            if c_bd > 0.002 {
+                                self.blend_cov(x, y, border_color(px, py), c_bd);
+                            }
+                        }
+                    }
+                    x += 1;
+                }
+                continue;
+            }
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                if in_core_y && x >= core_x0 && x < core_x1 {
+                    self.pixels[row + x as usize] = panel_fill(px, py);
+                    continue;
+                }
+                let d = sd_round_rect(px, py, cx, cy, hx, hy, r);
+                if d > halo_r {
+                    continue;
+                }
+                if d > 0.5 {
+                    let t = (1.0 - d / halo_r).clamp(0.0, 1.0);
+                    let nx = ((px - x0) / w).clamp(0.0, 1.0);
+                    let boost = if ny < 0.10 {
+                        0.85 + 0.70 * (1.0 - ((nx - 0.50).abs() * 2.1).min(1.0)).powi(2)
+                    } else if ny > 0.90 {
+                        0.75 + 0.45 * (1.0 - ((nx - 0.50).abs() * 2.0).min(1.0))
+                    } else {
+                        0.45
+                    };
+                    let a = (t * t * 48.0 * boost).round().clamp(0.0, 88.0) as u8;
+                    if a > 0 {
+                        self.blend_px(x, y, [252, 184, 62, a]);
+                    }
+                    continue;
+                }
+                let c_out = (0.5 - d).clamp(0.0, 1.0);
+                let c_in = (0.5 - (d + border_w)).clamp(0.0, 1.0);
+                let fill = panel_fill(px, py);
+                if c_in > 0.002 {
+                    self.blend_cov(x, y, fill, c_in);
+                }
+                let c_bd = (c_out - c_in).max(0.0);
+                if c_bd > 0.002 {
+                    self.blend_cov(x, y, border_color(px, py), c_bd);
+                }
+            }
+        }
+    }
+
+    /// Geometric Xiaohu V-wing amber emblem for the header bar.
+    fn draw_xiaohu_emblem(&mut self, cx: f32, cy: f32, s: f32) {
+        self.glow_dot(cx, cy, 3.5 * s, 16.0 * s, [248, 174, 36, 92]);
+        let gold_hi = [255, 218, 104, 255];
+        let gold_mid = [250, 176, 34, 255];
+        let gold_deep = [234, 138, 18, 255];
+
+        let apex_l = (cx - 2.0 * s, cy + 7.6 * s);
+        let apex_r = (cx + 2.0 * s, cy + 7.6 * s);
+        let notch = (cx, cy + 1.6 * s);
+
+        let l_out = (cx - 11.5 * s, cy - 6.8 * s);
+        let l_in = (cx - 5.6 * s, cy - 6.8 * s);
+        self.fill_triangle(l_out, l_in, notch, gold_mid);
+        self.fill_triangle(l_out, notch, apex_l, gold_deep);
+        self.fill_triangle(apex_l, notch, apex_r, gold_mid);
+
+        let r_out = (cx + 11.5 * s, cy - 6.8 * s);
+        let r_in = (cx + 5.6 * s, cy - 6.8 * s);
+        self.fill_triangle(r_out, r_in, notch, gold_hi);
+        self.fill_triangle(r_out, notch, apex_r, gold_mid);
+
+        self.fill_triangle(
+            (cx - 2.8 * s, cy - 6.8 * s),
+            (cx + 2.8 * s, cy - 6.8 * s),
+            (cx, cy - 2.8 * s),
+            gold_hi,
+        );
+    }
+
+    /// Glowing emerald (ON) or obsidian slate (OFF) rounded toggle switch.
+    fn draw_toggle_switch(&mut self, x0: f32, cy: f32, s: f32, on: bool) {
+        let w = 34.0 * s;
+        let h = 16.0 * s;
+        let r = h * 0.5;
+        let y0 = cy - r;
+        let y1 = cy + r;
+        let x1 = x0 + w;
+
+        if on {
+            self.round_rect(
+                x0 - 2.0 * s,
+                y0 - 2.0 * s,
+                x1 + 2.0 * s,
+                y1 + 2.0 * s,
+                r + 2.0 * s,
+                [34, 212, 102, 52],
+                0.0,
+                [0; 4],
+            );
+            self.round_rect_hgrad(
+                x0,
+                y0,
+                x1,
+                y1,
+                r,
+                [24, 178, 84, 255],
+                [52, 228, 118, 255],
+                (1.1 * s).max(1.0),
+                [112, 248, 162, 225],
+            );
+            let knob_x = x1 - r;
+            self.fill_circle(knob_x, cy + 0.6 * s, r - 2.2 * s, [12, 48, 24, 115]);
+            self.fill_circle(knob_x, cy, r - 2.4 * s, [252, 254, 255, 255]);
+        } else {
+            self.round_rect(
+                x0,
+                y0,
+                x1,
+                y1,
+                r,
+                [24, 30, 42, 245],
+                (1.1 * s).max(1.0),
+                [84, 96, 118, 220],
+            );
+            let knob_x = x0 + r;
+            self.fill_circle(knob_x, cy + 0.6 * s, r - 2.2 * s, [8, 10, 16, 125]);
+            self.fill_circle(knob_x, cy, r - 2.5 * s, [176, 188, 208, 255]);
+        }
+    }
+
+    /// Full-bleed Xiaohu corner obsidian + warm amber pill backdrop (zero black
+    /// corners under `CopyTextureRegion`, `0.000 ms` GPU cost when menu is closed).
+    fn draw_pill_backdrop(&mut self, s: f32) {
+        let (pw, ph) = (self.width, self.height);
+        let border = (1.0 * s).round().max(1.0) as i32;
+        let bar_w = (4.0 * s).round().max(2.0) as i32;
+
+        for y in 0..ph {
+            let t = y as f32 / ph.max(1) as f32;
+            let col = lerp_rgba([20, 25, 36, 255], [11, 15, 23, 255], t);
+            self.fill_rect(0, y, pw, y + 1, col);
+        }
+        // Subtle warm amber top-left inner sheen beside the amber bar.
+        let sheen_w = (44.0 * s).round() as i32;
+        for x in bar_w..(bar_w + sheen_w).min(pw) {
+            let t = 1.0 - (x - bar_w) as f32 / sheen_w.max(1) as f32;
+            let a = (t * t * 38.0).round() as u8;
+            if a > 0 {
+                self.fill_rect(x, 0, x + 1, ph, [245, 168, 36, a]);
+            }
+        }
+        // Hairline borders + amber top sheen.
+        self.fill_rect(bar_w, 0, pw, border, BORDER_SLATE);
+        let top_sheen = (54.0 * s).round() as i32;
+        for x in bar_w..(bar_w + top_sheen).min(pw) {
+            let t = 1.0 - (x - bar_w) as f32 / top_sheen.max(1) as f32;
+            let a = (t * 175.0).round() as u8;
+            if a > 0 {
+                self.fill_rect(x, 0, x + 1, border, [252, 188, 56, a]);
+            }
+        }
+        self.fill_rect(bar_w, ph - border, pw, ph, BORDER_SLATE);
+        self.fill_rect(pw - border, 0, pw, ph, [72, 84, 108, 240]);
+        // Glowing warm amber left bar.
+        for y in 0..ph {
+            let t = y as f32 / ph.max(1) as f32;
+            let bar_col = lerp_rgba([255, 200, 68, 255], [238, 150, 14, 255], t);
+            self.fill_rect(0, y, bar_w, y + 1, bar_col);
+        }
+    }
+
+    /// Full-bleed obsidian + amber corner/top telemetry card backdrop.
+    fn draw_card_backdrop(&mut self, s: f32) {
+        let (pw, ph) = (self.width, self.height);
+        let border = (1.0 * s).round().max(1.0) as i32;
+        let bar_w = (3.0 * s).round().max(2.0) as i32;
+        for y in 0..ph {
+            let t = y as f32 / ph.max(1) as f32;
+            let col = lerp_rgba([18, 22, 32, 255], [11, 14, 21, 255], t);
+            self.fill_rect(0, y, pw, y + 1, col);
+        }
+        self.fill_rect(0, 0, pw, border, [186, 134, 52, 230]);
+        self.fill_rect(0, ph - border, pw, ph, BORDER_SLATE);
+        self.fill_rect(pw - border, 0, pw, ph, BORDER_SLATE);
+        for y in 0..ph {
+            let t = y as f32 / ph.max(1) as f32;
+            let bar_col = lerp_rgba([255, 198, 66, 255], [226, 142, 22, 255], t);
+            self.fill_rect(0, y, bar_w, y + 1, bar_col);
+        }
+    }
+}
+
+/// Draws `panel` using Xiaohu's obsidian + amber glass styling.
+fn raster(panel: &Panel, look: Look) -> Picture {
+    let (w, h) = size(panel, &look);
+    let px = |v: u32| look.px(v);
+    let (width, height) = (px(w).max(1), px(h).max(1));
+    let one = px(1).max(1) as i32;
+    let init = if look.glass { [0, 0, 0, 0] } else { BACKGROUND };
+    let mut pixels = vec![init; (width * height) as usize];
+    let mut c = Canvas {
+        pixels: &mut pixels,
+        width: width as i32,
+        height: height as i32,
+    };
+
+    if look.glass {
+        let pad = px(look.halo_pad) as f32;
+        c.draw_obsidian_glass_panel(
+            pad,
+            pad,
+            width as f32 - pad,
+            height as f32 - pad,
+            13.0 * look.scale,
+            look.scale,
+        );
+    } else if look.pill {
+        c.draw_pill_backdrop(look.scale);
+    } else {
+        c.draw_card_backdrop(look.scale);
+    }
+
+    let content_x0 = look.halo_pad + look.margin + if look.pill { 4 } else { 0 };
+    let inner_l = px(look.halo_pad + 2) as i32;
+    let inner_r = width as i32 - px(look.halo_pad + 2) as i32;
+
+    let mut y = top(panel, &look);
+    // Deferred text draws: (column, top_logical, big, text, rgb, bold, x_offset_px)
+    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3], bool, i32)> = Vec::new();
+
+    for row in &panel.rows {
+        let rh = row_height(&row.band, &look);
+        let (y0, y1) = (px(y) as i32, px(y + rh) as i32);
+        let rcy = (y0 + y1) as f32 * 0.5;
+        let mut title_x_shift = 0i32;
+
+        match &row.band {
+            Band::Title => {
+                // Header hairline separator + Xiaohu geometric V-wing emblem on the left.
+                c.fill_rect(inner_l + px(8) as i32, y1 - one, inner_r - px(8) as i32, y1, [74, 86, 110, 175]);
+                let emb_cx = px(look.halo_pad + look.margin) as f32 + 12.0 * look.scale;
+                c.draw_xiaohu_emblem(emb_cx, rcy, look.scale);
+                title_x_shift = (24.0 * look.scale).round() as i32;
+            }
+            Band::Section => {
+                let lx = px(content_x0) as i32;
+                let rx = width as i32 - px(look.halo_pad + look.margin) as i32;
+                let bar_w = (3.0 * look.scale).round().max(2.0) as i32;
+                c.fill_rect(lx, y0 + px(5) as i32, lx + bar_w, y1 - px(5) as i32, [248, 178, 46, 255]);
+                c.fill_rect(lx, y1 - one, rx, y1, AMBER_RULE);
+            }
+            Band::Selected => {
+                let lx = px(look.halo_pad + look.margin / 2) as f32;
+                let rx = width as f32 - px(look.halo_pad + look.margin / 2) as f32;
+                c.round_rect_hgrad(
+                    lx,
+                    (y0 + one) as f32,
+                    rx,
+                    (y1 - one) as f32,
+                    6.5 * look.scale,
+                    [62, 45, 22, 238],
+                    [34, 28, 22, 226],
+                    (1.35 * look.scale).max(1.0),
+                    [248, 174, 44, 255],
+                );
+            }
+            Band::Toggle { selected, on, toggle_col } => {
+                if *selected {
+                    let lx = px(look.halo_pad + look.margin / 2) as f32;
+                    let rx = width as f32 - px(look.halo_pad + look.margin / 2) as f32;
+                    c.round_rect_hgrad(
+                        lx,
+                        (y0 + one) as f32,
+                        rx,
+                        (y1 - one) as f32,
+                        6.5 * look.scale,
+                        [62, 45, 22, 238],
+                        [34, 28, 22, 226],
+                        (1.35 * look.scale).max(1.0),
+                        [248, 174, 44, 255],
+                    );
+                }
+                let tx = px(content_x0 + u32::from(*toggle_col) * CELL_W) as f32;
+                c.draw_toggle_switch(tx, rcy, look.scale, *on);
+            }
+            Band::Pill => {
+                // Vertical separator before `FG:` if present.
+                for span in &row.spans {
+                    if span.text.starts_with("FG:") && span.column >= 2 {
+                        let sep_x = px(content_x0 + u32::from(span.column) * CELL_W - CELL_W / 2) as i32;
+                        let pad = px(6) as i32;
+                        c.fill_rect(sep_x, y0 + pad, sep_x + one, (y1 - pad).max(y0 + pad + 1), [76, 90, 114, 215]);
+                    }
+                }
+            }
+            Band::Notice { amber } => {
+                let lx = px(look.halo_pad + look.margin / 2) as f32;
+                let rx = width as f32 - px(look.halo_pad + look.margin / 2) as f32;
+                let (fill, border) = if *amber {
+                    ([46, 34, 16, 215], [220, 158, 48, 210])
+                } else {
+                    ([18, 25, 38, 210], [66, 82, 110, 185])
+                };
+                c.round_rect(
+                    lx,
+                    (y0 + one) as f32,
+                    rx,
+                    (y1 - one) as f32,
+                    5.5 * look.scale,
+                    fill,
+                    (1.0 * look.scale).max(1.0),
+                    border,
+                );
+            }
+            Band::Footer => {
+                let lx = px(look.halo_pad + look.margin) as i32;
+                let rx = width as i32 - px(look.halo_pad + look.margin) as i32;
+                c.fill_rect(lx, y0, rx, y0 + one, [58, 68, 88, 165]);
+            }
+            Band::Rule => {
+                let line = px(y + rh / 2) as i32;
+                let lx = px(look.halo_pad + look.margin) as i32;
+                let rx = width as i32 - px(look.halo_pad + look.margin) as i32;
+                c.fill_rect(lx, line, rx, line + one, RULE_COL);
+            }
+            Band::Bars(bars) => {
+                let (left, right) = (content_x0, w - look.halo_pad - look.margin);
+                let base = y + rh - 1;
+                c.fill_rect(px(left) as i32, px(base) as i32, px(right) as i32, y1, RULE_COL);
+                let shown = bars.len().min(((right - left) / 3) as usize);
+                let mut x = right - shown as u32 * 3;
+                for &(tall, tone_of) in &bars[bars.len() - shown..] {
+                    let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
+                    let rgb = tone(tone_of);
+                    c.fill_rect(
+                        px(x) as i32,
+                        px(base - bar) as i32,
+                        px(x + 2) as i32,
+                        px(base) as i32,
+                        [rgb[0], rgb[1], rgb[2], 255],
+                    );
+                    x += 3;
+                }
+                y += rh;
+                continue;
+            }
+            Band::Meter { parts, mark, thick } => {
+                let (left, right) = (px(content_x0) as i32, px(w - look.halo_pad - look.margin) as i32);
+                let (mtop, mbot) = (px(y + 1) as i32, px(y + 1 + u32::from(*thick)) as i32);
+                let mbot = mbot.max(mtop + 1);
+                c.fill_rect(left, mtop, right, mbot, RULE_COL);
+                let span_w = (right - left).max(1) as u64;
+                let along = |at: u64| left + (at * span_w / u64::from(u16::MAX)) as i32;
+                let mut at = 0u64;
+                for &(len, colour) in parts {
+                    let next = (at + u64::from(len)).min(u64::from(u16::MAX));
+                    c.fill_rect(along(at), mtop, along(next), mbot, [colour[0], colour[1], colour[2], 255]);
+                    at = next;
+                }
+                if let Some(mark) = mark {
+                    let x = along(u64::from(*mark)).min(right - one);
+                    c.fill_rect(x, y0, x + one, y1, MARK);
+                }
+                y += rh;
+                continue;
+            }
+            Band::Plain | Band::Head => {}
+        }
+
+        let head = row.band == Band::Head;
+        let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
+        for (n, span) in row.spans.iter().enumerate() {
+            let (big, at) = match (head, n) {
+                (true, 0) => (2, first),
+                (true, _) => (1, first + 14),
+                (false, _) => (1, first),
+            };
+            let shift = if matches!(row.band, Band::Title) && n == 0 {
+                title_x_shift
+            } else {
+                0
+            };
+            let bold = is_bold_tone(span.tone, &row.band);
+            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone), bold, shift));
+        }
+        y += rh;
+    }
+
+    let is_zh_tw = xiaohu_core::i18n::language() == "zh-TW";
+    for (column, top_y, big, text, colour, bold, x_shift) in texts {
+        let mut col = column;
+        for ch in text.chars() {
+            let cw = xiaohu_core::i18n::char_width(ch) as u32 * big;
+            if col + cw > u32::from(panel.columns) {
+                break;
+            }
+            if ch == ' ' {
+                col += cw;
+                continue;
+            }
+            let left = content_x0 + col * CELL_W;
+            let x0 = (px(left) as i32 + x_shift).max(0) as u32;
+            let y0 = px(top_y);
+            let cell_w_px = px(cw * CELL_W).max(1);
+            let cell_h_px = px(GLYPH_H * big).max(1);
+
+            let mask = if ch.is_ascii() {
+                font::rasterize_ascii(ch, cell_w_px, cell_h_px, bold)
+            } else {
+                font::rasterize_unicode(ch, cell_w_px, cell_h_px, is_zh_tw)
+            };
+
+            if let Some(mask) = mask {
+                let x1 = (x0 + cell_w_px).min(width);
+                let y1 = (y0 + cell_h_px).min(height);
+                for py in y0..y1 {
+                    let my = (py - y0) as usize;
+                    for px_i in x0..x1 {
+                        let mx = (px_i - x0) as usize;
+                        let alpha = mask[my * cell_w_px as usize + mx];
+                        if alpha > 0 {
+                            c.blend_px(px_i as i32, py as i32, [colour[0], colour[1], colour[2], alpha]);
+                        }
+                    }
+                }
+            } else if ch.is_ascii() {
+                // Fallback to built-in Scale2x bitmap font when GDI is unavailable.
+                let glyph = font::glyph(ch);
+                let g_left = left + big;
+                let k = look.scale * big as f32;
+                let gx0 = (px(g_left) as i32 + x_shift).max(0) as u32;
+                let gx1 = ((px(g_left + glyph[0].len() as u32 * big) as i32 + x_shift).max(0) as u32).min(width);
+                let gy1 = px(top_y + GLYPH_H * big).min(height);
+                for py in y0..gy1 {
+                    let (v0, v1) = ((py - y0) as f32 / k, (py + 1 - y0) as f32 / k);
+                    for px_i in gx0..gx1 {
+                        let (u0, u1) = ((px_i - gx0) as f32 / k, (px_i + 1 - gx0) as f32 / k);
+                        let mut cover = 0.0f32;
+                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                                if glyph[gy][gx] {
+                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                                }
+                            }
+                        }
+                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                        if cover > 0.0 {
+                            c.blend_cov(px_i as i32, py as i32, [colour[0], colour[1], colour[2], 255], cover);
+                        }
+                    }
+                }
+            }
+            col += cw;
+        }
+    }
+
+    Picture {
+        width,
+        height,
+        pixels,
+        alpha_blend: look.glass,
+    }
+}
+
+/// How a back buffer's texel is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Texel {
+    Rgba8,
+    Bgra8,
+    Rgb10a2,
+    /// Four half floats; the colours are made linear.
+    Rgba16f,
+}
+
+impl Texel {
+    pub(crate) fn bytes(self) -> usize {
+        if self == Texel::Rgba16f { 8 } else { 4 }
+    }
+}
+
+/// An f32 in [0, 1] as an IEEE half (normal values and zero only).
+fn half(v: f32) -> u16 {
+    if v <= 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    if exp <= 0 {
+        return 0;
+    }
+    ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
+}
+
+/// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
+/// When `opaque_fallback` is true, straight-alpha pixels are composited onto
+/// deep obsidian `[14, 18, 26]` with alpha 255 so `CopyTextureRegion` produces
+/// a clean opaque panel if hardware alpha blending is unavailable.
+///
+/// # Safety
+/// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
+/// at least `picture.width * texel.bytes()`.
+pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize, opaque_fallback: bool) {
+    let linear = |v: u8| {
+        let c = f32::from(v) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    for y in 0..picture.height as usize {
+        let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
+        // SAFETY: inside the caller's rows.
+        let out = unsafe { to.add(y * pitch) };
+        for (x, &[mut r, mut g, mut b, mut a]) in row.iter().enumerate() {
+            if opaque_fallback && a < 255 {
+                let sa = u32::from(a);
+                let inv = 255 - sa;
+                r = ((u32::from(r) * sa + 14 * inv + 127) / 255) as u8;
+                g = ((u32::from(g) * sa + 18 * inv + 127) / 255) as u8;
+                b = ((u32::from(b) * sa + 26 * inv + 127) / 255) as u8;
+                a = 255;
+            }
+            // SAFETY: as above; `x` is below the width.
+            unsafe {
+                match texel {
+                    Texel::Rgba8 => out.add(4 * x).cast::<[u8; 4]>().write_unaligned([r, g, b, a]),
+                    Texel::Bgra8 => out.add(4 * x).cast::<[u8; 4]>().write_unaligned([b, g, r, a]),
+                    Texel::Rgb10a2 => {
+                        let ten = |v: u8| u32::from(v) * 1023 / 255;
+                        let a2: u32 = if a == 0 {
+                            0
+                        } else if a < 96 {
+                            1
+                        } else if a < 245 {
+                            2
+                        } else {
+                            3
+                        };
+                        let v = ten(r) | (ten(g) << 10) | (ten(b) << 20) | (a2 << 30);
+                        out.add(4 * x).cast::<u32>().write_unaligned(v);
+                    }
+                    Texel::Rgba16f => {
+                        let v = [
+                            half(linear(r)),
+                            half(linear(g)),
+                            half(linear(b)),
+                            half(f32::from(a) / 255.0),
+                        ];
+                        out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn picture(
+    place: Place,
+    drawn: u64,
+    draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
+) -> Option<(u64, Picture, u32)> {
+    let (number, panel) = {
+        let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+        let (number, panel) = panel.as_ref()?;
+        if *number == drawn {
+            return None;
+        }
+        (*number, panel.clone())
+    };
+    let (picture, inset) = draw(&panel)?;
+    Some((number, picture, inset))
+}
+
+fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
+    let (w, h) = (picture.width as usize, picture.height as usize);
+    let nw = ((w as f32 * fx).round() as usize).clamp(1, w.max(1));
+    let nh = ((h as f32 * fy).round() as usize).clamp(1, h.max(1));
+    if nw == w && nh == h {
+        return picture;
+    }
+    fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+        let step = from as f32 / to as f32;
+        (0..to)
+            .map(|i| {
+                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+                (a.floor() as usize..(b.ceil() as usize).min(from))
+                    .map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a)))
+                    .filter(|&(_, wt)| wt > 0.0)
+                    .map(|(j, wt)| (j, wt / step))
+                    .collect()
+            })
+            .collect()
+    }
+    let (wx, wy) = (weights(w, nw), weights(h, nh));
+    let mut across = vec![[0f32; 4]; nw * h];
+    for y in 0..h {
+        for (x, taps) in wx.iter().enumerate() {
+            let mut sum = [0f32; 4];
+            for &(j, wt) in taps {
+                let p = picture.pixels[y * w + j];
+                for n in 0..4 {
+                    sum[n] += f32::from(p[n]) * wt;
+                }
+            }
+            across[y * nw + x] = sum;
+        }
+    }
+    let mut pixels = vec![[0u8; 4]; nw * nh];
+    for (y, taps) in wy.iter().enumerate() {
+        for x in 0..nw {
+            let mut sum = [0f32; 4];
+            for &(j, wt) in taps {
+                let p = across[j * nw + x];
+                for n in 0..4 {
+                    sum[n] += p[n] * wt;
+                }
+            }
+            pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    Picture {
+        width: nw as u32,
+        height: nh as u32,
+        pixels,
+        alpha_blend: picture.alpha_blend,
+    }
+}
+
+fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
+    match crate::planes::aspect_viewport([width, height]) {
+        Some(vp) if width > 0 && height > 0 => (
+            ((vp.Width / width as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
+            ((vp.Height / height as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
+        ),
+        _ => (4096, 4096),
+    }
+}
+
+pub(crate) use copy::record;
+
+/// D3D12 presentation of drawn panels:
+/// - `Place::Corner` & `Place::Top`: direct `CopyTextureRegion` (`0.000 ms`, zero shaders/barriers).
+/// - `Place::Middle` (F1/F10 settings menu): lazy hardware alpha-blending (`OverlayBlitter`)
+///   for true translucent obsidian glass, subpixel rounded corners, and golden outer bloom.
+mod copy {
+    use std::sync::Mutex;
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    use super::{
+        Band, Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of,
+    };
+
+    const BLIT_HLSL: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=2, b0, visibility=SHADER_VISIBILITY_PIXEL)"
+Texture2D<float4> hud : register(t0);
+cbuffer Params : register(b0) { float2 origin; };
+struct V { float4 pos : SV_Position; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    v.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+[RootSignature(RS)]
+float4 ps(V v) : SV_Target {
+    int2 p = int2(v.pos.xy - origin);
+    return hud.Load(int3(p, 0));
+}
+"#;
+
+    const BLIT_SLOTS: u32 = 4;
+
+    struct Blitter {
+        root: ID3D12RootSignature,
+        pso: ID3D12PipelineState,
+        heap: ID3D12DescriptorHeap,
+        step: u32,
+        slot: u32,
+        format: DXGI_FORMAT,
+        tex: Option<(ID3D12Resource, u32, u32, bool)>,
+    }
+
+    // SAFETY: D3D12 interfaces are free-threaded; mutated only under DRAWN[Middle]'s lock.
+    unsafe impl Send for Blitter {}
+
+    impl Blitter {
+        fn new(host: &crate::host::Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+            use windows::core::s;
+            let vs = crate::host::compile(BLIT_HLSL, s!("vs"), s!("vs_5_1"))?;
+            let ps = crate::host::compile(BLIT_HLSL, s!("ps"), s!("ps_5_1"))?;
+            let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            // SAFETY: live D3D12 device and valid compiled shader blobs.
+            unsafe {
+                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &ps)?;
+                let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    VS: code(&vs),
+                    PS: code(&ps),
+                    SampleMask: u32::MAX,
+                    RasterizerState: D3D12_RASTERIZER_DESC {
+                        FillMode: D3D12_FILL_MODE_SOLID,
+                        CullMode: D3D12_CULL_MODE_NONE,
+                        ..Default::default()
+                    },
+                    PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    NumRenderTargets: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                desc.RTVFormats[0] = format;
+                let rt = &mut desc.BlendState.RenderTarget[0];
+                rt.BlendEnable = true.into();
+                rt.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+                rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                rt.BlendOp = D3D12_BLEND_OP_ADD;
+                rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+                rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+                let pso: ID3D12PipelineState = host.device.CreateGraphicsPipelineState(&desc)?;
+
+                let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: BLIT_SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
+                let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                Ok(Self {
+                    root,
+                    pso,
+                    heap,
+                    step,
+                    slot: 0,
+                    format,
+                    tex: None,
+                })
+            }
+        }
+
+        fn ensure_tex(
+            &mut self,
+            host: &crate::host::Host,
+            w: u32,
+            h: u32,
+        ) -> windows::core::Result<(ID3D12Resource, bool, u32)> {
+            let need_new = self.tex.as_ref().is_none_or(|(_, tw, th, _)| *tw != w || *th != h);
+            if need_new {
+                let mut tex: Option<ID3D12Resource> = None;
+                // SAFETY: live device creating a standard 2D texture for overlay blending.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(w),
+                            Height: h,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: self.format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut tex,
+                    )?;
+                }
+                let tex = tex.ok_or_else(windows::core::Error::empty)?;
+                self.slot = (self.slot + 1) % BLIT_SLOTS;
+                let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: self.format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                // SAFETY: valid ring slot in our shader-visible SRV heap.
+                unsafe {
+                    let base = self.heap.GetCPUDescriptorHandleForHeapStart();
+                    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: base.ptr + (self.slot * self.step) as usize,
+                    };
+                    host.device.CreateShaderResourceView(Some(&tex), Some(&srv_desc), cpu);
+                }
+                self.tex = Some((tex, w, h, false));
+            }
+            let (tex, _, _, used) = self.tex.as_ref().expect("set above");
+            Ok((tex.clone(), *used, self.slot))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw(
+            &mut self,
+            host: &crate::host::Host,
+            list: &ID3D12GraphicsCommandList,
+            back: &ID3D12Resource,
+            upload: &ID3D12Resource,
+            footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            x: u32,
+            y: u32,
+            need_upload: bool,
+        ) -> Option<Vec<ID3D12Resource>> {
+            let f = footprint.Footprint;
+            let (tex, was_used, slot) = self.ensure_tex(host, f.Width, f.Height).ok()?;
+            let mut keep = Vec::with_capacity(2);
+            // SAFETY: open command list; `back` arrives & leaves in COPY_DEST.
+            unsafe {
+                if need_upload || !was_used {
+                    let before = if was_used {
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    } else {
+                        D3D12_RESOURCE_STATE_COMMON
+                    };
+                    list.ResourceBarrier(&[crate::host::transition(
+                        &tex,
+                        before,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                    };
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    list.ResourceBarrier(&[crate::host::transition(
+                        &tex,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )]);
+                    if let Some((_, _, _, used)) = self.tex.as_mut() {
+                        *used = true;
+                    }
+                    keep.push(upload.clone());
+                }
+
+                list.ResourceBarrier(&[crate::host::transition(
+                    back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                let rtv = host.rtv(0, Some(back), None);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+                list.SetGraphicsRootSignature(&self.root);
+                list.SetPipelineState(&self.pso);
+                let gpu_base = self.heap.GetGPUDescriptorHandleForHeapStart();
+                let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: gpu_base.ptr + u64::from(slot * self.step),
+                };
+                list.SetGraphicsRootDescriptorTable(0, gpu);
+                list.SetGraphicsRoot32BitConstant(1, (x as f32).to_bits(), 0);
+                list.SetGraphicsRoot32BitConstant(1, (y as f32).to_bits(), 1);
+                list.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                );
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    TopLeftX: x as f32,
+                    TopLeftY: y as f32,
+                    Width: f.Width as f32,
+                    Height: f.Height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    left: x as i32,
+                    top: y as i32,
+                    right: (x + f.Width) as i32,
+                    bottom: (y + f.Height) as i32,
+                }]);
+                list.DrawInstanced(3, 1, 0, 0);
+                list.ResourceBarrier(&[crate::host::transition(
+                    back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+            keep.push(tex);
+            Some(keep)
+        }
+    }
+
+    struct Drawn {
+        output: (u32, u32, i32, (u32, u32)),
+        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        number: u64,
+        uploaded_number: u64,
+        alpha_blend: bool,
+        blitter: Option<Blitter>,
+        blitter_failed: bool,
+        inset: u32,
+    }
+
+    const CORNER_INSET: u32 = 16;
+
+    fn corner_scale(back_height: u32) -> f32 {
+        const AT_96_DPI: f32 = 0.75;
+        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
+        let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
+        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+    }
+
+    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+
+    fn texel(format: DXGI_FORMAT) -> Option<Texel> {
+        Some(match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
+            DXGI_FORMAT_B8G8R8A8_UNORM => Texel::Bgra8,
+            DXGI_FORMAT_R10G10B10A2_UNORM => Texel::Rgb10a2,
+            DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn record(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<ID3D12Resource>> {
+        let texel = texel(format)?;
+        let mut buffers = Vec::new();
+        for &place in &PLACES {
+            if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            if let Some(mut resources) = record_one(host, list, back, format, texel, width, height, place) {
+                buffers.append(&mut resources);
+            }
+        }
+        (!buffers.is_empty()).then_some(buffers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_one(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        texel: Texel,
+        width: u32,
+        height: u32,
+        place: Place,
+    ) -> Option<Vec<ID3D12Resource>> {
+        let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let sq = squeeze_of(width, height);
+        let output = (width, height, format.0, sq);
+        if drawn.as_ref().is_some_and(|d| d.output != output) {
+            *drawn = None;
+        }
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            buffer: None,
+            number: 0,
+            uploaded_number: 0,
+            alpha_blend: false,
+            blitter: None,
+            blitter_failed: false,
+            inset: 0,
+        });
+
+        let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        let draw = |panel: &Panel| {
+            let (picture, inset) = match place {
+                Place::Middle => {
+                    let s = scale(panel, width, height);
+                    (s > 0).then_some(())?;
+                    (raster(panel, Look::menu(s)), 0)
+                }
+                Place::Corner | Place::Top => {
+                    let is_pill = panel.rows.iter().any(|r| matches!(r.band, Band::Pill));
+                    let look = Look::corner(corner_scale(height), is_pill);
+                    let (w, h) = size(panel, &look);
+                    let inset_logical = if is_pill { 12 } else { CORNER_INSET };
+                    (look.px(w + 2 * inset_logical) <= width && look.px(h + 2 * inset_logical) <= height)
+                        .then_some(())?;
+                    (raster(panel, look), look.px(inset_logical))
+                }
+            };
+            Some((squeeze(picture, fx, fy), inset))
+        };
+
+        if let Some((number, picture, inset)) = picture(place, d.number, draw) {
+            // Lazily initialize alpha-blitter ONLY for Place::Middle (settings menu).
+            let use_blitter = if picture.alpha_blend && !d.blitter_failed {
+                if d.blitter.is_none() {
+                    match Blitter::new(host, format) {
+                        Ok(b) => d.blitter = Some(b),
+                        Err(e) => {
+                            tracing::warn!(?e, "overlay: glass alpha-blitter unavailable, using opaque copy fallback");
+                            d.blitter_failed = true;
+                        }
+                    }
+                }
+                d.blitter.is_some()
+            } else {
+                false
+            };
+
+            let pitch = (picture.width as u64 * texel.bytes() as u64)
+                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+            let (resource, data) =
+                host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: format,
+                    Width: picture.width,
+                    Height: picture.height,
+                    Depth: 1,
+                    RowPitch: pitch as u32,
+                },
+            };
+            // SAFETY: fresh upload buffer sized `pitch * height`, unused yet.
+            unsafe { encode(&picture, texel, data, pitch as usize, !use_blitter) };
+            d.buffer = Some((resource, footprint));
+            d.number = number;
+            d.alpha_blend = use_blitter;
+            d.inset = inset;
+        }
+
+        let (buffer, footprint) = d.buffer.as_ref()?;
+        let f = footprint.Footprint;
+        let inset = d.inset;
+        if f.Width + inset > width || f.Height + inset > height {
+            return None;
+        }
+        let (x, y) = match place {
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Corner => (inset, inset),
+            Place::Top => ((width - f.Width) / 2, inset),
+        };
+
+        if d.alpha_blend {
+            let need_upload = d.uploaded_number != d.number;
+            let upload_buf = buffer.clone();
+            let fp = *footprint;
+            if let Some(blitter) = d.blitter.as_mut()
+                && let Some(kept) = blitter.draw(host, list, back, &upload_buf, &fp, x, y, need_upload)
+            {
+                d.uploaded_number = d.number;
+                return Some(kept);
+            }
+        }
+
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(back) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: open list; back buffer is COPY_DEST and holds the footprint at (x, y).
+        unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
+        Some(vec![buffer.clone()])
+    }
+}

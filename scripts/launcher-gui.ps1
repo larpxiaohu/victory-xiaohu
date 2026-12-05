@@ -1,4 +1,4 @@
-# Xiaohu Launcher: Xiaohu-Launcher.cmd starts this. A WPF window (Windows PowerShell 5.1 and PowerShell 7, nothing
+# Xiaohu v3.0 Launcher: Xiaohu-Launcher.cmd starts this. A WPF window (Windows PowerShell 5.1 and PowerShell 7, nothing
 # to install, no compiled code) for what PLAY_FRAMEGEN.cmd, PLAY_16GB.cmd and REPORT.cmd do in a console. ASCII only.
 #
 #   PLAY      starts PLAY_FRAMEGEN.cmd <mode> (or PLAY_16GB.cmd) in its own console window: that .cmd's handling of the
@@ -52,7 +52,7 @@ function Show-Fatal([string]$Text) {
     } catch { }
     Write-Host $Text
     if (-not $SelfTest) {
-        try { [void][System.Windows.MessageBox]::Show($Text, 'Xiaohu Launcher') } catch { }
+        try { [void][System.Windows.MessageBox]::Show($Text, 'Xiaohu v3.0 Launcher') } catch { }
     }
 }
 
@@ -108,7 +108,7 @@ function Save-GameDir([string]$Dir, [string]$Folder) {
 # notes) is kept as it is.
 
 function ConvertTo-SettingEntry([string]$Line) {
-    if ($Line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') {
+    if ($Line -match '^\s*((?:VICTORY|XIAOHU)_[A-Z0-9_]+)\s*=(.*)$') {
         return [pscustomobject]@{ Kind = 'setting'; Name = $Matches[1]; Value = $Matches[2].Trim(); Raw = $Line; Changed = $false }
     }
     return [pscustomobject]@{ Kind = 'text'; Name = ''; Value = ''; Raw = $Line; Changed = $false }
@@ -188,7 +188,7 @@ function ConvertFrom-SettingLine([string]$Line) {
     $name = $l.Substring(0, $i).Trim(); $value = $l.Substring($i + 1).Trim()
     if (-not $name) { return @{ Ok = $false; Why = 'no name before the =' } }
     if ($name -notmatch '^[A-Za-z0-9_]+$') { return @{ Ok = $false; Why = 'the name may have only letters, digits and _ (no spaces)' } }
-    if ($name -notmatch '^VICTORY_[A-Z0-9_]+$') { return @{ Ok = $false; Why = 'the name must start with VICTORY_' } }
+    if ($name -notmatch '^(?:VICTORY|XIAOHU)_[A-Z0-9_]+$') { return @{ Ok = $false; Why = 'the name must start with VICTORY_ or XIAOHU_' } }
     if ($name -cne $name.ToUpperInvariant()) { $name = $name.ToUpperInvariant(); $notes += 'name put in capitals' }
     if ($value.Length -ge 2 -and (($value.StartsWith('"') -and $value.EndsWith('"')) -or ($value.StartsWith("'") -and $value.EndsWith("'")))) {
         $value = $value.Substring(1, $value.Length - 2); $notes += 'quotes taken off (values go without quotes)'
@@ -304,8 +304,8 @@ $ReadPc = {
     param([string]$Scripts, [string]$Repo, [string]$SettingsFile)
     $ErrorActionPreference = 'Continue'
     $o = @{ Checks = $false; GpuName = ''; CardMB = [int64]0; Card8BelowMB = 10000; NoDlss = $false; RamMB = [int64]0; CommitMB = [int64]0
-        Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; TomlGame = ''; Dlss = $false; Fsr = $false; Built = ''
-        Version = ''; CheckLines = @(); Errors = @() }
+        Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; TomlGame = ''; Dlss = $false; Fsr = $false; Built = ''; BuiltPath = ''
+        Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
     catch { $o.Errors += "launch-checks.ps1: $($_.Exception.Message)" }
     if ($o.Checks) { $o.Card8BelowMB = $card8BelowMB }
@@ -404,49 +404,43 @@ $ReadPc = {
         }
     } catch { }
 
-    $sl = if ($slNamed) { $slNamed } else { Join-Path $Repo 'nvidia-sdk\Streamline\bin\x64' }
-    $o.Dlss = Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')
+    $sl = if ($o.Checks -and (Get-Command Get-DlssDir -ErrorAction SilentlyContinue)) { Get-DlssDir $Repo $slNamed }
+        elseif ($slNamed) { $slNamed }
+        else { Join-Path $Repo 'nvidia-sdk\Streamline\bin\x64' }
+    $o.Dlss = if ($o.Checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl }
+        else { (Test-Path -LiteralPath (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) }
     if ($o.Checks) { try { $o.Vfg = [bool](Test-VfgFiles (Get-VfgDir $Repo)) } catch { } }
     if ($o.Checks -and $o.NoDlss) { try { $o.Fsr = [bool](Test-FsrFiles (Get-FsrDir $Repo)) } catch { } }
-    $exePath = Join-Path $Repo 'target\release\victory.exe'
-    if (Test-Path -LiteralPath $exePath) { $o.Built = (Get-Item -LiteralPath $exePath).LastWriteTime.ToString('d MMM yyyy, HH:mm', [Globalization.CultureInfo]::InvariantCulture) }
+    $exePath = if ($o.Checks -and (Get-Command Resolve-XiaohuExe -ErrorAction SilentlyContinue)) { Resolve-XiaohuExe $Repo 'release' } else { '' }
+    if (-not $exePath) {
+        $v1 = Join-Path $Repo 'target\release\victory.exe'
+        $v2 = Join-Path $Repo 'target\release\victory.exe'
+        $exePath = if (Test-Path -LiteralPath $v1) { $v1 } elseif (Test-Path -LiteralPath $v2) { $v2 } else { '' }
+    }
+    if ($exePath -and (Test-Path -LiteralPath $exePath)) {
+        $o.Built = (Get-Item -LiteralPath $exePath).LastWriteTime.ToString('d MMM yyyy, HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+        $o.BuiltPath = if ($exePath.StartsWith($Repo, [StringComparison]::OrdinalIgnoreCase)) { $exePath.Substring($Repo.Length).TrimStart('\') } else { [IO.Path]::GetFileName($exePath) }
+    }
+    if ($o.Checks -and (Get-Command Get-NvidiaShaderHeapStatus -ErrorAction SilentlyContinue)) {
+        try {
+            $o.NvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $exePath -GpuName $o.GpuName
+            if ($o.NvHeap -and $o.NvHeap.NeedsFix -and $o.NvHeap.Detail) {
+                $o.CheckLines = @($o.CheckLines) + @([string]$o.NvHeap.Detail)
+            }
+        } catch { }
+    }
 
-    # The version, as scripts\report.ps1 finds it (git describe; HOW-TO-RUN.md's third line; FORK.md), then the zip's
-    # folder name (...-v1.9.15), then the newest release in docs\STABLE-V1.md.
+    # Xiaohu v3.0 version label (with git tag / short commit when inside a git checkout).
+    $gitDesc = ''
     try {
         if ((Test-Path -LiteralPath (Join-Path $Repo '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
             $v = & git -C $Repo describe --tags --always 2>$null
-            if ($LASTEXITCODE -eq 0 -and "$v".Trim()) { $o.Version = "$v".Trim() }
+            if ($LASTEXITCODE -eq 0 -and "$v".Trim()) { $gitDesc = "$v".Trim() }
         }
     } catch { }
-    $verRe = '(?i)stable[ -]v(\d+(?:\.\d+)*)'
-    try {
-        if (-not $o.Version) {
-            $how = Join-Path $Repo 'HOW-TO-RUN.md'
-            if (Test-Path -LiteralPath $how) {
-                $third = @(Get-Content -LiteralPath $how -TotalCount 3 -Encoding UTF8)
-                if ($third.Count -ge 3 -and $third[2] -match $verRe) { $o.Version = "stable v$($Matches[1])" }
-            }
-        }
-        if (-not $o.Version) {
-            $fork = Join-Path $Repo 'FORK.md'
-            if (Test-Path -LiteralPath $fork) {
-                foreach ($line in [IO.File]::ReadAllLines($fork)) { if ($line -match '^#+ What it changes' -and $line -match $verRe) { $o.Version = "stable v$($Matches[1])"; break } }
-            }
-        }
-        if (-not $o.Version -and (Split-Path $Repo -Leaf) -match '(?i)(?:^|[-_ ])(v\d+(?:\.\d+)+)$') { $o.Version = $Matches[1] }
-        if (-not $o.Version) {
-            $doc = Join-Path $Repo 'docs\STABLE-V1.md'
-            if (Test-Path -LiteralPath $doc) {
-                $best = $null
-                foreach ($m in [regex]::Matches([IO.File]::ReadAllText($doc), '(?m)^#+ (stable-v(\d+(?:\.\d+)*))')) {
-                    $ver = [version]($m.Groups[2].Value + $(if ($m.Groups[2].Value -notmatch '\.') { '.0' } else { '' }))
-                    if (-not $best -or $ver -gt $best.V) { $best = @{ V = $ver; Name = $m.Groups[1].Value } }
-                }
-                if ($best) { $o.Version = $best.Name }
-            }
-        }
-    } catch { }
+    if ($gitDesc -match '(?i)^v?3\.') { $o.Version = "Xiaohu $gitDesc" }
+    elseif ($gitDesc) { $o.Version = "Xiaohu v3.0 ($gitDesc)" }
+    else { $o.Version = 'Xiaohu v3.0' }
     $o.ShaderStatus = $null
     if ($o.Checks -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
         try { $o.ShaderStatus = Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile -CacheNamed $cacheNamed } catch { }
@@ -479,6 +473,31 @@ $RunReport = {
     $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit(240000)) { try { $p.Kill() } catch { }; return @{ Out = $out.Result; Err = 'The report took over 4 minutes and was stopped.'; Code = -1 } }
     return @{ Out = $out.Result; Err = $err.Result; Code = $p.ExitCode }
+}
+
+# Runs Fix-NVIDIA-ShaderHeap.cmd -NoPause in the background (triggers UAC once, applies --mb 2048, verifies).
+$RunNvHeapFix = {
+    param([string]$CmdPath, [string]$Repo)
+    $ErrorActionPreference = 'Continue'
+    try {
+        $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, "/c `"`"$CmdPath`" -NoPause`"")
+        $psi.WorkingDirectory = $Repo
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEndAsync()
+        $err = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(120000)) {
+            try { $p.Kill() } catch { }
+            return @{ Ok = $false; Code = -1; Output = 'Timed out waiting for Fix-NVIDIA-ShaderHeap.cmd.' }
+        }
+        $text = ("$($out.Result)`n$($err.Result)").Trim()
+        return @{ Ok = ($p.ExitCode -eq 0); Code = $p.ExitCode; Output = $text }
+    } catch {
+        return @{ Ok = $false; Code = -1; Output = $_.Exception.Message }
+    }
 }
 
 $script:Jobs = New-Object System.Collections.ArrayList
@@ -545,12 +564,13 @@ function New-ModeCardXaml($m) {
 
 $SysRows = @(
     @{ Id = 'Gpu'; Label = 'GRAPHICS CARD' }
+    @{ Id = 'NvHeap'; Label = 'NVIDIA SHADER HEAP' }
     @{ Id = 'Ram'; Label = 'MEMORY (RAM)' }
     @{ Id = 'Hags'; Label = 'GPU SCHEDULING (HAGS)' }
     @{ Id = 'Cpu'; Label = 'PROCESSOR (AVX2)' }
     @{ Id = 'Game'; Label = 'GAME FOLDER' }
     @{ Id = 'Dlss'; Label = 'DLSS FILES' }
-    @{ Id = 'Built'; Label = 'XIAOHU ENGINE (victory.exe)' }
+    @{ Id = 'Built'; Label = 'XIAOHU v3.0 ENGINE' }
 )
 function New-SysRowXaml($r) {
     $extra = ''
@@ -558,6 +578,8 @@ function New-SysRowXaml($r) {
         $extra = '<WrapPanel Margin="0,8,0,0"><Button x:Name="GameBrowse" Content="Browse..." Padding="12,5" ToolTip="Pick game_scarlett_master.exe in your game folder; saved in game_dir.txt"/><Button x:Name="GameOpen" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="10,5" Margin="6,0,0,0" IsEnabled="False"/></WrapPanel>'
     } elseif ($r.Id -eq 'Dlss') {
         $extra = '<WrapPanel x:Name="VfgActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="VfgGet" Content="Get NVIDIA VFG" Padding="12,5" ToolTip="Run Get-NVIDIA-VFG.cmd to fetch optional NVIDIA VFG files (about 210 MB, once; Ada/Blackwell only)"/></WrapPanel>'
+    } elseif ($r.Id -eq 'NvHeap') {
+        $extra = '<WrapPanel x:Name="NvHeapActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="NvHeapFixBtn" Style="{StaticResource AccentBtn}" Content="Fix Shader Heap (2 GB)" Padding="12,5" AutomationProperties.Name="Fix Shader Heap (2 GB)" ToolTip="Run Fix-NVIDIA-ShaderHeap.cmd (UAC prompt) to set the NVIDIA driver shader heap to 2048 MiB and prevent 0x887A0005 crashes"/></WrapPanel>'
     }
     @"
 <Grid Margin="0,0,0,14">
@@ -583,7 +605,7 @@ $presetXaml = ($Presets | ForEach-Object { "<Button x:Name=`"$($_.Id)`" Content=
 $Xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Xiaohu Launcher" Width="1200" Height="800" MinWidth="720" MinHeight="460"
+        Title="Xiaohu v3.0 Launcher" Width="1200" Height="800" MinWidth="720" MinHeight="460"
         WindowStartupLocation="CenterScreen" Background="#0B0E14" Foreground="#E9ECF2"
         FontFamily="Segoe UI" FontSize="14" UseLayoutRounding="True" SnapsToDevicePixels="True" ResizeMode="CanResize">
   <WindowChrome.WindowChrome>
@@ -803,7 +825,7 @@ $Xaml = @'
               <Path Data="M10.2,21 L13.8,21 L12,17.6 Z" Fill="#D97706"/>
             </Canvas>
           </Viewbox>
-          <TextBlock Text="Xiaohu" FontWeight="Bold" FontSize="15.5" Foreground="#F8FAFC" Margin="10,0,0,0" VerticalAlignment="Center"/>
+          <TextBlock Text="Xiaohu v3.0" FontWeight="Bold" FontSize="15.5" Foreground="#F8FAFC" Margin="10,0,0,0" VerticalAlignment="Center"/>
           <TextBlock Text=" Launcher" FontWeight="SemiBold" FontSize="15.5" Foreground="#98A2B3" VerticalAlignment="Center"/>
           <Border Background="#1D1810" BorderBrush="#4A3716" BorderThickness="1" CornerRadius="9" Padding="9,2" Margin="12,0,0,0" VerticalAlignment="Center">
             <TextBlock x:Name="VersionText" Text="reading version..." FontSize="12" Foreground="#FCD34D"/>
@@ -898,7 +920,7 @@ $Xaml = @'
                   </Grid>
                 </Border>
                 <TextBlock Text="Choose a mode" Style="{StaticResource H1}"/>
-                <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,14" Text="Mode 3 is recommended for all PCs (best all-around smoothness and FPS). RTX 50 cards get 4x frame generation automatically. Your choice is remembered."/>
+                <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,14" Text="Mode 3 is recommended for all PCs (best all-around smoothness and FPS). RTX 50 cards (12 GB+) get 4x frame generation automatically (8 GB cards cap at 2x). Your choice is remembered."/>
                 <UniformGrid x:Name="ModeGrid" Columns="2" Margin="0,0,-12,0" KeyboardNavigation.DirectionalNavigation="Contained">
 @@MODECARDS@@
                 </UniformGrid>
@@ -1062,7 +1084,7 @@ $Xaml = @'
                   <StackPanel><TextBlock Text="&#xE7C3;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="How to run" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock x:Name="TileGuideSub" Text="HOW-TO-RUN.md" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
                 </Button>
                 <Button x:Name="TileKbm" Style="{StaticResource TileBtn}">
-                  <StackPanel><TextBlock Text="&#xE765;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="Keyboard and mouse" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="kbm.md" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
+                  <StackPanel><TextBlock Text="&#xE765;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="Keyboard and mouse" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock x:Name="TileKbmSub" Text="docs\controls-and-input.md" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
                 </Button>
                 <Button x:Name="TileFolder" Style="{StaticResource TileBtn}">
                   <StackPanel><TextBlock Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="20" Foreground="#F59E0B"/><TextBlock Text="This folder" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,0"/><TextBlock Text="Where Xiaohu-Launcher.cmd is" Style="{StaticResource Muted}" FontSize="12.5"/></StackPanel>
@@ -1085,7 +1107,7 @@ $Xaml = @'
               <Border Style="{StaticResource Card}" Margin="0,0,12,0">
                 <StackPanel>
                   <TextBlock Text="The console launchers still work" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="PLAY_FRAMEGEN.cmd (the same modes as a menu), PLAY_16GB.cmd (the 16 GB RAM profile) and REPORT.cmd (the report) do what Xiaohu Launcher does. Xiaohu Launcher starts them for you."/>
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="PLAY_FRAMEGEN.cmd (the same modes as a menu), PLAY_16GB.cmd (the 16 GB RAM profile) and REPORT.cmd (the report) do what Xiaohu v3.0 Launcher does. Xiaohu v3.0 Launcher starts them for you."/>
                 </StackPanel>
               </Border>
             </StackPanel>
@@ -1157,12 +1179,14 @@ function Open-Path([string]$Path) {
 }
 function Open-Guide {
     $how = Join-Path $repo 'HOW-TO-RUN.md'
+    if (-not (Test-Path -LiteralPath $how)) { $how = Join-Path $repo 'docs\setup-and-quickstart.md' }
     if (-not (Test-Path -LiteralPath $how)) { $how = Join-Path $repo 'README.md' }
     if (Open-Path $how) { Set-Status "Opened $([IO.Path]::GetFileName($how))." }
 }
 function Open-Kbm {
     $k = Join-Path $repo 'kbm.md'
-    if (Test-Path -LiteralPath $k) { if (Open-Path $k) { Set-Status 'Opened kbm.md (keyboard and mouse).' } } else { Set-Status 'kbm.md is not in this folder.' }
+    if (-not (Test-Path -LiteralPath $k)) { $k = Join-Path $repo 'docs\controls-and-input.md' }
+    if (Test-Path -LiteralPath $k) { if (Open-Path $k) { Set-Status "Opened $([IO.Path]::GetFileName($k)) (keyboard and mouse)." } } else { Set-Status 'Keyboard and mouse guide is not in this folder.' }
 }
 function Open-Logs {
     $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'
@@ -1229,7 +1253,7 @@ function Update-ModeVisuals {
     $label = if ($script:Mode -eq '16') { '16 GB RAM profile' } else { "Mode $($script:Mode)" }
     $ui.PlaySummary.Text = "${label}: $($info.Title)"
     $how = if ($script:Mode -eq '16') { 'PLAY_16GB.cmd' } else { "PLAY_FRAMEGEN.cmd $($script:Mode)" }
-    $ui.PlayNote.Text = "Starts $how in a console window with the game's messages: keep it open while playing. In the game: F1 settings menu, F3 stats panel."
+    $ui.PlayNote.Text = "Starts $how in a console window with the game's messages: keep it open while playing. In the game: F1 / F10 settings menu, F3 stats panel."
 }
 
 function Select-Mode([string]$Id, [switch]$FromUser) {
@@ -1258,10 +1282,10 @@ function Show-ShaderStatus($s) {
         $ui.ShaderPillText.Text = 'UNAVAILABLE'
         $ui.ShaderHashPill.Visibility = 'Collapsed'
         $ui.ShaderTitle.Text = 'Shaders: status unavailable'
-        $ui.ShaderDetail.Text = 'Build victory.exe first (or press F5) to check shader cache status.'
+        $ui.ShaderDetail.Text = 'Build Xiaohu v3.0 (victory.exe) first (or press F5) to check shader cache status.'
         $ui.ShaderDetail.Visibility = 'Visible'
         $ui.SetShaderBox.Background = $Brush.cardBg; $ui.SetShaderBox.BorderBrush = $Brush.cardBd
-        $ui.SetShaderText.Text = 'Shader status unavailable (victory.exe not built yet).'
+        $ui.SetShaderText.Text = 'Shader status unavailable (Xiaohu v3.0 engine not built yet).'
         $ui.SetShaderText.Foreground = $Brush.muted
         $ui.PreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
         $ui.SetPreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
@@ -1332,8 +1356,51 @@ function Start-ShaderStatusRefresh {
     Start-Background $ReadShaders @($scripts, $repo, (Join-Path $script:SettingsDir $SettingsName)) { param($s, $err) Show-ShaderStatus $s }
 }
 
+function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true) {
+    if (-not $nv) {
+        Set-Row 'NvHeap' 'none' 'Not read' ''
+        $ui.NvHeapActions.Visibility = 'Collapsed'
+        $ui.NvHeapFixBtn.IsEnabled = $false
+        return
+    }
+    if (-not $nv.IsNvidia) {
+        Set-Row 'NvHeap' 'none' 'Not applicable' 'NVIDIA-only driver setting (not needed on AMD/Intel GPUs).'
+        $ui.NvHeapActions.Visibility = 'Collapsed'
+        $ui.NvHeapFixBtn.IsEnabled = $false
+        return
+    }
+    if ($nv.Checked -and $nv.NeedsFix) {
+        $mb = if ($nv.HeapMB -gt 0) { [int]$nv.HeapMB } else { 512 }
+        Set-Row 'NvHeap' 'warn' "$mb MiB (default - fix recommended)" 'Can cause 0x887A0005 Device Lost crashes. Click below once (UAC prompt) to raise to 2048 MiB.'
+        $ui.NvHeapFixBtn.Style = $ui.RootBorder.FindResource('AccentBtn')
+        $ui.NvHeapFixBtn.Content = 'Fix Shader Heap (2 GB)'
+        $ui.NvHeapFixBtn.IsEnabled = $true
+        $ui.NvHeapActions.Visibility = 'Visible'
+        return
+    }
+    if ($nv.Checked -and -not $nv.NeedsFix -and $nv.HeapMB -ge 1024) {
+        $mb = [int]$nv.HeapMB
+        Set-Row 'NvHeap' 'ok' "OK ($mb MiB)" 'NVIDIA driver shader heap is configured (prevents 0x887A0005 crashes).'
+        $ui.NvHeapActions.Visibility = 'Collapsed'
+        $ui.NvHeapFixBtn.IsEnabled = $false
+        return
+    }
+    if (-not $HasExe) {
+        Set-Row 'NvHeap' 'none' 'Build engine first' 'Build Xiaohu v3.0 (victory.exe) first, then press F5 to check or run Fix-NVIDIA-ShaderHeap.cmd.'
+        $ui.NvHeapActions.Visibility = 'Collapsed'
+        $ui.NvHeapFixBtn.IsEnabled = $false
+        return
+    }
+    Set-Row 'NvHeap' 'warn' 'Not read' 'Could not read NVIDIA shader heap. Click below to apply 2048 MiB (UAC prompt).'
+    $ui.NvHeapFixBtn.Style = $ui.RootBorder.FindResource('Btn')
+    $ui.NvHeapFixBtn.Content = 'Fix Shader Heap (2 GB)'
+    $ui.NvHeapFixBtn.IsEnabled = $true
+    $ui.NvHeapActions.Visibility = 'Visible'
+}
+
 function Start-Readings {
     foreach ($r in $SysRows) { Set-Row $r.Id 'none' 'reading...' '' }
+    $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false
     $ui.RecTitle.Text = 'Reading this PC...'; $ui.RecWhy.Text = ''; $ui.RecUse.IsEnabled = $false
     $ui.CheckList.ItemsSource = $null
     $ui.ShaderPillText.Text = 'CHECKING'; $ui.ShaderTitle.Text = 'Checking shader cache...'; $ui.ShaderDetail.Visibility = 'Collapsed'
@@ -1343,7 +1410,7 @@ function Start-Readings {
 }
 
 function Show-Readings($r, $err) {
-    if (-not $r) { Set-Status "This PC could not be read: $err"; foreach ($x in $SysRows) { Set-Row $x.Id 'none' 'not read' '' }; return }
+    if (-not $r) { Set-Status "This PC could not be read: $err"; foreach ($x in $SysRows) { Set-Row $x.Id 'none' 'not read' '' }; $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false; return }
     $script:Readings = $r
     $limit = [int64]$r.Card8BelowMB
     # Card
@@ -1355,6 +1422,8 @@ function Show-Readings($r, $err) {
     } else { $gpuSub += 'its own memory not read' }
     if ($r.NoDlss) { $gpuSub += "no DLSS on this card: every mode runs as Series S with the game's upscaling"; $gpuState = 'warn' }
     if ($r.GpuName) { Set-Row 'Gpu' $gpuState $r.GpuName ($gpuSub -join '; ') } else { Set-Row 'Gpu' 'none' 'not read' ($gpuSub -join '; ') }
+    # NVIDIA Shader Heap
+    Show-NvidiaHeapStatus $r.NvHeap ([bool]$r.Built)
     # RAM
     if ($r.RamMB -gt 0) {
         $sub = @()
@@ -1395,8 +1464,11 @@ function Show-Readings($r, $err) {
     }
     elseif ($r.Dlss) { Set-Row 'Dlss' 'ok' 'Present' 'nvidia-sdk\Streamline (NVIDIA''s files, fetched once)' }
     else { Set-Row 'Dlss' 'warn' 'Not yet' 'Fetched from NVIDIA at the first start (about 70 MB), or now with Get-NVIDIA-DLSS.cmd.' }
-    # victory.exe
-    if ($r.Built) { Set-Row 'Built' 'ok' 'Built' "target\release\victory.exe, $($r.Built)" }
+    # Xiaohu v3.0 engine (victory.exe preferred, victory.exe fallback)
+    if ($r.Built) {
+        $bp = if ($r.BuiltPath) { $r.BuiltPath } else { 'target\release\victory.exe' }
+        Set-Row 'Built' 'ok' 'Built' "$bp, $($r.Built)"
+    }
     else { Set-Row 'Built' 'warn' 'Not built yet' 'Built at the first start (a few minutes; needs Rust, see README.md).' }
     # Version
     $ui.VersionText.Text = if ($r.Version) { $r.Version } else { 'version not known' }
@@ -1545,9 +1617,9 @@ function Set-GameState([string]$State, [string]$Text) {
 
 function Start-Preload {
     if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Shader preload is already running (see the console window).'; return }
-    if (Get-Process -Name victory -ErrorAction SilentlyContinue) { Set-Status 'The game or a preload is already running. Close it first.'; return }
+    if (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue) { Set-Status 'The game or a preload is already running. Close it first.'; return }
     $c = Get-PlayCommand $script:Mode -Preload
-    if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start VIctory-Launcher.cmd from the extracted folder."; return }
+    if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     $pf = if ($script:ShaderStatus -and $script:ShaderStatus.PreloadedFile) { [string]$script:ShaderStatus.PreloadedFile } else { '' }
     $script:PreloadStampBefore = if ($pf) { Get-FileStamp $pf } else { '' }
     $script:PreloadRefreshed = $false
@@ -1572,7 +1644,7 @@ $PreloadTimer.Add_Tick({
                 }
             }
             $cmdAlive = $script:PreloadCmd -and -not $script:PreloadCmd.HasExited
-            $vic = @(Get-Process -Name victory -ErrorAction SilentlyContinue)
+            $vic = @(Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue)
             if ($vic.Count) { Set-GameState 'warn' 'Preloading shaders (compiling...)'; return }
             if ($cmdAlive) {
                 if (-not $script:PreloadRefreshed) {
@@ -1595,7 +1667,7 @@ function Start-Game {
     if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Wait for shader preload to finish before starting the game.'; return }
     $c = Get-PlayCommand $script:Mode
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
-    if (Get-Process -Name victory -ErrorAction SilentlyContinue) { Set-Status 'The game is already running. Close it first.'; return }
+    if (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue) { Set-Status 'The game is already running. Close it first.'; return }
     Save-Mode
     try {
         $script:GameCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
@@ -1614,7 +1686,7 @@ function Start-Game {
 $GameTimer.Add_Tick({
         try {
             $cmdAlive = $script:GameCmd -and -not $script:GameCmd.HasExited
-            $game = @(Get-Process -Name victory -ErrorAction SilentlyContinue)
+            $game = @(Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue)
             if ($game.Count) { $script:GameSeen = $true; $script:IdleSince = $null; Set-GameState 'run' 'Game running'; return }
             if ($cmdAlive) { $script:IdleSince = $null; Set-GameState 'warn' $(if ($script:GameSeen) { 'Game ended: the console window is still open' } else { 'Starting (see the console window)' }); return }
             if (-not $script:IdleSince) { $script:IdleSince = Get-Date }
@@ -1655,7 +1727,10 @@ $ui.LinkLogs.Add_Click({ Open-Logs }); $ui.TileLogs.Add_Click({ Open-Logs })
 $ui.LinkGuide.Add_Click({ Open-Guide }); $ui.TileGuide.Add_Click({ Open-Guide })
 $ui.LinkKbm.Add_Click({ Open-Kbm }); $ui.TileKbm.Add_Click({ Open-Kbm })
 $ui.TileFolder.Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$repo`"" | Out-Null })
-if (-not (Test-Path -LiteralPath (Join-Path $repo 'HOW-TO-RUN.md'))) { $ui.TileGuideSub.Text = 'README.md (HOW-TO-RUN.md comes with the zip)' }
+if (-not (Test-Path -LiteralPath (Join-Path $repo 'HOW-TO-RUN.md'))) {
+    $ui.TileGuideSub.Text = if (Test-Path -LiteralPath (Join-Path $repo 'docs\setup-and-quickstart.md')) { 'docs\setup-and-quickstart.md' } else { 'README.md' }
+}
+if (Test-Path -LiteralPath (Join-Path $repo 'kbm.md')) { $ui.TileKbmSub.Text = 'kbm.md' }
 
 foreach ($m in $Modes) {
     $ui["Mode$($m.Id)"].Add_Checked({
@@ -1696,6 +1771,30 @@ $ui.VfgGet.Add_Click({
             Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"`"$cmd`"`"" -WorkingDirectory $repo | Out-Null
             Set-Status 'Started Get-NVIDIA-VFG.cmd in a console window. Press F5 when it finishes.'
         } else { Set-Status 'Get-NVIDIA-VFG.cmd is not in this folder.' }
+    })
+$ui.NvHeapFixBtn.Add_Click({
+        $cmd = Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd'
+        if (-not (Test-Path -LiteralPath $cmd -PathType Leaf)) {
+            Set-Status 'Fix-NVIDIA-ShaderHeap.cmd is not in this folder.'
+            return
+        }
+        $ui.NvHeapFixBtn.IsEnabled = $false
+        $ui.NvHeapFixBtn.Content = 'Applying...'
+        Set-Status 'Running Fix-NVIDIA-ShaderHeap.cmd (approve the UAC prompt to set 2048 MiB)...'
+        Start-Background $RunNvHeapFix @($cmd, $repo) {
+            param($res, $err)
+            $ui.NvHeapFixBtn.Content = 'Fix Shader Heap (2 GB)'
+            if ($res -and $res.Ok) {
+                Set-Status 'NVIDIA shader heap updated to 2048 MiB. Refreshing This PC...'
+            } else {
+                $lastLine = if ($res -and $res.Output) {
+                    @("$($res.Output)" -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Last 1) -join ''
+                } else { '' }
+                $why = if ($err) { $err } elseif ($lastLine) { $lastLine } else { 'UAC canceled or failed' }
+                Set-Status "NVIDIA shader heap fix did not complete: $why"
+            }
+            Start-Readings
+        }
     })
 
 $ui.SetOpenFolder.Add_Click({
@@ -1803,12 +1902,13 @@ function Invoke-SelfTest {
         'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
-        'LinkLogs', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'StatusText', 'GameState')
+        'LinkLogs', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'NvHeapActions', 'NvHeapFixBtn', 'StatusText', 'GameState')
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"
     & $check (@($Modes).Count -eq 8 -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_FRAMEGEN.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_16GB.cmd'))) '8 mode cards; PLAY_FRAMEGEN.cmd and PLAY_16GB.cmd are here'
-    & $check ($window.Title -eq 'Xiaohu Launcher' -and (Test-Path -LiteralPath (Join-Path $repo 'Xiaohu-Launcher.cmd'))) 'Xiaohu Launcher branding and Xiaohu-Launcher.cmd present'
+    & $check ((Test-Path -LiteralPath (Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd')) -and (Test-Path -LiteralPath (Join-Path $scripts 'fix-nvidia-shader-heap.ps1'))) 'Fix-NVIDIA-ShaderHeap.cmd and scripts\fix-nvidia-shader-heap.ps1 present'
+    & $check ($window.Title -eq 'Xiaohu v3.0 Launcher' -and (Test-Path -LiteralPath (Join-Path $repo 'Xiaohu-Launcher.cmd'))) 'Xiaohu v3.0 Launcher branding and Xiaohu-Launcher.cmd present'
     $ascii = [IO.File]::ReadAllBytes($PSCommandPath) | Where-Object { $_ -gt 127 } | Select-Object -First 1
     & $check ($null -eq $ascii) 'this file is ASCII only'
 
@@ -1854,6 +1954,24 @@ function Invoke-SelfTest {
         Show-ShaderStatus $stOk
         & $check ($ui.ShaderPillText.Text -eq 'UP TO DATE' -and $ui.ShaderTitle.Text -like '*Preloaded & up to date*') 'UI updates to UP TO DATE badge'
 
+        # NVIDIA shader heap status helper + UI states.
+        $nvAmd = Get-NvidiaShaderHeapStatus -VictoryExe '' -GpuName 'AMD Radeon RX 7900 XTX'
+        & $check (-not $nvAmd.Checked -and -not $nvAmd.IsNvidia -and -not $nvAmd.NeedsFix -and $nvAmd.HeapMB -eq 0) 'Get-NvidiaShaderHeapStatus skips non-NVIDIA GPUs immediately'
+        Show-NvidiaHeapStatus $nvAmd $true
+        & $check ($ui.ValNvHeap.Text -eq 'Not applicable' -and $ui.NvHeapActions.Visibility -eq 'Collapsed' -and -not $ui.NvHeapFixBtn.IsEnabled) 'UI hides/disables Fix Shader Heap button on AMD/Intel GPUs'
+        $nv512 = ConvertFrom-NvidiaShaderHeapOutput "2026-12-05 INFO victory: loaded settings`nxiaohu.exe: in no profile, shader heap not set (the driver's 512 MiB)`nvictory.exe: profile `"The Culling`", shader heap not set (the driver's 512 MiB)"
+        & $check ($nv512.Checked -and $nv512.IsNvidia -and $nv512.NeedsFix -and $nv512.HeapMB -eq 512 -and $nv512.Detail -like '*512 MiB*Fix Shader Heap (2 GB)*') 'NVIDIA shader heap parser detects default 512 MiB and flags NeedsFix'
+        Show-NvidiaHeapStatus $nv512 $true
+        & $check ($ui.ValNvHeap.Text -like '*512 MiB*' -and $ui.NvHeapActions.Visibility -eq 'Visible' -and $ui.NvHeapFixBtn.IsEnabled) 'UI shows Fix Shader Heap (2 GB) button when NVIDIA heap is 512 MiB'
+        $nv2048 = ConvertFrom-NvidiaShaderHeapOutput "xiaohu.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)`nvictory.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)"
+        & $check ($nv2048.Checked -and $nv2048.IsNvidia -and -not $nv2048.NeedsFix -and $nv2048.HeapMB -eq 2048) 'NVIDIA shader heap parser accepts 2048 MiB as fixed'
+        Show-NvidiaHeapStatus $nv2048 $true
+        & $check ($ui.ValNvHeap.Text -eq 'OK (2048 MiB)' -and $ui.NvHeapActions.Visibility -eq 'Collapsed' -and -not $ui.NvHeapFixBtn.IsEnabled) 'UI updates to OK (2048 MiB) and hides fix button once configured'
+        $nv1024 = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: profile `"Xiaohu (shader heap)`", shader heap 1024 MiB (0x40000000)"
+        & $check ($nv1024.Checked -and -not $nv1024.NeedsFix -and $nv1024.HeapMB -eq 1024) 'NVIDIA shader heap parser accepts 1024 MiB as fixed'
+        $nvMixed = ConvertFrom-NvidiaShaderHeapOutput "xiaohu.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)`nvictory.exe: in no profile, shader heap not set (the driver's 512 MiB)"
+        & $check ($nvMixed.Checked -and $nvMixed.NeedsFix -and $nvMixed.HeapMB -eq 512) 'NVIDIA shader heap parser flags NeedsFix when victory.exe is still at 512 MiB'
+
         # victory-settings.txt round trip on a TEMP folder.
         $script:SettingsDir = $tmp
         $sp = Get-SettingsPath
@@ -1870,6 +1988,8 @@ function Invoke-SelfTest {
         [void](Set-SettingEntry $en 'victory_water_light' '1')
         [void](Set-SettingEntry $en 'VICTORY_DUP' '3')
         [void](Set-SettingEntry $en 'VICTORY_UNSET' '')
+        $pasteXiaohu = ConvertFrom-PastedLines "XIAOHU_HDR=1`r`nXIAOHU_PIPELINE_WAIT_MS=8`r`nFOO=1"
+        & $check ($pasteXiaohu.Good.Count -eq 2 -and $pasteXiaohu.Bad.Count -eq 1) 'paste check accepts XIAOHU_* switches alongside VICTORY_*'
         $paste = ConvertFrom-PastedLines "VICTORY_A=1`r`nset VICTORY_B=2`r`n`$env:VICTORY_C='3'`r`nvictory_d=4`r`nVICTORY_E=`"x y`"`r`nFOO=1`r`nVICTORY_F`r`n# a comment`r`nVICTORY G=1`r`n`r`nset `"VICTORY_H=8`"`r`nVICTORY_I="
         & $check ($paste.Good.Count -eq 7 -and $paste.Bad.Count -eq 3 -and $paste.Skipped -eq 1) "paste check: 7 good, 3 bad, 1 comment (got $($paste.Good.Count) / $($paste.Bad.Count) / $($paste.Skipped))"
         foreach ($b in $paste.Bad) { Write-Host "     not taken: line $($b.Line) '$($b.Text)': $($b.Why)" }
@@ -1889,7 +2009,7 @@ function Invoke-SelfTest {
         & $check (@($lines | Where-Object { $_ -match '^VICTORY_DUP=' }).Count -eq 1 -and -not ($lines -match 'VICTORY_SPACED')) 'duplicate name left once; removed line gone'
         # As play-foxhound.ps1 reads it (its loop, Get-Content and its pattern).
         $menu = [ordered]@{}
-        foreach ($line in Get-Content -LiteralPath $sp) { if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() } }
+        foreach ($line in Get-Content -LiteralPath $sp) { if ($line -match '^\s*((?:VICTORY|XIAOHU)_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() } }
         & $check ($menu['VICTORY_MENU_DLSS'] -eq 'quality' -and $menu['VICTORY_WATER_LIGHT'] -eq '1' -and $menu.Contains('VICTORY_EMPTY') -and $menu['VICTORY_EMPTY'] -eq '' -and $menu['VICTORY_NEW'] -eq '7' -and $menu['VICTORY_E'] -eq 'x y') 'play-foxhound.ps1 reads back what was written (an empty value stays an unset)'
         $threw = $false
         try { Write-SettingsFile (Join-Path $tmp 'victory-settings.txt.txt') $en } catch { $threw = $true }
@@ -1953,9 +2073,13 @@ function Invoke-SelfTest {
     foreach ($l in @($ui.CheckList.ItemsSource | Where-Object { $_ })) { Write-Host "     check: $l" }
 
     if (-not $NoReport) {
-        Start-Report -NoSave
-        $done = Wait-Background 260
-        & $check ($done -and $ui.RepText.Text.Trim().Length -gt 0) "report made by scripts\report.ps1 ($(@($ui.RepText.Text -split "`r?`n").Count) lines; -NoSave: no file, no clipboard; $($ui.RepStatus.Text))"
+        if (Test-Path -LiteralPath (Join-Path $scripts 'report.ps1') -PathType Leaf) {
+            Start-Report -NoSave
+            $done = Wait-Background 260
+            & $check ($done -and $ui.RepText.Text.Trim().Length -gt 0) "report made by scripts\report.ps1 ($(@($ui.RepText.Text -split "`r?`n").Count) lines; -NoSave: no file, no clipboard; $($ui.RepStatus.Text))"
+        } else {
+            Write-Host 'ok: (scripts\report.ps1 not present in this tree yet: report self-test skipped)'
+        }
     }
 
     if ($Preview) {

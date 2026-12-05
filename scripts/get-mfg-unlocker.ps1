@@ -1,9 +1,9 @@
-# Fetches MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's MIT-licensed mod, about 5 MB) into
+# Xiaohu v3.0: fetches MFG Unlocker (github.com/dashdogy/MFG-Unlocker, MIT-licensed mod, about 5 MB) into
 # %LOCALAPPDATA%\victory\mfg-unlocker, or the folder -To names. It lets DLSS Frame Generation run on GeForce
-# RTX 20 and 30 cards, which NVIDIA does not support. victory.exe loads it only with the F1 menu's MFG UNLOCKER
-# on (VICTORY_MFG_UNLOCKER=1); nothing is renamed or put beside the game. It is not part of this repository and
-# was not tested by this fork. Its release v1.7.2 is pinned: the zip and the DLL in it are checked against the
-# SHA-256 the mod's author published with that release (SHA256SUMS.txt), and nothing else is kept.
+# RTX 20 and 30 cards, which NVIDIA does not support. Xiaohu loads it only when MFG UNLOCKER is enabled
+# (VICTORY_MFG_UNLOCKER=1 / XIAOHU_MFG_UNLOCKER=1); nothing is renamed or put beside the game. It is not part of
+# this repository and was not tested by this fork. Its release v1.7.2 is pinned: the zip and the DLL in it are
+# checked against the SHA-256 the mod's author published with that release (SHA256SUMS.txt), and nothing else is kept.
 param(
     [string]$To = ''
 )
