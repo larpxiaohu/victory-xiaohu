@@ -272,7 +272,7 @@ function Write-LauncherIni([string]$Dir, [hashtable]$H) {
 $Modes = @(
     @{ Id = '1'; Num = '1'; Title = 'Series X 1440p + DLSS Quality + frame gen'; Sub = 'The sharpest picture with frame generation. Slower.'; Tag = 'SHARPER, SLOWER'; Kind = '' }
     @{ Id = '2'; Num = '2'; Title = 'Series X 1440p + DLSS Quality'; Sub = 'As 1, without frame generation.'; Tag = ''; Kind = '' }
-    @{ Id = '3'; Num = '3'; Title = 'Series S + DLSS/FSR Quality + frame gen (Recommended)'; Sub = 'Best all-around smoothness and FPS across all PCs.'; Tag = 'RECOMMENDED'; Kind = 'rec' }
+    @{ Id = '3'; Num = '3'; Title = 'Series S + DLSS/FSR Performance + frame gen (Recommended)'; Sub = 'Best all-around smoothness and FPS across all PCs.'; Tag = 'RECOMMENDED'; Kind = 'rec' }
     @{ Id = '4'; Num = '4'; Title = 'Series X 1440p + DLSS Performance + frame gen'; Sub = 'Series X with the faster DLSS mode.'; Tag = ''; Kind = '' }
     @{ Id = '5'; Num = '5'; Title = 'EXTREME Series S'; Sub = 'DLSS Performance + frame gen + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
     @{ Id = '6'; Num = '6'; Title = 'EXTREME Series X 1440p'; Sub = 'DLSS Performance + frame gen + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
@@ -1477,7 +1477,7 @@ function Show-Readings($r, $err) {
     $ui.CheckList.ItemsSource = @($r.CheckLines | Where-Object { $_ -and $_ -notmatch $skip })
     # Recommendation: always recommend Mode 3 across all PCs for the best all-around smoothness and FPS.
     $script:Recommended = '3'
-    $title = 'Mode 3: Series S + DLSS/FSR Quality + frame gen (Recommended)'
+    $title = 'Mode 3: Series S + DLSS/FSR Performance + frame gen (Recommended)'
     $why = @('Recommended across all PCs for the best all-around smoothness and FPS (Mode 1 is optional for Series X 1440p).')
     if ($r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
         $why += "This card has $(Format-GB $r.CardMB) of VRAM (under 10 GB): the 8 GB profile turns on automatically, and Mode 7 (LOW SPEC) is also available."

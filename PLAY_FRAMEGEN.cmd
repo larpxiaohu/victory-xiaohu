@@ -42,7 +42,7 @@ echo   (GUI: double-click Xiaohu-Launcher.cmd)
 echo ================================================
 echo   1. Series X 1440p + DLSS Quality + frame gen   (sharper, slower)
 echo   2. Series X 1440p + DLSS Quality, no frame gen
-echo   3. Series S + DLSS/FSR Quality + frame gen     (Recommended, default)
+echo   3. Series S + DLSS/FSR Performance + frame gen (Recommended, default)
 echo   4. Series X 1440p + DLSS Performance + frame gen
 echo   5. EXTREME Series S: DLSS Performance + frame gen + big pools + High priority
 echo   6. EXTREME Series X: 1440p DLSS Performance + frame gen + big pools + High priority

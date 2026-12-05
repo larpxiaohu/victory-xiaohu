@@ -6,7 +6,7 @@
 #   4. starts scripts\play-foxhound.ps1, which locates victory.exe / victory.exe (building release if needed)
 # Modes: 1 Series X 1440p + DLSS Quality + frame generation 2x
 #        2 same without frame generation
-#        3 Series S + DLSS/FSR Quality + frame generation 2x (Recommended, default)
+#        3 Series S 1080p + DLSS/FSR Performance + frame generation 2x (Recommended, default)
 #        4 Series X 1440p + DLSS Performance + frame generation 2x
 #        7 LOW SPEC (8 GB cards): Series S + DLSS Performance + frame generation 2x + the 8 GB profile
 #          (less texture memory, a little softer; it turns itself on anyway on a card under 10 GB)
@@ -93,7 +93,7 @@ if ($Ram16) {
     switch ($Mode) {
         '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
         '2' { $opts = @{}; $what = 'Series X 2560x1440, DLSS Quality, no frame generation' }
-        '3' { $opts = @{ SeriesS = $true; Res = '1080'; FrameGen = $true }; $what = 'Series S 1080p, DLSS/FSR Quality, frame generation 2x (Recommended, default)' }
+        '3' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = 'performance'; FrameGen = $true }; $what = 'Series S 1080p, DLSS/FSR Performance, frame generation 2x (Recommended, default)' }
         '4' { $opts = @{ Dlss = 'performance'; FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Performance, frame generation 2x' }
         '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
         '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
