@@ -1,0 +1,1520 @@
+//! Xiaohu v3.0 Modern Glass Settings Menu (`XIAOHU // SETTINGS`).
+//!
+//! Toggled with F1 / F10 (or controller View+Menu / LB+RB+View), driven by
+//! keyboard arrows / Enter / Escape / Tab / PageUp / PageDown or gamepad
+//! D-pad / Left Stick / A / B / LB / RB. While open (and until keys are
+//! released after closing), the title receives no pad or keyboard input.
+//! Rendered by `xiaohu_gpu::overlay` as a translucent obsidian + warm amber
+//! glass panel with glowing toggle switches and crisp GDI typography.
+
+use std::time::{Duration, Instant};
+
+use xiaohu_game::settings::{Page, Target, When};
+use xiaohu_gpu::overlay::{self, MenuIcon, MenuRow, MenuView, RowControl, SidebarTab};
+
+use super::{
+    Pick, QUEUED, State, apply_extra, file, save, save_share, state, sync_victory_for_opt,
+};
+
+/// The menu's actions, as bits of what is held.
+pub const UP: u32 = 1;
+pub const DOWN: u32 = 2;
+pub const LEFT: u32 = 4;
+pub const RIGHT: u32 = 8;
+pub const CONFIRM: u32 = 0x10;
+pub const BACK: u32 = 0x20;
+pub const PREV_PAGE: u32 = 0x40;
+pub const NEXT_PAGE: u32 = 0x80;
+pub const TOGGLE: u32 = 0x100;
+/// F7 switches the `first_person` option, menu open or not.
+pub const FIRST_PERSON: u32 = 0x200;
+
+const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
+const REPEAT_AFTER: Duration = Duration::from_millis(350);
+const REPEAT_EVERY: Duration = Duration::from_millis(90);
+
+/// Rows shown at once in the scrollable settings pane.
+const VISIBLE: usize = 19;
+const PAGE_COUNT: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    SaveAndRestart,
+    ExitGame,
+    PreloadShaders,
+    ResetDefaults,
+    ExportSave,
+    ImportSave,
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Section(&'static str),
+    Opt(usize),
+    Extra(usize),
+    Action(Action),
+}
+
+impl Entry {
+    fn selectable(self) -> bool {
+        !matches!(self, Entry::Section(_))
+    }
+}
+
+struct ImportPicker {
+    items: Vec<String>,
+    cursor: usize,
+    top: usize,
+    confirm: Option<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Menu {
+    open: bool,
+    /// 0 = Xiaohu curated F1 page, 1 = Picture (all Xiaohu Picture opts), 2 = Untested.
+    page: usize,
+    /// Per page: index of the currently selected selectable item (0-based among selectable items).
+    cursor: [usize; PAGE_COUNT],
+    /// Per page: first flat-row index shown in the viewport.
+    top: [usize; PAGE_COUNT],
+    /// Pending two-press confirmation for destructive/exit actions (Exit Game, Preload Shaders, Reset).
+    confirm_action: Option<Action>,
+    /// Active Save Import picker sub-screen, if opened.
+    import_picker: Option<ImportPicker>,
+    held: u32,
+    repeat: Option<(u32, Instant)>,
+    swallow: bool,
+    note: Option<String>,
+}
+
+fn find_opt(s: &State, key: &str) -> Option<usize> {
+    s.opts.iter().position(|o| o.def.key == key)
+}
+
+fn find_extra(s: &State, key: &str) -> Option<usize> {
+    s.extras.iter().position(|e| e.def.key == key)
+}
+
+/// Builds the flat display list (including section headers) for `page`.
+fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
+    match page {
+        0 => {
+            let mut out = Vec::with_capacity(29);
+            let push_opt = |out: &mut Vec<Entry>, k: &str| {
+                if let Some(i) = find_opt(s, k) {
+                    out.push(Entry::Opt(i));
+                }
+            };
+            let push_extra = |out: &mut Vec<Entry>, k: &str| {
+                if let Some(i) = find_extra(s, k) {
+                    out.push(Entry::Extra(i));
+                }
+            };
+
+            out.push(Entry::Section("menu.section.visual"));
+            push_opt(&mut out, "upscaler");
+            push_opt(&mut out, "upscaler_mode");
+            push_extra(&mut out, "dlss_preset");
+            push_opt(&mut out, "upscaler_sharpening");
+            push_opt(&mut out, "resolution");
+            push_extra(&mut out, "ray_tracing");
+            push_opt(&mut out, "exposure");
+            push_opt(&mut out, "texture_detail");
+
+            out.push(Entry::Section("menu.section.framegen"));
+            push_opt(&mut out, "frame_generation");
+            push_opt(&mut out, "frame_generator");
+            push_opt(&mut out, "reflex");
+            push_opt(&mut out, "frame_rate");
+
+            out.push(Entry::Section("menu.section.display"));
+            push_extra(&mut out, "fps_pill");
+            push_extra(&mut out, "perf_panel");
+            push_opt(&mut out, "first_person");
+            push_opt(&mut out, "language");
+
+            out.push(Entry::Section("menu.section.controls"));
+            push_extra(&mut out, "mnk_mode");
+            push_extra(&mut out, "ds5_icons");
+            push_extra(&mut out, "ds5_triggers");
+
+            out.push(Entry::Section("menu.section.actions"));
+            out.push(Entry::Action(Action::SaveAndRestart));
+            out.push(Entry::Action(Action::ExitGame));
+            out.push(Entry::Action(Action::PreloadShaders));
+            out.push(Entry::Action(Action::ResetDefaults));
+            out.push(Entry::Action(Action::ExportSave));
+            out.push(Entry::Action(Action::ImportSave));
+            out.push(Entry::Action(Action::Close));
+            out
+        }
+        1 => (0..s.opts.len())
+            .filter(|&i| s.opts[i].def.page == Page::Picture)
+            .map(Entry::Opt)
+            .collect(),
+        _ => (0..s.opts.len())
+            .filter(|&i| s.opts[i].def.page == Page::Untested)
+            .map(Entry::Opt)
+            .collect(),
+    }
+}
+
+/// Indices into `entries` that are selectable.
+fn selectable_rows(entries: &[Entry]) -> Vec<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.selectable().then_some(i))
+        .collect()
+}
+
+fn index(pick: Pick) -> usize {
+    pick.map_or(0, |i| i + 1)
+}
+
+fn pick(index: usize) -> Pick {
+    index.checked_sub(1)
+}
+
+/// Whether the menu is currently shown.
+pub fn is_open() -> bool {
+    state().as_ref().is_some_and(|s| s.menu.open)
+}
+
+pub fn input(held: u32, anything: bool) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let pressed = held & !s.menu.held;
+    s.menu.held = held;
+    if pressed & FIRST_PERSON != 0
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        change_opt(s, o, Some(usize::from(!crate::firstperson::on())));
+        if s.menu.open {
+            show(s);
+        }
+    }
+    if pressed & TOGGLE != 0 {
+        if s.menu.open {
+            close(s);
+        } else {
+            s.menu.open = true;
+            s.menu.swallow = false;
+            show(s);
+        }
+        return true;
+    }
+    if !s.menu.open {
+        if s.menu.swallow && anything {
+            return true;
+        }
+        s.menu.swallow = false;
+        return false;
+    }
+    let now = Instant::now();
+    let mut act = pressed;
+    match s.menu.repeat {
+        _ if pressed & DIRECTIONS != 0 => {
+            let d = pressed & DIRECTIONS;
+            s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
+        }
+        Some((d, _)) if held & d == 0 => s.menu.repeat = None,
+        Some((d, at)) if now >= at => {
+            act |= d;
+            s.menu.repeat = Some((d, now + REPEAT_EVERY));
+        }
+        _ => {}
+    }
+    if act != 0 {
+        act_on(s, act);
+        if s.menu.open {
+            show(s);
+        }
+    }
+    true
+}
+
+fn close(s: &mut State) {
+    s.menu.open = false;
+    s.menu.confirm_action = None;
+    s.menu.import_picker = None;
+    s.menu.repeat = None;
+    s.menu.note = None;
+    s.menu.swallow = true;
+    overlay::hide();
+}
+
+fn keep_in_view(entries: &[Entry], flat_idx: usize, top: &mut usize) {
+    // Include the section header directly above `flat_idx` when moving upward.
+    let anchor = if flat_idx > 0 && matches!(entries[flat_idx - 1], Entry::Section(_)) {
+        flat_idx - 1
+    } else {
+        flat_idx
+    };
+    if anchor < *top {
+        *top = anchor;
+    } else if flat_idx >= *top + VISIBLE {
+        *top = flat_idx + 1 - VISIBLE;
+    }
+}
+
+fn act_on_import_picker(s: &mut State, act: u32) {
+    let Some(picker) = s.menu.import_picker.as_mut() else { return };
+    // Rows: `items` + 1 "Back to settings" row.
+    let total = picker.items.len() + 1;
+    let back_row = picker.items.len();
+    if act & BACK != 0 {
+        if picker.confirm.take().is_some() {
+            s.menu.note = None;
+        } else {
+            s.menu.import_picker = None;
+            s.menu.note = None;
+        }
+        return;
+    }
+    if act & UP != 0 {
+        picker.confirm = None;
+        s.menu.note = None;
+        picker.cursor = (picker.cursor + total - 1) % total;
+    } else if act & DOWN != 0 {
+        picker.confirm = None;
+        s.menu.note = None;
+        picker.cursor = (picker.cursor + 1) % total;
+    } else if act & CONFIRM != 0 {
+        if picker.cursor == back_row {
+            s.menu.import_picker = None;
+            s.menu.note = None;
+            return;
+        }
+        if picker.confirm == Some(picker.cursor) {
+            let chosen = picker.items[picker.cursor].clone();
+            s.menu.import_picker = None;
+            match save_share::stage_import(&chosen) {
+                Ok(msg) => s.menu.note = Some(msg),
+                Err(err) => s.menu.note = Some(format!("Import failed: {err}")),
+            }
+            return;
+        }
+        picker.confirm = Some(picker.cursor);
+        s.menu.note = Some(
+            xiaohu_core::i18n::lookup("menu.import.confirm")
+                .unwrap_or("Confirm import? Press Enter / A again (backs up current save first)")
+                .to_owned(),
+        );
+        return;
+    }
+    if picker.cursor < picker.top {
+        picker.top = picker.cursor;
+    } else if picker.cursor >= picker.top + VISIBLE {
+        picker.top = picker.cursor + 1 - VISIBLE;
+    }
+}
+
+fn step_entry(s: &mut State, current: Entry, delta: isize) {
+    match current {
+        Entry::Opt(o) => {
+            s.opts[o].env = None;
+            let n = s.opts[o].def.choices.len() + 1;
+            let cur = index(s.opts[o].wanted);
+            let next = ((cur as isize + delta).rem_euclid(n as isize)) as usize;
+            change_opt(s, o, pick(next));
+        }
+        Entry::Extra(ex) => {
+            s.extras[ex].env_fixed = None;
+            let n = s.extras[ex].def.choices.len();
+            if n == 0 {
+                return;
+            }
+            let cur = if s.extras[ex].def.live {
+                s.extras[ex].current_live_idx()
+            } else {
+                s.extras[ex].wanted
+            };
+            let next = ((cur as isize + delta).rem_euclid(n as isize)) as usize;
+            change_extra(s, ex, next);
+        }
+        _ => {}
+    }
+}
+
+fn restart_marker_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|b| std::path::PathBuf::from(b).join("victory").join("menu-restarted.txt"))
+}
+
+fn write_restart_marker() {
+    if let Some(marker) = restart_marker_path() {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &marker,
+            "the F1 menu restarted the game; PLAY_FRAMEGEN.cmd closes without pause\r\n",
+        );
+    }
+}
+
+fn spawn_launcher_restart(play: String, args: String, preload: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    let esc = |s: &str| s.replace('\'', "''");
+    let preload_env = if preload {
+        "$env:VICTORY_PRELOAD='1'; "
+    } else {
+        "Remove-Item Env:VICTORY_PRELOAD -ErrorAction SilentlyContinue; "
+    };
+    let ps_cmd = format!(
+        "Start-Sleep -Milliseconds 1500; $env:VICTORY_MENU_RESTART='1'; {preload_env}& '{}' {args}",
+        esc(&play)
+    );
+    let mut launched = false;
+    for shell in ["pwsh.exe", "powershell.exe"] {
+        let res = std::process::Command::new(shell)
+            .env_remove("XIAOHU_HW_RT")
+            .env_remove("VICTORY_HW_RT")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn();
+        if res.is_ok() {
+            launched = true;
+            break;
+        }
+    }
+    if !launched {
+        tracing::warn!("F1 menu: failed to spawn PowerShell for restart");
+    }
+}
+
+fn trigger_restart(s: &mut State, preload: bool) {
+    let Some(play) = std::env::var("VICTORY_MENU_PLAY").ok().filter(|v| !v.trim().is_empty()) else {
+        s.menu.note = Some(if preload {
+            "Saved. Close the game and click Preload Shaders in Xiaohu Launcher.".to_owned()
+        } else {
+            "Saved. Close and reopen Xiaohu to apply restart-only settings.".to_owned()
+        });
+        return;
+    };
+    let args = std::env::var("VICTORY_MENU_ARGS").unwrap_or_default();
+    write_restart_marker();
+    s.menu.note = Some(if preload {
+        "Saving & launching Shader Preload...".to_owned()
+    } else {
+        "Saving & restarting Xiaohu...".to_owned()
+    });
+    show(s);
+    crate::modules::lifecycle::end_title(
+        if preload { "F1 menu preload" } else { "F1 menu restart" },
+        Box::new(move || {
+            spawn_launcher_restart(play, args, preload);
+        }),
+    );
+}
+
+fn reset_all_settings(s: &mut State) {
+    for i in 0..s.opts.len() {
+        s.opts[i].env = None;
+        if s.opts[i].wanted.is_some() {
+            change_opt(s, i, None);
+        }
+    }
+    for i in 0..s.extras.len() {
+        s.extras[i].env_fixed = None;
+        let def_idx = s.extras[i].def.default_idx;
+        if s.extras[i].wanted != def_idx {
+            change_extra(s, i, def_idx);
+        }
+    }
+    if let Ok(path) = std::env::var("VICTORY_MENU_FILE")
+        && !path.trim().is_empty()
+    {
+        let _ = std::fs::remove_file(path.trim());
+    }
+    s.menu.note = Some("Reset to defaults (live changes applied; restart for resolution/console).".to_owned());
+}
+
+fn act_on(s: &mut State, act: u32) {
+    if s.menu.import_picker.is_some() {
+        act_on_import_picker(s, act);
+        return;
+    }
+
+    let page = s.menu.page;
+    let entries = entries_for_page(s, page);
+    let sel = selectable_rows(&entries);
+    if sel.is_empty() {
+        return;
+    }
+    let at_sel = s.menu.cursor[page].min(sel.len() - 1);
+    let flat_idx = sel[at_sel];
+    let current = entries[flat_idx];
+
+    if act & UP != 0 {
+        s.menu.confirm_action = None;
+        s.menu.note = None;
+        s.menu.cursor[page] = (at_sel + sel.len() - 1) % sel.len();
+    } else if act & DOWN != 0 {
+        s.menu.confirm_action = None;
+        s.menu.note = None;
+        s.menu.cursor[page] = (at_sel + 1) % sel.len();
+    } else if act & PREV_PAGE != 0 {
+        s.menu.confirm_action = None;
+        s.menu.note = None;
+        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & NEXT_PAGE != 0 {
+        s.menu.confirm_action = None;
+        s.menu.note = None;
+        s.menu.page = (page + 1) % PAGE_COUNT;
+    } else if act & LEFT != 0 {
+        s.menu.confirm_action = None;
+        s.menu.note = None;
+        if matches!(current, Entry::Opt(_) | Entry::Extra(_)) {
+            step_entry(s, current, -1);
+        } else {
+            s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        }
+    } else if act & RIGHT != 0 {
+        s.menu.confirm_action = None;
+        s.menu.note = None;
+        if matches!(current, Entry::Opt(_) | Entry::Extra(_)) {
+            step_entry(s, current, 1);
+        } else {
+            s.menu.page = (page + 1) % PAGE_COUNT;
+        }
+    } else if act & CONFIRM != 0 {
+        match current {
+            Entry::Opt(o) => {
+                s.menu.confirm_action = None;
+                s.menu.note = None;
+                s.opts[o].env = None;
+                if s.opts[o].is_toggle() {
+                    let next_on = !s.opts[o].toggle_on();
+                    change_opt(s, o, Some(usize::from(next_on)));
+                } else {
+                    step_entry(s, current, 1);
+                }
+            }
+            Entry::Extra(ex) => {
+                s.menu.confirm_action = None;
+                s.menu.note = None;
+                s.extras[ex].env_fixed = None;
+                if s.extras[ex].def.is_toggle {
+                    let cur = s.extras[ex].current_live_idx();
+                    let next = usize::from(cur == 0);
+                    change_extra(s, ex, next);
+                } else {
+                    step_entry(s, current, 1);
+                }
+            }
+            Entry::Action(Action::SaveAndRestart) => {
+                s.menu.confirm_action = None;
+                trigger_restart(s, false);
+                return;
+            }
+            Entry::Action(Action::ExitGame) => {
+                if s.menu.confirm_action == Some(Action::ExitGame) {
+                    s.menu.confirm_action = None;
+                    s.menu.note = Some("Saving & exiting game cleanly...".to_owned());
+                    show(s);
+                    crate::modules::lifecycle::end_title("F1 menu exit", Box::new(|| {}));
+                    return;
+                }
+                s.menu.confirm_action = Some(Action::ExitGame);
+                s.menu.note = Some("Confirm EXIT GAME? Press Enter / A again (Esc / B cancels).".to_owned());
+                return;
+            }
+            Entry::Action(Action::PreloadShaders) => {
+                if s.menu.confirm_action == Some(Action::PreloadShaders) {
+                    s.menu.confirm_action = None;
+                    trigger_restart(s, true);
+                    return;
+                }
+                s.menu.confirm_action = Some(Action::PreloadShaders);
+                s.menu.note = Some("Confirm PRELOAD SHADERS? Press Enter / A again (restarts with preload).".to_owned());
+                return;
+            }
+            Entry::Action(Action::ResetDefaults) => {
+                if s.menu.confirm_action == Some(Action::ResetDefaults) {
+                    s.menu.confirm_action = None;
+                    reset_all_settings(s);
+                    return;
+                }
+                s.menu.confirm_action = Some(Action::ResetDefaults);
+                s.menu.note = Some("Confirm RESET TO DEFAULTS? Press Enter / A again (Esc / B cancels).".to_owned());
+                return;
+            }
+            Entry::Action(Action::ExportSave) => {
+                s.menu.confirm_action = None;
+                match save_share::export_save() {
+                    Ok(zip_name) => {
+                        s.menu.note = Some(format!("Exported save -> Saves\\{zip_name}"));
+                    }
+                    Err(err) => {
+                        s.menu.note = Some(format!("Save export failed: {err}"));
+                    }
+                }
+            }
+            Entry::Action(Action::ImportSave) => {
+                s.menu.confirm_action = None;
+                let items = save_share::list_imports();
+                s.menu.import_picker = Some(ImportPicker {
+                    items,
+                    cursor: 0,
+                    top: 0,
+                    confirm: None,
+                });
+                return;
+            }
+            Entry::Action(Action::Close) => {
+                close(s);
+                return;
+            }
+            Entry::Section(_) => {}
+        }
+    } else if act & BACK != 0 {
+        if s.menu.confirm_action.take().is_some() {
+            s.menu.note = None;
+            return;
+        }
+        close(s);
+        return;
+    }
+
+    let page = s.menu.page;
+    let entries = entries_for_page(s, page);
+    let sel = selectable_rows(&entries);
+    if !sel.is_empty() {
+        let idx = s.menu.cursor[page].min(sel.len() - 1);
+        s.menu.cursor[page] = idx;
+        keep_in_view(&entries, sel[idx], &mut s.menu.top[page]);
+    }
+}
+
+fn change_opt(s: &mut State, o: usize, to: Pick) {
+    let opt = &mut s.opts[o];
+    opt.env = None;
+    if opt.wanted == to {
+        return;
+    }
+    let (was, def) = (opt.text(opt.wanted), opt.def);
+    opt.wanted = to;
+    let pick_text = to.map(|i| def.choices[i].text);
+    let text = pick_text.unwrap_or("default");
+    s.file.set(def.key, text, def.page);
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    sync_victory_for_opt(def.key, pick_text);
+    if def.key == "frame_rate" {
+        super::apply_frame_rate_pacing(to.map(|i| def.choices[i].value));
+    }
+    if def.key == "upscaler_mode"
+        && to.is_some()
+        && let Some(u_idx) = s.opts.iter().position(|x| x.def.key == "upscaler")
+        && s.opts[u_idx].wanted.is_some_and(|i| s.opts[u_idx].def.choices[i].text == "off")
+    {
+        change_opt(s, u_idx, None);
+    }
+
+    let opt = &mut s.opts[o];
+    let when = match opt.when(s.live) {
+        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+            opt.running = to;
+            super::ours(def.target, to.map(|i| def.choices[i].value));
+            if w == When::Now {
+                "at once, by Xiaohu"
+            } else {
+                "at the title's frame reset, which Xiaohu asks for"
+            }
+            .to_owned()
+        }
+        w @ (When::Now | When::Reset) => {
+            opt.queued = Some(to);
+            QUEUED.store(true, std::sync::atomic::Ordering::Release);
+            if w == When::Now {
+                "at once"
+            } else {
+                "at once, by the title's frame reset"
+            }
+            .to_owned()
+        }
+        When::Start(why) => format!("at the next start ({why})"),
+    };
+    println!(
+        "settings       menu: {} {} -> {}, {when}; {saved}",
+        def.key,
+        was,
+        opt.text(to)
+    );
+}
+
+fn change_extra(s: &mut State, idx: usize, to: usize) {
+    let ex = &mut s.extras[idx];
+    let to = to.min(ex.def.choices.len() - 1);
+    let def = ex.def;
+    let (ini_val, victory_val, _) = def.choices[to];
+    ex.wanted = to;
+    if def.live {
+        ex.running = to;
+        apply_extra(def, to);
+    }
+    s.file.set_in_section(def.key, ini_val, "xiaohu");
+    let _ = save(&s.path, &s.file.text());
+    match file::victory_txt::update(def.victory_var, victory_val) {
+        Ok(p) => {
+            println!(
+                "settings       menu: {}={} -> {} (synced {})",
+                def.key,
+                ini_val,
+                def.victory_var,
+                p.display()
+            );
+            s.menu.note = Some(if def.live {
+                format!("Saved & active now ({} = {ini_val})", def.victory_var)
+            } else {
+                format!("Saved to victory-settings.txt ({} = {ini_val}) — applies next start", def.victory_var)
+            });
+        }
+        Err(e) => {
+            println!("settings       menu: {}={} (settings.ini saved; victory-settings.txt: {e})", def.key, ini_val);
+            s.menu.note = Some(if def.live {
+                format!("Saved & active now ({ini_val})")
+            } else {
+                format!("Saved to settings.ini ({ini_val}) — applies next start")
+            });
+        }
+    }
+}
+
+fn setting_label(def: &xiaohu_game::settings::Setting) -> &str {
+    let key = format!("setting.{}.label", def.key);
+    xiaohu_core::i18n::lookup(&key).unwrap_or(def.label)
+}
+
+fn setting_about(def: &xiaohu_game::settings::Setting) -> &str {
+    let key = format!("setting.{}.about", def.key);
+    xiaohu_core::i18n::lookup(&key).unwrap_or(def.about)
+}
+
+fn extra_label(def: &super::ExtraDef) -> &str {
+    xiaohu_core::i18n::lookup(def.label_key).unwrap_or(def.label_fallback)
+}
+
+fn extra_about(def: &super::ExtraDef) -> &str {
+    xiaohu_core::i18n::lookup(def.about_key).unwrap_or(def.about_fallback)
+}
+
+fn section_title(key: &str) -> &str {
+    xiaohu_core::i18n::lookup(key).unwrap_or(match key {
+        "menu.section.visual" => "VISUAL / UPSCALING",
+        "menu.section.framegen" => "FRAME GEN / PERFORMANCE",
+        "menu.section.display" => "DISPLAY / OVERLAYS",
+        "menu.section.controls" => "CONTROLS / INPUT",
+        "menu.section.actions" => "ACTIONS",
+        _ => key,
+    })
+}
+
+fn section_icon(key: &str) -> MenuIcon {
+    match key {
+        "menu.section.visual" => MenuIcon::Monitor,
+        "menu.section.framegen" => MenuIcon::Bolt,
+        "menu.section.display" => MenuIcon::Fullscreen,
+        "menu.section.controls" => MenuIcon::Mouse,
+        "menu.section.actions" => MenuIcon::StarGear,
+        _ => MenuIcon::KeyList,
+    }
+}
+
+fn opt_icon(key: &str, target: Target) -> MenuIcon {
+    match key {
+        "upscaler" => MenuIcon::Monitor,
+        "upscaler_mode" => MenuIcon::Eye,
+        "upscaler_sharpening" => MenuIcon::Spark,
+        "resolution" => MenuIcon::Monitor,
+        "exposure" => MenuIcon::Spark,
+        "texture_detail" => MenuIcon::Layers,
+        "frame_generation" => MenuIcon::Layers,
+        "frame_generator" => MenuIcon::StarGear,
+        "reflex" => MenuIcon::Wave,
+        "frame_rate" => MenuIcon::Gauge,
+        "first_person" => MenuIcon::Eye,
+        "language" => MenuIcon::Globe,
+        "nvapi_cvv" => MenuIcon::Bolt,
+        _ => match target {
+            Target::OutputSize { .. } => MenuIcon::Monitor,
+            Target::Upscaler | Target::UpscalerScale => MenuIcon::Eye,
+            Target::FrameGeneration | Target::FrameGenerator => MenuIcon::Layers,
+            Target::Reflex => MenuIcon::Wave,
+            Target::Language => MenuIcon::Globe,
+            _ => MenuIcon::KeyList,
+        },
+    }
+}
+
+fn extra_icon(key: &str) -> MenuIcon {
+    match key {
+        "dlss_preset" => MenuIcon::Cube,
+        "ray_tracing" => MenuIcon::Sun,
+        "fps_pill" => MenuIcon::FpsBadge,
+        "perf_panel" => MenuIcon::Bars,
+        "mnk_mode" => MenuIcon::Keyboard,
+        "ds5_icons" | "ds5_triggers" => MenuIcon::Gamepad,
+        _ => MenuIcon::KeyList,
+    }
+}
+
+fn action_icon(a: Action) -> MenuIcon {
+    match a {
+        Action::SaveAndRestart => MenuIcon::Restart,
+        Action::ExitGame => MenuIcon::Power,
+        Action::PreloadShaders => MenuIcon::Bolt,
+        Action::ResetDefaults => MenuIcon::Reset,
+        Action::ExportSave => MenuIcon::Export,
+        Action::ImportSave => MenuIcon::Import,
+        Action::Close => MenuIcon::Close,
+    }
+}
+
+fn action_label(a: Action) -> &'static str {
+    match a {
+        Action::SaveAndRestart => "Save & Restart",
+        Action::ExitGame => "Exit Game",
+        Action::PreloadShaders => "Preload Shaders",
+        Action::ResetDefaults => "Reset to Defaults",
+        Action::ExportSave => xiaohu_core::i18n::lookup("menu.action.export_save")
+            .unwrap_or("Export Save"),
+        Action::ImportSave => xiaohu_core::i18n::lookup("menu.action.import_save")
+            .unwrap_or("Import Save"),
+        Action::Close => xiaohu_core::i18n::lookup("menu.action.close").unwrap_or("Close Menu"),
+    }
+}
+
+fn action_badge(a: Action, confirming: bool) -> &'static str {
+    if confirming {
+        return "Press Again";
+    }
+    match a {
+        Action::SaveAndRestart => "Enter Restarts",
+        Action::ExitGame => "Enter Exits",
+        Action::PreloadShaders => "Enter Runs",
+        Action::ResetDefaults => "Enter Resets",
+        Action::ExportSave => "Enter Exports",
+        Action::ImportSave => "Enter Opens",
+        Action::Close => "Enter Closes",
+    }
+}
+
+fn action_about(a: Action) -> &'static str {
+    match a {
+        Action::SaveAndRestart => "Saves all changes, closes cleanly (flushing saves & shader blobs), and relaunches Xiaohu.",
+        Action::ExitGame => "Closes the game cleanly to desktop without restarting (flushes saves & pipeline cache). Press Enter/A twice.",
+        Action::PreloadShaders => "Saves, closes cleanly, and runs Xiaohu v3.0 shader/pipeline preload before restarting the game. Press Enter/A twice.",
+        Action::ResetDefaults => "Resets all F1 menu overrides back to Xiaohu defaults and clears victory-settings.txt. Press Enter/A twice.",
+        Action::ExportSave => "Creates a timestamped .zip of your save in Saves beside the game exe (excludes local profile settings).",
+        Action::ImportSave => "Pick a save .zip or folder from Saves; backs up your current save first and stages the import for next start.",
+        Action::Close => "Close the Xiaohu v3.0 glass settings overlay and return to the game.",
+    }
+}
+
+/// Splits a localized header title (e.g. `"XIAOHU // SETTINGS"`) into `(brand, title)`.
+fn split_title(raw: &str, fallback_title: &str) -> (String, String) {
+    if let Some((l, r)) = raw.split_once("//") {
+        (l.trim().to_owned(), r.trim().to_owned())
+    } else {
+        ("XIAOHU".to_owned(), fallback_title.to_owned())
+    }
+}
+
+/// Returns which of the 5 Page-0 sections (`0..=4`) owns `selected_flat`.
+fn active_section_index(entries: &[Entry], selected_flat: usize) -> usize {
+    let mut section = 0usize;
+    let mut seen_any = false;
+    for (i, entry) in entries.iter().enumerate() {
+        if i > selected_flat {
+            break;
+        }
+        if matches!(entry, Entry::Section(_)) {
+            if seen_any {
+                section += 1;
+            }
+            seen_any = true;
+        }
+    }
+    section.min(4)
+}
+
+fn sidebar_tabs_for_page(page: usize, active_section: usize) -> Vec<SidebarTab> {
+    if page == 0 {
+        return vec![
+            SidebarTab {
+                icon: MenuIcon::Monitor,
+                line1: "Visual /".to_owned(),
+                line2: Some("Upscaling".to_owned()),
+                active: active_section == 0,
+            },
+            SidebarTab {
+                icon: MenuIcon::Gauge,
+                line1: "Frame Gen /".to_owned(),
+                line2: Some("Performance".to_owned()),
+                active: active_section == 1,
+            },
+            SidebarTab {
+                icon: MenuIcon::Fullscreen,
+                line1: "Display /".to_owned(),
+                line2: Some("Overlays".to_owned()),
+                active: active_section == 2,
+            },
+            SidebarTab {
+                icon: MenuIcon::Mouse,
+                line1: "Controls /".to_owned(),
+                line2: Some("Input".to_owned()),
+                active: active_section == 3,
+            },
+            SidebarTab {
+                icon: MenuIcon::StarGear,
+                line1: "Actions".to_owned(),
+                line2: None,
+                active: active_section == 4,
+            },
+        ];
+    }
+
+    vec![
+        SidebarTab {
+            icon: MenuIcon::Monitor,
+            line1: xiaohu_core::i18n::lookup("menu.page.xiaohu")
+                .unwrap_or("Xiaohu")
+                .to_owned(),
+            line2: Some("Curated".to_owned()),
+            active: page == 0,
+        },
+        SidebarTab {
+            icon: MenuIcon::Eye,
+            line1: xiaohu_core::i18n::text("menu.page.picture").to_owned(),
+            line2: Some("Settings".to_owned()),
+            active: page == 1,
+        },
+        SidebarTab {
+            icon: MenuIcon::KeyList,
+            line1: xiaohu_core::i18n::text("menu.page.untested").to_owned(),
+            line2: Some("Title Opts".to_owned()),
+            active: page == 2,
+        },
+    ]
+}
+
+fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
+    let raw_title = xiaohu_core::i18n::lookup("menu.import.title").unwrap_or("XIAOHU // IMPORT SAVE");
+    let (brand, title) = split_title(raw_title, "IMPORT SAVE");
+
+    let back_row = picker.items.len();
+    let total = back_row + 1;
+
+    let mut rows = Vec::with_capacity(VISIBLE);
+    rows.push(MenuRow::Section {
+        icon: MenuIcon::Import,
+        title: "SELECT SAVE ARCHIVE (NEWEST FIRST)".to_owned(),
+    });
+    if picker.items.is_empty() {
+        rows.push(MenuRow::Item {
+            icon: MenuIcon::KeyList,
+            label: xiaohu_core::i18n::lookup("menu.import.empty")
+                .unwrap_or("No save .zip found yet in Saves folder.")
+                .to_owned(),
+            selected: false,
+            control: RowControl::Choice {
+                value: "Empty".to_owned(),
+                live: false,
+                amber_dot: false,
+            },
+        });
+    }
+    let slots = if picker.items.is_empty() {
+        VISIBLE.saturating_sub(2)
+    } else {
+        VISIBLE.saturating_sub(1)
+    };
+    for slot in 0..slots {
+        let idx = picker.top + slot;
+        if idx >= total {
+            break;
+        }
+        let selected = idx == picker.cursor;
+        let is_back = idx == back_row;
+        let label = if is_back {
+            xiaohu_core::i18n::lookup("menu.import.back")
+                .unwrap_or("Back to settings")
+                .to_owned()
+        } else {
+            picker.items[idx].clone()
+        };
+        let confirming = !is_back && picker.confirm == Some(idx);
+        let badge = if is_back {
+            "Enter Returns"
+        } else if confirming {
+            "Press Again"
+        } else {
+            "Enter Imports"
+        };
+        rows.push(MenuRow::Item {
+            icon: if is_back { MenuIcon::Close } else { MenuIcon::Import },
+            label,
+            selected,
+            control: RowControl::Action {
+                badge: badge.to_owned(),
+                confirming,
+            },
+        });
+    }
+
+    let info_text = s.menu.note.clone().unwrap_or_else(|| {
+        "Select a save archive from Saves. Your current save is backed up before staging into import-pending for next start."
+            .to_owned()
+    });
+    let info_amber = picker.confirm.is_some() || s.menu.note.is_some();
+
+    MenuView {
+        brand,
+        title,
+        close_keys: "ESC / B".to_owned(),
+        close_label: "BACK".to_owned(),
+        page_badge: Some("SAVES".to_owned()),
+        current_index: picker.cursor + 1,
+        total_items: total,
+        tabs: vec![
+            SidebarTab {
+                icon: MenuIcon::Import,
+                line1: "Import".to_owned(),
+                line2: Some("Save".to_owned()),
+                active: true,
+            },
+            SidebarTab {
+                icon: MenuIcon::Close,
+                line1: "Back".to_owned(),
+                line2: Some("Settings".to_owned()),
+                active: false,
+            },
+        ],
+        rows,
+        scroll_top: picker.top,
+        visible_rows: slots.max(1),
+        total_rows: total,
+        info_text,
+        info_amber,
+        footer_move: ("UP/DOWN".to_owned(), "PICK".to_owned()),
+        footer_change: ("ESC / B".to_owned(), "BACK".to_owned()),
+        footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "IMPORT".to_owned()),
+        footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
+    }
+}
+
+fn build_menu_view(s: &State) -> MenuView {
+    if let Some(picker) = s.menu.import_picker.as_ref() {
+        return build_import_picker_view(s, picker);
+    }
+
+    let page = s.menu.page;
+    let entries = entries_for_page(s, page);
+    let sel = selectable_rows(&entries);
+    let at_sel = s.menu.cursor[page].min(sel.len().saturating_sub(1));
+    let selected_flat = sel.get(at_sel).copied().unwrap_or(0);
+    let top = s.menu.top[page];
+
+    let (brand, title) = split_title(xiaohu_core::i18n::text("menu.title"), "SETTINGS");
+    let active_sec = active_section_index(&entries, selected_flat);
+    let tabs = sidebar_tabs_for_page(page, active_sec);
+
+    let page_badge = match page {
+        0 => None,
+        1 => Some(xiaohu_core::i18n::text("menu.page.picture").to_uppercase()),
+        _ => Some(xiaohu_core::i18n::text("menu.page.untested").to_uppercase()),
+    };
+
+    let mut rows = Vec::with_capacity(VISIBLE);
+    for slot in 0..VISIBLE {
+        let flat = top + slot;
+        let Some(&entry) = entries.get(flat) else {
+            break;
+        };
+        let selected = flat == selected_flat;
+        match entry {
+            Entry::Section(sec_key) => {
+                rows.push(MenuRow::Section {
+                    icon: section_icon(sec_key),
+                    title: section_title(sec_key).to_owned(),
+                });
+            }
+            Entry::Opt(o) => {
+                let opt = &s.opts[o];
+                let when = opt.when(s.live);
+                let live = matches!(when, When::Now | When::Reset);
+                let pending_restart = !live && opt.wanted != opt.running;
+                let icon = opt_icon(opt.def.key, opt.def.target);
+                let label = setting_label(opt.def).to_owned();
+
+                let control = if opt.is_toggle() {
+                    let on = opt.toggle_on();
+                    let raw_state = if on {
+                        xiaohu_core::i18n::text("menu.choice.on")
+                    } else {
+                        xiaohu_core::i18n::text("menu.choice.off")
+                    };
+                    RowControl::Toggle {
+                        on,
+                        state_label: super::title_case_choice(raw_state),
+                        live,
+                        amber_dot: pending_restart,
+                    }
+                } else {
+                    let value = if let Some((text, _)) = &opt.env {
+                        super::title_case_choice(text)
+                    } else {
+                        opt.display_text(opt.wanted)
+                    };
+                    RowControl::Choice {
+                        value,
+                        live,
+                        amber_dot: pending_restart || opt.env.is_some(),
+                    }
+                };
+
+                rows.push(MenuRow::Item {
+                    icon,
+                    label,
+                    selected,
+                    control,
+                });
+            }
+            Entry::Extra(ex_i) => {
+                let ex = &s.extras[ex_i];
+                let live = ex.def.live;
+                let pending_restart = !live && ex.wanted != ex.running;
+                let icon = extra_icon(ex.def.key);
+                let label = extra_label(ex.def).to_owned();
+
+                let control = if ex.def.is_toggle {
+                    let cur = ex.current_live_idx();
+                    let on = cur != 0;
+                    RowControl::Toggle {
+                        on,
+                        state_label: ex.display_idx(cur),
+                        live,
+                        amber_dot: pending_restart,
+                    }
+                } else {
+                    RowControl::Choice {
+                        value: ex.display_idx(ex.wanted),
+                        live,
+                        amber_dot: pending_restart || ex.env_fixed.is_some(),
+                    }
+                };
+
+                rows.push(MenuRow::Item {
+                    icon,
+                    label,
+                    selected,
+                    control,
+                });
+            }
+            Entry::Action(action) => {
+                let confirming = s.menu.confirm_action == Some(action);
+                rows.push(MenuRow::Item {
+                    icon: action_icon(action),
+                    label: action_label(action).to_owned(),
+                    selected,
+                    control: RowControl::Action {
+                        badge: action_badge(action, confirming).to_owned(),
+                        confirming,
+                    },
+                });
+            }
+        }
+    }
+
+    // Bottom info card text & amber highlight state.
+    let selected_entry = entries.get(selected_flat).copied();
+    let restart_pending = s.extras.iter().any(|e| !e.def.live && e.wanted != e.running)
+        || s.opts
+            .iter()
+            .any(|o| o.wanted != o.running && matches!(o.when(s.live), When::Start(_)));
+
+    let (info_text, info_amber) = if let Some(note) = &s.menu.note {
+        (note.clone(), true)
+    } else {
+        match selected_entry {
+            Some(Entry::Opt(o)) => {
+                let opt = &s.opts[o];
+                let no_hooks = s.manager.is_none() && opt.def.target.in_block();
+                let when = opt.when(s.live);
+                let mismatch = opt.wanted != opt.running && !matches!(when, When::Now | When::Reset);
+                if no_hooks {
+                    (
+                        format!(
+                            "{} {}",
+                            setting_about(opt.def),
+                            xiaohu_core::i18n::text("menu.status.no_hooks")
+                        ),
+                        true,
+                    )
+                } else if let (Some((text, _)), Some(var)) = (&opt.env, opt.def.env) {
+                    (
+                        format!(
+                            "{} {}",
+                            setting_about(opt.def),
+                            xiaohu_core::i18n::format("menu.effect.env", &[&var, text])
+                        ),
+                        true,
+                    )
+                } else if mismatch {
+                    (
+                        format!(
+                            "{} {} {}",
+                            setting_about(opt.def),
+                            xiaohu_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)]),
+                            file::when_localized(when),
+                        ),
+                        true,
+                    )
+                } else {
+                    let status = super::ours_status(opt.def.target);
+                    let suffix = if !status.is_empty() {
+                        status
+                    } else {
+                        file::when_localized(when)
+                    };
+                    (format!("{} {}", setting_about(opt.def), suffix), false)
+                }
+            }
+            Some(Entry::Extra(ex_i)) => {
+                let ex = &s.extras[ex_i];
+                let mismatch = !ex.def.live && ex.wanted != ex.running;
+                if let Some(val) = &ex.env_fixed {
+                    (
+                        format!(
+                            "{} {}",
+                            extra_about(ex.def),
+                            xiaohu_core::i18n::format("menu.effect.env", &[&ex.def.victory_var, val])
+                        ),
+                        true,
+                    )
+                } else if mismatch {
+                    (
+                        format!(
+                            "{} {} Applies at next start — select Save & Restart.",
+                            extra_about(ex.def),
+                            xiaohu_core::i18n::format("menu.status.this_run", &[&ex.display_idx(ex.running)])
+                        ),
+                        true,
+                    )
+                } else {
+                    (extra_about(ex.def).to_owned(), false)
+                }
+            }
+            Some(Entry::Action(a)) => (
+                action_about(a).to_owned(),
+                s.menu.confirm_action.is_some() || (a == Action::SaveAndRestart && restart_pending),
+            ),
+            _ => (
+                "Changes auto-save to victory-settings.txt and settings.ini. Options tagged (Live) apply immediately."
+                    .to_owned(),
+                false,
+            ),
+        }
+    };
+
+    MenuView {
+        brand,
+        title,
+        close_keys: "F1 / ESC / B".to_owned(),
+        close_label: "CLOSE".to_owned(),
+        page_badge,
+        current_index: at_sel + 1,
+        total_items: sel.len().max(1),
+        tabs,
+        rows,
+        scroll_top: top,
+        visible_rows: VISIBLE,
+        total_rows: entries.len().max(1),
+        info_text,
+        info_amber,
+        footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
+        footer_change: ("L/R".to_owned(), "CHANGE".to_owned()),
+        footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "APPLY".to_owned()),
+        footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
+    }
+}
+
+fn show(s: &State) {
+    overlay::show_menu(build_menu_view(s));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use xiaohu_game::settings::SETTINGS;
+
+    fn sample_state() -> State {
+        let mut opts: Vec<super::super::Opt> = SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let set_opt = |opts: &mut [super::super::Opt], key: &str, choice: &str| {
+            if let Some(o) = opts.iter_mut().find(|o| o.def.key == key)
+                && let Some(idx) = o.def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(choice))
+            {
+                o.wanted = Some(idx);
+                o.running = Some(idx);
+            }
+        };
+        set_opt(&mut opts, "upscaler", "dlss");
+        set_opt(&mut opts, "upscaler_mode", "balanced");
+        set_opt(&mut opts, "resolution", "2560x1440");
+        set_opt(&mut opts, "frame_generation", "2x");
+        set_opt(&mut opts, "frame_generator", "dlss");
+        set_opt(&mut opts, "reflex", "on");
+        set_opt(&mut opts, "frame_rate", "60");
+        set_opt(&mut opts, "language", "en");
+
+        let mut extras: Vec<super::super::ExtraOpt> = super::super::EXTRAS
+            .iter()
+            .map(|def| super::super::ExtraOpt {
+                def,
+                wanted: def.default_idx,
+                running: def.default_idx,
+                env_fixed: None,
+            })
+            .collect();
+        let set_extra = |extras: &mut [super::super::ExtraOpt], key: &str, idx: usize| {
+            if let Some(e) = extras.iter_mut().find(|e| e.def.key == key) {
+                e.wanted = idx;
+                e.running = idx;
+            }
+        };
+        set_extra(&mut extras, "ray_tracing", 1); // ON (glowing emerald toggle)
+        set_extra(&mut extras, "fps_pill", 1);    // ON (Live)
+        set_extra(&mut extras, "perf_panel", 0);  // OFF (Live)
+        set_extra(&mut extras, "mnk_mode", 2);    // FoxHound
+
+        let mut menu = Menu::default();
+        menu.open = true;
+        // Focus "Upscaler mode" (item 2) or "Upscaler" (item 1).
+        menu.cursor[0] = 1;
+
+        State {
+            path: PathBuf::from("settings.ini"),
+            file: file::File::parse(""),
+            opts,
+            extras,
+            menu,
+            manager: None,
+            live: true,
+            applied: false,
+        }
+    }
+
+    fn write_png_rgba(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+        let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+        for y in 0..height as usize {
+            raw.push(0u8); // filter type None
+            let start = y * width as usize * 4;
+            raw.extend_from_slice(&rgba[start..start + width as usize * 4]);
+        }
+
+        // Stored-block zlib stream (zero compression complexity, 100% standard PNG).
+        let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut off = 0usize;
+        while off < raw.len() {
+            let chunk = (raw.len() - off).min(65535);
+            let is_last = off + chunk == raw.len();
+            zlib.push(u8::from(is_last));
+            let len = chunk as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(&raw[off..off + chunk]);
+            off += chunk;
+        }
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+        fn crc32_ieee(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let crc = crc32_ieee(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, png)
+    }
+
+    #[test]
+    fn render_menu_preview_smoke() {
+        xiaohu_core::i18n::set_language(Some("en"));
+        let s = sample_state();
+        let view = build_menu_view(&s);
+        assert_eq!(view.tabs.len(), 5);
+        assert!(view.tabs[0].active);
+        assert_eq!(view.rows.len(), VISIBLE);
+        assert_eq!(view.current_index, 2);
+        assert!(view.total_items >= 23);
+
+        let (mw, mh, rgba) = overlay::render_menu_rgba(&view, 1920, 1080);
+        assert!(mw > 900 && mh > 600);
+        assert_eq!(rgba.len(), (mw * mh * 4) as usize);
+
+        if let Ok(out_path) = std::env::var("XIAOHU_MENU_PREVIEW_OUT")
+            && !out_path.trim().is_empty()
+        {
+            write_composited_preview(std::path::Path::new(out_path.trim()), mw, mh, &rgba);
+        }
+
+        if let Ok(out_bottom) = std::env::var("XIAOHU_MENU_PREVIEW_BOTTOM_OUT")
+            && !out_bottom.trim().is_empty()
+        {
+            let mut sb = sample_state();
+            let entries = entries_for_page(&sb, 0);
+            let sel = selectable_rows(&entries);
+            // Focus "Save & Restart" in the Actions section at the bottom.
+            let target_sel = sel.len().saturating_sub(7);
+            sb.menu.cursor[0] = target_sel;
+            sb.menu.top[0] = entries.len().saturating_sub(VISIBLE);
+            let bottom_view = build_menu_view(&sb);
+            let (bw, bh, brgba) = overlay::render_menu_rgba(&bottom_view, 1920, 1080);
+            write_composited_preview(std::path::Path::new(out_bottom.trim()), bw, bh, &brgba);
+        }
+    }
+
+    fn write_composited_preview(path: &std::path::Path, mw: u32, mh: u32, rgba: &[u8]) {
+        // Composite the translucent glass menu onto a subtle dark game-like dusk backdrop.
+        let pad = 28u32;
+        let cw = mw + pad * 2;
+        let ch = mh + pad * 2;
+        let mut canvas = vec![0u8; (cw * ch * 4) as usize];
+        for y in 0..ch {
+            let ny = y as f32 / ch as f32;
+            for x in 0..cw {
+                let nx = x as f32 / cw as f32;
+                let sun = (1.0 - ((nx - 0.16).hypot((ny - 0.14) * 1.4) * 1.8).min(1.0)).powi(2);
+                let dusk = (1.0 - ny).powf(1.5);
+                let r = (18.0 + dusk * 26.0 + sun * 58.0).clamp(0.0, 255.0) as u8;
+                let g = (20.0 + dusk * 20.0 + sun * 38.0).clamp(0.0, 255.0) as u8;
+                let b = (30.0 + dusk * 28.0 + sun * 18.0).clamp(0.0, 255.0) as u8;
+                let i = ((y * cw + x) * 4) as usize;
+                canvas[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        for y in 0..mh {
+            for x in 0..mw {
+                let si = ((y * mw + x) * 4) as usize;
+                let di = (((y + pad) * cw + (x + pad)) * 4) as usize;
+                let sa = u32::from(rgba[si + 3]);
+                let inv = 255 - sa;
+                for c in 0..3 {
+                    canvas[di + c] =
+                        ((u32::from(rgba[si + c]) * sa + u32::from(canvas[di + c]) * inv + 127) / 255) as u8;
+                }
+                canvas[di + 3] = 255;
+            }
+        }
+        write_png_rgba(path, cw, ch, &canvas).expect("write menu preview png");
+    }
+
+    #[test]
+    fn sidebar_tracks_all_five_sections_and_import_picker_renders() {
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        let entries = entries_for_page(&s, 0);
+        let sel = selectable_rows(&entries);
+
+        // Verify each of the 5 sections activates its corresponding sidebar tab.
+        let mut seen = [false; 5];
+        for (idx, &flat) in sel.iter().enumerate() {
+            s.menu.cursor[0] = idx;
+            keep_in_view(&entries, flat, &mut s.menu.top[0]);
+            let view = build_menu_view(&s);
+            let active_tabs: Vec<usize> = view
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(ti, t)| t.active.then_some(ti))
+                .collect();
+            assert_eq!(active_tabs.len(), 1);
+            seen[active_tabs[0]] = true;
+        }
+        assert!(seen.iter().all(|&b| b), "all 5 sidebar tabs must activate: {seen:?}");
+
+        // Verify secondary pages and import picker build & raster cleanly.
+        s.menu.page = 1;
+        let p1 = build_menu_view(&s);
+        assert_eq!(p1.page_badge.as_deref(), Some("PICTURE"));
+        assert!(overlay::render_menu_rgba(&p1, 1920, 1080).0 > 0);
+
+        s.menu.import_picker = Some(ImportPicker {
+            items: vec!["Xiaohu Save 2026-12-05.zip".to_owned()],
+            cursor: 0,
+            top: 0,
+            confirm: Some(0),
+        });
+        let imp = build_menu_view(&s);
+        assert_eq!(imp.title, "IMPORT SAVE");
+        assert!(imp.info_amber);
+        assert!(overlay::render_menu_rgba(&imp, 1920, 1080).0 > 0);
+
+        // Verify CJK locale fallback rasterizes cleanly without panics.
+        s.menu.import_picker = None;
+        s.menu.page = 0;
+        xiaohu_core::i18n::set_language(Some("zh-CN"));
+        let zh = build_menu_view(&s);
+        assert!(overlay::render_menu_rgba(&zh, 1920, 1080).0 > 0);
+        xiaohu_core::i18n::set_language(Some("en"));
+    }
+}

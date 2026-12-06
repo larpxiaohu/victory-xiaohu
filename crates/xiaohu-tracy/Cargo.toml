@@ -1,0 +1,32 @@
+[package]
+name = "xiaohu-tracy"
+description = "Tracy profiler instrumentation: zones, frame marks, plots, thread names; nothing without the `tracy` feature."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Tracy 0.15.0 (protocol 83), matching E:\vt\tools\tracy (v0.15.0):
+# tracy-client 0.19.1 + tracy-client-sys 0.31.0.
+#
+# Only what works the same on Windows and under Wine: no system tracing,
+# context switches, sampling or call stacks (they need ETW and the like),
+# no crash handler (the loader keeps its own exception handling), nothing
+# sent of the program's code. On demand: nothing is gathered until a
+# profiler connects. Listening on 127.0.0.1 only (no broadcast).
+tracy-client = { version = "=0.19.1", default-features = false, optional = true, features = [
+    "enable",
+    "ondemand",
+    "only-localhost",
+] }
+tracy-client-sys = { version = "=0.31.0", default-features = false, optional = true }
+windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[features]
+# The layer is a Tracy client (`docs` in `src/lib.rs`).
+tracy = ["dep:tracy-client", "dep:tracy-client-sys", "dep:windows-sys"]
+
+[lints]
+workspace = true

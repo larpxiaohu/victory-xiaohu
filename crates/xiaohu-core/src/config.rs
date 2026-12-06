@@ -1,0 +1,761 @@
+//! Xiaohu v3.0 configuration: user paths and `victory-settings.txt` compatibility.
+//!
+//! Resolution order for each path:
+//! 1. `XIAOHU_*` environment variable
+//! 2. `VICTORY_*` environment variable alias (from process env or `victory-settings.txt`)
+//! 3. Xiaohu v3.0 defaults under `VICTORY_HOME` (or `%LOCALAPPDATA%\victory`):
+//!    - `data_dir`  -> `<home>\data` (100% compatible with Xiaohu v2.3 saves)
+//!    - `cache_dir` -> `<home>\cache-v3` (cleanly separated from v2.3 cache)
+//!    - `logs_dir`  -> `<home>\logs` (`xiaohu-v3-*.log`)
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+use crate::policy::{ROOT_MARKER, ensure_outside_repo, is_within};
+
+/// Name of the Xiaohu v2.3 / v3.0 settings file loaded at startup.
+pub const SETTINGS_FILE_NAME: &str = "victory-settings.txt";
+
+#[derive(Debug, Default, Clone)]
+pub struct Config {
+    /// The user's dump of the title (`XIAOHU_GAME_DIR` / `VICTORY_GAME_DIR`).
+    pub game_dir: Option<PathBuf>,
+    /// Root for all derived data (`XIAOHU_CACHE_DIR` / `VICTORY_CACHE_DIR`).
+    /// Always outside the repository. Defaults to `<home>/cache-v3`.
+    pub cache_dir: PathBuf,
+    /// What titles write and must keep, persistent local storage
+    /// (`XIAOHU_DATA_DIR` / `VICTORY_DATA_DIR`). Never inside the cache, which
+    /// may be deleted at any time. Defaults to `<home>/data` for full Xiaohu
+    /// v2.3 save compatibility.
+    pub data_dir: PathBuf,
+    /// Directory for Xiaohu v3.0 run logs (`XIAOHU_LOGS_DIR` / `VICTORY_LOGS_DIR`).
+    /// Defaults to `<home>/logs`.
+    pub logs_dir: PathBuf,
+}
+
+impl Config {
+    /// Loads configuration from the environment (honoring both `XIAOHU_*` and
+    /// `VICTORY_*` aliases).
+    pub fn load() -> Result<Self> {
+        Self::load_with(|k| std::env::var_os(k))
+    }
+
+    fn load_with(env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        let env_path = |primary: &str, alias: &str| {
+            env(primary)
+                .filter(|v| !v.is_empty())
+                .or_else(|| env(alias).filter(|v| !v.is_empty()))
+                .map(PathBuf::from)
+        };
+        let cache_dir = env_path("XIAOHU_CACHE_DIR", "VICTORY_CACHE_DIR")
+            .map_or_else(|| default_dir_with("cache-v3", &env), Ok)?;
+        let data_dir = env_path("XIAOHU_DATA_DIR", "VICTORY_DATA_DIR")
+            .map_or_else(|| default_dir_with("data", &env), Ok)?;
+        let logs_dir = env_path("XIAOHU_LOGS_DIR", "VICTORY_LOGS_DIR")
+            .map_or_else(|| default_dir_with("logs", &env), Ok)?;
+        if is_within(&data_dir, &cache_dir)? {
+            anyhow::bail!(
+                "data_dir ({}) must not be the cache_dir ({}) or inside it: the cache may be \
+                 deleted at any time",
+                data_dir.display(),
+                cache_dir.display()
+            );
+        }
+        Ok(Config {
+            game_dir: env_path("XIAOHU_GAME_DIR", "VICTORY_GAME_DIR"),
+            cache_dir,
+            data_dir,
+            logs_dir,
+        })
+    }
+
+    /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
+    pub fn cache_subdir(&self, sub: &str) -> Result<PathBuf> {
+        subdir(&self.cache_dir, sub)
+    }
+
+    /// Returns `<data>/<sub>`, creating it, after checking that it is outside the source tree.
+    pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
+        subdir(&self.data_dir, sub)
+    }
+}
+
+fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
+    let dir = root.join(sub);
+    ensure_outside_repo(&dir)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Explicit Xiaohu/Victory home folder when `VICTORY_HOME` (or `XIAOHU_HOME`) is set.
+pub fn home_override() -> Option<PathBuf> {
+    home_override_with(|k| std::env::var_os(k))
+}
+
+fn home_override_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    env("VICTORY_HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env("XIAOHU_HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// `%LOCALAPPDATA%\victory` (elsewhere `$XDG_CACHE_HOME/victory` or
+/// `$HOME/.cache/victory`), or the folder named by `VICTORY_HOME` / `XIAOHU_HOME`.
+pub fn home_dir() -> Result<PathBuf> {
+    home_dir_with(|k| std::env::var_os(k))
+}
+
+fn home_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    if let Some(home) = home_override_with(&env) {
+        return Ok(home);
+    }
+    let base = env("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env("XDG_CACHE_HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| {
+            env("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .context(
+            "cannot determine a user directory; set VICTORY_HOME or XIAOHU_CACHE_DIR and XIAOHU_DATA_DIR",
+        )?;
+    Ok(base.join("victory"))
+}
+
+fn default_dir_with(name: &str, env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    Ok(home_dir_with(env)?.join(name))
+}
+
+/// Summary of startup `victory-settings.txt` loading and `VICTORY_*` -> `XIAOHU_*` aliasing.
+#[derive(Debug, Default, Clone)]
+pub struct SettingsLoadReport {
+    /// The `victory-settings.txt` file that was loaded, if any.
+    pub file: Option<PathBuf>,
+    /// Number of valid `KEY=VALUE` lines parsed from the settings file.
+    pub file_entries: usize,
+    /// Number of environment variables populated (without overriding explicit process env).
+    pub env_applied: usize,
+    /// Keys that were already set (non-empty) in the process environment before startup loading.
+    pub explicit_env_keys: BTreeSet<String>,
+}
+
+/// Parses `KEY=VALUE` lines from `victory-settings.txt`.
+///
+/// Strips an optional UTF-8 BOM, skips blank lines and `#`/`;` comments, trims
+/// surrounding whitespace (and optional matching quotes around values), and
+/// accepts `VICTORY_*`, `XIAOHU_*`, and `XIAOHU_*` keys.
+pub fn parse_settings_file(text: &str) -> Vec<(String, String)> {
+    text.strip_prefix('\u{FEFF}')
+        .unwrap_or(text)
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                return None;
+            }
+            let (raw_k, raw_v) = trimmed.split_once('=')?;
+            let k = raw_k.trim();
+            if !is_settings_key(k) {
+                return None;
+            }
+            let v = unquote(raw_v.trim());
+            Some((k.to_owned(), v.to_owned()))
+        })
+        .collect()
+}
+
+fn is_settings_key(k: &str) -> bool {
+    (k.starts_with("VICTORY_") || k.starts_with("XIAOHU_") || k.starts_with("XIAOHU_"))
+        && k.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn unquote(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+/// Candidate locations for `victory-settings.txt`, in priority order:
+/// 1. Explicit `VICTORY_SETTINGS_FILE` / `XIAOHU_SETTINGS_FILE`
+/// 2. Beside the executable (`<exe_dir>/victory-settings.txt`)
+/// 3. Parent of the executable folder (`<exe_dir>/../victory-settings.txt`)
+/// 4. Current working directory and enclosing repo root (if any)
+/// 5. Xiaohu home directory (`%LOCALAPPDATA%\victory\victory-settings.txt`)
+pub fn candidate_settings_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    for var in ["VICTORY_SETTINGS_FILE", "XIAOHU_SETTINGS_FILE"] {
+        if let Some(p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            push_unique(PathBuf::from(p));
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        push_unique(exe_dir.join(SETTINGS_FILE_NAME));
+        if let Some(parent) = exe_dir.parent() {
+            push_unique(parent.join(SETTINGS_FILE_NAME));
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        push_unique(cwd.join(SETTINGS_FILE_NAME));
+        for anc in cwd.ancestors().skip(1) {
+            if anc.join(ROOT_MARKER).is_file()
+                || anc.join(".victory-root").is_file()
+                || anc.join(".xiaohu-root").is_file()
+            {
+                push_unique(anc.join(SETTINGS_FILE_NAME));
+                break;
+            }
+        }
+    }
+
+    if let Ok(home) = home_dir() {
+        push_unique(home.join(SETTINGS_FILE_NAME));
+    }
+
+    out
+}
+
+/// Finds the first existing `victory-settings.txt` among [`candidate_settings_paths`].
+pub fn find_settings_file() -> Option<PathBuf> {
+    candidate_settings_paths().into_iter().find(|p| p.is_file())
+}
+
+/// Pure resolver that computes which environment variables to set from
+/// `file_entries` and `VICTORY_*` -> `XIAOHU_*` toggle mappings without EVER
+/// overriding a non-empty key already present in `process_env`.
+pub fn resolve_settings_updates(
+    process_env: &BTreeMap<String, String>,
+    file_entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    // Last line wins within the file; empty value clears an earlier line from the file.
+    let mut file_map: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in file_entries {
+        if v.is_empty() {
+            file_map.remove(k);
+        } else {
+            file_map.insert(k.clone(), v.clone());
+        }
+    }
+
+    // Effective view: explicit process env always wins over file entries.
+    let mut effective: BTreeMap<String, String> = file_map.clone();
+    for (k, v) in process_env {
+        if !v.is_empty() {
+            effective.insert(k.clone(), v.clone());
+        }
+    }
+
+    // Start with all non-empty file entries that do not override process_env.
+    let mut updates: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in &file_map {
+        if !has_non_empty(process_env, k) {
+            updates.insert(k.clone(), v.clone());
+        }
+    }
+
+    // Helper: set target `XIAOHU_*` var only if not already set in process_env or explicitly in file_map.
+    let set_mapped = |updates: &mut BTreeMap<String, String>, target: &str, value: String| {
+        if value.is_empty() {
+            return;
+        }
+        if has_non_empty(process_env, target)
+            || has_non_empty(&file_map, target)
+            || updates.contains_key(target)
+        {
+            return;
+        }
+        updates.insert(target.to_owned(), value);
+    };
+
+    // 1. Direct 1:1 aliases (`VICTORY_*` -> `XIAOHU_*`).
+    const DIRECT_ALIASES: &[(&str, &str)] = &[
+        ("VICTORY_GAME_DIR", "XIAOHU_GAME_DIR"),
+        ("VICTORY_CACHE_DIR", "XIAOHU_CACHE_DIR"),
+        ("VICTORY_DATA_DIR", "XIAOHU_DATA_DIR"),
+        ("VICTORY_LOGS_DIR", "XIAOHU_LOGS_DIR"),
+        ("VICTORY_LOG", "XIAOHU_LOG"),
+        ("VICTORY_LOG_FILE", "XIAOHU_LOG_FILE"),
+        ("VICTORY_LOG_THREAD", "XIAOHU_LOG_THREAD"),
+        ("VICTORY_LANGUAGE", "XIAOHU_LANGUAGE"),
+        ("VICTORY_HOST_NAME", "XIAOHU_HOST_NAME"),
+        ("VICTORY_NO_ADVISOR", "XIAOHU_NO_ADVISOR"),
+        ("VICTORY_NO_MODS", "XIAOHU_NO_MODS"),
+        ("VICTORY_MFG_UNLOCKER", "XIAOHU_MFG_UNLOCKER"),
+        ("VICTORY_MFG_UNLOCKER_DLL", "XIAOHU_MFG_UNLOCKER_DLL"),
+        ("VICTORY_HW_RT", "XIAOHU_HW_RT"),
+        ("VICTORY_BVH_MISS", "XIAOHU_BVH_MISS"),
+        ("VICTORY_HW_RT_LIFT", "XIAOHU_HW_RT_LIFT"),
+        ("VICTORY_HWRT_MIN_T", "XIAOHU_HWRT_MIN_T"),
+        ("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET"),
+        ("VICTORY_DLSS_PATH", "XIAOHU_DLSS_PATH"),
+        ("VICTORY_STREAMLINE_DIR", "XIAOHU_DLSS_PATH"),
+        ("VICTORY_FSR_PATH", "XIAOHU_FSR_PATH"),
+        ("VICTORY_FSR_DIR", "XIAOHU_FSR_PATH"),
+        ("VICTORY_LEAVE_OUT", "XIAOHU_LEAVE_OUT"),
+        ("VICTORY_AMD_GLASS_PREPASS", "XIAOHU_AMD_GLASS_PREPASS"),
+        ("VICTORY_CONTROLS", "XIAOHU_CONTROLS"),
+        ("VICTORY_MNK_BINDINGS", "XIAOHU_CONTROLS_INI"),
+        ("VICTORY_CORES", "XIAOHU_CORES"),
+        ("VICTORY_DUALSENSE", "XIAOHU_DUALSENSE"),
+        ("VICTORY_DUALSENSE_TRIGGERS", "XIAOHU_DS_TRIGGERS"),
+        ("VICTORY_DS5_TRIGGERS", "XIAOHU_DS_TRIGGERS"),
+        ("VICTORY_DS_TRIGGERS", "XIAOHU_DS_TRIGGERS"),
+        ("VICTORY_DUALSENSE_LIGHTBAR", "XIAOHU_DS_LIGHTBAR"),
+        ("VICTORY_DS5_LIGHTBAR", "XIAOHU_DS_LIGHTBAR"),
+        ("VICTORY_DS_LIGHTBAR", "XIAOHU_DS_LIGHTBAR"),
+        ("VICTORY_PERF_OVERLAY", "XIAOHU_PERF_OVERLAY"),
+        ("VICTORY_PANEL", "XIAOHU_PERF_OVERLAY"),
+        ("VICTORY_DSTORAGE_STAGING_CAP_MB", "XIAOHU_DSTORAGE_STAGING_MB"),
+        ("VICTORY_PIPELINE_WORKERS", "XIAOHU_PRELOAD_THREADS"),
+        ("VICTORY_CVV", "XIAOHU_CVV"),
+        ("VICTORY_HDR", "XIAOHU_HDR"),
+    ];
+    for &(src, dst) in DIRECT_ALIASES {
+        if let Some(v) = effective.get(src) {
+            set_mapped(&mut updates, dst, v.clone());
+        }
+    }
+
+    // 2. Upscaler & DLSS (`VICTORY_PC_FSR`, `VICTORY_DLSS`, `VICTORY_MENU_DLSS`).
+    let pc_fsr_on = effective
+        .get("VICTORY_PC_FSR")
+        .is_some_and(|v| is_truthy(v));
+    if pc_fsr_on {
+        set_mapped(&mut updates, "XIAOHU_UPSCALER", "fsr".to_owned());
+    } else if let Some(v) = effective.get("VICTORY_MENU_DLSS") {
+        let lc = v.to_ascii_lowercase();
+        match lc.as_str() {
+            "off" | "0" => set_mapped(&mut updates, "XIAOHU_UPSCALER", "off".to_owned()),
+            "quality" => {
+                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
+                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "0.6667".to_owned());
+            }
+            "balanced" => {
+                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
+                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "0.58".to_owned());
+            }
+            "performance" => {
+                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
+                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "0.5".to_owned());
+            }
+            "ultraperformance" | "ultra_performance" | "ultra performance" => {
+                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
+                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "0.3333".to_owned());
+            }
+            "dlaa" | "native" => {
+                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
+                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "1.0".to_owned());
+            }
+            _ => {}
+        }
+    } else if let Some(v) = effective.get("VICTORY_DLSS") {
+        if is_falsy(v) {
+            set_mapped(&mut updates, "XIAOHU_UPSCALER", "off".to_owned());
+        } else if is_truthy(v) {
+            set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
+        }
+    }
+
+    // 3. Frame generation (`VICTORY_FRAMEGEN`, `VICTORY_MENU_FRAMEGEN`,
+    //    `VICTORY_FSR_FRAMEGEN`, `VICTORY_MENU_FG_TYPE`).
+    if let Some(fg_type) = effective.get("VICTORY_MENU_FG_TYPE") {
+        match fg_type.to_ascii_lowercase().as_str() {
+            "dlss" => set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "dlss".to_owned()),
+            "fsr" | "fsr3" | "fsr4" => {
+                set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "fsr".to_owned())
+            }
+            "mvfg" => set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "mvfg".to_owned()),
+            _ => {}
+        }
+    }
+    let dlss_fg_asked = effective.get("VICTORY_FRAMEGEN").is_some_and(|v| is_truthy(v));
+    if let Some(fsr_fg) = effective.get("VICTORY_FSR_FRAMEGEN")
+        && !is_falsy(fsr_fg)
+    {
+        if !dlss_fg_asked {
+            set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "fsr".to_owned());
+        }
+        if let Some(mapped) = map_framegen_value(fsr_fg) {
+            set_mapped(&mut updates, "XIAOHU_FRAME_GENERATION", mapped.to_owned());
+        }
+    }
+    if let Some(fg) = effective
+        .get("VICTORY_FRAMEGEN")
+        .or_else(|| effective.get("VICTORY_MENU_FRAMEGEN"))
+        && let Some(mapped) = map_framegen_value(fg)
+    {
+        set_mapped(&mut updates, "XIAOHU_FRAME_GENERATION", mapped.to_owned());
+    }
+
+    // 4. NVIDIA Reflex (`VICTORY_REFLEX`, `VICTORY_REFLEX_BOOST`).
+    if let Some(r) = effective.get("VICTORY_REFLEX") {
+        let mapped = match r.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => Some("off"),
+            "1" | "on" | "true" => Some("on"),
+            "2" | "boost" => Some("boost"),
+            _ => None,
+        };
+        if let Some(m) = mapped {
+            set_mapped(&mut updates, "XIAOHU_REFLEX", m.to_owned());
+        }
+    }
+    if let Some(boost) = effective.get("VICTORY_REFLEX_BOOST") {
+        if is_truthy(boost) || boost.eq_ignore_ascii_case("boost") {
+            set_mapped(&mut updates, "XIAOHU_REFLEX", "boost".to_owned());
+        } else if is_falsy(boost) {
+            set_mapped(&mut updates, "XIAOHU_REFLEX", "on".to_owned());
+        }
+    }
+
+    // 5. Mouse & Keyboard (`VICTORY_MNK`).
+    if let Some(mnk) = effective.get("VICTORY_MNK") {
+        let lc = mnk.to_ascii_lowercase();
+        let mapped = match lc.as_str() {
+            "1" | "on" | "true" | "mnk" | "kbm" | "foxhound" | "mapper" => Some("mnk"),
+            "0" | "off" | "false" | "pad" | "controller" => Some("pad"),
+            "auto" => Some("auto"),
+            _ => None,
+        };
+        if let Some(m) = mapped {
+            set_mapped(&mut updates, "XIAOHU_CONTROLS", m.to_owned());
+        }
+    }
+
+    // 6. Hybrid CPU P-Core scheduling (`VICTORY_HYBRID_PCORE`).
+    if let Some(pcore) = effective.get("VICTORY_HYBRID_PCORE") {
+        if is_truthy(pcore) || pcore.eq_ignore_ascii_case("fast") {
+            set_mapped(&mut updates, "XIAOHU_CORES", "fast".to_owned());
+        } else if is_falsy(pcore) || pcore.eq_ignore_ascii_case("free") {
+            set_mapped(&mut updates, "XIAOHU_CORES", "free".to_owned());
+        }
+    }
+
+    // 7. FPS cap (`VICTORY_FPS_CAP`, `VICTORY_MENU_FPS`).
+    if let Some(fps) = effective
+        .get("VICTORY_FPS_CAP")
+        .or_else(|| effective.get("VICTORY_MENU_FPS"))
+        && let Ok(n) = fps.parse::<u32>()
+        && (1..1000).contains(&n)
+    {
+        set_mapped(&mut updates, "XIAOHU_FRAME_RATE", n.to_string());
+    }
+
+    // 8. NIS sharpening (`VICTORY_NIS_SHARPEN`).
+    if let Some(sharp) = effective.get("VICTORY_NIS_SHARPEN") {
+        let lc = sharp.to_ascii_lowercase();
+        if lc == "off" || lc == "0" || lc == "0.0" {
+            set_mapped(&mut updates, "XIAOHU_SHARPENING", "off".to_owned());
+        } else if lc == "on" {
+            set_mapped(&mut updates, "XIAOHU_SHARPENING", "0.5".to_owned());
+        } else if let Ok(v) = sharp.parse::<f64>()
+            && (0.0..=1.0).contains(&v)
+        {
+            if v == 0.0 {
+                set_mapped(&mut updates, "XIAOHU_SHARPENING", "off".to_owned());
+            } else {
+                set_mapped(&mut updates, "XIAOHU_SHARPENING", sharp.clone());
+            }
+        }
+    }
+
+    // 9. PlayStation / DualSense button prompts (`VICTORY_DUALSENSE_ICONS`,
+    //    `VICTORY_DUALSENSE_PROMPTS`, `VICTORY_DS5_ICONS`, `VICTORY_PROMPTS`).
+    if let Some(prompts) = effective
+        .get("VICTORY_PROMPTS")
+        .or_else(|| effective.get("VICTORY_DUALSENSE_PROMPTS"))
+        .or_else(|| effective.get("VICTORY_DUALSENSE_ICONS"))
+        .or_else(|| effective.get("VICTORY_DS5_ICONS"))
+    {
+        let mapped = match prompts.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "ps" | "playstation" | "dualsense" => Some("playstation"),
+            "0" | "off" | "false" | "xbox" => Some("xbox"),
+            "auto" => Some("auto"),
+            "keys" | "keycaps" | "keyboard" | "kb" => Some("keys"),
+            _ => None,
+        };
+        if let Some(m) = mapped {
+            set_mapped(&mut updates, "XIAOHU_PROMPTS", m.to_owned());
+        }
+    }
+
+    // 10. Resolution (`VICTORY_RESOLUTION`, `VICTORY_NATIVE_1440P`, `VICTORY_MENU_RES`).
+    // Series S modes (Mode 3, 5, 7, 16) default to native 1920x1080 — never let a
+    // default Series X `VICTORY_MENU_RES=1440` silently force Series S up to 1440p.
+    let map_res = |raw: &str| -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "4k" | "2160" | "3840x2160" => Some("3840x2160"),
+            "1440" | "1080to1440" | "2560x1440" => Some("2560x1440"),
+            "1080" | "1920x1080" => Some("1920x1080"),
+            "936" | "1664x936" => Some("1664x936"),
+            "720" | "1280x720" => Some("1280x720"),
+            _ => None,
+        }
+    };
+    let is_series_s = effective
+        .get("VICTORY_MENU_CONSOLE")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("series-s"));
+    if let Some(res) = effective.get("VICTORY_RESOLUTION")
+        && let Some(m) = map_res(res)
+    {
+        set_mapped(&mut updates, "XIAOHU_RESOLUTION", m.to_owned());
+    } else if effective.get("VICTORY_NATIVE_1440P").is_some_and(|v| is_truthy(v)) {
+        set_mapped(&mut updates, "XIAOHU_RESOLUTION", "2560x1440".to_owned());
+    } else if let Some(res) = effective.get("VICTORY_MENU_RES") {
+        let lc = res.trim().to_ascii_lowercase();
+        if !(is_series_s && lc == "1440")
+            && let Some(m) = map_res(&lc)
+        {
+            set_mapped(&mut updates, "XIAOHU_RESOLUTION", m.to_owned());
+        }
+    }
+
+    updates
+}
+
+fn has_non_empty(map: &BTreeMap<String, String>, key: &str) -> bool {
+    map.get(key).is_some_and(|v| !v.is_empty())
+}
+
+fn is_truthy(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+fn is_falsy(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+fn map_framegen_value(v: &str) -> Option<&'static str> {
+    match v.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Some("off"),
+        "1" | "2" | "2x" | "on" | "true" => Some("2x"),
+        "3" | "3x" => Some("3x"),
+        "4" | "4x" | "5" | "5x" | "6" | "6x" => Some("4x"),
+        _ => None,
+    }
+}
+
+/// Loads `victory-settings.txt` (if found) and maps `VICTORY_*` toggles into
+/// `XIAOHU_*` environment variables at single-threaded process startup, never
+/// overriding explicit process environment variables.
+///
+/// # Safety
+/// Must be called on the main thread at process startup before spawning any
+/// background threads (including logging or tracing subscribers).
+pub unsafe fn load_victory_settings_at_startup() -> SettingsLoadReport {
+    let process_env: BTreeMap<String, String> = std::env::vars().collect();
+    let explicit_env_keys: BTreeSet<String> = process_env
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let file = find_settings_file();
+    let entries = file
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|text| parse_settings_file(&text))
+        .unwrap_or_default();
+
+    let updates = resolve_settings_updates(&process_env, &entries);
+    for (k, v) in &updates {
+        // SAFETY: caller guarantees single-threaded startup before threads exist.
+        unsafe { std::env::set_var(k, v) };
+    }
+
+    SettingsLoadReport {
+        file,
+        file_entries: entries.len(),
+        env_applied: updates.len(),
+        explicit_env_keys,
+    }
+}
+
+/// Applies `VICTORY_*` -> `XIAOHU_*` alias mappings for the current process
+/// environment (for example after CLI `--set VICTORY_...=...` overrides).
+///
+/// # Safety
+/// Must be called on the main thread before spawning worker threads.
+pub unsafe fn apply_victory_env_aliases() {
+    let process_env: BTreeMap<String, String> = std::env::vars().collect();
+    let updates = resolve_settings_updates(&process_env, &[]);
+    for (k, v) in &updates {
+        // SAFETY: caller guarantees single-threaded startup before threads exist.
+        unsafe { std::env::set_var(k, v) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_dirs_use_victory_saves_and_separated_v3_cache() {
+        let local = std::env::temp_dir().join("xiaohu-cfg-test");
+        let env = |k: &str| match k {
+            "LOCALAPPDATA" => Some(local.clone().into_os_string()),
+            _ => None,
+        };
+        let cfg = Config::load_with(env).unwrap();
+        assert_eq!(cfg.data_dir, local.join("victory").join("data"));
+        assert_eq!(cfg.cache_dir, local.join("victory").join("cache-v3"));
+        assert_eq!(cfg.logs_dir, local.join("victory").join("logs"));
+        assert!(cfg.game_dir.is_none());
+    }
+
+    #[test]
+    fn victory_home_and_dir_aliases_work() {
+        let home = std::env::temp_dir().join("xiaohu-home-test");
+        let game = std::env::temp_dir().join("xiaohu-game-test");
+        let env = |k: &str| match k {
+            "VICTORY_HOME" => Some(home.clone().into_os_string()),
+            "VICTORY_GAME_DIR" => Some(game.clone().into_os_string()),
+            _ => None,
+        };
+        let cfg = Config::load_with(env).unwrap();
+        assert_eq!(cfg.data_dir, home.join("data"));
+        assert_eq!(cfg.cache_dir, home.join("cache-v3"));
+        assert_eq!(cfg.logs_dir, home.join("logs"));
+        assert_eq!(cfg.game_dir.as_deref(), Some(game.as_path()));
+    }
+
+    #[test]
+    fn xiaohu_vars_take_precedence_over_victory_aliases() {
+        let base = std::env::temp_dir().join("xiaohu-prec-test");
+        let xiaohu_data = base.join("xiaohu-data");
+        let vic_data = base.join("vic-data");
+        let vic_cache = base.join("vic-cache");
+        let env = |k: &str| match k {
+            "XIAOHU_DATA_DIR" => Some(xiaohu_data.clone().into_os_string()),
+            "VICTORY_DATA_DIR" => Some(vic_data.clone().into_os_string()),
+            "VICTORY_CACHE_DIR" => Some(vic_cache.clone().into_os_string()),
+            "LOCALAPPDATA" => Some(base.clone().into_os_string()),
+            _ => None,
+        };
+        let cfg = Config::load_with(env).unwrap();
+        assert_eq!(cfg.data_dir, xiaohu_data);
+        assert_eq!(cfg.cache_dir, vic_cache);
+    }
+
+    #[test]
+    fn parse_settings_handles_bom_comments_quotes_and_prefixes() {
+        let text = "\u{FEFF}# comment\r\n; another\r\nVICTORY_HW_RT=1\r\nXIAOHU_DLSS_PRESET = \"K\"\r\nBAD_KEY=1\r\nVICTORY_FPS_CAP=60\r\n";
+        let parsed = parse_settings_file(text);
+        assert_eq!(
+            parsed,
+            vec![
+                ("VICTORY_HW_RT".to_owned(), "1".to_owned()),
+                ("XIAOHU_DLSS_PRESET".to_owned(), "K".to_owned()),
+                ("VICTORY_FPS_CAP".to_owned(), "60".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_maps_victory_toggles_without_overriding_explicit_process_env() {
+        let process_env = BTreeMap::from([
+            ("XIAOHU_DLSS_PRESET".to_owned(), "M".to_owned()),
+            ("VICTORY_FPS_CAP".to_owned(), "120".to_owned()),
+        ]);
+        let entries = parse_settings_file(
+            "VICTORY_HW_RT=1\n\
+             VICTORY_FRAMEGEN=3\n\
+             VICTORY_FSR_FRAMEGEN=1\n\
+             VICTORY_DLSS_PRESET=K\n\
+             VICTORY_REFLEX_BOOST=1\n\
+             VICTORY_MNK=1\n\
+             VICTORY_HYBRID_PCORE=1\n\
+             VICTORY_FPS_CAP=60\n\
+             VICTORY_NIS_SHARPEN=0.4\n\
+             VICTORY_DUALSENSE_TRIGGERS=1\n\
+             VICTORY_DUALSENSE_LIGHTBAR=amber\n\
+             VICTORY_DUALSENSE_ICONS=1\n",
+        );
+        let updates = resolve_settings_updates(&process_env, &entries);
+
+        // Explicit process env wins: XIAOHU_DLSS_PRESET stays M (not overwritten with K),
+        // and VICTORY_FPS_CAP=120 from process env wins over 60 in file.
+        assert_eq!(updates.get("XIAOHU_DLSS_PRESET"), None);
+        assert_eq!(updates.get("VICTORY_FPS_CAP"), None);
+        assert_eq!(updates.get("XIAOHU_FRAME_RATE").map(String::as_str), Some("120"));
+
+        // Mapped toggles from victory-settings.txt:
+        assert_eq!(updates.get("VICTORY_HW_RT").map(String::as_str), Some("1"));
+        assert_eq!(updates.get("XIAOHU_HW_RT").map(String::as_str), Some("1"));
+        assert_eq!(updates.get("XIAOHU_FRAME_GENERATOR").map(String::as_str), Some("fsr"));
+        assert_eq!(updates.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("2x"));
+        assert_eq!(updates.get("XIAOHU_REFLEX").map(String::as_str), Some("boost"));
+        assert_eq!(updates.get("XIAOHU_CONTROLS").map(String::as_str), Some("mnk"));
+        assert_eq!(updates.get("XIAOHU_CORES").map(String::as_str), Some("fast"));
+        assert_eq!(updates.get("XIAOHU_SHARPENING").map(String::as_str), Some("0.4"));
+        assert_eq!(updates.get("XIAOHU_DS_TRIGGERS").map(String::as_str), Some("1"));
+        assert_eq!(updates.get("XIAOHU_DS_LIGHTBAR").map(String::as_str), Some("amber"));
+        assert_eq!(updates.get("XIAOHU_PROMPTS").map(String::as_str), Some("playstation"));
+    }
+
+    #[test]
+    fn resolve_maps_framegen_multipliers_cleanly() {
+        let empty = BTreeMap::new();
+        let entries = parse_settings_file("VICTORY_FRAMEGEN=3\n");
+        let updates = resolve_settings_updates(&empty, &entries);
+        assert_eq!(updates.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("3x"));
+
+        // 0 and 1000 mean uncapped in Xiaohu and must not set XIAOHU_FRAME_RATE.
+        let uncapped = parse_settings_file("VICTORY_FPS_CAP=0\nVICTORY_MENU_FPS=1000\n");
+        let updates = resolve_settings_updates(&empty, &uncapped);
+        assert_eq!(updates.get("XIAOHU_FRAME_RATE"), None);
+    }
+
+    #[test]
+    fn mode3_series_s_stays_1080p_while_series_x_keeps_1440p() {
+        let empty = BTreeMap::new();
+        // Mode 3 with explicit 1080 -> 1920x1080
+        let s1080 = parse_settings_file("VICTORY_MENU_CONSOLE=series-s\nVICTORY_MENU_RES=1080\n");
+        let u = resolve_settings_updates(&empty, &s1080);
+        assert_eq!(u.get("XIAOHU_RESOLUTION").map(String::as_str), Some("1920x1080"));
+
+        // Stale/default VICTORY_MENU_RES=1440 on Series S must NOT force 2560x1440
+        let stale = parse_settings_file("VICTORY_MENU_CONSOLE=series-s\nVICTORY_MENU_RES=1440\n");
+        let u2 = resolve_settings_updates(&empty, &stale);
+        assert_eq!(u2.get("XIAOHU_RESOLUTION"), None);
+
+        // Series X Mode 1 with VICTORY_NATIVE_1440P=1 or VICTORY_MENU_RES=1440 -> 2560x1440
+        let x1440 = parse_settings_file("VICTORY_MENU_CONSOLE=series-x\nVICTORY_NATIVE_1440P=1\nVICTORY_MENU_RES=1440\n");
+        let u3 = resolve_settings_updates(&empty, &x1440);
+        assert_eq!(u3.get("XIAOHU_RESOLUTION").map(String::as_str), Some("2560x1440"));
+    }
+
+    #[test]
+    fn rt_shader_key_aliases_map_cleanly_without_overriding_xiaohu() {
+        let process_env = BTreeMap::from([("XIAOHU_HWRT_MIN_T".to_owned(), "0".to_owned())]);
+        let entries = parse_settings_file(
+            "VICTORY_BVH_MISS=1\n\
+             VICTORY_HW_RT_LIFT=0\n\
+             VICTORY_HWRT_MIN_T=1\n",
+        );
+        let updates = resolve_settings_updates(&process_env, &entries);
+        assert_eq!(updates.get("XIAOHU_BVH_MISS").map(String::as_str), Some("1"));
+        assert_eq!(updates.get("XIAOHU_HW_RT_LIFT").map(String::as_str), Some("0"));
+        // Explicit XIAOHU_HWRT_MIN_T in process_env must not be overwritten.
+        assert_eq!(updates.get("XIAOHU_HWRT_MIN_T"), None);
+    }
+}

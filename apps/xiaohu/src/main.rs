@@ -1,0 +1,999 @@
+//! `xiaohu`: the Xiaohu v3.0 command-line front end.
+//!
+//! Every command reads the user's own files and writes only to stdout or to
+//! the user's cache/data/logs directories (outside the repository).
+
+mod advisor;
+mod agility;
+mod census;
+mod copyback;
+mod heap_events;
+mod hooks;
+mod host_name;
+mod inspect;
+mod mips;
+mod mods;
+#[cfg(windows)]
+mod nvprofile;
+mod pieces;
+mod preload;
+mod run;
+mod shader;
+mod subrender;
+mod translate;
+mod ziplogs;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::advisor::{HardwareInfo, VramTier};
+
+/// Default Xbox Series title executable name searched by `xiaohu play`.
+const DEFAULT_GAME_EXE: &str = "game_scarlett_master.exe";
+
+#[derive(Parser)]
+#[command(
+    name = "xiaohu",
+    version = "3.0.0",
+    about = "Xiaohu v3.0 — Run an Xbox Series title natively on Windows"
+)]
+struct Cli {
+    /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
+    #[arg(long, global = true, value_name = "TAG")]
+    lang: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Summarise one PE image: headers, sections, imports, TLS, build id.
+    Inspect {
+        file: PathBuf,
+        /// List every imported function.
+        #[arg(long)]
+        imports: bool,
+        /// List every exported function.
+        #[arg(long)]
+        exports: bool,
+    },
+    /// Aggregate the imports of every PE image under the given paths and
+    /// show which ones our runtime covers. Defaults to the game directory
+    /// (`XIAOHU_GAME_DIR` / `VICTORY_GAME_DIR`).
+    Census {
+        paths: Vec<PathBuf>,
+        /// Do not count host pass-through as covered.
+        #[arg(long)]
+        strict: bool,
+        /// List every missing `dll!function`, most used first.
+        #[arg(long)]
+        missing: bool,
+    },
+    /// List the `dll!export` pairs an import library describes.
+    LibExports {
+        lib: PathBuf,
+        /// List every export, not just per-DLL counts.
+        #[arg(long)]
+        list: bool,
+    },
+    /// Find shader containers in files or directories (also inside engine
+    /// archives, if uncompressed) and report their layout.
+    ShaderInfo {
+        paths: Vec<PathBuf>,
+        /// Print one line per container found.
+        #[arg(long)]
+        verbose: bool,
+        /// Also list the decoded native instructions (implies --verbose).
+        #[arg(long)]
+        disasm: bool,
+    },
+    /// Run every shader found (containers, SGD5 files) through the
+    /// translator and report what it cannot handle yet.
+    Translate {
+        paths: Vec<PathBuf>,
+        /// Check emitted DXIL with dxil.dll's validator (`XIAOHU_DXIL`,
+        /// else the newest Windows SDK's).
+        #[arg(long)]
+        validate: bool,
+        /// Also create a host D3D12 pipeline for each emitted shader.
+        #[arg(long)]
+        pipelines: bool,
+        /// Print one line per program and outcome.
+        #[arg(long)]
+        list: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Compile and cache missing D3D12 host pipelines from earlier runs
+    /// (`created-pipelines.bin`) without starting the title.
+    Preload {
+        /// Optional game folder path (accepted for launcher compatibility).
+        game_dir: Option<PathBuf>,
+        /// Worker threads (default: stock `XIAOHU_PIPELINE_WORKERS` / core count).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Re-verify and rebuild cached graphics pipeline blobs (e.g. after a GPU driver update).
+        #[arg(long)]
+        again: bool,
+        /// Accepted for v2.3 launcher compatibility.
+        #[arg(long)]
+        used: bool,
+        /// Accepted for v2.3 launcher compatibility.
+        #[arg(long)]
+        auto: bool,
+    },
+    /// Print the deterministic 64-hex shader cache key (and optional v3.0 cache probe)
+    /// for the launcher's Preload Shaders status badge.
+    ShaderKey {
+        /// Path to `victory-settings.txt`.
+        #[arg(long, value_name = "FILE")]
+        settings: Option<PathBuf>,
+        /// Also inspect `<cache>\pipelines` for existing v3.0 cached blobs.
+        #[arg(long = "probe-cache")]
+        probe_cache: bool,
+    },
+    /// Prepare, map and bind a title executable; with --execute, run it.
+    Run {
+        exe: PathBuf,
+        /// What unimplemented imports do when called.
+        #[arg(long, value_enum, default_value_t = Unimplemented::Trap)]
+        unimplemented: Unimplemented,
+        /// Disable host pass-through (everything must be implemented by us).
+        #[arg(long)]
+        strict: bool,
+        /// Actually start the title. Without it, stop after binding.
+        #[arg(long)]
+        execute: bool,
+        /// The console model the title sees (device type, memory).
+        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        console: Console,
+        /// The title's budget for streamed memory (texture levels and
+        /// geometry) in MB, in place of the one it sets for the console it
+        /// sees: for a card with less memory than that console. Lower
+        /// only; the title drops levels to fit.
+        #[arg(long, value_name = "MB")]
+        stream_budget: Option<u64>,
+        /// The budget of the card's memory the layer goes by, in MB, in
+        /// place of the system's where it is lower: for a card other
+        /// programs share, or to run as a smaller card.
+        #[arg(long, value_name = "MB")]
+        card_budget: Option<u64>,
+        /// Enable safe 16 GB RAM defaults regardless of detected physical RAM
+        /// (enabled automatically when physical RAM is below 20 GB).
+        #[arg(long = "ram-16gb")]
+        ram_16gb: bool,
+        /// Disable automatic 16 GB RAM safe defaults (overrides --ram-16gb).
+        #[arg(long = "no-ram-16gb")]
+        no_ram_16gb: bool,
+        /// Enable safe 8 GB VRAM defaults regardless of detected GPU VRAM
+        /// (enabled automatically when GPU VRAM is below 8.5 GB).
+        #[arg(long = "card-8gb")]
+        card_8gb: bool,
+        /// Disable automatic 8 GB / 10 GB VRAM safe defaults (overrides --card-8gb).
+        #[arg(long = "no-card-8gb")]
+        no_card_8gb: bool,
+        /// Arguments for the title, after `--` (it reads the whole command
+        /// line; a title that relaunches itself passes some).
+        #[arg(last = true)]
+        title_args: Vec<String>,
+    },
+    /// Launch a title directly with Xiaohu v3.0 defaults (compatible with
+    /// Xiaohu v2.3 launcher invocations and `victory-settings.txt`).
+    Play {
+        /// Path to the title executable or game folder (defaults to
+        /// `game_scarlett_master.exe` beside `xiaohu.exe`, in
+        /// `XIAOHU_GAME_DIR`/`VICTORY_GAME_DIR`, or in the current directory).
+        exe: Option<PathBuf>,
+        /// Console profile (`series-x` or `series-s`).
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+        /// Shorthand for `--console series-s`.
+        #[arg(long = "series-s")]
+        series_s: bool,
+        /// Upscaler / DLSS mode (`quality`, `balanced`, `performance`,
+        /// `ultraperformance`, `dlaa`, `off`, `fsr`).
+        #[arg(long, value_name = "MODE")]
+        dlss: Option<String>,
+        /// Frame generation multiplier (`0`, `2`, `3`, `4`).
+        #[arg(long, value_name = "N")]
+        framegen: Option<u32>,
+        /// Frame generator backend (`auto`, `dlss`, `fsr`, `fsr4`, `mvfg`).
+        #[arg(long = "fg-type", value_name = "TYPE")]
+        fg_type: Option<String>,
+        /// Frame-rate cap (e.g. `30`, `40`, `60`, `120`; `1000` = uncapped).
+        #[arg(long, value_name = "FPS")]
+        fps: Option<u32>,
+        /// Set an environment toggle for this run (repeatable): `--set KEY=VALUE`.
+        #[arg(long = "set", value_name = "NAME=VALUE")]
+        set: Vec<String>,
+        /// What unimplemented imports do when called.
+        #[arg(long, value_enum, default_value_t = Unimplemented::Trap)]
+        unimplemented: Unimplemented,
+        /// Disable host pass-through (everything must be implemented by us).
+        #[arg(long)]
+        strict: bool,
+        /// Title streamed-memory budget in MB.
+        #[arg(long, value_name = "MB")]
+        stream_budget: Option<u64>,
+        /// Card memory budget in MB.
+        #[arg(long, value_name = "MB")]
+        card_budget: Option<u64>,
+        /// Enable safe 16 GB RAM defaults regardless of detected physical RAM.
+        #[arg(long = "ram-16gb")]
+        ram_16gb: bool,
+        /// Disable automatic 16 GB RAM safe defaults (overrides --ram-16gb).
+        #[arg(long = "no-ram-16gb")]
+        no_ram_16gb: bool,
+        /// Enable safe 8 GB VRAM defaults regardless of detected GPU VRAM.
+        #[arg(long = "card-8gb")]
+        card_8gb: bool,
+        /// Disable automatic 8 GB / 10 GB VRAM safe defaults (overrides --card-8gb).
+        #[arg(long = "no-card-8gb")]
+        no_card_8gb: bool,
+        /// Arguments for the title, after `--`.
+        #[arg(last = true)]
+        title_args: Vec<String>,
+    },
+    /// Show Xiaohu v3.0 paths (`VICTORY_HOME`, `XIAOHU_GAME_DIR`/`VICTORY_GAME_DIR`,
+    /// `cache_dir`, `data_dir`, `logs_dir`), `victory-settings.txt` status, and
+    /// detected hardware.
+    Config,
+    /// Bundle the latest Xiaohu logs and settings into a `.zip` with the
+    /// Windows username stripped out for safe bug reports.
+    ZipLogs,
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the shader-heap driver profile (requires Administrator).
+        #[arg(long)]
+        remove: bool,
+        /// Extra executable names to include alongside `xiaohu.exe` / `victory.exe`.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Unimplemented {
+    Trap,
+    Zero,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Console {
+    SeriesX,
+    SeriesS,
+}
+
+/// Summary of startup hardware auto-detection and any safe defaults applied.
+pub struct HardwareSummary {
+    pub info: HardwareInfo,
+    pub ram_16gb_on: bool,
+    pub ram_16gb_forced: bool,
+    pub vram_tier: VramTier,
+    pub card_8gb_forced: bool,
+    pub applied_env: Vec<(String, String)>,
+}
+
+impl HardwareSummary {
+    pub fn print_lines(&self) {
+        let ram = self
+            .info
+            .ram_mb
+            .map_or_else(|| "unknown".to_owned(), |mb| format!("{mb} MB"));
+        let gpu = match (&self.info.gpu_name, self.info.vram_mb) {
+            (Some(name), Some(mb)) => format!("{name} ({mb} MB VRAM)"),
+            (Some(name), None) => name.clone(),
+            (None, Some(mb)) => format!("{mb} MB VRAM"),
+            (None, None) => "unknown GPU".to_owned(),
+        };
+        println!("hardware       RAM {ram}, {gpu}");
+        if self.ram_16gb_on {
+            let why = if self.ram_16gb_forced {
+                "--ram-16gb"
+            } else {
+                "<20 GB RAM auto-detect; --no-ram-16gb to disable"
+            };
+            println!("memory tier    16 GB RAM safe defaults active ({why})");
+        }
+        match self.vram_tier {
+            VramTier::Card8Gb => {
+                let why = if self.card_8gb_forced {
+                    "--card-8gb"
+                } else {
+                    "<8.5 GB VRAM auto-detect; --no-card-8gb to disable"
+                };
+                println!("vram tier      8 GB VRAM safe defaults active ({why})");
+            }
+            VramTier::Card10Gb => {
+                println!(
+                    "vram tier      10 GB VRAM safe defaults active (auto-detect; --no-card-8gb to disable)"
+                );
+            }
+            VramTier::Standard => {}
+        }
+        if !self.applied_env.is_empty() {
+            let summary = self
+                .applied_env
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("safe defaults  {summary}");
+        }
+    }
+}
+
+/// Computes safe low-RAM / low-VRAM env defaults without ever overriding
+/// user-set env vars or disturbing 32 GB / 12+ GB PCs.
+fn compute_hardware_safe_env(
+    ram_16gb: bool,
+    vram_tier: VramTier,
+    logical_cores: usize,
+    current_env: &BTreeMap<String, String>,
+    explicit_process_env: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    if !ram_16gb && vram_tier == VramTier::Standard {
+        return Vec::new();
+    }
+
+    let mut out: Vec<(String, String)> = Vec::new();
+    let is_unset = |k: &str, out: &[(String, String)]| {
+        !current_env.get(k).is_some_and(|v| !v.is_empty()) && !out.iter().any(|(ok, _)| ok == k)
+    };
+
+    if ram_16gb {
+        if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
+            out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
+        }
+        if is_unset("XIAOHU_PRELOAD_THREADS", &out) && is_unset("XIAOHU_PRELOAD_CPU", &out) {
+            out.push(("XIAOHU_PRELOAD_THREADS".to_owned(), "6".to_owned()));
+        }
+        if logical_cores > 6 && is_unset("XIAOHU_DSTORAGE_WORKERS", &out) {
+            out.push(("XIAOHU_DSTORAGE_WORKERS".to_owned(), "6".to_owned()));
+        }
+    }
+
+    match vram_tier {
+        VramTier::Card8Gb => {
+            if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
+                out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
+            }
+            // Cap inherited 3x/4x frame generation from victory-settings.txt down to 2x on
+            // <8.5 GB cards unless explicitly requested via process env.
+            if !explicit_process_env.contains("XIAOHU_FRAME_GENERATION")
+                && let Some(fg) = current_env.get("XIAOHU_FRAME_GENERATION")
+                && matches!(
+                    fg.trim().to_ascii_lowercase().as_str(),
+                    "3" | "3x" | "4" | "4x"
+                )
+            {
+                out.push(("XIAOHU_FRAME_GENERATION".to_owned(), "2x".to_owned()));
+            }
+        }
+        VramTier::Card10Gb => {
+            if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
+                out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
+            }
+        }
+        VramTier::Standard => {}
+    }
+
+    out
+}
+
+/// Applies `play` CLI flag overrides to process env before logging/threads start.
+///
+/// # Safety
+/// Must be called on the main thread before spawning worker threads.
+unsafe fn apply_play_cli_overrides(
+    dlss: Option<&str>,
+    framegen: Option<u32>,
+    fg_type: Option<&str>,
+    fps: Option<u32>,
+    sets: &[String],
+) -> Result<()> {
+    let set_var = |k: &str, v: &str| {
+        // SAFETY: caller guarantees single-threaded startup before threads exist.
+        unsafe { std::env::set_var(k, v) };
+    };
+
+    if let Some(mode) = dlss {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" => set_var("XIAOHU_UPSCALER", "off"),
+            "fsr" => set_var("XIAOHU_UPSCALER", "fsr"),
+            "quality" => {
+                set_var("XIAOHU_UPSCALER", "dlss");
+                set_var("XIAOHU_UPSCALER_SCALE", "0.6667");
+            }
+            "balanced" => {
+                set_var("XIAOHU_UPSCALER", "dlss");
+                set_var("XIAOHU_UPSCALER_SCALE", "0.58");
+            }
+            "performance" => {
+                set_var("XIAOHU_UPSCALER", "dlss");
+                set_var("XIAOHU_UPSCALER_SCALE", "0.5");
+            }
+            "ultraperformance" | "ultra_performance" | "ultra-performance" => {
+                set_var("XIAOHU_UPSCALER", "dlss");
+                set_var("XIAOHU_UPSCALER_SCALE", "0.3333");
+            }
+            "dlaa" | "native" => {
+                set_var("XIAOHU_UPSCALER", "dlss");
+                set_var("XIAOHU_UPSCALER_SCALE", "1.0");
+            }
+            other => anyhow::bail!(
+                "unknown --dlss mode {other:?} (expected quality, balanced, performance, ultraperformance, dlaa, fsr, or off)"
+            ),
+        }
+    }
+
+    if let Some(fg) = framegen {
+        match fg {
+            0 => set_var("XIAOHU_FRAME_GENERATION", "off"),
+            1 | 2 => set_var("XIAOHU_FRAME_GENERATION", "2x"),
+            3 => set_var("XIAOHU_FRAME_GENERATION", "3x"),
+            4..=6 => set_var("XIAOHU_FRAME_GENERATION", "4x"),
+            other => anyhow::bail!("unsupported --framegen value {other} (expected 0 or 2..=4)"),
+        }
+    }
+
+    if let Some(kind) = fg_type {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "auto" => {}
+            "dlss" => set_var("XIAOHU_FRAME_GENERATOR", "dlss"),
+            "fsr" | "fsr3" | "fsr4" => set_var("XIAOHU_FRAME_GENERATOR", "fsr"),
+            "mvfg" => set_var("XIAOHU_FRAME_GENERATOR", "mvfg"),
+            other => anyhow::bail!(
+                "unknown --fg-type {other:?} (expected auto, dlss, fsr, fsr4, or mvfg)"
+            ),
+        }
+    }
+
+    if let Some(cap) = fps
+        && (1..1000).contains(&cap)
+    {
+        set_var("XIAOHU_FRAME_RATE", &cap.to_string());
+    }
+
+    for entry in sets {
+        let (k, v) = entry
+            .split_once('=')
+            .with_context(|| format!("--set expects NAME=VALUE, got {entry:?}"))?;
+        let key = k.trim();
+        anyhow::ensure!(!key.is_empty(), "--set key must not be empty");
+        let val = v.trim();
+        if val.is_empty() {
+            // SAFETY: caller guarantees single-threaded startup before threads exist.
+            unsafe { std::env::remove_var(key) };
+        } else {
+            set_var(key, val);
+        }
+    }
+
+    // Re-run VICTORY_* -> XIAOHU_* aliasing for any `--set VICTORY_...=...` flags.
+    // SAFETY: single-threaded startup before worker threads exist.
+    unsafe { xiaohu_core::config::apply_victory_env_aliases() };
+    Ok(())
+}
+
+/// Resolves the console profile for `xiaohu play`: explicit CLI flags win over
+/// `VICTORY_MENU_CONSOLE=series-s`, defaulting to `Console::SeriesX`.
+fn resolve_play_console(cli_console: Option<Console>, series_s: bool) -> Console {
+    if series_s {
+        return Console::SeriesS;
+    }
+    if let Some(c) = cli_console {
+        return c;
+    }
+    if std::env::var("VICTORY_MENU_CONSOLE")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("series-s"))
+    {
+        return Console::SeriesS;
+    }
+    Console::SeriesX
+}
+
+/// Locates the title executable for `xiaohu play`.
+fn resolve_play_exe(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        if path.is_dir() {
+            let candidate = path.join(DEFAULT_GAME_EXE);
+            anyhow::ensure!(
+                candidate.is_file(),
+                "{} not found inside {}",
+                DEFAULT_GAME_EXE,
+                path.display()
+            );
+            return Ok(candidate);
+        }
+        return Ok(path);
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        search_dirs.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            search_dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Ok(cfg) = xiaohu_core::Config::load()
+        && let Some(game) = cfg.game_dir
+    {
+        search_dirs.push(game);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        search_dirs.push(cwd);
+    }
+
+    for dir in &search_dirs {
+        let candidate = dir.join(DEFAULT_GAME_EXE);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    anyhow::bail!(
+        "could not find {DEFAULT_GAME_EXE} beside xiaohu.exe, in XIAOHU_GAME_DIR/VICTORY_GAME_DIR, \
+         or in the current directory; pass the path explicitly: xiaohu play <path\\to\\{DEFAULT_GAME_EXE}>"
+    )
+}
+
+/// Detects hardware and applies `<20 GB` RAM / `<8.5 GB` & `10 GB` VRAM safe
+/// defaults at single-threaded startup before logging or worker threads start.
+///
+/// # Safety
+/// Must be called on the main thread before spawning worker threads.
+unsafe fn prepare_hardware_profile(
+    ram_16gb: bool,
+    no_ram_16gb: bool,
+    card_8gb: bool,
+    no_card_8gb: bool,
+    explicit_process_env: &BTreeSet<String>,
+) -> HardwareSummary {
+    let info = advisor::detect_hardware();
+    let ram_16gb_on = advisor::ram_16gb_active(ram_16gb, no_ram_16gb, info.ram_mb);
+    let vram_tier = advisor::vram_tier(card_8gb, no_card_8gb, info.vram_mb);
+    let logical_cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let current_env: BTreeMap<String, String> = std::env::vars().collect();
+
+    let applied_env = compute_hardware_safe_env(
+        ram_16gb_on,
+        vram_tier,
+        logical_cores,
+        &current_env,
+        explicit_process_env,
+    );
+    for (k, v) in &applied_env {
+        // SAFETY: caller guarantees single-threaded startup before threads exist.
+        unsafe { std::env::set_var(k, v) };
+    }
+
+    HardwareSummary {
+        info,
+        ram_16gb_on,
+        ram_16gb_forced: ram_16gb && !no_ram_16gb,
+        vram_tier,
+        card_8gb_forced: card_8gb && !no_card_8gb,
+        applied_env,
+    }
+}
+
+/// Prepares `%LOCALAPPDATA%\victory\logs\xiaohu-v3-<stamp>-<pid>.log` when
+/// executing a title and no explicit log file env var was set.
+///
+/// # Safety
+/// Must be called on the main thread before `xiaohu_core::logging::init()`.
+unsafe fn prepare_run_log_env() -> Option<PathBuf> {
+    let disabled = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
+    if disabled("XIAOHU_NO_LOG_FILE") || disabled("VICTORY_NO_LOG_FILE") {
+        return None;
+    }
+    if let Some(existing) = std::env::var_os("XIAOHU_LOG_FILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("VICTORY_LOG_FILE").filter(|v| !v.is_empty()))
+    {
+        return Some(PathBuf::from(existing));
+    }
+    let cfg = xiaohu_core::Config::load().ok()?;
+    let log_path = xiaohu_core::logging::prepare_run_log(&cfg.logs_dir).ok()?;
+    // SAFETY: single-threaded startup before logging or worker threads start.
+    unsafe { std::env::set_var("XIAOHU_LOG_FILE", &log_path) };
+    Some(log_path)
+}
+
+fn main() -> Result<()> {
+    // 1. Load `victory-settings.txt` and map `VICTORY_*` -> `XIAOHU_*` toggles
+    //    strictly while single-threaded, never overriding explicit process env.
+    // SAFETY: first operation in `main()` before any threads exist.
+    let settings_report = unsafe { xiaohu_core::config::load_victory_settings_at_startup() };
+
+    let cli = Cli::parse();
+
+    // 2. Apply single-threaded startup overrides for `play` / `run --execute`
+    //    (CLI --set, hardware <20 GB RAM / <8.5 GB & 10 GB VRAM safe defaults,
+    //    and default `%LOCALAPPDATA%\victory\logs\xiaohu-v3-*.log` file).
+    let mut hardware_summary: Option<HardwareSummary> = None;
+    let mut active_log_path: Option<PathBuf> = None;
+
+    match &cli.command {
+        Command::Run {
+            execute: true,
+            ram_16gb,
+            no_ram_16gb,
+            card_8gb,
+            no_card_8gb,
+            ..
+        } => {
+            // SAFETY: single-threaded startup before logging or worker threads start.
+            hardware_summary = Some(unsafe {
+                prepare_hardware_profile(
+                    *ram_16gb,
+                    *no_ram_16gb,
+                    *card_8gb,
+                    *no_card_8gb,
+                    &settings_report.explicit_env_keys,
+                )
+            });
+            active_log_path = unsafe { prepare_run_log_env() };
+        }
+        Command::Play {
+            dlss,
+            framegen,
+            fg_type,
+            fps,
+            set,
+            ram_16gb,
+            no_ram_16gb,
+            card_8gb,
+            no_card_8gb,
+            ..
+        } => {
+            // SAFETY: single-threaded startup before logging or worker threads start.
+            unsafe {
+                apply_play_cli_overrides(
+                    dlss.as_deref(),
+                    *framegen,
+                    fg_type.as_deref(),
+                    *fps,
+                    set,
+                )?;
+            }
+            hardware_summary = Some(unsafe {
+                prepare_hardware_profile(
+                    *ram_16gb,
+                    *no_ram_16gb,
+                    *card_8gb,
+                    *no_card_8gb,
+                    &settings_report.explicit_env_keys,
+                )
+            });
+            active_log_path = unsafe { prepare_run_log_env() };
+        }
+        _ => {}
+    }
+
+    xiaohu_core::logging::init();
+    xiaohu_tracy::thread_name("xiaohu-main");
+    xiaohu_tracy::wait_for_profiler();
+    xiaohu_core::i18n::initialize(cli.lang.as_deref());
+
+    if let Some(ref settings_file) = settings_report.file {
+        tracing::info!(
+            path = %settings_file.display(),
+            entries = settings_report.file_entries,
+            applied = settings_report.env_applied,
+            "Xiaohu v3.0: loaded victory-settings.txt"
+        );
+    }
+
+    let result = match cli.command {
+        Command::Inspect {
+            file,
+            imports,
+            exports,
+        } => inspect::run(&file, imports, exports),
+        Command::Census {
+            paths,
+            strict,
+            missing,
+        } => census::run(paths, strict, missing),
+        Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
+        Command::ShaderInfo {
+            paths,
+            verbose,
+            disasm,
+        } => shader::run(paths, verbose || disasm, disasm),
+        Command::Translate {
+            paths,
+            validate,
+            pipelines,
+            list,
+            jobs,
+        } => {
+            // `XIAOHU_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            // there, with the end of the title's slots that follows from it.
+            if let Some(n) = std::env::var("XIAOHU_VIEW_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                xiaohu_hle::translate_as_host(n);
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
+        }
+        Command::Preload { jobs, again, .. } => preload::run(jobs, again),
+        Command::ShaderKey {
+            settings,
+            probe_cache,
+        } => preload::shader_key(settings.as_deref(), probe_cache),
+        Command::Run {
+            exe,
+            unimplemented,
+            strict,
+            execute,
+            console,
+            stream_budget,
+            card_budget,
+            title_args,
+            ..
+        } => {
+            if execute {
+                // Before anything that can pull a mod in (see `host_name::apply`).
+                let host = host_name::apply();
+                advisor::check();
+                mods::load_all(host);
+            }
+            run::run(
+                &exe,
+                unimplemented,
+                strict,
+                execute,
+                console,
+                stream_budget,
+                card_budget,
+                hardware_summary.as_ref(),
+                active_log_path.as_deref(),
+                &title_args,
+            )
+        }
+        Command::Play {
+            exe,
+            console,
+            series_s,
+            unimplemented,
+            strict,
+            stream_budget,
+            card_budget,
+            title_args,
+            ..
+        } => {
+            let exe = resolve_play_exe(exe)?;
+            let console = resolve_play_console(console, series_s);
+            let host = host_name::apply();
+            advisor::check();
+            mods::load_all(host);
+            run::run(
+                &exe,
+                unimplemented,
+                strict,
+                true,
+                console,
+                stream_budget,
+                card_budget,
+                hardware_summary.as_ref(),
+                active_log_path.as_deref(),
+                &title_args,
+            )
+        }
+        Command::Config => show_config(&settings_report),
+        Command::ZipLogs => ziplogs::run(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            let own = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let mut extra = exes;
+            for alias in ["xiaohu.exe", "victory.exe"] {
+                if !extra.iter().any(|e| e.eq_ignore_ascii_case(alias)) {
+                    extra.push(alias.to_owned());
+                }
+            }
+            let names = nvprofile::exe_names(own.as_deref(), &extra);
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&names)
+            }
+        }
+    };
+
+    xiaohu_core::logging::flush();
+    result
+}
+
+fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Result<()> {
+    let cfg = xiaohu_core::Config::load()?;
+    let home = xiaohu_core::config::home_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "(unresolved)".to_owned());
+    let game = match &cfg.game_dir {
+        Some(p) if p.exists() => format!("{}", p.display()),
+        Some(p) => format!("{}  (does not exist)", p.display()),
+        None => "(not set)".to_owned(),
+    };
+    let settings_file = match &settings_report.file {
+        Some(p) => format!(
+            "{} ({} entries, {} env applied)",
+            p.display(),
+            settings_report.file_entries,
+            settings_report.env_applied
+        ),
+        None => "(not found)".to_owned(),
+    };
+    let tag = xiaohu_core::i18n::language();
+    let lang_name = xiaohu_core::i18n::language_name(tag).unwrap_or(tag);
+    let hw = advisor::detect_hardware();
+
+    println!("Xiaohu v3.0 configuration");
+    println!("language    : {tag} ({lang_name})");
+    println!("home_dir    : {home}");
+    println!("settings    : {settings_file}");
+    println!("game_dir    : {game}");
+    println!("data_dir    : {}  (saves — Xiaohu v2.3 compatible)", cfg.data_dir.display());
+    println!("cache_dir   : {}  (v3 cache — isolated from v2.3)", cfg.cache_dir.display());
+    println!("logs_dir    : {}", cfg.logs_dir.display());
+    if let Some(ram_mb) = hw.ram_mb {
+        let tier = if advisor::ram_16gb_active(false, false, Some(ram_mb)) {
+            " (<20 GB: 16 GB safe defaults auto)"
+        } else {
+            " (standard)"
+        };
+        println!("system_ram  : {ram_mb} MB{tier}");
+    }
+    if let (Some(name), Some(vram_mb)) = (hw.gpu_name, hw.vram_mb) {
+        let tier = match advisor::vram_tier(false, false, Some(vram_mb)) {
+            VramTier::Card8Gb => " (<8.5 GB: 8 GB safe defaults auto)",
+            VramTier::Card10Gb => " (10 GB tier auto)",
+            VramTier::Standard => " (standard)",
+        };
+        println!("gpu         : {name} ({vram_mb} MB VRAM){tier}");
+    }
+    for p in cfg
+        .game_dir
+        .iter()
+        .chain([&cfg.cache_dir, &cfg.data_dir, &cfg.logs_dir])
+    {
+        if let Err(e) = xiaohu_core::ensure_outside_repo(p) {
+            println!("POLICY VIOLATION: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Paths given on the command line, or the game directory (`XIAOHU_GAME_DIR` / `VICTORY_GAME_DIR`).
+pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+    let game = xiaohu_core::Config::load()?.game_dir;
+    anyhow::ensure!(
+        game.is_some(),
+        "no paths given and neither XIAOHU_GAME_DIR nor VICTORY_GAME_DIR is set"
+    );
+    Ok(game.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_all_subcommands_and_play_flags() {
+        let play = Cli::try_parse_from([
+            "xiaohu",
+            "play",
+            "--series-s",
+            "--dlss",
+            "performance",
+            "--framegen",
+            "2",
+            "--fg-type",
+            "fsr",
+            "--fps",
+            "60",
+            "--ram-16gb",
+            "--set",
+            "VICTORY_HW_RT=1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            play.command,
+            Command::Play {
+                series_s: true,
+                ram_16gb: true,
+                framegen: Some(2),
+                fps: Some(60),
+                ..
+            }
+        ));
+
+        let run = Cli::try_parse_from([
+            "xiaohu",
+            "run",
+            "game_scarlett_master.exe",
+            "--execute",
+            "--ram-16gb",
+            "--card-8gb",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run.command,
+            Command::Run {
+                execute: true,
+                ram_16gb: true,
+                card_8gb: true,
+                ..
+            }
+        ));
+
+        for args in [
+            &["xiaohu", "config"][..],
+            &["xiaohu", "zip-logs"][..],
+            &["xiaohu", "census"][..],
+            &["xiaohu", "translate"][..],
+            &["xiaohu", "shader-info"][..],
+            &["xiaohu", "inspect", "foo.exe"][..],
+            &["xiaohu", "lib-exports", "foo.lib"][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "failed to parse {args:?}");
+        }
+    }
+
+    #[test]
+    fn hardware_safe_env_leaves_32gb_12gb_untouched_and_protects_16gb_8gb() {
+        let empty_env = BTreeMap::new();
+        let empty_explicit = BTreeSet::new();
+
+        // 32 GB RAM + 12+ GB VRAM: ZERO overrides.
+        assert!(
+            compute_hardware_safe_env(false, VramTier::Standard, 16, &empty_env, &empty_explicit)
+                .is_empty()
+        );
+
+        // 16 GB RAM: bounds staging, preload threads, and decode workers without touching VRAM.
+        let ram16 =
+            compute_hardware_safe_env(true, VramTier::Standard, 16, &empty_env, &empty_explicit);
+        assert!(ram16.contains(&("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned())));
+        assert!(ram16.contains(&("XIAOHU_PRELOAD_THREADS".to_owned(), "6".to_owned())));
+        assert!(ram16.contains(&("XIAOHU_DSTORAGE_WORKERS".to_owned(), "6".to_owned())));
+
+        // 8 GB VRAM: caps inherited 3x FG down to 2x, unless explicit in process env.
+        let mut fg3_env = BTreeMap::new();
+        fg3_env.insert("XIAOHU_FRAME_GENERATION".to_owned(), "3x".to_owned());
+        let card8 =
+            compute_hardware_safe_env(false, VramTier::Card8Gb, 16, &fg3_env, &empty_explicit);
+        assert!(card8.contains(&("XIAOHU_FRAME_GENERATION".to_owned(), "2x".to_owned())));
+
+        let mut explicit_fg = BTreeSet::new();
+        explicit_fg.insert("XIAOHU_FRAME_GENERATION".to_owned());
+        let card8_explicit =
+            compute_hardware_safe_env(false, VramTier::Card8Gb, 16, &fg3_env, &explicit_fg);
+        assert!(
+            !card8_explicit
+                .iter()
+                .any(|(k, _)| k == "XIAOHU_FRAME_GENERATION")
+        );
+    }
+}
