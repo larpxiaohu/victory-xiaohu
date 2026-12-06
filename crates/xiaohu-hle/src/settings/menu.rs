@@ -610,6 +610,16 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     sync_victory_for_opt(def.key, pick_text);
+    if def.key == "frame_rate" {
+        super::apply_frame_rate_pacing(to.map(|i| def.choices[i].value));
+    }
+    if def.key == "upscaler_mode"
+        && to.is_some()
+        && let Some(u_idx) = s.opts.iter().position(|x| x.def.key == "upscaler")
+        && s.opts[u_idx].wanted.is_some_and(|i| s.opts[u_idx].def.choices[i].text == "off")
+    {
+        change_opt(s, u_idx, None);
+    }
 
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {

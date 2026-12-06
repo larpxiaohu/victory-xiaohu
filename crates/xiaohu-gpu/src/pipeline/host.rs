@@ -33,6 +33,9 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    /// Cached text form from [`describe_str`] so `Pending::new` and
+    /// `HostPipeline::new` do not format the same D3D12 structs twice.
+    described: std::sync::OnceLock<String>,
 }
 
 impl Default for GraphicsState {
@@ -87,6 +90,7 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            described: std::sync::OnceLock::new(),
         }
     }
 }
@@ -231,40 +235,58 @@ impl GraphicsState {
                 _ => return false,
             }
         }
+        let _ = self.described.take();
         true
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
-    pub(crate) fn describe(&self) -> String {
-        let inputs: Vec<String> = self
-            .inputs
-            .iter()
-            .zip(&self.names)
-            .map(|(e, name)| {
+    /// Cached on first call so `Pending::new` and `HostPipeline::new` do not
+    /// format the same D3D12 structs twice.
+    pub(crate) fn describe_str(&self) -> &str {
+        self.described
+            .get_or_init(|| {
+                let inputs: Vec<String> = self
+                    .inputs
+                    .iter()
+                    .zip(&self.names)
+                    .map(|(e, name)| {
+                        format!(
+                            "{name:?} {} {} {} {} {} {}",
+                            e.SemanticIndex,
+                            e.Format.0,
+                            e.InputSlot,
+                            e.AlignedByteOffset,
+                            e.InputSlotClass.0,
+                            e.InstanceDataStepRate
+                        )
+                    })
+                    .collect();
+                let bounds = if self.depth_bounds {
+                    " depth-bounds"
+                } else {
+                    ""
+                };
                 format!(
-                    "{name:?} {} {} {} {} {} {}",
-                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+                    "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+                    self.blend,
+                    self.sample_mask,
+                    self.rasterizer,
+                    self.depth,
+                    self.strip_cut.0,
+                    self.topology.0,
+                    self.targets,
+                    self.depth_format.0,
+                    self.samples
                 )
             })
-            .collect();
-        let bounds = if self.depth_bounds {
-            " depth-bounds"
-        } else {
-            ""
-        };
-        format!(
-            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
-            self.blend,
-            self.sample_mask,
-            self.rasterizer,
-            self.depth,
-            self.strip_cut.0,
-            self.topology.0,
-            self.targets,
-            self.depth_format.0,
-            self.samples
-        )
+            .as_str()
+    }
+
+    /// Owned form of [`describe_str`] kept for backwards-compatibility.
+    #[allow(dead_code)]
+    pub(crate) fn describe(&self) -> String {
+        self.describe_str().to_owned()
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -522,7 +544,7 @@ pub(crate) struct HostPipeline {
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: std::sync::Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -768,7 +790,8 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let c0 = code(0);
+            let name = super::blobs::name("compute", &root_blob, &[code_slice(&c0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -777,8 +800,11 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    create_pso_with_oom_retry(cached.is_some(), || unsafe {
+                        host.device
+                            .CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    })
                 },
             );
             let pso = match made {
@@ -797,7 +823,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -829,13 +855,18 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let state: std::borrow::Cow<'_, str> = if quad {
+            std::borrow::Cow::Owned(format!("{} quad mask", g.describe_str()))
+        } else {
+            std::borrow::Cow::Borrowed(g.describe_str())
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
+            let (c0, c1) = (code(0), code(1));
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_slice(&c0), code_slice(&c1)],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
@@ -859,7 +890,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -918,17 +949,18 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
+        let (c0, c1) = (code(0), code(1));
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[code_slice(&c0), code_slice(&c1), &gs[..]],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_slice(&c0), code_slice(&c1)],
                 &state,
             ),
         };
@@ -941,8 +973,11 @@ impl HostPipeline {
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    create_pso_with_oom_retry(cached.is_some(), || unsafe {
+                        host.device
+                            .CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    })
                 },
             )
         };
@@ -988,7 +1023,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: std::sync::Arc::from(format!("{shaders:?}")),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1077,23 +1112,25 @@ fn stream_pipeline<S>(
     super::blobs::pipeline(
         name,
         kind,
-        |cached| match cached {
-            // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
-            Some(_) => {
-                let mut with = Cached {
-                    // SAFETY: subobjects of plain data and borrowed
-                    // pointers, copied bit for bit and never dropped.
-                    stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
-                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
-                };
-                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
-                    SizeInBytes: size_of::<Cached<S>>(),
-                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
-                };
-                // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
-            }
+        |cached| {
+            create_pso_with_oom_retry(cached.is_some(), || match cached {
+                // SAFETY: the stream holds whole subobjects pointing at live data.
+                None => unsafe { device.CreatePipelineState(&desc) },
+                Some(_) => {
+                    let mut with = Cached {
+                        // SAFETY: subobjects of plain data and borrowed
+                        // pointers, copied bit for bit and never dropped.
+                        stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
+                        cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
+                    };
+                    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                        SizeInBytes: size_of::<Cached<S>>(),
+                        pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
+                    };
+                    // SAFETY: as above; the cached blob outlives the call.
+                    unsafe { device.CreatePipelineState(&desc) }
+                }
+            })
         },
     )
 }
@@ -1235,13 +1272,125 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
+/// `HRESULT` value for `E_OUTOFMEMORY` (`0x8007000E`).
+const E_OUTOFMEMORY_HR: i32 = 0x8007_000E_u32 as i32;
+
+/// Number of D3D12 pipeline creations retried after transient `E_OUTOFMEMORY`.
+static PSO_OOM_RETRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Retries a D3D12 `Create*PipelineState` call once after a 20 ms sleep when
+/// the driver returns `E_OUTOFMEMORY` (`0x8007000E`). When `cached` is true
+/// and the retry still fails with `E_OUTOFMEMORY`, returns the error so
+/// `super::blobs::pipeline` drops the cached blob and retries without one.
+fn create_pso_with_oom_retry(
+    cached: bool,
+    mut create: impl FnMut() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    match create() {
+        Ok(pso) => Ok(pso),
+        Err(e) if e.code().0 == E_OUTOFMEMORY_HR => {
+            let retries = PSO_OOM_RETRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            tracing::warn!(
+                retries,
+                cached,
+                "host pipeline: Create*PipelineState returned E_OUTOFMEMORY, sleeping 20 ms and retrying"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            create()
+        }
+        Err(e) => Err(e),
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+}
+
+/// The bytes of shader code (none for an absent stage), zero-copy.
+fn code_slice<'a>(code: &'a D3D12_SHADER_BYTECODE) -> &'a [u8] {
+    if code.pShaderBytecode.is_null() || code.BytecodeLength == 0 {
+        return &[];
+    }
+    // SAFETY: a translation's own bytes in a `OnceLock` on `Shader`, alive for the call.
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
+}
+
+/// Wrapper for caching immutable D3D12 root signatures across threads.
+/// Per D3D12 specification, `ID3D12RootSignature` is immutable and free-threaded after creation.
+#[derive(Clone)]
+struct CachedRootSig(ID3D12RootSignature);
+// SAFETY: `ID3D12RootSignature` is an immutable COM interface with thread-safe AddRef/Release.
+unsafe impl Send for CachedRootSig {}
+// SAFETY: as above.
+unsafe impl Sync for CachedRootSig {}
+
+/// Deterministic 32-byte BLAKE3 digest of a canonical root signature description
+/// so pipelines sharing an identical root layout reuse one `ID3D12RootSignature`
+/// instead of calling `D3D12SerializeVersionedRootSignature` + `CreateRootSignature`
+/// tens of thousands of times.
+fn root_signature_hash(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&[u8::from(compute)]);
+    h.update(&(params.len() as u32).to_le_bytes());
+    for p in params {
+        h.update(&p.ParameterType.0.to_le_bytes());
+        h.update(&p.ShaderVisibility.0.to_le_bytes());
+        // SAFETY: reading the active union member corresponding to `p.ParameterType`.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    h.update(&c.ShaderRegister.to_le_bytes());
+                    h.update(&c.RegisterSpace.to_le_bytes());
+                    h.update(&c.Num32BitValues.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_CBV
+                | D3D12_ROOT_PARAMETER_TYPE_SRV
+                | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                    let d = p.Anonymous.Descriptor;
+                    h.update(&d.ShaderRegister.to_le_bytes());
+                    h.update(&d.RegisterSpace.to_le_bytes());
+                    h.update(&d.Flags.0.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    h.update(&t.NumDescriptorRanges.to_le_bytes());
+                    if !t.pDescriptorRanges.is_null() && t.NumDescriptorRanges > 0 {
+                        let ranges = std::slice::from_raw_parts(
+                            t.pDescriptorRanges,
+                            t.NumDescriptorRanges as usize,
+                        );
+                        for r in ranges {
+                            h.update(&r.RangeType.0.to_le_bytes());
+                            h.update(&r.NumDescriptors.to_le_bytes());
+                            h.update(&r.BaseShaderRegister.to_le_bytes());
+                            h.update(&r.RegisterSpace.to_le_bytes());
+                            h.update(&r.Flags.0.to_le_bytes());
+                            h.update(&r.OffsetInDescriptorsFromTableStart.to_le_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    h.update(&(samplers.len() as u32).to_le_bytes());
+    for s in samplers {
+        h.update(&s.Filter.0.to_le_bytes());
+        h.update(&s.AddressU.0.to_le_bytes());
+        h.update(&s.AddressV.0.to_le_bytes());
+        h.update(&s.AddressW.0.to_le_bytes());
+        h.update(&s.MipLODBias.to_bits().to_le_bytes());
+        h.update(&s.MaxAnisotropy.to_le_bytes());
+        h.update(&s.ComparisonFunc.0.to_le_bytes());
+        h.update(&s.BorderColor.0.to_le_bytes());
+        h.update(&s.MinLOD.to_bits().to_le_bytes());
+        h.update(&s.MaxLOD.to_bits().to_le_bytes());
+        h.update(&s.ShaderRegister.to_le_bytes());
+        h.update(&s.RegisterSpace.to_le_bytes());
+        h.update(&s.ShaderVisibility.0.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
 }
 
 fn root_signature(
@@ -1249,7 +1398,19 @@ fn root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    use windows::core::Interface;
+
+    type CacheKey = (usize, [u8; 32]);
+    static CACHE: OnceLock<RwLock<HashMap<CacheKey, (CachedRootSig, Arc<[u8]>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (device.as_raw() as usize, root_signature_hash(params, samplers, compute));
+    if let Some((sig, blob)) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok((sig.0.clone(), blob.clone()));
+    }
+
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1271,7 +1432,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let (sig, bytes): (ID3D12RootSignature, Arc<[u8]>) = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1285,8 +1446,13 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
+        let raw =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
-    }
+        (device.CreateRootSignature(0, raw)?, Arc::<[u8]>::from(raw))
+    };
+    let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
+    let (entry_sig, entry_blob) = map
+        .entry(key)
+        .or_insert_with(|| (CachedRootSig(sig.clone()), bytes.clone()));
+    Ok((entry_sig.0.clone(), entry_blob.clone()))
 }

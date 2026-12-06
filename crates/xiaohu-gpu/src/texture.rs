@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use crate::host::{HostList, host};
 use crate::object::This;
@@ -25,6 +26,68 @@ macro_rules! once {
     }};
 }
 
+/// One part of a [`Through`]: its layout in the written texture's format,
+/// then in the read one's.
+type AliasPart = (
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+);
+
+/// Identifying shape of a texture for [`through_fits`]: dimension, width,
+/// height, depth/array size, mip count, and format.
+type ShapeKey = (
+    D3D12_RESOURCE_DIMENSION,
+    u64,
+    u32,
+    u16,
+    u16,
+    DXGI_FORMAT,
+);
+
+fn shape_key(d: &D3D12_RESOURCE_DESC) -> ShapeKey {
+    (
+        d.Dimension,
+        d.Width,
+        d.Height,
+        d.DepthOrArraySize,
+        d.MipLevels,
+        d.Format,
+    )
+}
+
+/// Levels times layers of a texture of `d` (a volume's slices are one part).
+fn alias_parts(d: &D3D12_RESOURCE_DESC) -> u32 {
+    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize)
+    };
+    u32::from(d.MipLevels) * layers
+}
+
+/// Whether cached alias copy layouts still hold for copies from `written`
+/// (`from`) into `read` (`to`): matching subresource counts, formats, and
+/// dimensions on both sides. Reusing stale layouts after the title creates a
+/// different-format or different-shape target at the same address causes
+/// D3D12 to refuse the copy at `Close()` (`0x80070057`).
+fn through_fits(
+    parts: &[AliasPart],
+    from_shape: ShapeKey,
+    to_shape: ShapeKey,
+    written: &D3D12_RESOURCE_DESC,
+    read: &D3D12_RESOURCE_DESC,
+) -> bool {
+    let Some((w, r)) = parts.first() else {
+        return false;
+    };
+    parts.len() == alias_parts(written) as usize
+        && parts.len() == alias_parts(read) as usize
+        && w.Footprint.Format == written.Format
+        && r.Footprint.Format == read.Format
+        && from_shape == shape_key(written)
+        && to_shape == shape_key(read)
+}
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
@@ -32,11 +95,22 @@ macro_rules! once {
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
-    parts: Vec<(
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    )>,
+    parts: Vec<AliasPart>,
+    from_shape: ShapeKey,
+    to_shape: ShapeKey,
 }
+
+impl Through {
+    /// Whether these cached layouts still match the two textures as they are
+    /// now ([`through_fits`]).
+    fn fits(&self, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
+        through_fits(&self.parts, self.from_shape, self.to_shape, written, read)
+    }
+}
+
+/// Since the start: cached alias copy layouts rebuilt because the source or
+/// destination texture changed ([`through_fits`]).
+static THROUGH_STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
@@ -69,25 +143,39 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
+        // Validate cached layouts against the current source and destination
+        // descriptions (`through_fits`); rebuild if either changed.
+        let stale = match map.get(&(placed as usize)) {
+            Some(through) if through.fits(&of_from, &of_to) => None,
+            Some(_) => map.remove(&(placed as usize)),
+            None => None,
+        };
+        if let Some(stale) = stale {
+            let n = THROUGH_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                let formats = |(w, r): &AliasPart| (w.Footprint.Format.0, r.Footprint.Format.0);
+                tracing::info!(
+                    times = n,
+                    view = ?placed,
+                    texture = ?source,
+                    parts = stale.parts.len(),
+                    made_for = ?stale.parts.first().map(formats),
+                    formats_now = ?(of_from.Format.0, of_to.Format.0),
+                    parts_now = ?(alias_parts(&of_from), alias_parts(&of_to)),
+                    "an alias copy's layouts were made for other textures: made again"
+                );
+            }
+        }
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                // Levels times layers (a volume's slices are one part).
-                let count = |d: &D3D12_RESOURCE_DESC| {
-                    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                        1
-                    } else {
-                        u32::from(d.DepthOrArraySize)
-                    };
-                    u32::from(d.MipLevels) * layers
-                };
-                let parts = count(&of_from);
-                if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                let parts = alias_parts(&of_from);
+                if parts == 0 || parts > ALIAS_PARTS || parts != alias_parts(&of_to) {
                     return false;
                 }
                 let mut rows = [(); 2]
@@ -149,6 +237,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let through = Arc::new(Through {
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
+                    from_shape: shape_key(&of_from),
+                    to_shape: shape_key(&of_to),
                 });
                 map.insert(placed as usize, through.clone());
                 through

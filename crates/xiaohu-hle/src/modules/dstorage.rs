@@ -26,8 +26,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, DerefMut};
-use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -132,17 +131,22 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
     if path.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
+    // Open with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` so all 12
+    // worker threads issue truly concurrent reads to the same `.rpf` archive
+    // without serializing on Windows' synchronous `FILE_OBJECT` kernel lock.
     let handle = super::files::CreateFileW(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -370,12 +374,13 @@ fn effective_staging_limit(configured: u64) -> u64 {
 /// Reusable scratch buffer pool (`VICTORY_DSTORAGE_BUFFER_BUDGET` / `XIAOHU_DSTORAGE_BUFFER_BUDGET`
 /// in MiB; default 48 MiB on `<20 GB` RAM hosts, 64 MiB otherwise; `0` disables pooling).
 /// Eliminates per-read VirtualAlloc/page-fault churn while strictly bounding spare RAM
-/// under memory pressure and draining idle spares back to the OS after 2 s.
+/// under memory pressure and draining idle spares back to the OS after 30 s.
 mod buffer_pool {
     use super::*;
 
     const ONE_MIB: usize = 1 << 20;
     const SPARE_MAX: usize = 16 << 20;
+    const IDLE_DRAIN: Duration = Duration::from_secs(30);
 
     fn configured_budget() -> usize {
         static BUDGET: OnceLock<usize> = OnceLock::new();
@@ -406,9 +411,9 @@ mod buffer_pool {
         }
         let avail = avail_phys_bytes();
         if avail < (1 << 30) {
-            (base.min(16 << 20), 2 << 20)
+            (base.min(24 << 20), 4 << 20)
         } else if avail < (2 << 30) {
-            (base.min(32 << 20), 4 << 20)
+            (base.min(32 << 20), 8 << 20)
         } else {
             (base, SPARE_MAX)
         }
@@ -428,6 +433,7 @@ mod buffer_pool {
     struct Pool {
         spares: Vec<Vec<u8>>,
         bytes: usize,
+        last_used: Option<Instant>,
     }
 
     impl Pool {
@@ -435,6 +441,7 @@ mod buffer_pool {
             Self {
                 spares: Vec::new(),
                 bytes: 0,
+                last_used: None,
             }
         }
 
@@ -471,21 +478,32 @@ mod buffer_pool {
     }
 
     impl PooledBuf {
+        /// Acquires a buffer of `needed` initialized bytes for callers that
+        /// immediately overwrite `[0..needed]`: reuses warm pooled buffers
+        /// without re-zeroing already-initialized bytes and avoids zero-filling
+        /// unused capacity slack `[needed..alloc]`.
         pub(super) fn take(needed: usize) -> Self {
             let (budget, max_single) = pressure_limits();
             if budget > 0 && needed > 0 && needed <= max_single {
                 let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.trim(budget, max_single);
+                pool.last_used = Some(Instant::now());
                 let max_fit = needed.saturating_mul(2).max(ONE_MIB);
                 let best = pool
                     .spares
                     .iter()
                     .enumerate()
-                    .filter(|(_, v)| v.len() >= needed && v.len() <= max_fit)
-                    .min_by_key(|(_, v)| v.len())
+                    .filter(|(_, v)| v.capacity() >= needed && v.capacity() <= max_fit)
+                    .min_by_key(|(_, v)| v.capacity())
                     .map(|(i, _)| i);
                 if let Some(idx) = best {
-                    let buf = pool.spares.swap_remove(idx);
+                    let mut buf = pool.spares.swap_remove(idx);
                     pool.bytes = pool.bytes.saturating_sub(buf.capacity());
+                    drop(pool);
+                    // Only zero-initialize any newly exposed tail beyond previous `len`.
+                    if buf.len() < needed {
+                        buf.resize(needed, 0);
+                    }
                     return Self { buf, used: needed };
                 }
             }
@@ -494,10 +512,16 @@ mod buffer_pool {
             } else {
                 needed
             };
-            Self {
-                buf: vec![0u8; alloc],
-                used: needed,
-            }
+            let buf = if alloc == needed {
+                // `alloc_zeroed` avoids a redundant CPU memset on large OS VirtualAlloc pages.
+                vec![0u8; needed]
+            } else {
+                // Reserve rounded capacity for reuse while initializing only `[0..needed]`.
+                let mut v = Vec::with_capacity(alloc);
+                v.resize(needed, 0);
+                v
+            };
+            Self { buf, used: needed }
         }
 
         #[inline]
@@ -535,6 +559,7 @@ mod buffer_pool {
             }
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             pool.trim(budget, max_single);
+            pool.last_used = Some(Instant::now());
             if pool.bytes + cap <= budget {
                 pool.bytes += cap;
                 pool.spares.push(buf);
@@ -542,10 +567,13 @@ mod buffer_pool {
         }
     }
 
-    /// Returns idle pooled buffers back to the OS.
+    /// Returns idle pooled buffers back to the OS once the pool has been
+    /// unused for at least 30 seconds.
     pub(super) fn drain_idle() {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if !pool.spares.is_empty() {
+        if !pool.spares.is_empty()
+            && pool.last_used.is_none_or(|t| t.elapsed() >= IDLE_DRAIN)
+        {
             pool.spares.clear();
             pool.bytes = 0;
         }
@@ -952,7 +980,7 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
         let Some(mut job) = lanes.start() else {
             let (guard, timeout) = scheduler
                 .work
-                .wait_timeout(lanes, Duration::from_secs(2))
+                .wait_timeout(lanes, Duration::from_secs(30))
                 .unwrap_or_else(|e| e.into_inner());
             lanes = guard;
             if timeout.timed_out() && lanes.staged == 0 {
@@ -965,13 +993,16 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
+        // Source buffers have been dropped by `execute()`. Release the staging
+        // budget BEFORE `xiaohu_gpu::mips::landed(into)` so slow texture
+        // detiling / GPU upload queuing never starves concurrent DirectStorage
+        // disk reads on other workers.
         if let Some(into) = job.into.take() {
+            let staging = std::mem::take(&mut job.staging);
+            let wake = staging > 0 && scheduler.lock().release_staged(staging);
+            if wake {
+                scheduler.work.notify_all();
+            }
             xiaohu_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
@@ -1041,8 +1072,18 @@ impl Lanes {
         })
     }
 
+    /// Releases `staging` bytes back to the staging budget early (before
+    /// `mips::landed`), returning whether waiting workers should be woken.
+    fn release_staged(&mut self, staging: u64) -> bool {
+        if staging == 0 {
+            return false;
+        }
+        self.staged = self.staged.saturating_sub(staging);
+        std::mem::take(&mut self.starved)
+    }
+
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
-        self.staged -= job.staging;
+        self.staged = self.staged.saturating_sub(job.staging);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
@@ -1544,6 +1585,7 @@ fn unpack(
     out: &mut [u8],
 ) -> Result<usize, HRESULT> {
     if let Some(ft) = fast_tables {
+        let _zone = xiaohu_tracy::zone!("dstorage: bcpack");
         let block_bytes = if matches!(bc, 1 | 4) { 8 } else { 16 };
         let use_pipeline = bcpack_mt_pipeline_enabled()
             && out.len() / block_bytes >= bcpack::fast::PIPELINE_MIN_BLOCKS;
@@ -1566,9 +1608,12 @@ fn unpack(
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string()));
     }
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
-            .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            let _zone = xiaohu_tracy::zone!("dstorage: bcpack");
+            stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+                .map(|()| out.len())
+                .map_err(|e| fail(request, INVALID_DATA, &e.to_string()))
+        }
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
     }
 }
@@ -1688,6 +1733,108 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
+struct OverlappedEvent(windows_sys::Win32::Foundation::HANDLE);
+
+impl OverlappedEvent {
+    fn new() -> std::io::Result<Self> {
+        // SAFETY: manual-reset, initially non-signaled anonymous event.
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                1,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for OverlappedEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: event handle owned by this thread-local wrapper.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Reads up to `out.len()` bytes at `offset` from an overlapped `file` handle
+/// without serializing across worker threads on Windows' synchronous file lock.
+fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+
+    if out.is_empty() {
+        return Ok(0);
+    }
+    thread_local! {
+        static EVENT: std::cell::OnceCell<OverlappedEvent> = const { std::cell::OnceCell::new() };
+    }
+    let event = EVENT.with(|cell| -> std::io::Result<windows_sys::Win32::Foundation::HANDLE> {
+        if let Some(ev) = cell.get() {
+            return Ok(ev.0);
+        }
+        let ev = OverlappedEvent::new()?;
+        let raw = ev.0;
+        let _ = cell.set(ev);
+        Ok(raw)
+    })?;
+
+    let to_read = out.len().min(64 << 20) as u32;
+    let mut ov = OVERLAPPED {
+        Internal: 0,
+        InternalHigh: 0,
+        Anonymous: OVERLAPPED_0 {
+            Anonymous: OVERLAPPED_0_0 {
+                Offset: offset as u32,
+                OffsetHigh: (offset >> 32) as u32,
+            },
+        },
+        hEvent: event,
+    };
+    let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let mut transferred: u32 = 0;
+    // SAFETY: `handle` is a live `FILE_FLAG_OVERLAPPED` file handle, `out` has
+    // at least `to_read` writable bytes and remains valid until `GetOverlappedResult`
+    // returns, and `ov` stays pinned on the stack until the I/O finishes.
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            out.as_mut_ptr(),
+            to_read,
+            std::ptr::null_mut(),
+            &mut ov,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_HANDLE_EOF {
+            return Ok(0);
+        }
+        if err != ERROR_IO_PENDING {
+            return Err(std::io::Error::from_raw_os_error(err as i32));
+        }
+    }
+    // SAFETY: `ov` was just submitted to `ReadFile` on `handle`; blocking wait
+    // ensures `out` and `ov` stay alive until the kernel completes the request.
+    let done = unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 1) };
+    if done == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_HANDLE_EOF {
+            return Ok(transferred as usize);
+        }
+        return Err(std::io::Error::from_raw_os_error(err as i32));
+    }
+    Ok(transferred as usize)
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1703,7 +1850,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match read_overlapped(file, &mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
@@ -1823,5 +1970,70 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    #[test]
+    fn overlapped_concurrent_reads_match_bytes_and_eof() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join(format!(
+            "xiaohu-dstorage-ov-test-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let len = 256 * 1024usize;
+        let expected: Vec<u8> = (0..len).map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8).collect();
+        std::fs::write(&path, &expected).expect("write test file");
+
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS)
+                .open(&path)
+                .expect("open overlapped"),
+        );
+
+        let expected = Arc::new(expected);
+        let handles: Vec<_> = (0..12usize)
+            .map(|tid| {
+                let file = Arc::clone(&file);
+                let expected = Arc::clone(&expected);
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 4096];
+                    for iter in 0..300usize {
+                        let off = (tid * 13_337 + iter * 971) % (expected.len() - 4096);
+                        let want = 1 + ((tid * 17 + iter * 53) % 4096);
+                        let mut got = 0usize;
+                        while got < want {
+                            let n = read_overlapped(&file, &mut buf[got..want], (off + got) as u64)
+                                .expect("overlapped read");
+                            assert!(n > 0, "unexpected EOF at off={} got={}", off, got);
+                            got += n;
+                        }
+                        assert_eq!(&buf[..want], &expected[off..off + want]);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+
+        // EOF past end of file returns 0 cleanly.
+        let mut tail = [0u8; 64];
+        assert_eq!(read_overlapped(&file, &mut tail, expected.len() as u64).unwrap(), 0);
+        // Partial read across EOF returns remaining bytes then 0.
+        let rem = read_overlapped(&file, &mut tail, (expected.len() - 17) as u64).unwrap();
+        assert_eq!(rem, 17);
+        assert_eq!(&tail[..17], &expected[expected.len() - 17..]);
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -81,6 +81,7 @@ impl Alike {
     /// The branches (by block) at which lanes may part whose regions hold a block of `needs`,
     /// or `None` if one of them is not a branch on a lane mask (the wave's decision is then
     /// not one the halves can vote on).
+    #[allow(dead_code)]
     pub(super) fn branches_around(&self, st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
         let mut out = Vec::new();
         for (d, region) in &self.regions {

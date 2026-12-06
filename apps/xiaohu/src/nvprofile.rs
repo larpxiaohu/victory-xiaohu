@@ -433,7 +433,6 @@ mod tests {
             [
                 "xiaohu.exe",
                 "victory.exe",
-                "victory.exe",
                 "xiaohu-v3.exe",
                 "Xiaohu-Test.EXE",
                 "scarlett.exe"
@@ -441,7 +440,7 @@ mod tests {
         );
         assert_eq!(
             exe_names(Some("victory.exe"), &[]),
-            ["xiaohu.exe", "victory.exe", "victory.exe"]
+            ["xiaohu.exe", "victory.exe"]
         );
     }
 

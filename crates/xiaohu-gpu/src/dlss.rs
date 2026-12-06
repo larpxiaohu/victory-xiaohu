@@ -68,8 +68,23 @@ fn env_var(victory: &str, xiaohu: &str) -> Option<String> {
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        env_var("VICTORY_UPSCALER", "XIAOHU_UPSCALER")
-            .map_or(true, |v| !v.trim().eq_ignore_ascii_case("off"))
+        let Some(v) = env_var("VICTORY_UPSCALER", "XIAOHU_UPSCALER") else {
+            return true;
+        };
+        if !v.trim().eq_ignore_ascii_case("off") {
+            return true;
+        }
+        // Self-heal stale VICTORY_UPSCALER=off left in victory-settings.txt when
+        // DLSS or PC FSR is explicitly enabled (avoids Series S unhooked FSR4 black screen).
+        let dlss_or_fsr_on = std::env::var("VICTORY_DLSS").is_ok_and(|x| x.trim() == "1")
+            || std::env::var("VICTORY_PC_FSR").is_ok_and(|x| x.trim() == "1");
+        if dlss_or_fsr_on {
+            tracing::warn!(
+                "dlss: ignoring stale VICTORY_UPSCALER=off because VICTORY_DLSS=1 / VICTORY_PC_FSR=1 is active"
+            );
+            return true;
+        }
+        false
     })
 }
 
@@ -328,9 +343,9 @@ const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_*` constants (`nvsdk_ngx_defs.h`).
-/// Preset K (11) is the default-safe Transformer pin across all DLSS 310.x DLLs;
-/// CNN Presets E (5) / F (6) and Auto/Default (0) are selectable via
-/// `VICTORY_DLSS_PRESET=k|e|f|j|l|m|auto` (or `XIAOHU_DLSS_PRESET`).
+/// Preset M (13, Transformer Gen 2) is the default; Preset K (11), CNN Presets
+/// E (5) / F (6), J (10), L (12), and Auto/Default (0) are selectable via
+/// `VICTORY_DLSS_PRESET=m|k|e|f|j|l|auto` (or `XIAOHU_DLSS_PRESET`).
 pub const PRESET_AUTO: u32 = 0;
 pub const PRESET_E: u32 = 5;
 pub const PRESET_F: u32 = 6;
@@ -338,6 +353,9 @@ pub const PRESET_J: u32 = 10;
 pub const PRESET_K: u32 = 11;
 pub const PRESET_L: u32 = 12;
 pub const PRESET_M: u32 = 13;
+
+/// Default DLSS render preset when no env override is set (Preset M, Transformer Gen 2).
+const DEFAULT_PRESET: u32 = PRESET_M;
 
 /// Runtime preset override set via [`ask_preset`]; `u32::MAX` falls back to
 /// the startup environment preset (`Ngx::preset`).
@@ -385,6 +403,49 @@ fn parse_auto_exposure(val: Option<&str>) -> Option<bool> {
         Some("1") => Some(true),
         _ => None,
     }
+}
+
+/// Whether the title's FidelityFX reactive mask (`0xD8`) is forwarded to NGX
+/// as `DLSS.Input.Bias.Current.Color.Mask` (on by default; set
+/// `XIAOHU_DLSS_REACTIVE=0` or `VICTORY_DLSS_REACTIVE=0` to disable for A/B testing).
+fn reactive_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_reactive_enabled(env_var("VICTORY_DLSS_REACTIVE", "XIAOHU_DLSS_REACTIVE").as_deref())
+    })
+}
+
+fn parse_reactive_enabled(val: Option<&str>) -> bool {
+    !val.map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+}
+
+/// Returns the `ExposureTexture` pointer to pass to NGX: always null when the
+/// feature was created with `DLSS_AUTO_EXPOSURE` so NGX does not receive
+/// conflicting auto-exposure and title exposure inputs simultaneously.
+fn effective_exposure(auto_exposure: bool, exposure: Option<*mut c_void>) -> *mut c_void {
+    if auto_exposure {
+        std::ptr::null_mut()
+    } else {
+        exposure.unwrap_or(std::ptr::null_mut())
+    }
+}
+
+/// Translates an `FfxApiResourceState` bitmask into the legacy D3D12 state
+/// bitmask expected by [`crate::barriers::title_transition`] (matches `fsr.rs`).
+fn ffx_legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+        (crate::ffx::STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),   // pixel read
+        (1 << 4, 0x800),  // copy source
+        (1 << 5, 0x400),  // copy destination
+        (1 << 6, 0x200),  // indirect argument
+        (1 << 8, 0x4),    // render target
+        (1 << 9, 0x10),   // depth attachment
+        (1 << 0, 0),      // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -751,13 +812,14 @@ fn parse_preset(raw: &str) -> Option<u32> {
     }
 }
 
-/// The preset asked (`VICTORY_DLSS_PRESET` or `XIAOHU_DLSS_PRESET`: `k`, `e`, `f`,
-/// `auto`, letter `A..=O`, or `0..=15`), defaulting to Preset K (default-safe pin).
+/// The preset asked (`VICTORY_DLSS_PRESET` or `XIAOHU_DLSS_PRESET`: `m`, `k`,
+/// `e`, `f`, `j`, `l`, `auto`, letter `A..=O`, or `0..=15`), defaulting to
+/// Preset M (13, Transformer Gen 2).
 fn preset() -> u32 {
     env_var("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET")
         .as_deref()
         .and_then(parse_preset)
-        .unwrap_or(PRESET_K)
+        .unwrap_or(DEFAULT_PRESET)
 }
 
 fn preset_name(preset: u32) -> String {
@@ -965,6 +1027,7 @@ pub fn prepare() -> Result<String, String> {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("negate"));
     let fast = fast_record();
     let auto_exp = auto_exposure_override();
+    let reactive = reactive_enabled();
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -977,12 +1040,13 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folders {}, preset {}, parameter maps with {}{}{}{}",
+        "NGX core {core}, model folders {}, preset {}, parameter maps with {}{}{}{}{}",
         model_summary.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
         if negate_jitter { ", jitter negated" } else { "" },
         if fast { ", fast-record on (VICTORY_DLSS_FAST_RECORD=1)" } else { "" },
+        if !reactive { ", reactive mask off (XIAOHU_DLSS_REACTIVE=0)" } else { "" },
         match auto_exp {
             Some(true) => ", auto-exposure forced on",
             Some(false) => ", auto-exposure forced off",
@@ -1011,6 +1075,7 @@ struct LastEvalParams {
     depth: usize,
     vectors: usize,
     exposure: usize,
+    reactive: usize,
     jitter: [u32; 2],
     mv_scale: [u32; 2],
     reset: i32,
@@ -1020,12 +1085,14 @@ struct LastEvalParams {
 }
 
 impl LastEvalParams {
+    #[allow(clippy::too_many_arguments)]
     fn from_frame(
         color: usize,
         out: usize,
         depth: usize,
         vectors: usize,
         exposure: usize,
+        reactive: usize,
         jitter: [f32; 2],
         mv_scale: [f32; 2],
         reset: i32,
@@ -1039,6 +1106,7 @@ impl LastEvalParams {
             depth,
             vectors,
             exposure,
+            reactive,
             jitter: [jitter[0].to_bits(), jitter[1].to_bits()],
             mv_scale: [mv_scale[0].to_bits(), mv_scale[1].to_bits()],
             reset,
@@ -1554,8 +1622,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) =
-        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let (color, depth, vectors, exposure, reactive, out) = (
+        resource(0x18),
+        resource(0x48),
+        resource(0x78),
+        resource(0xA8),
+        resource(0xD8),
+        resource(0x138),
+    );
+    // `FfxApiResource::state` lies at +0x28 inside each 0x30-byte entry.
+    let reactive_state: u32 = read(desc, 0xD8 + 0x28);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1594,6 +1670,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
+                reactive_given = !reactive.is_null(),
+                reactive_used = reactive_enabled() && !reactive.is_null(),
                 upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
                 "upscaler: the title's first upscaler dispatch"
             );
@@ -1687,8 +1765,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        // Transition the FidelityFX reactive mask (`0xD8`) into SRV if the title
+        // left it in another state (typically UAV, matching `fsr.rs:486-494`) and
+        // restore its original state cleanly after NGX evaluates.
+        let mut reactive_moved: Option<(u32, u32)> = None;
+        let reactive_raw = if reactive_enabled() && !reactive.is_null() {
+            if crate::resource::host_side(reactive).is_some()
+                && reactive_state & crate::ffx::STATE_COMPUTE_READ == 0
+            {
+                let from = ffx_legacy_state(reactive_state);
+                let to = 0x40u32; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                if from != to {
+                    crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, to);
+                    reactive_moved = Some((from, to));
+                }
+            }
+            input(list, reactive).unwrap_or(std::ptr::null_mut())
+        } else {
+            std::ptr::null_mut()
+        };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let exposure_raw = exposure.unwrap_or(std::ptr::null_mut());
+        let exposure_raw = effective_exposure(feature.auto_exposure, exposure);
         let mv_scale = [safe_mv_scale(scale[0]), safe_mv_scale(scale[1])];
         let pre_exp = safe_pre_exposure(pre_exposure);
         let dt_ms = safe_frame_ms(frame_ms);
@@ -1703,6 +1800,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     depth as usize,
                     vectors as usize,
                     exposure_raw as usize,
+                    reactive_raw as usize,
                     jitter,
                     mv_scale,
                     reset_i32,
@@ -1726,6 +1824,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
                 if prev.is_none_or(|p| p.exposure != now_eval.exposure) {
                     map.set_resource(c"ExposureTexture", exposure_raw);
+                }
+                if prev.is_none_or(|p| p.reactive != now_eval.reactive) {
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_raw);
                 }
                 if prev.is_none_or(|p| p.jitter[0] != now_eval.jitter[0]) {
                     map.set_f32(c"Jitter.Offset.X", jitter[0]);
@@ -1765,6 +1866,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"Depth", depth);
                 map.set_resource(c"MotionVectors", vectors);
                 map.set_resource(c"ExposureTexture", exposure_raw);
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_raw);
                 map.set_f32(c"Jitter.Offset.X", jitter[0]);
                 map.set_f32(c"Jitter.Offset.Y", jitter[1]);
                 map.set_f32(c"MV.Scale.X", mv_scale[0]);
@@ -1780,6 +1882,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
+        if let Some((from, to)) = reactive_moved {
+            crate::barriers::title_transition(list, reactive as usize, u32::MAX, to, from);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1940,16 +2045,42 @@ mod tests {
     #[test]
     fn fast_record_last_eval_key_tracks_every_field() {
         let base = LastEvalParams::from_frame(
-            1, 2, 3, 4, 5, [0.25, -0.25], [1.0, 1.0], 0, [1280, 720], 1.0, 16.667,
+            1, 2, 3, 4, 5, 6, [0.25, -0.25], [1.0, 1.0], 0, [1280, 720], 1.0, 16.667,
         );
         let same = LastEvalParams::from_frame(
-            1, 2, 3, 4, 5, [0.25, -0.25], [1.0, 1.0], 0, [1280, 720], 1.0, 16.667,
+            1, 2, 3, 4, 5, 6, [0.25, -0.25], [1.0, 1.0], 0, [1280, 720], 1.0, 16.667,
         );
         assert_eq!(base, same);
+        let diff_reactive = LastEvalParams::from_frame(
+            1, 2, 3, 4, 5, 7, [0.25, -0.25], [1.0, 1.0], 0, [1280, 720], 1.0, 16.667,
+        );
+        assert_ne!(base, diff_reactive);
         let diff_jitter = LastEvalParams::from_frame(
-            1, 2, 3, 4, 5, [-0.25, -0.25], [1.0, 1.0], 0, [1280, 720], 1.0, 16.667,
+            1, 2, 3, 4, 5, 6, [-0.25, -0.25], [1.0, 1.0], 0, [1280, 720], 1.0, 16.667,
         );
         assert_ne!(base, diff_jitter);
+    }
+
+    #[test]
+    fn default_preset_is_m_and_reactive_and_exposure_helpers_behave_safely() {
+        assert_eq!(DEFAULT_PRESET, PRESET_M);
+        assert_eq!(PRESET_M, 13);
+        assert_eq!(preset_name(DEFAULT_PRESET), "M");
+
+        assert!(parse_reactive_enabled(None));
+        assert!(parse_reactive_enabled(Some("1")));
+        assert!(!parse_reactive_enabled(Some("0")));
+        assert!(!parse_reactive_enabled(Some(" off ")));
+        assert!(!parse_reactive_enabled(Some("false")));
+
+        let dummy = 0x1234usize as *mut c_void;
+        assert!(effective_exposure(true, Some(dummy)).is_null());
+        assert!(effective_exposure(true, None).is_null());
+        assert_eq!(effective_exposure(false, Some(dummy)), dummy);
+        assert!(effective_exposure(false, None).is_null());
+
+        assert_eq!(ffx_legacy_state(crate::ffx::STATE_UNORDERED_ACCESS), 0x8);
+        assert_eq!(ffx_legacy_state(crate::ffx::STATE_COMPUTE_READ), 0x40);
     }
 
     #[test]

@@ -268,6 +268,7 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
         ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
         ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
     ];
+    let hw_rt = xiaohu_shader::emit::hw_rt();
     // All four first: one missing, or bound to nothing (the prebuild's is called without host
     // ray tracing), leaves every slot as it was.
     let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
@@ -275,7 +276,7 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
         tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
         return Ok(());
     }
-    if !crate::hooks::bvh_memory(hash, image.base()) {
+    if hw_rt && !crate::hooks::bvh_memory(hash, image.base()) {
         tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
         return Ok(());
     }
@@ -285,9 +286,14 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
         if symbol == PREBUILD {
             console_prebuild = original.unwrap_or(0);
         }
-        tracing::debug!("hook: {symbol} (host ray tracing)");
+        tracing::debug!(hw_rt, "hook: {symbol} (ray-tracing structure builder)");
     }
     bvh::now_hooked(console_prebuild);
+    if !hw_rt {
+        println!(
+            "ray tracing    off (XIAOHU_HW_RT=0): builder calls hooked as no-ops; host BLAS/TLAS and 512 MiB positions pool skipped"
+        );
+    }
     Ok(())
 }
 

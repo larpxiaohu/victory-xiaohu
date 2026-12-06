@@ -2,6 +2,7 @@
 //!
 //! No hardcoded per-title shader hash patches or machine-code replacements are
 //! carried; all shaders go through the generic translator.
+#![allow(dead_code)]
 
 use crate::dxbc::Container;
 use crate::ir::Reg;

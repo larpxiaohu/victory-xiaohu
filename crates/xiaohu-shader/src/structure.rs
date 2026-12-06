@@ -454,12 +454,14 @@ impl Bools {
     }
 
     /// The variable of `atom` as a boolean, if any function so far depends on it.
+    #[allow(dead_code)]
     pub(crate) fn var(&mut self, atom: Atom) -> Option<Bool> {
         let v = *self.ids.get(&atom)?;
         Some(self.mk(v, Bool::FALSE, Bool::TRUE))
     }
 
     /// `b` with the variable `var` (a [`Self::var`]) replaced by the function `f`.
+    #[allow(dead_code)]
     pub(crate) fn compose(&mut self, b: Bool, var: Bool, f: Bool) -> Bool {
         let v = self.nodes[var.0 as usize].0;
         if v == TERMINAL {
@@ -472,6 +474,7 @@ impl Bools {
 
     /// `b` with every atom born at a reverse-postorder index for which `gone` holds
     /// existentially quantified: what still holds for some value of those atoms.
+    #[allow(dead_code)]
     pub(crate) fn forget_where(&mut self, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
         fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
             let (v, lo, hi) = s.nodes[b.0 as usize];

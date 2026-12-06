@@ -39,9 +39,9 @@ param(
     # 2X-6X on RTX + CUDA 12). Needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else
     # amd-sdk\FidelityFX\bin here, where Get-AMD-FSR.cmd puts them).
     [ValidateSet('auto', 'dlss', 'fsr', 'fsr4', 'vfg')][string]$FgType = 'auto',
-    # Frames begin every 1/Fps s whatever the title asks (it asks 1/30). 1000, the default: no cap, a frame
-    # begins as soon as the last is done. 30: the title's own rate.
-    [ValidateRange(1, 1000)][int]$Fps = 1000,
+    # Frame-rate cap: 0 (default) leaves the title / settings.ini default; 1..60 maps to XIAOHU_FRAME_RATE;
+    # > 60 (e.g. 120 or 1000) requests uncapped frame pacing (VICTORY_FRAME_INTERVAL_MS=0).
+    [ValidateRange(0, 1000)][int]$Fps = 0,
     # -Fps also gives the title its own frame rate (VICTORY_FRAME_INTERVAL_MS), so that its simulation steps by the
     # time that passed: with only our clock faster, each frame still moved game time 1/30 s and above 30 fps the game
     # ran fast. -FixedStep: our clock alone (VICTORY_FRAME_INTERVAL_US), as before.
@@ -95,7 +95,8 @@ function Format-RestartArgs([hashtable]$Given, [hashtable]$More) {
     if ($Given.FrameGen) { $a += '-FrameGen' }
     $a += "-FrameGenX $([int]$Given.FrameGenX)"
     if ($Given.FrameGenReady -and -not $Given.NoFrameGenReady) { $a += '-FrameGenReady' }
-    $a += "-FgType $(& $q $Given.FgType)", "-Fps $([int]$Given.Fps)"
+    $a += "-FgType $(& $q $Given.FgType)"
+    if ([int]$Given.Fps -gt 0) { $a += "-Fps $([int]$Given.Fps)" }
     if ($Given.FixedStep) { $a += '-FixedStep' }
     if ($Given.NoPictureFixes) { $a += '-NoPictureFixes' } elseif ($Given.PictureFixes) { $a += '-PictureFixes' }
     if ($Given.LowWaterLight) { $a += '-LowWaterLight' }
@@ -301,7 +302,8 @@ if ($FgType -in 'fsr', 'fsr4' -and $FrameGen -and $timesWanted -gt 2) {
     $timesWanted = 2
     Write-Host 'FSR: 2X MAX (capped from higher frame generation multiplier).'
 }
-if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
+if ($menu['VICTORY_MENU_FPS'] -eq 'uncapped') { $fpsWanted = 1000 }
+elseif ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
     # Submission and copy machinery
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
@@ -333,9 +335,8 @@ $settings = @{
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '0'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
-    # Skip face-relocation and heat-haze by default; PLAY_FACES_FIX enables the Wave32 face-relocation path.
-    # Left out: the face-relocation compute and the heat-haze pass
-    VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+    # Leave VICTORY_LEAVE_OUT unset by default so atmospheric scatter (731a39171b568298) and
+    # defrag/face-relocation (02384a60fda6f2d0) run cleanly; opt in via victory-settings.txt or -More.
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
     # Pipelines the library cannot hold are made again every start: 12 makers at normal priority and no slow limit
@@ -461,12 +462,8 @@ $settings = @{
     # clamping records past that end (from upstream #1321; '0' turns it off, as before). A call past its buffer's end
     # is dropped instead of reading what lies after it.
     VICTORY_INDIRECT_RANGE = '1'
-    # v1.9.1: a draw whose pipeline is still being made waits only in the first frame it is asked for, then is dropped
-    # until the pipeline is there (VICTORY_PIPELINE_WAIT_ONCE), and that wait is at most 33 ms a frame
-    # (VICTORY_PIPELINE_WAIT_MS; the exe's default is 500): no more frames of half a second, every frame, while a
-    # pipeline is made on a small library. Unset both (or '0' / '500' through -More) for the exe's defaults.
-    VICTORY_PIPELINE_WAIT_ONCE = '1'
-    VICTORY_PIPELINE_WAIT_MS = '33'
+    # Keep per-frame pipeline wait budget unset (opt-in via victory-settings.txt or -More) so
+    # draws and indirect dispatches are not dropped during shader warmup.
     # v1.9.2: the trees' culling programs translated as the title means them (VICTORY_TREE_CULL, after upstream
     # 24556e2b5): palms and mangroves that were missing are drawn. A new shader key: one re-translation at the first
     # start (~1 min). Outdoor cutscenes cost a little more (30.1 vs 32.0 frames a second, +205 MB card memory); play
@@ -827,13 +824,23 @@ if ($effectiveFgType -eq 'vfg') {
         Write-Host 'official NVIDIA nvidia-vfx 0.2.0.0 runtime files (about 210 MB, once); VICTORY_VFG_RUNTIME names another folder.'
     }
 }
-if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
-elseif ($fpsWanted -ge 1000) {
-    # No wait of ours, and the title told 59 (not its "no limit", which halves a per-frame scale of its own):
-    # real speed from 15 to 59 rendered frames a second, measured 0.985x at 30-36.
-    $settings.VICTORY_FRAME_INTERVAL_MS = '0'; $settings.VICTORY_TITLE_FPS = '59'
+if ($FixedStep -and $fpsWanted -gt 0) {
+    $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted)
 }
-else { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
+elseif ($fpsWanted -ge 1000) {
+    # Explicit uncapped request (> 60): no interval wait of ours, and the title told 59 so simulation steps cleanly.
+    $settings.VICTORY_FRAME_INTERVAL_MS = '0'; $settings.VICTORY_TITLE_FPS = '59'
+    if (-not $env:XIAOHU_FRAME_RATE) { $settings.XIAOHU_FRAME_RATE = 'uncapped' }
+}
+elseif ($fpsWanted -gt 60) {
+    # Explicit high-FPS request (> 60): map to XIAOHU_FRAME_RATE and remove the lower interval wait.
+    if (-not $env:XIAOHU_FRAME_RATE) { $settings.XIAOHU_FRAME_RATE = [string]$fpsWanted }
+    $settings.VICTORY_FRAME_INTERVAL_MS = '0'
+}
+elseif ($fpsWanted -gt 0) {
+    # Explicit <= 60 FPS cap (e.g. 30, 40, 60): map cleanly to XIAOHU_FRAME_RATE without forcing VICTORY_FRAME_INTERVAL_MS=0.
+    if (-not $env:XIAOHU_FRAME_RATE) { $settings.XIAOHU_FRAME_RATE = [string]$fpsWanted }
+}
 if ($NoPictureFixes) { foreach ($k in 'VICTORY_BVH_MISS', 'VICTORY_NAN_SCRUB', 'VICTORY_NAN_SCRUB_ONE', 'VICTORY_NAN_SCRUB_ONE_AS', 'VICTORY_BVH_MISS_SHADE') { $settings.Remove($k) } }
 elseif ($PictureFixes) {
     $settings.VICTORY_BVH_MISS = '1'
@@ -934,6 +941,11 @@ if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
     }
 }
 Join-Settings $settings $menu $More
+# Self-heal stale VICTORY_UPSCALER=off left in victory-settings.txt when DLSS/PC FSR
+# is active or on Series S (where unhooked Xbox FSR4 returns E_NOTIMPL -> black screen).
+if ($settings.VICTORY_UPSCALER -eq 'off' -and -not ($More -and $More.ContainsKey('VICTORY_UPSCALER')) -and ($settings.VICTORY_DLSS -eq '1' -or $settings.VICTORY_PC_FSR -eq '1' -or $SeriesS)) {
+    $settings.Remove('VICTORY_UPSCALER')
+}
 Set-HwRtDefaults $settings $menu $More
 # Mouse and keyboard (VICTORY_MNK=1, F1 > MOUSE AND KEYBOARD): point VICTORY_MNK_BINDINGS and XIAOHU_CONTROLS_INI
 # at %LOCALAPPDATA%\victory\bindings.ini (creating it with defaults on first use) when unset.
@@ -1062,7 +1074,7 @@ $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else
 $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -in '1', '4') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
 if ($effectiveFgType -eq 'vfg') { $settings.VICTORY_MENU_FRAMEGEN = $settings.VICTORY_VFG_X }
 $settings.VICTORY_MENU_FG_TYPE = if ($pcFsr) { 'fsr4' } else { $FgType }
-$settings.VICTORY_MENU_FPS = [string]$fpsWanted
+if ($fpsWanted -gt 0) { $settings.VICTORY_MENU_FPS = [string]$fpsWanted }
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 

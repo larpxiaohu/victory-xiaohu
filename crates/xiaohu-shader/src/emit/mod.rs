@@ -110,6 +110,8 @@ mod made;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod rayquery_tests;
+#[cfg(test)]
+mod structural_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -615,16 +617,26 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = xiaohu_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
-            }
-            r => r,
+    let run = || match emit_forms(c, native, p, st, io, res) {
+        // A descriptor only measured: once more with eight-dword loads taken for 2D
+        // images ([`lower::with_measured_descriptors`]).
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+            lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
         }
-    })
+        // A scalar bit operation on a joined mask/number read as data: once more
+        // evaluating the bit operation on the numbers ([`lower::with_mask_ops_on_numbers`]).
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            lower::with_mask_ops_on_numbers(|| emit_forms(c, native, p, st, io, res))
+        }
+        r => r,
+    };
+    // Try `with_gone(false)` first so exact 64-lane stripped forms never
+    // silently downgrade to approximate 32-lane half-waves (`with_local_waves_any`)
+    // if `with_gone(true)` hits a `settle_left`/LDS limit and returns `Ok(...)`.
+    match ir::with_gone(false, run) {
+        Ok(shader) => Ok(shader),
+        Err(_) => ir::with_gone(true, run),
+    }
 }
 
 /// [`emit`]: the forms tried.
@@ -644,20 +656,11 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
-    // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
-    // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
-    // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && host_uses_wave32()
-        && lower::wave_local(p, st).is_ok()
-    {
-        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-        if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
-            return local.map(|(shader, _)| shader);
-        }
-    }
+    // Do NOT hijack console wave64 compute shaders into 32-lane `LOCAL_WAVES`
+    // before trying exact 64-lane cross-wave `emit_program`: splitting 8x8 tile
+    // shadow shaders prematurely into 8x4 half-waves produces screen-space blocky
+    // shadow artifacts. Shaders that cannot lower with exact 64-lane exchange still
+    // reach `wave_local` + `own_barriers` via the `stuck` fallback below.
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -665,7 +668,7 @@ fn emit_forms(
     // ([`ir::without_early_outs`]), which is what usually keeps the whole
     // body from being a block every lane runs.
     let stuck = match &original {
-        Ok((_, wave)) => *wave == Some(64),
+        Ok((_, wave, _)) => *wave == Some(64),
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
@@ -673,25 +676,16 @@ fn emit_forms(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
-        // A program named in [`by_hash`]: as the console runs it, two console lanes to a
-        // host thread ([`lane_pairs`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
-            let paired = lane_pairs(c, native, p);
-            if done(&paired) {
-                return paired.map(|(shader, _)| shader);
-            }
-        }
+        let done = |r: &Result<(HostShader, Option<u32>, Vec<usize>), ShaderError>| {
+            matches!(r, Ok((_, wave, _)) if *wave != Some(64))
+        };
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
         // wave operations are the allocation idiom ([`lower::wave_local`])
         // that is exact. Other programs are taken the same way last of all,
         // each half-wave giving its own results (approximate: a tile-wide
         // result becomes two half-tile ones).
-        let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
-            Ok(()) => true,
-            Err(_) => false,
-        };
+        let idiom = |p: &ir::Program, st: &structure::Structured| lower::wave_local(p, st).is_ok();
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
         let form = |p: Option<ir::Program>| {
@@ -702,33 +696,12 @@ fn emit_forms(
                 Some((p, st, io, res))
             })
         };
-        // A program named in [`by_hash`]: as the console runs it. No skip is left out (a
-        // lane the console keeps out of a region stays out of it), the per-lane branches
-        // around its cross-lane code are the whole wave's ([`widen`]), and the two host
-        // waves exchange there.
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false);
-            if done(&again) {
-                return again.map(|(shader, _)| shader);
-            }
-        }
-        // A program named in [`by_hash`]: as the console runs it. No skip is left out (a
-        // lane the console keeps out of a region stays out of it), the per-lane branches
-        // around its cross-lane code are the whole wave's ([`widen`]), the two host waves
-        // exchange there, and first-lane reads of values made of scalars need no exchange
-        // ([`lower::with_made`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false));
-            if done(&again) {
-                return again.map(|(shader, _)| shader);
-            }
-        }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
         for f in &forms {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again.map(|(shader, _, _)| shader);
                 }
             }
         }
@@ -736,26 +709,44 @@ fn emit_forms(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
-                // Before anything approximate, the exact forms that cost group barriers.
-                // Every skip left out that the code after it cannot see
-                // ([`ir::without_skips`], `deep`): most of the body is then code every
-                // lane runs, where the two host waves can exchange.
+                // Before anything approximate, the exact forms:
+                // 1. Deep stripped form (`ir::without_skips(p, true)`) with cross-wave exchange.
                 let deep = form(ir::without_skips(p, true));
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again.map(|(shader, _, _)| shader);
                     }
                 }
-                // A program named in [`by_hash`]: as the console runs it. The branches around
-                // its wave-wide values are taken by the whole console wave ([`widen`], on the
-                // program as it is: no skip is left out, so a wave with no lane left for a
-                // region stays out of it as on the console), and the two host waves exchange
-                // those values there.
-                if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true));
-                    if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                // 2. Exact lane pairs (two console lanes per host thread, zero body barriers)
+                //    for zero-LDS compute groups of whole 64-lane console waves.
+                if matches!(
+                    native.io,
+                    crate::native::StageIo::Cs(cs)
+                        if cs.lds_bytes() == 0 && cs.threads.iter().product::<u32>().is_multiple_of(64)
+                ) {
+                    let paired = lane_pairs(c, native, p);
+                    if done(&paired) {
+                        return paired.map(|(shader, _, _)| shader);
+                    }
+                }
+                // 3. Single-wave groups (`group == 64`): unstripped wave-wide widening with
+                //    `with_console_branches` + `with_made` + `alike`, rejecting any shader
+                //    whose barriers sit inside an unbounded widened or divergent loop.
+                if matches!(
+                    native.io,
+                    crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64
+                ) {
+                    let made = lower::with_console_branches(|| {
+                        lower::with_made(|| widen(c, native, p, true, true))
+                    });
+                    if done(&made) {
+                        return made.map(|(shader, _, _)| shader);
+                    }
+                    let widened =
+                        lower::with_console_branches(|| widen(c, native, p, true, true));
+                    if done(&widened) {
+                        return widened.map(|(shader, _, _)| shader);
                     }
                 }
             }
@@ -772,7 +763,7 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local.map(|(shader, _, _)| shader);
                 }
             }
             for f in &forms {
@@ -781,7 +772,7 @@ fn emit_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local.map(|(shader, _, _)| shader);
                     }
                 }
             }
@@ -792,25 +783,18 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local.map(|(shader, _, _)| shader);
                     }
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
-                return local.map(|(shader, _)| shader);
+                return local.map(|(shader, _, _)| shader);
             }
         }
         // Last of all: the per-lane branches around the places still stopped taken as the
         // console takes them, by the whole wave at once ([`widen`]), at two group barriers per
-        // such branch, for a program every other form left at 64 lanes. It comes after every
-        // other form because it puts group barriers inside branches and loops, and four runs
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`); those programs are taken by an earlier
-        // form and never get here. A program left at 64 lanes is refused by a host of 32-lane
-        // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either
-        // way. On an RTX 5070 this brings `CS_Tiling_Generate_Opaque` and `CS_Visibility` to
-        // 32 lanes.
+        // such branch, for a program every other form left at 64 lanes.
         let deep = form(ir::without_skips(p, true));
         let bases = [
             deep.as_ref().map(|f| &f.0),
@@ -819,11 +803,15 @@ fn emit_forms(
             Some(p),
         ];
         if let Some(base) = bases.into_iter().flatten().next() {
-            let again = widen(c, native, base, false);
+            let again = widen(c, native, base, false, false);
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again.map(|(shader, _, _)| shader);
             }
         }
+        // Do NOT force Wave64-only LDS shaders onto Wave32 by dropping intra-wave
+        // `split_lds` barriers (`OWN_BARRIERS`): doing so lets host warps race on
+        // shared memory and corrupts screen-space shadow & volumetric tile masks
+        // (creating rectangular shadow blocks and white sky/ground squares).
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -832,7 +820,7 @@ fn emit_forms(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, false);
+            let again = widen(c, native, p, false, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -840,7 +828,7 @@ fn emit_forms(
         }
         other => other,
     };
-    let original = original.map(|(shader, _)| shader);
+    let original = original.map(|(shader, _, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -854,7 +842,149 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _, _)| shader)
+}
+
+/// Checks that no group barrier in `meets` (or widened branch in `more`) lies inside an
+/// unsafe or unbounded widened loop: rejects irreducible loops, early exits inside a loop
+/// holding barriers, non-together loop exits/back-edges, and widened back-edges/exits on
+/// loops not proven bounded by [`counted::Counted`].
+fn safe_single_wave_loops(
+    p: &ir::Program,
+    st: &structure::Structured,
+    res: &resource::Resources,
+    wide: &std::collections::HashSet<usize>,
+    targets: &[usize],
+    more: &[usize],
+) -> bool {
+    let n = p.blocks.len();
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        rpo[b] = i;
+    }
+    let mut succ = vec![Vec::new(); n];
+    let mut pred = vec![Vec::new(); n];
+    let mut back_edges = Vec::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if rpo[b] == usize::MAX {
+            continue;
+        }
+        match blk.exit {
+            ir::Exit::Jump(t) => {
+                succ[b].push(t);
+                pred[t].push(b);
+                if rpo[t] <= rpo[b] {
+                    back_edges.push((b, t));
+                }
+            }
+            ir::Exit::Branch { taken, not_taken } => {
+                succ[b].push(taken);
+                succ[b].push(not_taken);
+                pred[taken].push(b);
+                pred[not_taken].push(b);
+                if rpo[taken] <= rpo[b] {
+                    back_edges.push((b, taken));
+                }
+                if rpo[not_taken] <= rpo[b] {
+                    back_edges.push((b, not_taken));
+                }
+            }
+            ir::Exit::End | ir::Exit::Indirect => {}
+        }
+    }
+    if back_edges.is_empty() {
+        return true;
+    }
+    let counted = counted::Counted::new(p);
+    let alike = alike::find(p, st, &res.waterfall.reads);
+    let is_uniform_without_widen = |u: usize| -> bool {
+        if wide.contains(&u) || more.contains(&u) {
+            return false;
+        }
+        if let Some(al) = &alike {
+            return al.together.get(u).copied().unwrap_or(false);
+        }
+        match st.exits[u] {
+            structure::LaneExit::Jump(_) => true,
+            structure::LaneExit::Branch { when, .. } => {
+                st.wave_any[u].is_none()
+                    && st
+                        .bools
+                        .support(when)
+                        .iter()
+                        .all(|a| matches!(a, structure::Atom::Uniform(_)))
+            }
+            structure::LaneExit::End | structure::LaneExit::Indirect => false,
+        }
+    };
+    let mut in_loop = vec![false; n];
+    let mut stack = Vec::new();
+    for &(latch, header) in &back_edges {
+        in_loop.fill(false);
+        in_loop[header] = true;
+        stack.clear();
+        if !in_loop[latch] {
+            in_loop[latch] = true;
+            stack.push(latch);
+        }
+        while let Some(v) = stack.pop() {
+            for &pr in &pred[v] {
+                if !in_loop[pr] {
+                    in_loop[pr] = true;
+                    stack.push(pr);
+                }
+            }
+        }
+        // Reject widening any back-edge of an unbounded loop.
+        let bounded = counted
+            .passes(header, |q| rpo[q] != usize::MAX && rpo[header] <= rpo[q])
+            .is_some();
+        if !bounded
+            && more.iter().any(|&b| {
+                b == latch
+                    || (in_loop[b]
+                        && succ[b].iter().any(|&t| !in_loop[t] || rpo[t] <= rpo[b]))
+            })
+        {
+            return false;
+        }
+        let touches = targets
+            .iter()
+            .chain(more.iter())
+            .any(|&b| in_loop.get(b).copied().unwrap_or(false));
+        if !touches {
+            continue;
+        }
+        for u in 0..n {
+            if !in_loop[u] {
+                continue;
+            }
+            // No irreducible entry into a non-header block of a loop holding barriers.
+            if u != header && pred[u].iter().any(|&pr| !in_loop[pr]) {
+                return false;
+            }
+            // No early program end / indirect exit inside a loop holding barriers.
+            if matches!(
+                st.exits[u],
+                structure::LaneExit::End | structure::LaneExit::Indirect
+            ) {
+                return false;
+            }
+            let exits_or_back = succ[u].iter().any(|&t| !in_loop[t] || rpo[t] <= rpo[u]);
+            if exits_or_back {
+                if is_uniform_without_widen(u) {
+                    continue;
+                }
+                // Widened loop exits/back-edges are only permitted on proven-bounded loops.
+                let is_widened = wide.contains(&u) || more.contains(&u);
+                if !(is_widened && bounded) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -878,10 +1008,15 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+    reject_unbounded_barriers: bool,
+) -> Result<(HostShader, Option<u32>, Vec<usize>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
+    };
+    const UNBOUNDED_LOOP_BARRIER: ShaderError = ShaderError::Unsupported {
+        offset: 0,
+        what: "a group barrier inside an unbounded or divergent loop",
     };
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
@@ -914,8 +1049,15 @@ fn widen(
         // every lane runs, whose blocks the lowering names too)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
-            || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
+            || matches!(&r, Ok((_, Some(64), _))) && !needs.is_empty();
         if !stuck {
+            if reject_unbounded_barriers
+                && let Ok((_, wave, ref meets)) = r
+                && wave != Some(64)
+                && !safe_single_wave_loops(p, &st, res, &wide, meets, &[])
+            {
+                return Err(UNBOUNDED_LOOP_BARRIER);
+            }
             // The console-wave form ([`lower::with_made`]) gives every thread the console
             // wave's scalars only if none written where some lanes run is read where the
             // others run too (a thread that skipped the writer would hold another value):
@@ -938,6 +1080,11 @@ fn widen(
             .collect();
         if more.is_empty() {
             return r;
+        }
+        if reject_unbounded_barriers
+            && !safe_single_wave_loops(p, &st, res, &wide, &needs, &more)
+        {
+            return Err(UNBOUNDED_LOOP_BARRIER);
         }
         wide.extend(more);
     }
@@ -972,7 +1119,11 @@ fn corner_index_mask() -> u32 {
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
 /// threads).
-fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
+fn lane_pairs(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>, Vec<usize>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
@@ -985,7 +1136,8 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     r
 }
 
-/// The translated program, and the wave size it requires of the host.
+/// The translated program, the wave size it requires of the host, and the IR blocks
+/// where a group barrier was emitted.
 fn emit_program(
     c: &Container,
     native: &NativeProgram,
@@ -993,7 +1145,7 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(HostShader, Option<u32>, Vec<usize>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1075,8 +1227,9 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = lower::lower(&parts)?;
     let wave_size = l.wave_size;
+    let meets = l.meets;
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -1104,7 +1257,7 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };
-    Ok((shader, wave_size))
+    Ok((shader, wave_size, meets))
 }
 
 /// Per-element interpolation modes from a console container's `PSV0` part,

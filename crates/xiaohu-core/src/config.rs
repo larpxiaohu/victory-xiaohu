@@ -303,6 +303,9 @@ pub fn resolve_settings_updates(
         ("VICTORY_MFG_UNLOCKER", "XIAOHU_MFG_UNLOCKER"),
         ("VICTORY_MFG_UNLOCKER_DLL", "XIAOHU_MFG_UNLOCKER_DLL"),
         ("VICTORY_HW_RT", "XIAOHU_HW_RT"),
+        ("VICTORY_BVH_MISS", "XIAOHU_BVH_MISS"),
+        ("VICTORY_HW_RT_LIFT", "XIAOHU_HW_RT_LIFT"),
+        ("VICTORY_HWRT_MIN_T", "XIAOHU_HWRT_MIN_T"),
         ("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET"),
         ("VICTORY_DLSS_PATH", "XIAOHU_DLSS_PATH"),
         ("VICTORY_STREAMLINE_DIR", "XIAOHU_DLSS_PATH"),
@@ -739,5 +742,20 @@ mod tests {
         let x1440 = parse_settings_file("VICTORY_MENU_CONSOLE=series-x\nVICTORY_NATIVE_1440P=1\nVICTORY_MENU_RES=1440\n");
         let u3 = resolve_settings_updates(&empty, &x1440);
         assert_eq!(u3.get("XIAOHU_RESOLUTION").map(String::as_str), Some("2560x1440"));
+    }
+
+    #[test]
+    fn rt_shader_key_aliases_map_cleanly_without_overriding_xiaohu() {
+        let process_env = BTreeMap::from([("XIAOHU_HWRT_MIN_T".to_owned(), "0".to_owned())]);
+        let entries = parse_settings_file(
+            "VICTORY_BVH_MISS=1\n\
+             VICTORY_HW_RT_LIFT=0\n\
+             VICTORY_HWRT_MIN_T=1\n",
+        );
+        let updates = resolve_settings_updates(&process_env, &entries);
+        assert_eq!(updates.get("XIAOHU_BVH_MISS").map(String::as_str), Some("1"));
+        assert_eq!(updates.get("XIAOHU_HW_RT_LIFT").map(String::as_str), Some("0"));
+        // Explicit XIAOHU_HWRT_MIN_T in process_env must not be overwritten.
+        assert_eq!(updates.get("XIAOHU_HWRT_MIN_T"), None);
     }
 }

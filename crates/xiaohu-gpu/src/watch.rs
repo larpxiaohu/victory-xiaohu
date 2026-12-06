@@ -413,6 +413,31 @@ struct Guards {
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
     views: BTreeSet<usize>,
+    /// Next id for [`Guards::writing`].
+    next_write: u64,
+    /// Block ranges `[first, last)` currently being written by [`our_write`]:
+    /// kept writable without holding `GUARDS` across `NtWriteVirtualMemory`.
+    writing: Vec<(u64, usize, usize)>,
+}
+
+impl Guards {
+    /// Whether `block` lies in an in-flight [`our_write`] range and must not
+    /// be made read-only until that write completes.
+    fn is_writing(&self, block: usize) -> bool {
+        !self.writing.is_empty() && self.writing.iter().any(|&(_, a, b)| a <= block && block < b)
+    }
+}
+
+/// RAII pin removing an [`our_write`] range from [`Guards::writing`] on drop.
+struct WritePin(u64);
+
+impl Drop for WritePin {
+    fn drop(&mut self) {
+        let mut g = guards();
+        if let Some(i) = g.writing.iter().position(|w| w.0 == self.0) {
+            g.writing.swap_remove(i);
+        }
+    }
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -422,6 +447,8 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     alias: BTreeMap::new(),
     alias_of: BTreeMap::new(),
     views: BTreeSet::new(),
+    next_write: 1,
+    writing: Vec::new(),
 });
 
 // The other addresses of a guarded block's bytes. The title shows some
@@ -587,6 +614,16 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
             next_clean += 1;
         }
         let is_clean = next_clean < clean.len() && clean[next_clean] == block;
+        if block < last && g.is_writing(block) {
+            if let Some(from) = run.take() {
+                protect(&mut g, from, block);
+            }
+            // An `our_write` is in flight on this block: report it written and
+            // leave it unprotected/dirty so the next refresh after the write
+            // finishes copies the new bytes and guards it again.
+            written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+            continue;
+        }
         let mut open = block < last && !is_clean;
         if open && g.absent.contains(&block) {
             // Ordinary commits need no runtime mapping notification. Reuse
@@ -798,7 +835,11 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
             let a = alias / BLOCK;
             // Read-only already: guarded itself, or an alias of another.
             let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
-            if !read_only && !set_block(a, PAGE_READONLY) {
+            if !read_only && (g.is_writing(a) || !set_block(a, PAGE_READONLY)) {
+                // An alias that cannot be guarded stays writable; leave the
+                // block dirty so subsequent refreshes re-read it instead of
+                // silently treating writes through the open alias as clean.
+                g.clean.remove(&block);
                 continue;
             }
             g.alias.entry(a).or_default().insert(block);
@@ -978,6 +1019,9 @@ impl Drop for Writing {
 /// opened. It tells no consumer of the bytes: [`write_told`] does, once they are
 /// in.
 fn write_begins(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
     // Not final any longer (`crate::finals`): the guards see this write.
     crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
@@ -1024,13 +1068,26 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     // card wrote through a view of the memory is in title memory only now,
     // so they are counted and uploaded again, as for [`writing`].
     crate::texevents::ours(at, len);
-    let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
-    #[cfg(feature = "diagnostics")]
-    unobserve(at, end);
+    // Open any guarded blocks and pin `[first, last)` in `Guards::writing`
+    // while `write()` runs, then release `GUARDS` BEFORE `NtWriteVirtualMemory`
+    // so unrelated `dstorage`/`kernel_write_begins`/fault threads do not stall
+    // behind the copy-back write.
+    let pin = if len > 0 {
+        let end = at.saturating_add(len);
+        let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+        let mut g = guards();
+        open(&mut g, at, end);
+        #[cfg(feature = "diagnostics")]
+        unobserve(at, end);
+        let id = g.next_write;
+        g.next_write = g.next_write.wrapping_add(1);
+        g.writing.push((id, first, last));
+        Some(WritePin(id))
+    } else {
+        None
+    };
     let r = write();
-    drop(g);
+    drop(pin);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -1519,7 +1576,12 @@ pub(crate) fn observe(start: usize, end: usize) {
     let g = guards();
     let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
     for block in start / BLOCK..end.div_ceil(BLOCK) {
-        if g.protected.contains(&block) || g.absent.contains(&block) || g.views.contains(&block) || observed.contains_key(&block) {
+        if g.protected.contains(&block)
+            || g.absent.contains(&block)
+            || g.views.contains(&block)
+            || g.is_writing(block)
+            || observed.contains_key(&block)
+        {
             continue;
         }
         let mut old = 0;

@@ -1602,11 +1602,11 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
-/// pieces taken by `number`. The submission's queue goes behind them where
-/// its lists are sent (`Host::behind_copies`).
-pub(crate) fn send(host: &crate::host::Host, number: u64) {
+/// Takes every copy queued so far for submission `number`, returning the
+/// `CopyUp` descriptors for `Host::copy_send` and any standalone upload buffers
+/// that must be retired once `number` finishes (an arena's piece is kept by its
+/// arena). Returns `None` when nothing is queued or the fed heap is absent.
+pub(crate) fn take_queued(number: u64) -> Option<(Vec<CopyUp>, Vec<ID3D12Resource>)> {
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
@@ -1614,32 +1614,44 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
-        let Some(heap) = &feed.heap else { return };
+        let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
     if queued.is_empty() {
-        return;
+        return None;
     }
     if crate::cardzones::times() {
         lie(&queued);
     }
-    let copies: Vec<CopyUp> = queued
-        .iter()
-        .map(|q| CopyUp {
+    let mut copies = Vec::with_capacity(queued.len());
+    let mut to_retire = Vec::new();
+    for q in queued {
+        copies.push(CopyUp {
             class: CopyClass::Heap,
             to: buffer.clone(),
             from: q.buffer.clone(),
             offset: q.offset,
             at: q.at,
             len: q.len,
-        })
-        .collect();
-    host.copy_send(number, &copies);
-    // A buffer of its own is kept until this submission has finished (its
-    // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
+        });
         if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+            to_retire.push(q.buffer);
         }
+    }
+    Some((copies, to_retire))
+}
+
+/// Ahead of host submission `number`'s lists: every copy queued so far goes
+/// to the copy queue (`Host::copy_send`), in the order queued, the staging
+/// pieces taken by `number`. The submission's queue goes behind them where
+/// its lists are sent (`Host::behind_copies`).
+#[allow(dead_code)]
+pub(crate) fn send(host: &crate::host::Host, number: u64) {
+    let Some((copies, to_retire)) = take_queued(number) else {
+        return;
+    };
+    host.copy_send(number, &copies);
+    for buf in to_retire {
+        crate::host::retire(buf);
     }
 }

@@ -326,38 +326,53 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let mut cleared_states = Vec::new();
+    let mut ready_hosts = Vec::new();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
+            cleared_states.push(state);
         }
         drop(_uploads);
         if !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-            continue;
-        }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            crate::host::drop_later(host);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        ready_hosts.push(Idle(host, bytes));
+    }
+    if !cleared_states.is_empty() {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        for state in cleared_states {
+            if spare.len() < IDLE_MOST.0 {
+                spare.push(state);
+            }
+        }
+    }
+    if !ready_hosts.is_empty() {
+        let mut overflow = Vec::new();
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for item in ready_hosts {
+                if idle.0.len() < IDLE_MOST.0 && idle.1 + item.1 <= IDLE_MOST.1 {
+                    idle.1 += item.1;
+                    idle.0.push(item);
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                    overflow.push(item.0);
+                }
+            }
+        }
+        for host in overflow {
+            crate::host::drop_later(host);
         }
     }
 }
@@ -1154,31 +1169,389 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
+/// Reads the title's `D3D12_RESOURCE_DESC` for one of our resource objects via
+/// slot 10 (`resource_desc`) of `RESOURCE_FUNCTIONS`.
+fn title_resource_desc(
+    this: This,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+    const _: () =
+        assert!(size_of::<crate::resource::ResourceDesc>() == size_of::<D3D12_RESOURCE_DESC>());
+    if !crate::resource::is_resource(this) {
+        return None;
+    }
+    let mut desc = D3D12_RESOURCE_DESC::default();
+    // SAFETY: `is_resource` verified `this` uses `RESOURCE_FUNCTIONS`, whose
+    // slot 10 is `resource_desc(This, *mut ResourceDesc)`, layout-identical to
+    // `D3D12_RESOURCE_DESC`.
+    unsafe {
+        let f: extern "system" fn(This, *mut D3D12_RESOURCE_DESC) =
+            std::mem::transmute(*(*this).table().add(10));
+        f(this, &mut desc);
+    }
+    Some(desc)
+}
+
+/// Effective mip count of a title resource description (0 means the full chain).
+fn title_mip_count(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let depth = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        u64::from(d.DepthOrArraySize)
+    } else {
+        1
+    };
+    match d.MipLevels {
+        0 => 64 - d.Width.max(u64::from(d.Height)).max(depth).max(1).leading_zeros(),
+        n => u32::from(n),
+    }
+}
+
+/// Whether `host`'s mip `host_level` has the same width and height as
+/// `title`'s mip `level`.
+fn same_extent(title: (u64, u32), level: u32, host: (u64, u32), host_level: u32) -> bool {
+    let side = |v: u64, l: u32| (v >> l.min(63)).max(1);
+    side(title.0, level) == side(host.0, host_level)
+        && side(u64::from(title.1), level) == side(u64::from(host.1), host_level)
+}
+
+/// Computes `(base_mip, title_mips, title_slices)` mapping a title texture's
+/// mip indices onto a host texture that may begin at a non-zero mip base
+/// (held levels / loaded mip handles).
+fn host_mip_base(
+    title: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    host: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+) -> Option<(u32, u32, u32)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let title_mips = title_mip_count(title).max(1);
+    let title_slices = if title.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(title.DepthOrArraySize).max(1)
+    };
+    let host_mips = u32::from(host.MipLevels).max(1);
+    if host.Width == title.Width && host.Height == title.Height && host_mips == title_mips {
+        return Some((0, title_mips, title_slices));
+    }
+    let guess = title_mips.saturating_sub(host_mips);
+    let base = if same_extent((title.Width, title.Height), guess, (host.Width, host.Height), 0) {
+        guess
+    } else {
+        (0..title_mips)
+            .find(|&b| same_extent((title.Width, title.Height), b, (host.Width, host.Height), 0))?
+    };
+    Some((base, title_mips, title_slices))
+}
+
+/// Maps title subresource index `sub` of `this` onto the corresponding
+/// subresource index of `host_copy`, subtracting any non-zero host mip base
+/// and returning `None` if `sub` is outside the host texture's held levels or
+/// slices (preventing `0x80070057` at `Close()`).
+fn map_host_subresource(
+    this: This,
+    host_copy: &crate::resource::HostTexture,
+    sub: u32,
+) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    // SAFETY: a live host texture.
+    let host = unsafe { host_copy.texture.GetDesc() };
+    let host_mips = u32::from(host.MipLevels).max(1);
+    let host_slices = if host.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(host.DepthOrArraySize).max(1)
+    };
+    let planes = host_copy.shape()[2].max(1);
+    let Some(title) = title_resource_desc(this) else {
+        let total = host_mips.checked_mul(host_slices)?.checked_mul(planes)?;
+        return (sub < total).then_some(sub);
+    };
+    let (base, title_mips, title_slices) = host_mip_base(&title, &host)?;
+    let level = sub % title_mips;
+    let rest = sub / title_mips;
+    let slice = rest % title_slices;
+    let plane = rest / title_slices;
+    let host_level = level.checked_sub(base)?;
+    if host_level >= host_mips || slice >= host_slices || plane >= planes {
+        return None;
+    }
+    if !same_extent((title.Width, title.Height), level, (host.Width, host.Height), host_level) {
+        return None;
+    }
+    Some(host_level + slice * host_mips + plane * host_mips * host_slices)
+}
+
+/// Builds a legacy per-subresource transition barrier on `resource`.
+fn subresource_transition(
+    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    subresource: u32,
+    before: u32,
+    after: u32,
+) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
+    use windows::Win32::Graphics::Direct3D12::*;
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: subresource,
+                StateBefore: D3D12_RESOURCE_STATES(before as i32),
+                StateAfter: D3D12_RESOURCE_STATES(after as i32),
+            }),
+        },
+    }
+}
+
+/// Stages a copy from a texture subresource back into the same subresource
+/// (`src == dst && src_sub == dst_sub`) through a temporary GPU buffer so
+/// overlapping regions and legacy state tracking remain 100% D3D12-valid.
+#[allow(clippy::too_many_arguments)]
+fn stage_same_subresource_copy(
+    list: &crate::host::HostList,
+    dst_copy: &crate::resource::HostTexture,
+    resource: This,
+    sub: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    host_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else { return };
+    let tex = &dst_copy.texture;
+    // SAFETY: a live texture.
+    let desc = unsafe { tex.GetDesc() };
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize).max(1)
+    };
+    let level = sub % mips;
+    let plane = sub / (mips * slices);
+    let mip_w = (desc.Width >> level.min(63)).max(1);
+    let mip_h = (desc.Height >> level.min(31)).max(1);
+    let mip_d = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        (u32::from(desc.DepthOrArraySize) >> level.min(31)).max(1)
+    } else {
+        1
+    };
+    let (w, h, d) = match host_box {
+        Some(b) => {
+            // SAFETY: caller verified non-null `D3D12_BOX`.
+            let b = unsafe { *b };
+            (
+                u64::from(b.right.saturating_sub(b.left)),
+                b.bottom.saturating_sub(b.top),
+                b.back.saturating_sub(b.front),
+            )
+        }
+        None => (mip_w, mip_h, mip_d),
+    };
+    if w == 0 || h == 0 || d == 0 {
+        return;
+    }
+    let box_desc = D3D12_RESOURCE_DESC {
+        Dimension: desc.Dimension,
+        Alignment: 0,
+        Width: w,
+        Height: h,
+        DepthOrArraySize: if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            u16::try_from(d).unwrap_or(1)
+        } else {
+            1
+        },
+        MipLevels: 1,
+        Format: desc.Format,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0u64;
+    // SAFETY: plain query for 1 subresource footprint.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            &box_desc,
+            plane,
+            1,
+            0,
+            Some(&mut fp),
+            None,
+            None,
+            Some(&mut total),
+        );
+    }
+    if total == 0 {
+        return;
+    }
+    let Some(scratch) = host.uav_buffer(crate::hostmem::Pool::Textures, total) else {
+        return;
+    };
+    let sub_loc = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed pointer; never released.
+        pResource: unsafe { std::mem::transmute_copy(tex) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+    };
+    let buf_loc = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed pointer; never released.
+        pResource: unsafe { std::mem::transmute_copy(&scratch) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+    };
+    uses(list, resource, COPY_SOURCE);
+    // SAFETY: open list and live resources; `scratch` starts and ends in COMMON.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &scratch,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.list.CopyTextureRegion(&buf_loc, 0, 0, 0, &sub_loc, host_box);
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &scratch,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+    }
+    if dst_copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+    }
+    uses(list, resource, COPY_DEST);
+    crate::texture::host_written(resource);
+    // SAFETY: open list and live resources.
+    unsafe {
+        list.list.CopyTextureRegion(&sub_loc, x, y, z, &buf_loc, None);
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &scratch,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COMMON,
+        )]);
+    }
+    list.keep(&scratch);
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    };
+    use windows::core::Interface;
     let _zone = xiaohu_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
     };
-    if let (Some(to), Some(from)) = (
-        crate::resource::host_resource(dst),
-        crate::resource::host_resource(src),
+    if let (Some((to_copy, _)), Some((from_copy, _))) = (
+        crate::resource::host_side(dst),
+        crate::resource::host_side(src),
     ) {
-        if unlike(dst, src) {
+        let (to, from) = (&to_copy.texture, &from_copy.texture);
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
+        // SAFETY: live textures.
+        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
         // A source the title fills holds what its statements put there
         // (diagnostics: a use before any, counted).
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(from) {
             crate::texture::used(src);
         }
-        uses(list, dst, COPY_DEST);
-        uses(list, src, COPY_SOURCE);
-        crate::texture::host_written(dst);
-        #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-        // SAFETY: an open list and live textures.
-        unsafe { list.list.CopyResource(to, from) };
+        if (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels)
+            == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels)
+        {
+            uses(list, dst, COPY_DEST);
+            uses(list, src, COPY_SOURCE);
+            crate::texture::host_written(dst);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+            // SAFETY: an open list and live textures of identical layout.
+            unsafe { list.list.CopyResource(to, from) };
+            return;
+        }
+        // Host copies with differing mip bases (held levels / loaded handles):
+        // copy only the overlapping title levels that exist at matching extents
+        // on both sides rather than letting `CopyResource` fail `Close()` with
+        // `0x80070057`.
+        if a.Dimension == b.Dimension
+            && (a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                || a.DepthOrArraySize == b.DepthOrArraySize)
+            && crate::resource::family(a.Format.0 as u32)
+                == crate::resource::family(b.Format.0 as u32)
+            && let (Some(ta), Some(tb)) = (title_resource_desc(dst), title_resource_desc(src))
+            && let (Some((base_to, mips_to, slices_to)), Some((base_from, mips_from, slices_from))) =
+                (host_mip_base(&ta, &a), host_mip_base(&tb, &b))
+            && slices_to == slices_from
+        {
+            let host_mips_to = u32::from(a.MipLevels).max(1);
+            let host_mips_from = u32::from(b.MipLevels).max(1);
+            let is_3d = a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            let slices = if is_3d {
+                1
+            } else {
+                u32::from(a.DepthOrArraySize).max(1)
+            };
+            let planes = to_copy.shape()[2].min(from_copy.shape()[2]).max(1);
+            let common_mips = mips_to.min(mips_from);
+            let mut copied_any = false;
+            for plane in 0..planes {
+                for slice in 0..slices {
+                    for level in 0..common_mips {
+                        let (Some(hl_to), Some(hl_from)) =
+                            (level.checked_sub(base_to), level.checked_sub(base_from))
+                        else {
+                            continue;
+                        };
+                        let same_depth = !is_3d
+                            || (u32::from(a.DepthOrArraySize) >> hl_to.min(31)).max(1)
+                                == (u32::from(b.DepthOrArraySize) >> hl_from.min(31)).max(1);
+                        if hl_to >= host_mips_to
+                            || hl_from >= host_mips_from
+                            || !same_depth
+                            || !same_extent((a.Width, a.Height), hl_to, (b.Width, b.Height), hl_from)
+                        {
+                            continue;
+                        }
+                        if !copied_any {
+                            uses(list, dst, COPY_DEST);
+                            uses(list, src, COPY_SOURCE);
+                            crate::texture::host_written(dst);
+                            copied_any = true;
+                        }
+                        let sub_to = hl_to + slice * host_mips_to + plane * host_mips_to * slices;
+                        let sub_from =
+                            hl_from + slice * host_mips_from + plane * host_mips_from * slices;
+                        let loc = |tex: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+                                   sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed pointer; never released.
+                            pResource: unsafe { std::mem::transmute_copy(tex) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                        };
+                        // SAFETY: open list, live textures, matching extents.
+                        unsafe {
+                            list.list
+                                .CopyTextureRegion(&loc(to, sub_to), 0, 0, 0, &loc(from, sub_from), None);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_multiple_of(1024) {
+            tracing::debug!(
+                ?dst,
+                ?src,
+                dst_shape = ?(a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format.0),
+                src_shape = ?(b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format.0),
+                skipped = n,
+                "copies: CopyResource between differently laid out host textures skipped"
+            );
+        }
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1224,7 +1597,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
-    let Some(to) = crate::resource::host_resource(dst.resource) else {
+    let Some((dst_copy, _)) = crate::resource::host_side(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
         // title's buffer (`HostList::defer_read_back`).
@@ -1257,13 +1630,37 @@ extern "system" fn copy_texture_region(
         }
         return;
     };
+    let to = &dst_copy.texture;
     if unlike(dst.resource, src.resource) {
         return;
     }
+    let mut to_location = dst;
+    if dst.kind != FOOTPRINT {
+        let Some(host_sub) =
+            map_host_subresource(dst.resource, &dst_copy, dst.footprint.offset as u32)
+        else {
+            static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_multiple_of(1024) {
+                tracing::debug!(
+                    dst = ?dst.resource,
+                    subresource = dst.footprint.offset as u32,
+                    skipped = n,
+                    "copies: destination subresource not held by host texture, skipped"
+                );
+            }
+            return;
+        };
+        to_location.footprint.offset = u64::from(host_sub);
+    }
+    to_location.resource = to.as_raw().cast_const().cast();
+    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     let mut from = src;
-    let _upload; // keeps the source alive while this call records it
+    let _upload; // keeps upload buffer alive while this call records it
+    let _src_copy; // keeps source HostTexture alive while this call records it
     #[cfg(feature = "diagnostics")]
     let mut read = None;
+    let mut same_host_legacy_src: Option<u32> = None;
     if src.kind == FOOTPRINT {
         let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
             return;
@@ -1294,22 +1691,73 @@ extern "system" fn copy_texture_region(
             read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
         }
         _upload = buffer;
+        uses(list, dst.resource, COPY_DEST);
     } else {
-        let Some(texture) = crate::resource::host_resource(src.resource) else {
+        let Some((src_copy, _)) = crate::resource::host_side(src.resource) else {
             return;
         };
+        let texture = &src_copy.texture;
+        let Some(src_host_sub) =
+            map_host_subresource(src.resource, &src_copy, src.footprint.offset as u32)
+        else {
+            static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_multiple_of(1024) {
+                tracing::debug!(
+                    src = ?src.resource,
+                    subresource = src.footprint.offset as u32,
+                    skipped = n,
+                    "copies: source subresource not held by host texture, skipped"
+                );
+            }
+            return;
+        };
+        from.footprint.offset = u64::from(src_host_sub);
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
         }
-        uses(list, src.resource, COPY_SOURCE);
         from.resource = texture.as_raw().cast_const().cast();
+        if to.as_raw() == texture.as_raw() && dst.kind != FOOTPRINT {
+            let dst_host_sub = to_location.footprint.offset as u32;
+            if src_host_sub == dst_host_sub {
+                // Same texture, same subresource: stage through a temporary GPU
+                // buffer so overlapping regions and state transitions stay valid.
+                stage_same_subresource_copy(
+                    list,
+                    &dst_copy,
+                    dst.resource,
+                    src_host_sub,
+                    x,
+                    y,
+                    z,
+                    host_box,
+                );
+                return;
+            }
+            if dst_copy.rest().is_some() {
+                // Layer-owned legacy-barrier texture (`src_sub != dst_sub`):
+                // calling `uses(src, COPY_SOURCE)` then `uses(dst, COPY_DEST)`
+                // would overwrite the whole-resource state to `COPY_DEST`.
+                // Bring the whole texture to `COPY_DEST` (preserving write
+                // tracking in `HostList`), then bracket `src_sub` alone with
+                // per-subresource `COPY_DEST -> COPY_SOURCE -> COPY_DEST`.
+                list.uses(dst.resource, &dst_copy, COPY_DEST);
+                same_host_legacy_src = Some(src_host_sub);
+            } else {
+                // Title texture using Enhanced Barriers (`rest().is_none()`):
+                // `uses()` emits no legacy barriers; the title's own per-subresource
+                // Enhanced Barriers already transitioned `src_sub` and `dst_sub`.
+                uses(list, src.resource, COPY_SOURCE);
+                uses(list, dst.resource, COPY_DEST);
+            }
+        } else {
+            uses(list, src.resource, COPY_SOURCE);
+            uses(list, dst.resource, COPY_DEST);
+        }
+        _src_copy = src_copy;
     }
-    uses(list, dst.resource, COPY_DEST);
     crate::texture::host_written(dst.resource);
-    let mut to_location = dst;
-    to_location.resource = to.as_raw().cast_const().cast();
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]
     {
         let text = || {
@@ -1333,6 +1781,25 @@ extern "system" fn copy_texture_region(
         }
     }
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    if let Some(src_sub) = same_host_legacy_src {
+        let to_src = subresource_transition(to, src_sub, COPY_DEST, COPY_SOURCE);
+        let to_dst = subresource_transition(to, src_sub, COPY_SOURCE, COPY_DEST);
+        // SAFETY: an open list, live texture tracked in `COPY_DEST`, bracketing
+        // `src_sub` (`!= dst_sub`) to `COPY_SOURCE` and back to `COPY_DEST`.
+        unsafe {
+            list.list.ResourceBarrier(&[to_src]);
+            list.list.CopyTextureRegion(
+                (&raw const to_location).cast(),
+                x,
+                y,
+                z,
+                (&raw const from).cast(),
+                host_box,
+            );
+            list.list.ResourceBarrier(&[to_dst]);
+        }
+        return;
+    }
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {

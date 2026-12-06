@@ -316,6 +316,40 @@ impl Module {
         }
     }
 
+    /// Whether `v` is an integer negation (`0 - x`, `~x + 1`, or `x * -1`),
+    /// possibly wrapped in a guard `select`.
+    pub fn is_negation(&self, v: V) -> bool {
+        self.is_negation_in(v, 4)
+    }
+
+    fn is_negation_in(&self, v: V, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(i) = v else {
+            return false;
+        };
+        let is_const = |x: V, k: i64| self.int_value(x) == Some(k);
+        let is_not = |x: V| match x {
+            V::Inst(j) => match self.insts[j as usize].op {
+                Op::Bin(Bin::Xor, a, b) => is_const(a, -1) || is_const(b, -1),
+                _ => false,
+            },
+            _ => false,
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, a, _) => is_const(a, 0),
+            Op::Bin(Bin::Add, a, b) => {
+                (is_const(a, 1) && is_not(b)) || (is_const(b, 1) && is_not(a))
+            }
+            Op::Bin(Bin::Mul, a, b) => is_const(a, -1) || is_const(b, -1),
+            Op::Select(_, t, f) => {
+                self.is_negation_in(t, depth - 1) || self.is_negation_in(f, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

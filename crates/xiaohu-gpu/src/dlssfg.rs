@@ -110,16 +110,27 @@ const MOST_GENERATED: u32 = 5;
 /// while leaving 10+ / 12+ / 16+ / 24+ / 32+ GB GPUs uncapped.
 const VRAM_8GB_BELOW_MB: u64 = 8_704;
 
-/// Default minimum free local VRAM headroom (512 MiB) required before allocating
-/// frame generation textures/features and for recovery after VRAM pressure.
-const DEFAULT_FG_VRAM_HEADROOM_MB: u64 = 512;
+/// Default minimum free local VRAM headroom in MiB (`0` = disabled by default
+/// so transient DXGI budget fluctuations do not toggle FG off/on during play;
+/// set `VICTORY_FG_VRAM_HEADROOM_MB` or `XIAOHU_FG_VRAM_HEADROOM_MB` explicitly
+/// to opt in).
+const DEFAULT_FG_VRAM_HEADROOM_MB: u64 = 0;
 
-/// Critical free local VRAM threshold (128 MiB) below which steady-state FG
-/// pauses temporarily until headroom recovers above `fg_vram_headroom_bytes()`.
-const CRITICAL_FG_VRAM_FREE_MB: u64 = 128;
+/// Critical free local VRAM floor (64 MiB) used when the opt-in VRAM guard is
+/// enabled: steady-state FG pauses only after [`VRAM_LOW_STREAK_TO_PAUSE`]
+/// consecutive samples below this floor (or over budget), and resumes once free
+/// VRAM recovers above `fg_vram_headroom_bytes()`.
+const CRITICAL_FG_VRAM_FREE_MB: u64 = 64;
+
+/// Consecutive critically-low VRAM samples required before pausing steady-state FG.
+const VRAM_LOW_STREAK_TO_PAUSE: u32 = 3;
 
 /// Sample DXGI local VRAM headroom every N steady-state presents.
 const VRAM_SAMPLE_INTERVAL: u32 = 30;
+
+/// Spin-tail window before a paced present deadline after waking from the
+/// high-resolution waitable timer (~0.3 ms for sub-10 us cadence precision).
+const PACER_SPIN_TAIL: Duration = Duration::from_micros(300);
 
 /// Identity 4x4 matrix in single precision.
 const IDENTITY_F32: [[f32; 4]; 4] = [
@@ -165,7 +176,8 @@ fn cap_dlssg_count(hardware_max: u32, dedicated_vram_mb: Option<u64>, allow_over
     (clamped, false)
 }
 
-/// Configured FG VRAM headroom guard in bytes (default 512 MiB; `0` disables).
+/// Configured FG VRAM headroom guard in bytes (default `0` = disabled; set
+/// `VICTORY_FG_VRAM_HEADROOM_MB` or `XIAOHU_FG_VRAM_HEADROOM_MB` to opt in).
 fn fg_vram_headroom_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -186,19 +198,38 @@ fn vram_allows_fg_alloc(budget: u64, usage: u64, headroom_bytes: u64) -> bool {
     headroom_bytes == 0 || budget == 0 || budget.saturating_sub(usage) >= headroom_bytes
 }
 
-/// Steady-state VRAM guard with hysteresis: pauses generation only when free
-/// local VRAM drops critically low (`< 128 MiB` or over budget), and resumes
-/// once free VRAM recovers above `headroom_bytes` (default 512 MiB).
-fn vram_steady_guard(currently_paused: bool, budget: u64, usage: u64, headroom_bytes: u64) -> bool {
+/// Steady-state VRAM guard with streak debouncing and hysteresis: pauses
+/// generation only after [`VRAM_LOW_STREAK_TO_PAUSE`] consecutive critically
+/// low samples (`< 64 MiB` free or over budget), and resumes once free VRAM
+/// recovers above `headroom_bytes`.
+fn vram_steady_guard_step(
+    currently_paused: bool,
+    low_streak: &mut u32,
+    budget: u64,
+    usage: u64,
+    headroom_bytes: u64,
+) -> bool {
     if headroom_bytes == 0 || budget == 0 {
+        *low_streak = 0;
         return false;
     }
     let free = budget.saturating_sub(usage);
     if currently_paused {
-        free < headroom_bytes
+        if free < headroom_bytes {
+            true
+        } else {
+            *low_streak = 0;
+            false
+        }
     } else {
         let critical = (CRITICAL_FG_VRAM_FREE_MB << 20).min(headroom_bytes);
-        usage >= budget || free < critical
+        if usage >= budget || free < critical {
+            *low_streak = low_streak.saturating_add(1);
+            *low_streak >= VRAM_LOW_STREAK_TO_PAUSE
+        } else {
+            *low_streak = 0;
+            false
+        }
     }
 }
 
@@ -1009,8 +1040,49 @@ enum Shown {
     Kept,
 }
 
+/// 5-sample median filter for the title's frame interval: rejects isolated
+/// hitches so one long frame does not stretch `interval` and cause cascading
+/// late/dropped generated frames on subsequent frames.
+struct IntervalFilter {
+    samples: [Duration; 5],
+    len: usize,
+    next: usize,
+}
+
+impl IntervalFilter {
+    const MIN: Duration = Duration::from_millis(4);
+    const MAX: Duration = Duration::from_millis(100);
+
+    fn new() -> Self {
+        Self {
+            samples: [Duration::from_micros(33_333); 5],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    fn push(&mut self, raw_step: Duration) -> Duration {
+        let step = raw_step.clamp(Self::MIN, Self::MAX);
+        self.samples[self.next] = step;
+        self.next = (self.next + 1) % self.samples.len();
+        if self.len < self.samples.len() {
+            self.len += 1;
+        }
+        let mut sorted = [Duration::ZERO; 5];
+        let slice = &mut sorted[..self.len];
+        slice.copy_from_slice(&self.samples[..self.len]);
+        slice.sort_unstable();
+        if self.len % 2 == 1 {
+            slice[self.len / 2]
+        } else {
+            (slice[self.len / 2 - 1] + slice[self.len / 2]) / 2
+        }
+    }
+}
+
 /// Everything the presenting side has, under one lock: the thread that
-/// presents the title's frames and [`pacer`] take turns.
+/// presents the title's frames and [`pacer`] take turns. `swap_chain.Present()`
+/// itself runs outside [`PRESENTING`], serialized only by [`SWAP_PRESENT`].
 struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
@@ -1027,9 +1099,10 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
-    /// The title's last present, and the time between its presents.
+    /// The title's last present, and the median-filtered time between its presents.
     last: Option<Instant>,
     interval: Duration,
+    interval_filter: IntervalFilter,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1038,8 +1111,10 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
-    /// True while the 512 MB FG VRAM headroom guard is temporarily pausing FG.
+    /// True while the opt-in FG VRAM headroom guard is temporarily pausing FG.
     vram_paused: bool,
+    /// Consecutive critically-low VRAM samples seen while unpaused.
+    vram_low_streak: u32,
     /// Present counter for periodic steady-state VRAM headroom sampling.
     vram_sample_tick: u32,
 }
@@ -1052,10 +1127,57 @@ unsafe impl Send for NgxFeature {}
 // SAFETY: as above.
 unsafe impl Sync for NgxFeature {}
 
+/// Serializes DXGI swap-chain buffer acquisition (`GetCurrentBackBufferIndex`),
+/// back-buffer copy recording, `Present()`, and `ResizeBuffers()` (`before_resize`).
+///
+/// Strict lock hierarchy: ALWAYS acquire `SWAP_PRESENT` before `PRESENTING`,
+/// and NEVER acquire `SWAP_PRESENT` while holding `PRESENTING`.
+static SWAP_PRESENT: Mutex<()> = Mutex::new(());
+
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
-/// Told when [`Presenting::waiting`] gains a picture.
+/// Told when [`Presenting::waiting`] gains a picture or is drained.
 static WAITING: Condvar = Condvar::new();
+
+/// Bumped whenever [`notify_pacer`] signals the pacer so an active spin-tail
+/// aborts immediately if a new frame or resize arrives.
+static WAITING_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Auto-reset Win32 event waking [`pacer`] out of its high-res waitable timer.
+static WAKE_EVENT: OnceLock<usize> = OnceLock::new();
+
+fn wake_event() -> windows_sys::Win32::Foundation::HANDLE {
+    let raw = *WAKE_EVENT.get_or_init(|| {
+        // SAFETY: unnamed auto-reset Win32 event owned for process lifetime.
+        unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            ) as usize
+        }
+    });
+    raw as windows_sys::Win32::Foundation::HANDLE
+}
+
+fn notify_pacer() {
+    WAITING_EPOCH.fetch_add(1, Relaxed);
+    WAITING.notify_one();
+    let ev = wake_event();
+    if !ev.is_null() {
+        // SAFETY: valid process-lifetime event handle.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(ev) };
+    }
+}
+
+fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
+    let _zone = xiaohu_tracy::zone!("frame generation: swap chain Present");
+    // SAFETY: our swap chain, serialized by `SWAP_PRESENT`, whose current
+    // buffer a list on the queue writes.
+    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    PRESENTED.fetch_add(1, Relaxed);
+}
 
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
@@ -1074,11 +1196,13 @@ impl Presenting {
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
+            interval_filter: IntervalFilter::new(),
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
             vram_paused: false,
+            vram_low_streak: 0,
             vram_sample_tick: 0,
         })
     }
@@ -1146,20 +1270,22 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
-    /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    /// Records copying one of our pictures into the swap chain's current back
+    /// buffer (with planes and overlay over it) and returns a handle to the
+    /// swap chain so [`present_swap_chain`] can run outside [`PRESENTING`].
+    /// Caller MUST hold [`SWAP_PRESENT`] until `Present()` finishes.
+    fn record_show(&mut self, host: &Host, shown: Shown) -> Option<IDXGISwapChain3> {
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
-        // SAFETY: our swap chain.
+        // SAFETY: our swap chain (serialized by `SWAP_PRESENT`).
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return None };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1204,22 +1330,32 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
-        }
+        ran.then(|| self.swap_chain.clone())
     }
 
-    fn present(&self) {
-        let _zone = xiaohu_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+    /// Drops any still-pending generated pictures (without needing
+    /// `SWAP_PRESENT`) and reports whether `Shown::Kept` still waits to be shown.
+    fn drop_pending_generated(&mut self) -> bool {
+        let mut has_kept = false;
+        self.waiting.retain(|(_, shown)| match shown {
+            Shown::Generated(_) => {
+                DROPPED.fetch_add(1, Relaxed);
+                false
+            }
+            Shown::Kept => {
+                has_kept = true;
+                true
+            }
+        });
+        has_kept
     }
 
     /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is shown now.
-    fn catch_up(&mut self, host: &Host) {
+    /// pictures are let go and the title's own picture is recorded for immediate
+    /// presentation outside [`PRESENTING`]. Caller MUST hold [`SWAP_PRESENT`].
+    fn record_catch_up(&mut self, host: &Host) -> Option<IDXGISwapChain3> {
         let waiting = std::mem::take(&mut self.waiting);
+        let mut to_present = None;
         for (_, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
@@ -1227,10 +1363,11 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    to_present = self.record_show(host, Shown::Kept);
                 }
             }
         }
+        to_present
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -1512,10 +1649,26 @@ fn forget_inputs() {
     *held(&COPIES) = None;
 }
 
-/// Takes up `wanted`, the generator and count asked for, at this present
-/// of the title's where they are not the ones in use (the module's comment
-/// says what each change does); the count in use after.
-fn switch(
+/// Turns frame generation off under `SWAP_PRESENT` -> `PRESENTING`, returning
+/// any pending `Shown::Kept` swap-chain handle to present and the owned
+/// `Presenting` state to drain (`wait()`) outside [`PRESENTING`].
+fn switch_off(presenting: &mut Option<Presenting>, host: &Host) -> (Option<IDXGISwapChain3>, Option<Presenting>) {
+    let mut late = None;
+    let taken = presenting.take().map(|mut p| {
+        late = p.record_catch_up(host);
+        p
+    });
+    forget_inputs();
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    tracing::info!("frame generation: off; the title's frames are presented as they are");
+    (late, taken)
+}
+
+/// Takes up `wanted` (`wanted > 0`), the generator and count asked for, at this
+/// present of the title's where they are not the ones in use; returns the count
+/// in use after.
+fn switch_on(
     presenting: &mut Option<Presenting>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
@@ -1523,21 +1676,8 @@ fn switch(
     (generator, wanted): (Generator, u32),
 ) -> u32 {
     let current = generated_each();
-    if wanted == current && (wanted == 0 || running() == Some(generator)) {
+    if wanted == current && running() == Some(generator) {
         return current;
-    }
-    if wanted == 0 {
-        if let Some(mut p) = presenting.take() {
-            // The last frame's own picture before the caller presents this
-            // one; then nothing of ours runs when all of it is released.
-            p.catch_up(host);
-            p.wait();
-        }
-        forget_inputs();
-        GENERATED_EACH.store(0, Relaxed);
-        RUNNING.store(0, Relaxed);
-        tracing::info!("frame generation: off; the title's frames are presented as they are");
-        return 0;
     }
     match presenting {
         Some(p) => {
@@ -1545,6 +1685,7 @@ fn switch(
             p.earlier = None;
             p.failures = 0;
             p.vram_paused = false;
+            p.vram_low_streak = 0;
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
@@ -1569,6 +1710,20 @@ fn switch(
         wanted + 1
     );
     wanted
+}
+
+/// Steps aside for the current frame, drops `PRESENTING`, and waits on
+/// `SWAP_PRESENT` so any in-flight `pacer` `swap_chain.Present()` completes
+/// before the caller presents the title's own frame.
+fn step_aside(mut presenting: MutexGuard<'static, Option<Presenting>>, counter: &AtomicU64) -> bool {
+    if let Some(p) = presenting.as_mut() {
+        counter.fetch_add(1, Relaxed);
+        p.anew = true;
+        p.earlier = None;
+    }
+    drop(presenting);
+    let _swap = held(&SWAP_PRESENT);
+    false
 }
 
 /// The title presents `shown` (a title texture's host copy of `size`)
@@ -1598,41 +1753,74 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
-    let mut presenting = held(&PRESENTING);
     let _zone = xiaohu_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
-    if each == 0 {
+    if target.1 == 0 {
+        let _swap = held(&SWAP_PRESENT);
+        let (off_swap, off_p) = {
+            let mut presenting = held(&PRESENTING);
+            switch_off(&mut presenting, host)
+        };
+        if let Some(sc) = off_swap {
+            present_swap_chain(&sc);
+        }
+        if let Some(p) = off_p {
+            p.wait();
+        }
+        drop(_swap);
+        notify_pacer();
         return false;
     }
+    let mut presenting = held(&PRESENTING);
+    let each = switch_on(&mut presenting, host, swap_chain, (window, format), target);
+    if each == 0 {
+        drop(presenting);
+        let _swap = held(&SWAP_PRESENT);
+        return false;
+    }
+    // Drain any stale generated pictures; only acquire `SWAP_PRESENT` here in
+    // the rare late-frame case where `Shown::Kept` was not yet shown by `pacer`.
+    let need_late_kept = presenting.as_mut().is_some_and(Presenting::drop_pending_generated);
+    if need_late_kept {
+        drop(presenting);
+        let _swap = held(&SWAP_PRESENT);
+        let late_swap = {
+            let mut g = held(&PRESENTING);
+            g.as_mut().and_then(|p| {
+                if p.swap_chain != *swap_chain {
+                    p.swap_chain = swap_chain.clone();
+                }
+                p.record_catch_up(host)
+            })
+        };
+        if let Some(sc) = late_swap {
+            present_swap_chain(&sc);
+        }
+        drop(_swap);
+        presenting = held(&PRESENTING);
+    }
     let generator = target.0;
-    let Some(p) = presenting.as_mut() else { return false };
+    let Some(p) = presenting.as_mut() else {
+        drop(presenting);
+        let _swap = held(&SWAP_PRESENT);
+        return false;
+    };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
-    // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
-        p.interval = (p.interval + step) / 2;
+        // 5-sample median rejects isolated hitches so one long frame never
+        // stretches `p.interval` and causes cascading late/dropped frames.
+        p.interval = p.interval_filter.push(p.step);
     }
     let inputs = held(&SUBMITTED).take();
-    // Why this frame is presented as it is, if it is.
-    let aside = |p: &mut Presenting, counter: &AtomicU64| {
-        counter.fetch_add(1, Relaxed);
-        p.anew = true;
-        p.earlier = None;
-        false
-    };
     if plain {
-        return aside(p, &STEPPED_ASIDE);
+        return step_aside(presenting, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else { return step_aside(presenting, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1645,7 +1833,7 @@ pub(crate) fn present(
                  are presented as they are (said once; counted)"
             );
         }
-        return aside(p, &NO_CAMERA);
+        return step_aside(presenting, &NO_CAMERA);
     };
     {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1677,11 +1865,11 @@ pub(crate) fn present(
         },
     };
     if p.refused == Some(wanted) {
-        return aside(p, failed);
+        return step_aside(presenting, failed);
     }
-    // 512 MB FG VRAM headroom safety guard: check DXGI local VRAM before
-    // allocating new FG textures / creating a new FG feature, and sample
-    // periodically during steady-state with hysteresis so 8 GB cards never OOM.
+    // Opt-in FG VRAM headroom guard (`VICTORY_FG_VRAM_HEADROOM_MB` > 0):
+    // checks DXGI local VRAM before allocating new FG textures / features, and
+    // debounces steady-state pressure (3 consecutive samples < 64 MiB free).
     let headroom_bytes = fg_vram_headroom_bytes();
     if headroom_bytes > 0 {
         let needs_feature = p.feature.as_ref().is_none_or(|f| f.made_for != wanted);
@@ -1696,7 +1884,7 @@ pub(crate) fn present(
             let blocked = if needs_feature || needs_pictures {
                 !vram_allows_fg_alloc(budget, usage, headroom_bytes)
             } else {
-                vram_steady_guard(p.vram_paused, budget, usage, headroom_bytes)
+                vram_steady_guard_step(p.vram_paused, &mut p.vram_low_streak, budget, usage, headroom_bytes)
             };
             if blocked {
                 p.vram_paused = true;
@@ -1715,9 +1903,10 @@ pub(crate) fn present(
                         tracing::warn!("{msg} (said {times} times so far)");
                     }
                 }
-                return aside(p, &VRAM_GUARDED);
+                return step_aside(presenting, &VRAM_GUARDED);
             } else if p.vram_paused {
                 p.vram_paused = false;
+                p.vram_low_streak = 0;
                 tracing::info!(
                     free_mb = budget.saturating_sub(usage) >> 20,
                     headroom_mb = headroom_bytes >> 20,
@@ -1728,7 +1917,7 @@ pub(crate) fn present(
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
         give_up(generator, format_args!("no textures for the generated frames"));
-        return aside(p, failed);
+        return step_aside(presenting, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
@@ -1889,9 +2078,10 @@ pub(crate) fn present(
     if !ran {
         // Nothing of ours ran: the caller's copy shows the frame.
         give_up(generator, format_args!("a list of ours did not run"));
-        return aside(p, failed);
+        return step_aside(presenting, failed);
     }
-    if feature.is_none() || failure.is_some() {
+    let eval_ok = feature.is_some() && failure.is_none();
+    if !eval_ok {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             static SAID: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
@@ -1909,30 +2099,50 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
-        return true;
+    } else {
+        p.failures = 0;
+        p.anew = false;
+        p.earlier = Some(view);
+        RESETS.fetch_add(u64::from(reset), Relaxed);
+        GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     }
-    p.failures = 0;
-    p.anew = false;
-    p.earlier = Some(view);
-    RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
-    }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    let interval = p.interval;
     drop(presenting);
-    WAITING.notify_one();
+    // Record the immediate back-buffer copy under `SWAP_PRESENT` -> `PRESENTING`,
+    // enqueue the remaining paced frames, drop `PRESENTING`, then call `Present()`
+    // holding only `SWAP_PRESENT` so `pacer` and `present` never block each other
+    // on `PRESENTING` across DWM `Present()`.
+    let _swap = held(&SWAP_PRESENT);
+    let to_present = {
+        let mut presenting = held(&PRESENTING);
+        presenting.as_mut().and_then(|p| {
+            let first = if eval_ok { Shown::Generated(0) } else { Shown::Kept };
+            let sc = p.record_show(host, first);
+            if eval_ok {
+                let base = Instant::now();
+                let step = interval / (each + 1);
+                for k in 1..each {
+                    p.waiting.push_back((base + step * k, Shown::Generated(k as usize)));
+                }
+                p.waiting.push_back((base + step * each, Shown::Kept));
+            }
+            sc
+        })
+    };
+    if let Some(sc) = to_present {
+        present_swap_chain(&sc);
+    }
+    drop(_swap);
+    if eval_ok {
+        notify_pacer();
+    }
     true
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    let _swap = held(&SWAP_PRESENT);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
@@ -1940,32 +2150,129 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    drop(presenting);
+    drop(_swap);
+    notify_pacer();
 }
 
-/// The thread that shows the pictures that wait, each at its time.
+/// RAII handle for the pacer thread's Windows high-resolution waitable timer.
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl HighResTimer {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: unnamed high-resolution waitable timer owned by the pacer thread.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self(handle)
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: owned waitable timer handle.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+/// The thread that shows the pictures that wait, each at its time, using a
+/// Windows high-resolution waitable timer + short spin-tail and releasing
+/// [`PRESENTING`] before calling `swap_chain.Present()`.
 fn pacer() {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{
+        INFINITE, ResetEvent, SetWaitableTimerEx, WaitForMultipleObjects,
+    };
+
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
-    let mut presenting = held(&PRESENTING);
+    let timer = HighResTimer::new();
+    let ev = wake_event();
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
-        presenting = match due {
-            None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
-            Some(at) => {
-                let now = Instant::now();
-                if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
-                } else {
-                    if let Some(p) = presenting.as_mut()
-                        && let Some((_, shown)) = p.waiting.pop_front()
-                    {
-                        let _zone = xiaohu_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+        let wait_target = {
+            let mut presenting = held(&PRESENTING);
+            loop {
+                let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+                match due {
+                    None => {
+                        presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
                     }
-                    presenting
+                    Some(at) => {
+                        let now = Instant::now();
+                        if at > now {
+                            let epoch = WAITING_EPOCH.load(Relaxed);
+                            if !timer.0.is_null() && !ev.is_null() {
+                                // Clear wake event under `PRESENTING` so any subsequent
+                                // `notify_pacer()` from `present()` / `before_resize()`
+                                // cannot be missed after releasing `PRESENTING`.
+                                // SAFETY: valid process-lifetime event handle.
+                                unsafe { ResetEvent(ev) };
+                                break Some((at, epoch));
+                            }
+                            presenting = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
+                        } else {
+                            break None;
+                        }
+                    }
                 }
             }
         };
+
+        if let Some((at, epoch)) = wait_target {
+            let now = Instant::now();
+            let mut woken = false;
+            if let Some(sleep_for) = at
+                .checked_duration_since(now)
+                .and_then(|rem| rem.checked_sub(PACER_SPIN_TAIL))
+            {
+                let due_100ns = -(((sleep_for.as_nanos() / 100).min(i64::MAX as u128) as i64).max(1));
+                // SAFETY: valid timer handle and stack `due_100ns`; no completion routine.
+                let ok = unsafe {
+                    SetWaitableTimerEx(timer.0, &due_100ns, 0, None, std::ptr::null(), std::ptr::null(), 0)
+                };
+                if ok != 0 {
+                    let handles = [timer.0, ev];
+                    // SAFETY: two valid Win32 synchronization handles.
+                    let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    woken = res == WAIT_OBJECT_0 + 1;
+                }
+            }
+            if !woken {
+                while Instant::now() < at && WAITING_EPOCH.load(Relaxed) == epoch {
+                    std::hint::spin_loop();
+                }
+            }
+            continue;
+        }
+
+        // Due now: acquire `SWAP_PRESENT` -> `PRESENTING`, record back-buffer
+        // copy under `PRESENTING`, then release `PRESENTING` BEFORE DWM `Present()`.
+        let _swap = held(&SWAP_PRESENT);
+        let to_present = {
+            let mut presenting = held(&PRESENTING);
+            if let Some(p) = presenting.as_mut()
+                && p.waiting.front().is_some_and(|(at, _)| *at <= Instant::now())
+                && let Some((_, shown)) = p.waiting.pop_front()
+            {
+                let _zone = xiaohu_tracy::zone!("frame generation: show a waiting picture");
+                p.record_show(host, shown)
+            } else {
+                None
+            }
+        };
+        if let Some(sc) = to_present {
+            present_swap_chain(&sc);
+        }
     }
 }
 
@@ -2047,25 +2354,65 @@ mod tests {
     }
 
     #[test]
-    fn vram_512mb_headroom_guard_and_hysteresis() {
+    fn vram_headroom_guard_debounces_and_defaults_off() {
         let mb = 1u64 << 20;
         let headroom = 512 * mb;
         let budget = 7_500 * mb;
 
-        // Allocation guard requires >= 512 MiB free.
+        // Default headroom is 0 (off unless explicitly configured via env).
+        assert_eq!(DEFAULT_FG_VRAM_HEADROOM_MB, 0);
+        assert_eq!(parse_headroom_mb(None), 0);
+
+        // Allocation guard requires >= headroom free when enabled.
         assert!(vram_allows_fg_alloc(budget, 6_900 * mb, headroom));
         assert!(vram_allows_fg_alloc(budget, budget - headroom, headroom));
         assert!(!vram_allows_fg_alloc(budget, budget - 511 * mb, headroom));
         assert!(!vram_allows_fg_alloc(budget, budget + 100 * mb, headroom));
         assert!(vram_allows_fg_alloc(budget, budget + 100 * mb, 0)); // disabled
 
-        // Steady-state guard: doesn't false-trigger at 400 MiB free, triggers < 128 MiB free,
-        // and stays paused until free recovers >= 512 MiB.
-        assert!(!vram_steady_guard(false, budget, budget - 400 * mb, headroom));
-        assert!(vram_steady_guard(false, budget, budget - 100 * mb, headroom));
-        assert!(vram_steady_guard(false, budget, budget, headroom));
-        assert!(vram_steady_guard(true, budget, budget - 300 * mb, headroom));
-        assert!(!vram_steady_guard(true, budget, budget - 512 * mb, headroom));
+        // Steady-state guard: ignores > 64 MiB free, requires 3 consecutive < 64 MiB
+        // samples before pausing, resets streak on healthy sample, and resumes >= headroom.
+        let mut streak = 0u32;
+        assert!(!vram_steady_guard_step(false, &mut streak, budget, budget - 100 * mb, headroom));
+        assert_eq!(streak, 0);
+        assert!(!vram_steady_guard_step(false, &mut streak, budget, budget - 48 * mb, headroom));
+        assert_eq!(streak, 1);
+        assert!(!vram_steady_guard_step(false, &mut streak, budget, budget - 48 * mb, headroom));
+        assert_eq!(streak, 2);
+        // Healthy sample resets streak.
+        assert!(!vram_steady_guard_step(false, &mut streak, budget, budget - 128 * mb, headroom));
+        assert_eq!(streak, 0);
+        // 3 consecutive critically-low samples pause FG.
+        assert!(!vram_steady_guard_step(false, &mut streak, budget, budget - 32 * mb, headroom));
+        assert!(!vram_steady_guard_step(false, &mut streak, budget, budget - 32 * mb, headroom));
+        assert!(vram_steady_guard_step(false, &mut streak, budget, budget, headroom));
+        // Stays paused until free recovers >= headroom.
+        assert!(vram_steady_guard_step(true, &mut streak, budget, budget - 300 * mb, headroom));
+        assert!(!vram_steady_guard_step(true, &mut streak, budget, budget - 512 * mb, headroom));
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn interval_median_filter_rejects_isolated_hitches() {
+        let mut f = IntervalFilter::new();
+        let ms = Duration::from_millis;
+        for _ in 0..4 {
+            assert_eq!(f.push(ms(33)), ms(33));
+        }
+        // Single 100 ms hitch must not stretch the pacing interval.
+        assert_eq!(f.push(ms(100)), ms(33));
+        // Even a second consecutive hitch keeps the 5-sample median at 33 ms.
+        assert_eq!(f.push(ms(100)), ms(33));
+        // Recovery to steady 33 ms stays locked at 33 ms.
+        assert_eq!(f.push(ms(33)), ms(33));
+        // Sustained framerate jump to 60 fps (16 ms) converges in 3 samples.
+        f.push(ms(16));
+        f.push(ms(16));
+        assert_eq!(f.push(ms(16)), ms(16));
+        // Clamps out-of-range steps into [4ms, 100ms].
+        let mut f2 = IntervalFilter::new();
+        assert_eq!(f2.push(Duration::from_micros(500)), ms(4));
+        assert_eq!(f2.push(ms(500)), ms(52)); // median of [4, 100]
     }
 
     #[test]

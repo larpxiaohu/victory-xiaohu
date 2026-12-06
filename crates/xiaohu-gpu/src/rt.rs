@@ -195,7 +195,7 @@ static READY: OnceLock<Option<Ready>> = OnceLock::new();
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
 fn ready() -> Option<&'static Ready> {
-    if !crate::bvh::hooked() {
+    if !xiaohu_shader::emit::hw_rt() || !crate::bvh::hooked() {
         return None;
     }
     READY
@@ -913,7 +913,7 @@ static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMa
 /// place of the copy (the slot's bytes in title memory are not the answer when the copy is
 /// recorded).
 pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> bool {
-    if len != 8 {
+    if len != 8 || made().is_none() {
         return false;
     }
     let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
@@ -1667,6 +1667,9 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if !xiaohu_shader::emit::hw_rt() {
+        return None;
+    }
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
@@ -1897,6 +1900,9 @@ pub(crate) fn counters() -> Option<u64> {
 
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
+    if !xiaohu_shader::emit::hw_rt() {
+        return;
+    }
     count(hash, P_WALKS_BOUND);
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1912,6 +1918,9 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 pub(crate) fn walks_unbuilt(hash: &str) {
+    if !xiaohu_shader::emit::hw_rt() {
+        return;
+    }
     {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -3291,7 +3300,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
-    l.used_pipeline("[layer: host ray-tracing builds]");
+    static RT_BUILD_NAME: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
+    l.used_pipeline(RT_BUILD_NAME.get_or_init(|| std::sync::Arc::from("[layer: host ray-tracing builds]")));
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
@@ -3483,7 +3493,8 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
-    l.used_pipeline("[layer: position copies]");
+    static RT_COPY_NAME: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
+    l.used_pipeline(RT_COPY_NAME.get_or_init(|| std::sync::Arc::from("[layer: position copies]")));
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
@@ -4627,8 +4638,9 @@ pub(crate) fn report(frames: f64) {
     let tier = TIER.load(Ordering::Relaxed);
     let Some(ready) = made() else {
         tracing::debug!(
-            "  host ray tracing: not running (builder hooked {}, tier {}.{}); prebuilds answered by the console \
+            "  host ray tracing: not running (hw_rt {}, builder hooked {}, tier {}.{}); prebuilds answered by the console \
              library per frame {:.2}",
+            xiaohu_shader::emit::hw_rt(),
             crate::bvh::hooked(),
             tier / 10,
             tier % 10,

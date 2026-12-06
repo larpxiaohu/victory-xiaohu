@@ -342,6 +342,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             }
             continue;
         };
+        let f16_inline = name == "v_add_f16";
         let lanes = |op: &Operand,
                      vec: &HashMap<Value, Vec<Sym>>,
                      uni: &HashMap<Value, Sym>|
@@ -359,6 +360,12 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                     Some(x) => one(uni.get(&x).copied().unwrap_or(Sym::Uni(x))),
                     None => one(Sym::Unknown),
                 },
+                Operand::Const(c @ 240..=248) if f16_inline => {
+                    let h = [
+                        0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118,
+                    ][usize::from(c - 240)];
+                    one(Sym::K(h))
+                }
                 Operand::Const(c) => one(crate::resource::inline(c).map_or(Sym::Unknown, Sym::K)),
                 Operand::Literal(x) => one(Sym::K(x)),
                 _ => one(Sym::Unknown),
@@ -822,4 +829,43 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
         _ => return None,
     }
     Some(Shape::Prefix(op, src, mask, ident, inclusive))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Shape, sections};
+    use crate::ir::{self, Reg};
+
+    #[test]
+    fn v_add_f16_inline_float_constants_decode_as_f16_not_zero() {
+        let build = |src0: u32| -> (ir::Program, super::Section, ir::Value) {
+            // s_or_saveexec_b32 s20, -1; v_add_f16 v1, <src0>, v0; s_mov_b32 exec_lo, s20; s_endpgm
+            let words = [
+                0xBE80_0000 | (20 << 16) | (0x3D << 8) | 193,
+                (0x32 << 25) | (1 << 17) | src0,
+                0xBE80_0000 | (126 << 16) | (0x03 << 8) | 20,
+                0xBF81_0000,
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, false, 4).expect("ir::build");
+            let v1 = p.blocks[0].insts[1].write(Reg::V(1)).expect("v1 write");
+            let mut secs = sections(&p, 0);
+            let sec = secs.remove(&0).expect("whole-wave section");
+            (p, sec, v1)
+        };
+
+        // 0 (`Operand::Const(128)`) is the additive identity: `0 + v0` reduces to `Shape::Value`.
+        let (_p0, sec0, v1_0) = build(128);
+        assert!(matches!(sec0.shapes.get(&v1_0), Some(Shape::Value(_))));
+
+        // Inline float constants 240..=248 (0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2*pi))
+        // must decode as f16 (non-zero low 16 bits), never collapsing as `0 + v0`.
+        for c in 240..=248u32 {
+            let (_p, sec, v1) = build(c);
+            assert!(
+                !matches!(sec.shapes.get(&v1), Some(Shape::Value(_))),
+                "inline float const {c} in v_add_f16 must not collapse as zero identity"
+            );
+        }
+    }
 }

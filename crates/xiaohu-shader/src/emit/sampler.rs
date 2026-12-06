@@ -47,16 +47,17 @@ impl StaticSampler {
             _ => 0,
         };
         let filter = if mag >= 2 || min >= 2 {
-            0x55 | reduction << 7
+            (0x54 | u32::from(mip == 2)) | reduction << 7
         } else {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };
         let lod = |v: u32| v as f32 / 256.0;
-        // Without a mip filter the base level is sampled.
+        // Without a mip filter the sampler clamps to its minimum LOD level.
+        let min_lod = lod(bits(w[1], 0, 12));
         let (min_lod, max_lod) = if mip == 0 {
-            (0.0, 0.0)
+            (min_lod, min_lod)
         } else {
-            (lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12)))
+            (min_lod, lod(bits(w[1], 12, 12)))
         };
         StaticSampler {
             filter,
@@ -70,5 +71,44 @@ impl StaticSampler {
             min_lod,
             max_lod,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StaticSampler;
+
+    #[test]
+    fn mip_none_clamps_to_min_lod_not_zero() {
+        // min_lod = 3.5 (3.5 * 256 = 896), max_lod = 12.0 (3072), mip = 0 (none)
+        let w = [0, 896 | (3072 << 12), 0, 0];
+        let s = StaticSampler::from_words(w);
+        assert_eq!(s.min_lod, 3.5);
+        assert_eq!(s.max_lod, 3.5);
+
+        // With mip = 1 (point) or mip = 2 (linear), the full [min_lod, max_lod] range holds.
+        for mip in [1u32, 2] {
+            let s = StaticSampler::from_words([0, 896 | (3072 << 12), mip << 26, 0]);
+            assert_eq!(s.min_lod, 3.5);
+            assert_eq!(s.max_lod, 12.0);
+        }
+    }
+
+    #[test]
+    fn anisotropic_filter_emits_mip_point_and_mip_linear() {
+        // Anisotropic mag=2, mip=0/1 -> D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT (0x54)
+        for mip in [0u32, 1] {
+            let s = StaticSampler::from_words([0, 0, (2 << 20) | (mip << 26), 0]);
+            assert_eq!(s.filter, 0x54);
+        }
+        // Anisotropic min=3, mip=2 -> D3D12_FILTER_ANISOTROPIC (0x55)
+        let s = StaticSampler::from_words([0, 0, (3 << 22) | (2 << 26), 0]);
+        assert_eq!(s.filter, 0x55);
+        // Minimum reduction (bits 29..30 = 1 -> D3D12 reduction 2 << 7 = 0x100)
+        let s = StaticSampler::from_words([1 << 29, 0, (2 << 20) | (1 << 26), 0]);
+        assert_eq!(s.filter, 0x154);
+        // Maximum reduction (bits 29..30 = 2 -> D3D12 reduction 3 << 7 = 0x180)
+        let s = StaticSampler::from_words([2 << 29, 0, (2 << 20) | (2 << 26), 0]);
+        assert_eq!(s.filter, 0x1D5);
     }
 }

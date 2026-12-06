@@ -192,7 +192,56 @@ pub fn pace_fps_cap() {
     }
 }
 
+/// Runtime F1-menu override for frame pacing:
+/// - `0`: not overridden by menu (env overrides / title interval apply)
+/// - `1`: uncapped (`Duration::ZERO`, removes frame-rate cap live)
+/// - `2`: follow title interval (overrides startup `FRAME_INTERVAL_MS=0` when user selects 30/40/60)
+static MENU_PACING: AtomicU64 = AtomicU64::new(0);
+const MENU_DEFAULT: u64 = 0;
+const MENU_UNCAPPED: u64 = 1;
+const MENU_FOLLOW_TITLE: u64 = 2;
+
+/// Last frame interval explicitly requested by the title (nanoseconds).
+static LAST_TITLE_INTERVAL_NS: AtomicU64 = AtomicU64::new(16_667_000);
+
+/// Updates live frame pacing from the F1 `frame_rate` setting:
+/// - `Some(true)`: remove frame-rate cap (`Duration::ZERO`, clears runtime FPS cap)
+/// - `Some(false)`: follow the title's requested interval (30/40/60)
+/// - `None`: default behavior (env overrides + title interval)
+pub fn set_menu_uncapped(mode: Option<bool>) {
+    let raw = match mode {
+        Some(true) => {
+            FPS_CAP_NS.store(0, Ordering::Relaxed);
+            MENU_UNCAPPED
+        }
+        Some(false) => MENU_FOLLOW_TITLE,
+        None => MENU_DEFAULT,
+    };
+    MENU_PACING.store(raw, Ordering::Relaxed);
+    let title = Duration::from_nanos(LAST_TITLE_INTERVAL_NS.load(Ordering::Relaxed));
+    let interval = effective_interval(title);
+    let first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
+    let mut guard = clock();
+    if guard.is_some() {
+        *guard = Some(Clock {
+            start: Instant::now(),
+            interval,
+            first,
+        });
+    }
+    tracing::info!(?mode, ?interval, "frame pacing updated from settings menu");
+}
+
 fn effective_interval(asked_by_title: Duration) -> Duration {
+    match MENU_PACING.load(Ordering::Relaxed) {
+        MENU_UNCAPPED => return Duration::ZERO,
+        MENU_FOLLOW_TITLE => return fps_cap_interval().unwrap_or(asked_by_title),
+        _ => {}
+    }
     asked_ms()
         .or_else(interval_override_us)
         .or_else(fps_cap_interval)
@@ -227,6 +276,7 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
+    LAST_TITLE_INTERVAL_NS.store(asked_by_title.as_nanos() as u64, Ordering::Relaxed);
     let interval = effective_interval(asked_by_title);
     tracing::info!(
         ?interval,

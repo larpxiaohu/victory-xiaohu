@@ -115,9 +115,9 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`] (or `XIAOHU_CARD_MARGIN_MB` if set).
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        self.budget.saturating_sub((self.budget / 16).max(margin_least()))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -129,8 +129,27 @@ impl Figures {
     }
 }
 
-/// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
+/// The least margin between the budget and the target: 512 MiB by default
+/// so WDDM keeps comfortable headroom and avoids PCIe paging hitches.
+const MARGIN_LEAST: u64 = 512 << 20;
+
+/// Configured margin floor (`XIAOHU_CARD_MARGIN_MB`, default [`MARGIN_LEAST`]).
+fn margin_least() -> u64 {
+    static MARGIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        match std::env::var("XIAOHU_CARD_MARGIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            Some(mb) => {
+                let bytes = mb.min(4096) << 20;
+                tracing::info!("card memory: margin floor {} MB (XIAOHU_CARD_MARGIN_MB)", bytes >> 20);
+                bytes
+            }
+            None => MARGIN_LEAST,
+        }
+    })
+}
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -158,6 +177,7 @@ fn look() -> (Option<Figures>, u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
+    let _zone = xiaohu_tracy::zone!("cardmem: look");
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },

@@ -790,18 +790,112 @@ type Job = Box<dyn FnOnce() + Send>;
 struct Workers {
     jobs: Mutex<Vec<WideBatch>>,
     more: std::sync::Condvar,
+    count: usize,
 }
 
-/// The jobs of one call of [`wide`] not yet taken: the call's number and
-/// the jobs.
+/// Reusable lock-free completion barrier for [`wide`]: workers decrement
+/// `remaining` atomically without taking a mutex, and the caller spins
+/// briefly (~50 us) before parking on `done` using a SeqCst Dekker handoff.
+struct WideSync {
+    remaining: std::sync::atomic::AtomicUsize,
+    parked: std::sync::atomic::AtomicBool,
+    lock: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl WideSync {
+    fn new() -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicUsize::new(0),
+            parked: std::sync::atomic::AtomicBool::new(false),
+            lock: Mutex::new(()),
+            done: std::sync::Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn finish_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.parked.load(Ordering::SeqCst)
+        {
+            let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        if self.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        // Short (~50 us) atomic spin-tail before parking on Condvar so
+        // microsecond tails avoid kernel sleep/wake overhead.
+        const SPIN_US: u64 = 50;
+        let spin_start = std::time::Instant::now();
+        let mut spins = 0u32;
+        loop {
+            if self.remaining.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            spins += 1;
+            if spins & 63 == 0 && spin_start.elapsed().as_micros() >= u128::from(SPIN_US) {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.parked.store(true, Ordering::SeqCst);
+        let _noted = crate::stall::doing(
+            crate::stall::Doing::WideWait,
+            self.remaining.load(Ordering::Relaxed) as u64,
+        );
+        while self.remaining.load(Ordering::SeqCst) > 0 {
+            guard = self.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        self.parked.store(false, Ordering::Release);
+    }
+}
+
+/// The jobs of one call of [`wide`] not yet taken: the call's number, its
+/// shared atomic completion barrier, and the jobs (stored directly without
+/// per-job wrapper allocations).
 struct WideBatch {
     id: u64,
+    sync: Arc<WideSync>,
     jobs: std::collections::VecDeque<Job>,
 }
 
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Per-thread reusable [`WideSync`] pool so [`wide`] allocates no
+    /// synchronization barrier in steady state.
+    static WIDE_SYNC_POOL: std::cell::RefCell<Vec<Arc<WideSync>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_wide_sync(count: usize) -> Arc<WideSync> {
+    let sync = WIDE_SYNC_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        // Only reuse an entry whose previous workers have dropped their Arc,
+        // ensuring zero late `finish_one` touches on a reused barrier.
+        if let Some(pos) = pool.iter().position(|s| Arc::strong_count(s) == 1) {
+            pool.swap_remove(pos)
+        } else {
+            Arc::new(WideSync::new())
+        }
+    });
+    sync.parked.store(false, Ordering::Relaxed);
+    sync.remaining.store(count, Ordering::Release);
+    sync
+}
+
+fn return_wide_sync(sync: Arc<WideSync>) {
+    WIDE_SYNC_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < 4 {
+            pool.push(sync);
+        }
+    });
 }
 
 /// The calling thread's calls of [`wide`] are counted apart from the
@@ -824,39 +918,46 @@ pub(crate) fn wide_stats() -> [u64; 7] {
 }
 
 /// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
+fn next_job(batches: &mut Vec<WideBatch>) -> Option<(Job, Arc<WideSync>)> {
     let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
+    let job = batches[pick].jobs.pop_front()?;
+    let sync = batches[pick].sync.clone();
     batches.retain(|b| !b.jobs.is_empty());
-    job
+    Some((job, sync))
 }
 
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
-    let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
-        more: std::sync::Condvar::new(),
+    let workers = WORKERS.get_or_init(|| {
+        let count = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        Workers {
+            jobs: Mutex::new(Vec::new()),
+            more: std::sync::Condvar::new(),
+            count,
+        }
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
-        for i in 0..n {
+        for i in 0..workers.count {
             let _ = std::thread::Builder::new().name(format!("xiaohu-wide-{i}")).spawn(move || {
+                xiaohu_tracy::thread_name(&format!("xiaohu-wide-{i}"));
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
+                    let (job, sync) = {
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(job) = next_job(&mut jobs) {
-                                break job;
+                            if let Some(item) = next_job(&mut jobs) {
+                                break item;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let _zone = xiaohu_tracy::zone!("refresh job");
                     job();
+                    sync.finish_one();
+                    drop(sync);
                 }
             });
         }
@@ -868,7 +969,8 @@ fn workers() -> &'static Workers {
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
     let _zone = xiaohu_tracy::zone!("refreshes spread over threads");
-    if jobs.len() < 2 {
+    let count = jobs.len();
+    if count < 2 {
         for job in jobs {
             job();
         }
@@ -879,52 +981,47 @@ fn wide(jobs: Vec<Job>) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let sync = take_wide_sync(count);
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.push(WideBatch {
+            id,
+            sync: sync.clone(),
+            jobs: std::collections::VecDeque::from(jobs),
+        });
     }
-    workers.more.notify_all();
+    let wake = (count - 1).min(workers.count);
+    if wake >= workers.count {
+        workers.more.notify_all();
+    } else {
+        for _ in 0..wake {
+            workers.more.notify_one();
+        }
+    }
     loop {
-        let job = {
+        let item = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
             let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
-            if foreign && job.is_some() {
+            let item = next_job(&mut queue);
+            if foreign && item.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
             }
-            job
+            item
         };
-        match job {
-            Some(job) => {
+        match item {
+            Some((job, item_sync)) => {
                 let _zone = xiaohu_tracy::zone!("refresh job");
-                job()
+                job();
+                item_sync.finish_one();
+                drop(item_sync);
             }
             None => break,
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
-    drop(n);
+    sync.wait();
+    return_wide_sync(sync);
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1471,7 +1568,11 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let _zone = xiaohu_tracy::zone!("shadow: let_go_idle");
     const IDLE_FRAMES: u64 = 4;
+    // Cap evictions per sweep so scene transitions never drop hundreds of
+    // shadow windows in a single frame.
+    const MAX_EVICTIONS_PER_SWEEP: usize = 32;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1490,6 +1591,7 @@ pub(crate) fn let_go_idle() {
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
+            .take(MAX_EVICTIONS_PER_SWEEP)
             .map(|(key, _)| *key)
             .collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()

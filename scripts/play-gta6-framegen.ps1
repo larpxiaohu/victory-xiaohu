@@ -24,8 +24,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 
-# Title pipeline hashes: face mesh relocation and heat haze / refraction.
-# Both are skipped by default for performance; -FaceMeshFix keeps only heat haze skipped.
+# Title pipeline hashes: face mesh relocation and atmospheric scatter / heat haze.
+# Both now run by default (VICTORY_LEAVE_OUT is left unset).
 $FACE_MESH_RELOCATION_HASH = '02384a60fda6f2d0'
 $HEAT_HAZE_HASH = '731a39171b568298'
 
@@ -250,8 +250,7 @@ if (-not $Ram16 -and ($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 if ($FaceMeshFix) {
-    $more.VICTORY_LEAVE_OUT = $HEAT_HAZE_HASH
-    Write-Host "Face mesh relocation enabled (kept $FACE_MESH_RELOCATION_HASH; heat haze remains skipped)."
+    Write-Host "Face mesh relocation ($FACE_MESH_RELOCATION_HASH) and atmospheric scatter ($HEAT_HAZE_HASH) are enabled by default."
 }
 $opts.More = $more
 # RTX 50 cards with >=8.5 GB VRAM do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).

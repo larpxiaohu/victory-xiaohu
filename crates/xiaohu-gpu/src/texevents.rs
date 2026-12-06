@@ -956,28 +956,58 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the background texture detile worker pool (`2..=3`
+/// `xiaohu-textures-*` threads, started at the first upload). Without any
+/// worker threads the drain reads it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("xiaohu-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    struct LatePool {
+        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+        ready: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Option<Arc<LatePool>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get() / 4)
+            .clamp(2, 3);
+        let pool = Arc::new(LatePool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            ready: std::sync::Condvar::new(),
+        });
+        let mut started = 0usize;
+        for i in 0..workers {
+            let pool = pool.clone();
+            let name = format!("xiaohu-textures-{i}");
+            let work = move || {
+                xiaohu_tracy::thread_name(&format!("xiaohu-textures-{i}"));
+                crate::host::frame_thread();
+                loop {
+                    let late = {
+                        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(late) = q.pop_front() {
+                                break late;
+                            }
+                            q = pool.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&late, false);
+                }
+            };
+            if std::thread::Builder::new().name(name).spawn(work).is_ok() {
+                started += 1;
             }
         }
+        if started == 0 {
+            tracing::warn!("texture events: no texture threads, the drains read the textures' bytes");
+            None
+        } else {
+            tracing::debug!(workers = started, "texture events: background detile workers started");
+            Some(pool)
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(pool) = pool {
+        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        pool.ready.notify_one();
     }
 }
 
@@ -3638,8 +3668,11 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        if !unread.is_empty() {
+            let _drain = xiaohu_tracy::zone!("texture events: take drain", "{}", unread.len());
+            for late in &unread {
+                read_late(late, true);
+            }
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {

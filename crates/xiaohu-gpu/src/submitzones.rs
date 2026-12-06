@@ -39,6 +39,7 @@ pub(crate) enum Place {
     Flush,
     /// `ask_once_end`, `take_snapshots`, the settle for card results.
     Snapshots,
+    #[allow(dead_code)]
     PiecesSend,
     TextureSend,
     SmallSend,
@@ -114,7 +115,7 @@ fn of(place: Place) -> Zone {
         Place::Sync => at!("submit: waited-for submission"),
         Place::Queue => at!("the title's ExecuteCommandLists"),
         Place::Join => at!("execute_late: join the line"),
-        Place::Most => at!("execute_late: the wait under 256 lists"),
+        Place::Most => at!("execute_late: the wait under flight list cap"),
         Place::Land => at!("land: lists reset"),
         Place::Release => at!("release_held"),
         Place::Present => at!("the title's present"),

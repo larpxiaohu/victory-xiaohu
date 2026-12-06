@@ -22,7 +22,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Once};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -104,17 +104,63 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
+/// Allocators waiting for their off-thread `ID3D12CommandAllocator::Reset`, by kind.
+static TO_RESET: (Mutex<[Vec<Arc<Pooled>>; 2]>, Condvar) =
+    (Mutex::new([Vec::new(), Vec::new()]), Condvar::new());
+static RESET_STARTED: Once = Once::new();
+
+/// Resets one allocator no lease and no thread holds.
+fn reset_one(pooled: &Pooled) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+}
+
+fn ensure_reset_worker() {
+    RESET_STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("xiaohu-alloc-reset".into())
+            .spawn(|| {
+                let (lock, cv) = &TO_RESET;
+                loop {
+                    let batches = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q[DIRECT].is_empty() && q[COPY].is_empty() {
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        [std::mem::take(&mut q[DIRECT]), std::mem::take(&mut q[COPY])]
+                    };
+                    let _zone = xiaohu_tracy::zone!("allocators: background reset");
+                    let mut ready: [Vec<Arc<Pooled>>; 2] = [Vec::new(), Vec::new()];
+                    for (kind, batch) in batches.into_iter().enumerate() {
+                        ready[kind].reserve(batch.len());
+                        for pooled in batch {
+                            reset_one(&pooled);
+                            ready[kind].push(pooled);
+                        }
+                    }
+                    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+                    free[DIRECT].extend(ready[DIRECT].drain(..));
+                    free[COPY].extend(ready[COPY].drain(..));
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "allocators: could not start xiaohu-alloc-reset thread");
+        }
+    });
+}
+
+/// Queues an allocator no lease and no thread holds for off-thread reset and reuse.
+/// (Nothing else can reach it: no thread takes it, no list is on it.)
+fn free(pooled: Arc<Pooled>) {
+    ensure_reset_worker();
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let (lock, cv) = &TO_RESET;
+    lock.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    cv.notify_one();
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -208,14 +254,22 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
     let pooled = match kept {
         Some(p) => p,
         None => {
-            let Some(host) = crate::host::host() else {
-                return Err(windows::core::Error::empty());
-            };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
-            // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            // Reclaim one allocator waiting in the background reset queue before
+            // allocating a fresh D3D12 command allocator during a sudden burst.
+            let pending = TO_RESET.0.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+            if let Some(p) = pending {
+                reset_one(&p);
+                p
+            } else {
+                let Some(host) = crate::host::host() else {
+                    return Err(windows::core::Error::empty());
+                };
+                crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+                // SAFETY: plain object creation.
+                let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+                COUNTS[ALIVE].fetch_add(1, Relaxed);
+                Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            }
         }
     };
     lock(&pooled).taken = taken;

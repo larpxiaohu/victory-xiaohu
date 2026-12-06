@@ -58,14 +58,14 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.dlss_preset.label",
         label_fallback: "DLSS preset",
         about_key: "setting.dlss_preset.about",
-        about_fallback: "DLSS Super Resolution neural model preset: AUTO, K (fast Transformer), E (fastest CNN), F (CNN), J, M, or L. Saved to victory-settings.txt; takes effect at next start.",
+        about_fallback: "DLSS Super Resolution neural model preset: AUTO (default Preset M, Transformer Gen 2), M (Trans 2), K (fast Transformer), E (fastest CNN), F (CNN), J, or L. Saved to victory-settings.txt; takes effect at next start.",
         choices: &[
             ("auto", "", "AUTO"),
+            ("m", "m", "M (Trans 2)"),
             ("k", "k", "K (Fast Trans)"),
             ("e", "e", "E (CNN Fast)"),
             ("f", "f", "F (CNN)"),
             ("j", "j", "J (Trans)"),
-            ("m", "m", "M (Trans 2)"),
             ("l", "l", "L (Trans 2)"),
         ],
         default_idx: 0,
@@ -227,6 +227,20 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
 
 fn apply_extra(def: &ExtraDef, idx: usize) {
     match def.key {
+        "dlss_preset" => {
+            let ini = def.choices.get(idx).map_or("auto", |c| c.0);
+            let preset = match ini {
+                "auto" => None, // Default: Preset M (Transformer Gen 2) in xiaohu_gpu::dlss
+                "m" => Some(xiaohu_gpu::dlss::PRESET_M),
+                "k" => Some(xiaohu_gpu::dlss::PRESET_K),
+                "e" => Some(xiaohu_gpu::dlss::PRESET_E),
+                "f" => Some(xiaohu_gpu::dlss::PRESET_F),
+                "j" => Some(xiaohu_gpu::dlss::PRESET_J),
+                "l" => Some(xiaohu_gpu::dlss::PRESET_L),
+                _ => None,
+            };
+            xiaohu_gpu::dlss::ask_preset(preset);
+        }
         "fps_pill" => xiaohu_gpu::overlay::perf::set_pill_enabled(idx != 0),
         "perf_panel" => xiaohu_gpu::overlay::perf::set_stats_open(idx != 0),
         _ => {}
@@ -238,8 +252,12 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
 pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
     let pairs: Vec<(&str, String)> = match key {
         "upscaler" => match pick_text {
+            // Never write VICTORY_UPSCALER=off to victory-settings.txt: unhooking
+            // amd_fidelityfx_loader_xbox.dll breaks Series S (unimplemented Xbox FSR4 ->
+            // black screen) and gets stuck even after switching upscaler_mode back.
+            // settings.ini persists `upscaler = off` (OWN) cleanly while keeping hooks safe.
             Some("off") => vec![
-                ("VICTORY_UPSCALER", "off".to_owned()),
+                ("VICTORY_UPSCALER", String::new()),
                 ("VICTORY_MENU_DLSS", "off".to_owned()),
                 ("VICTORY_PC_FSR", String::new()),
             ],
@@ -304,7 +322,20 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
             let v = pick_text.unwrap_or("auto");
             vec![("VICTORY_MENU_FG_TYPE", v.to_owned())]
         }
-        "frame_rate" => vec![("VICTORY_MENU_FPS", pick_text.unwrap_or("").to_owned())],
+        "frame_rate" => match pick_text {
+            Some("uncapped") => vec![
+                ("VICTORY_MENU_FPS", "1000".to_owned()),
+                ("VICTORY_FRAME_INTERVAL_MS", "0".to_owned()),
+            ],
+            Some(t) => vec![
+                ("VICTORY_MENU_FPS", t.to_owned()),
+                ("VICTORY_FRAME_INTERVAL_MS", String::new()),
+            ],
+            None => vec![
+                ("VICTORY_MENU_FPS", String::new()),
+                ("VICTORY_FRAME_INTERVAL_MS", String::new()),
+            ],
+        },
         "reflex" => vec![("VICTORY_REFLEX", pick_text.unwrap_or("").to_owned())],
         _ => Vec::new(),
     };
@@ -479,12 +510,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => {
+            let t = text.trim();
+            if s.key == "frame_rate"
+                && (t.eq_ignore_ascii_case("uncapped")
+                    || t.eq_ignore_ascii_case("off")
+                    || t == "0")
+            {
+                Some(1000.0)
+            } else {
+                t.parse::<u32>()
+                    .ok()
+                    .filter(|r| (1..=1000).contains(r))
+                    .map(f64::from)
+            }
+        }
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
@@ -540,6 +580,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             None
         }
     }
+}
+
+pub(super) fn apply_frame_rate_pacing(value: Option<f64>) {
+    let mode = match value {
+        Some(v) if v >= 1000.0 => Some(true),
+        Some(_) => Some(false),
+        None => None,
+    };
+    xiaohu_gpu::frame::set_menu_uncapped(mode);
 }
 
 fn ours(target: Target, value: Option<f64>) {
@@ -777,12 +826,15 @@ pub fn load(path: PathBuf) {
             o.env = None;
         }
         o.running = o.wanted;
+        if o.def.key == "frame_rate" && o.written().is_some() {
+            apply_frame_rate_pacing(o.written());
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
     }
     for ex in &extras {
-        if ex.def.live {
+        if ex.def.live || ex.def.key == "dlss_preset" {
             apply_extra(ex.def, ex.wanted);
         }
     }
@@ -1019,8 +1071,15 @@ pub unsafe fn applying(block: *mut u8) {
                 if first {
                     o.title = Some(was);
                 }
+                // "uncapped" (1000.0) writes 59 to the title so its game clock
+                // steps cleanly while host frame pacing runs uncapped (0 ms).
+                let title_v = if o.def.key == "frame_rate" && v >= 1000.0 {
+                    59.0
+                } else {
+                    v
+                };
                 // SAFETY: as above, and writable (the caller).
-                unsafe { put(block, o.def.target, v) };
+                unsafe { put(block, o.def.target, title_v) };
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
@@ -1096,8 +1155,13 @@ pub unsafe fn asking(manager: usize) {
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
+            let title_v = if o.def.key == "frame_rate" && v >= 1000.0 {
+                59.0
+            } else {
+                v
+            };
             // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, v) };
+            unsafe { put(block, o.def.target, title_v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
     }

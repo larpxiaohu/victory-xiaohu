@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -74,6 +74,181 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Whether constrained title reservations are placed by our own `VirtualQueryEx`
+/// walk ([`reserve_first_fit`]) instead of leaving the search to the kernel's
+/// `VirtualAlloc2(base = null, MEM_ADDRESS_REQUIREMENTS)` (`VICTORY_XMEM_OWN_SEARCH=0`
+/// restores the kernel search). Avoids multi-second `nt!MiFindEmptyAddressRange`
+/// kernel address-space lock stalls when reserving multi-GiB ranges alongside
+/// concurrent GPU / pipeline allocations.
+fn own_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var_os("VICTORY_XMEM_OWN_SEARCH")
+            .or_else(|| std::env::var_os("XIAOHU_XMEM_OWN_SEARCH"))
+            .is_some_and(|v| v == "0");
+        tracing::info!(
+            on,
+            "xmem: reservations placed via VirtualQueryEx first-fit walk (VICTORY_XMEM_OWN_SEARCH=0: kernel search)"
+        );
+        on
+    })
+}
+
+/// The first address from `from` at which `size` bytes, `align`ed (at least
+/// 64 KiB, the OS allocation granularity), fit inside one free region of
+/// `regions` (`(start, len, free)` in address order) and end by `highest`
+/// (inclusive). Stops scanning at the first match.
+fn first_fit(
+    regions: impl IntoIterator<Item = (usize, usize, bool)>,
+    from: usize,
+    highest: usize,
+    size: usize,
+    align: usize,
+) -> Option<usize> {
+    let align = align.max(64 << 10).next_power_of_two();
+    let limit = highest.saturating_add(1);
+    regions.into_iter().filter(|&(_, _, free)| free).find_map(|(start, len, _)| {
+        let end = start.saturating_add(len).min(limit);
+        let at = start.max(from).checked_add(align - 1)? & !(align - 1);
+        (at < end && end - at >= size).then_some(at)
+    })
+}
+
+/// Yields this process's virtual address regions from `from` up to `highest`:
+/// `(start, len, is_free)` in address order, queried lazily via `VirtualQueryEx`.
+fn regions(from: usize, highest: usize) -> impl Iterator<Item = (usize, usize, bool)> {
+    const MEM_FREE: u32 = 0x1_0000;
+    let mut at = from;
+    std::iter::from_fn(move || {
+        if at > highest {
+            return None;
+        }
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is an out-parameter of the right size.
+        let n = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        let start = info.BaseAddress as usize;
+        let next = start.saturating_add(info.RegionSize);
+        if n == 0 || info.RegionSize == 0 || next <= at {
+            return None;
+        }
+        at = next;
+        Some((start, info.RegionSize, info.State == MEM_FREE))
+    })
+}
+
+/// Reserves (or reserves and commits, per `kind`) `size` bytes in
+/// `[lowest, highest]` at the first aligned free gap found by [`first_fit`],
+/// passing the explicit base address to `VirtualAlloc2` so the kernel never
+/// runs `MiFindEmptyAddressRange`. Retries up to 4 times past any address
+/// raced by another thread; returns `None` to fall back to the kernel search.
+fn reserve_first_fit(
+    lowest: usize,
+    highest: usize,
+    size: usize,
+    align: usize,
+    kind: u32,
+    protect: u32,
+) -> Option<*mut c_void> {
+    let step = align.max(64 << 10).next_power_of_two();
+    // Never pass a null address (0): null means "kernel chooses anywhere".
+    let mut from = lowest.max(step);
+    for _ in 0..4 {
+        let at = first_fit(regions(from, highest), from, highest, size, align)?;
+        // SAFETY: free range just observed in our process; the kernel refuses
+        // it cleanly if another thread claimed it in the interim.
+        let got = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                at as *const c_void,
+                size,
+                kind,
+                protect,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if !got.is_null() {
+            return Some(got);
+        }
+        from = at.saturating_add(step);
+    }
+    None
+}
+
+/// Address space below 4 GiB held back for the title's 32-bit reservations
+/// (`VICTORY_LOW_SPARE_MB` / `XIAOHU_LOW_SPARE_MB`, 512 MiB default, `0` off)
+/// so early Streamline/NGX/driver DLL loads cannot fragment `<4 GiB` before
+/// the title allocates its 32-bit regions. Released automatically on refusal.
+static LOW_SPARE: Mutex<usize> = Mutex::new(0);
+
+fn reserve_low_spare() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mb = std::env::var("VICTORY_LOW_SPARE_MB")
+            .or_else(|_| std::env::var("XIAOHU_LOW_SPARE_MB"))
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(512);
+        if mb == 0 {
+            return;
+        }
+        const MEM_TOP_DOWN: u32 = 0x10_0000;
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: 0x1_0000 as *mut c_void,
+            HighestEndingAddress: u32::MAX as usize as *mut c_void,
+            Alignment: 0,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: fresh PAGE_NOACCESS reservation; `requirements` outlives the call.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                mb << 20,
+                MEM_RESERVE | MEM_TOP_DOWN,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        if at.is_null() {
+            tracing::warn!(
+                mb,
+                error = %std::io::Error::last_os_error(),
+                "xmem: no address space below 4 GiB reserved for 32-bit spare (VICTORY_LOW_SPARE_MB)"
+            );
+            return;
+        }
+        *LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+        tracing::info!(
+            mb,
+            at = format_args!("{at:p}"),
+            "xmem: reserved <4 GiB spare address space for 32-bit allocations (VICTORY_LOW_SPARE_MB)"
+        );
+    });
+}
+
+fn release_low_spare() -> bool {
+    let mut spare = LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if *spare == 0 {
+        return false;
+    }
+    // SAFETY: our own PAGE_NOACCESS reservation with nothing committed in it.
+    let freed = unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+    *spare = 0;
+    freed
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -134,23 +309,42 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let align = requirements.Alignment;
+    let mut allocate = |alloc_kind: u32| {
+        if constrained
+            && alloc_kind & MEM_TOP_DOWN == 0
+            && own_search()
+            && let Some(at) = reserve_first_fit(lowest, highest, size, align, alloc_kind, protect)
+        {
+            return at;
+        }
+        // SAFETY: the title's own arguments, cleaned of console bits; the
+        // parameter points at `requirements`, which outlives the call.
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                alloc_kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
     };
+    let mut at = allocate(kind);
+    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low_spare() {
+        tracing::info!(
+            size,
+            "XMemVirtualAlloc: released <4 GiB address-space spare after refusal, retrying"
+        );
+        at = allocate(kind);
+    }
     if base.is_null() {
         tracing::debug!(
             size,
@@ -1432,6 +1626,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 }
 
 pub(crate) fn module() -> HleModule {
+    reserve_low_spare();
     xiaohu_gpu::regions::mapped_pages_from(mapped_pages);
     HleModule {
         name: "xmem",
@@ -1451,5 +1646,56 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_fit_takes_first_aligned_room_in_window() {
+        const M2: usize = 2 << 20;
+        let sample = [
+            (0x1_0000_0000, 0x1000_0000, false), // taken
+            (0x1_1000_0000, 0x10_0000, true),    // 1 MiB free: too small
+            (0x1_1010_0000, 0x1000_0000, false), // taken
+            (0x1_2010_0000, 0x4000_0000, true),  // 1 GiB free, not 2 MiB aligned
+        ];
+        let fit = |from, highest, size, align| first_fit(sample, from, highest, size, align);
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x2000_0000, PAGE), Some(0x1_2010_0000));
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x2000_0000, 0), Some(0x1_2010_0000));
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x2000_0000, M2), Some(0x1_2020_0000));
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x8_0000, PAGE), Some(0x1_1000_0000));
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x8000_0000, PAGE), None);
+        assert_eq!(
+            fit(0x1_0000_0000, 0x1_2010_0000 + 0x2000_0000 - 1, 0x2000_0000, PAGE),
+            Some(0x1_2010_0000)
+        );
+        assert_eq!(
+            fit(0x1_0000_0000, 0x1_2010_0000 + 0x1000_0000 - 1, 0x2000_0000, PAGE),
+            None
+        );
+        assert_eq!(fit(0x1_2010_0000 + PAGE, usize::MAX, 0x2000_0000, PAGE), Some(0x1_2011_0000));
+    }
+
+    #[test]
+    fn reserve_first_fit_places_aligned_reservations_in_window() {
+        const M2: usize = 2 << 20;
+        let (lowest, highest) = address_range(0);
+        let release = |p: *mut c_void| {
+            // SAFETY: reservation owned by this test.
+            assert!(unsafe { VirtualFree(p, 0, MEM_RELEASE) } != 0);
+        };
+        let reserve = |size| reserve_first_fit(lowest, highest, size, M2, MEM_RESERVE, PAGE_NOACCESS);
+        let a = reserve(8 * M2).expect("room in title window");
+        let at = a as usize;
+        assert!(at >= lowest && at + 8 * M2 - 1 <= highest && at.is_multiple_of(M2), "{at:#x}");
+        assert_eq!(regions(at, at).next(), Some((at, 8 * M2, false)));
+        assert!(reserve_first_fit(at, at + 8 * M2 - 1, M2, M2, MEM_RESERVE, PAGE_NOACCESS).is_none());
+        let b = reserve(8 * M2).expect("more room in title window");
+        assert!(b as usize >= at + 8 * M2 || (b as usize) + 8 * M2 <= at, "{b:p} overlaps {a:p}");
+        release(b);
+        release(a);
     }
 }

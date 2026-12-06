@@ -83,7 +83,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
 /// in the description's dwords 4 and 5. Only with the builder's calls hooked: without them no
 /// structure is built, and a program is given 0.
 pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
-    if !hooked() {
+    if !hooked() || !xiaohu_shader::emit::hw_rt() {
         return None;
     }
     let crate::descriptor::View::Shader(_, Some(d)) = view else {
@@ -164,10 +164,17 @@ pub fn structure_freed(at: u64) -> bool {
 pub fn now_hooked(console_prebuild: usize) {
     CONSOLE_PREBUILD.store(console_prebuild, Ordering::Release);
     HOOKED.store(true, Ordering::Release);
-    tracing::info!(
-        "ray-tracing structure builder: the title's calls into it are hooked (prebuild, build, rehydrate, copy), \
-         and its structure memory's two functions (a block, a free); the host answers them while it has ray tracing"
-    );
+    if xiaohu_shader::emit::hw_rt() {
+        tracing::info!(
+            "ray-tracing structure builder: the title's calls into it are hooked (prebuild, build, rehydrate, copy), \
+             and its structure memory's two functions (a block, a free); the host answers them while it has ray tracing"
+        );
+    } else {
+        tracing::info!(
+            "ray-tracing structure builder: hardware ray tracing is off (XIAOHU_HW_RT=0); build, rehydrate and copy \
+             are no-ops, prebuild uses the console library, and host structures / positions pool are skipped"
+        );
+    }
 }
 
 /// The title's global that holds its ray-tracing structure arena (`g_mem_bvh_arena_q`, an

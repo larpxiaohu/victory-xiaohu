@@ -551,6 +551,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
 /// the blocks without phis, their instructions' registers as before (the values are
 /// renamed afterwards) and may change instructions and exits; the predecessors are
 /// recomputed.
+#[allow(dead_code)]
 pub(crate) fn rebuilt(
     p: &Program,
     edit: impl FnOnce(&mut Vec<Block>) -> Result<(), &'static str>,
@@ -567,6 +568,7 @@ pub(crate) fn rebuilt(
 
 /// The IR instruction of `machine`, as [`build`] makes it (values unset); `None` if the IR
 /// drops it.
+#[allow(dead_code)]
 pub(crate) fn inst_of(machine: Instruction, wave64: bool, vgprs: u16) -> Result<Option<Inst>, ShaderError> {
     let lanes = 1 + u8::from(wave64);
     let name = machine.name().ok_or(ShaderError::Unsupported {

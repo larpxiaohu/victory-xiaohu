@@ -35,6 +35,7 @@
 //!             mask, u8 attribute (v_interp `attr`), u8 default, u8 second
 //!             row (of a packed pair), u8 parameter slot, u8 flags (bit 0
 //!             flat, 1 linear, 3 fp16, 4 fp16 packed); E+0x124 u32 count
+//!     E+0x128 u32 SPI_SHADER_PGM_RSRC2_PS
 //!     E+0x134 u32 SPI_PS_INPUT_ADDR, E+0x138 u32 DB_SHADER_CONTROL
 //!     E+0x148 u32 export patch size (dwords), E+0x14c 8 patches, one per
 //!             MRT: u32 code offset (dwords, -1 none), then the export code
@@ -102,6 +103,7 @@ const ENTRY_SIZE: u64 = 20;
 const MAX_SEMANTICS: u32 = 32;
 const PS_INPUTS: usize = 0x24;
 const PS_INPUT_COUNT: usize = 0x124;
+const PS_RSRC2: usize = 0x128;
 const PS_INPUT_ADDR: usize = 0x134;
 const PS_DB_SHADER_CONTROL: usize = 0x138;
 const PS_PATCH_SIZE: usize = 0x148;
@@ -263,9 +265,12 @@ pub enum StageIo {
     },
     Ps {
         inputs: Vec<PsInput>,
+        /// `SPI_SHADER_PGM_RSRC2_PS`: user SGPR count (bits 5:1) and
+        /// `LOAD_COLLISION_WAVEID` (bit 25) for POPS/ROV pixel shaders.
+        rsrc2: u32,
         /// `SPI_PS_INPUT_ADDR`: which system values arrive in VGPRs.
         input_addr: u32,
-        /// `DB_SHADER_CONTROL`: depth export, kill.
+        /// `DB_SHADER_CONTROL`: depth export, kill, POPS (bit 16).
         db_shader_control: u32,
         patches: Vec<ExportPatch>,
     },
@@ -658,6 +663,7 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
     }
     Ok(StageIo::Ps {
         inputs,
+        rsrc2: u32_at(data, PS_RSRC2)?,
         input_addr: u32_at(data, PS_INPUT_ADDR)?,
         db_shader_control: u32_at(data, PS_DB_SHADER_CONTROL)?,
         patches,

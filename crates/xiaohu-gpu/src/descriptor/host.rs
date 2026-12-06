@@ -2573,6 +2573,7 @@ fn buffer_srv_on(
         crate::nullviews::BUFFER_MADE[crate::nullviews::MADE_AS_FLOAT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let element = element_size(&desc);
+    let format = desc.Format;
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     // The host buffer the view is made on: the copy, or for a typed view
@@ -2584,7 +2585,66 @@ fn buffer_srv_on(
         let mut start = offset;
         if element == 0 || offset % element != 0 {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
-            let Some((grid, at, bytes)) = grid else {
+            let Some((grid, at_grid, bytes)) = grid else {
+                // D3D12 Revised Create Views (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`):
+                // non-power-of-two 12-byte typed formats (`R32G32B32_*`) only require
+                // 4-byte channel alignment for `OffsetInBytes`, so off-element views
+                // (e.g. `offset=4160, element=12`) can be created safely via
+                // `ID3D12Device15::TryCreateShaderResourceView` without device removal.
+                if typed
+                    && element == 12
+                    && offset.is_multiple_of(4)
+                    && matches!(
+                        format,
+                        DXGI_FORMAT_R32G32B32_FLOAT
+                            | DXGI_FORMAT_R32G32B32_UINT
+                            | DXGI_FORMAT_R32G32B32_SINT
+                    )
+                    && let Some(start_byte) = buffer
+                        .FirstElement
+                        .checked_mul(12)
+                        .and_then(|b| offset.checked_add(b))
+                {
+                    let width = shadow.host_shape().0;
+                    if start_byte < width {
+                        let room = (width - start_byte) / 12;
+                        let count = u32::try_from(room)
+                            .map_or(buffer.NumElements, |r| buffer.NumElements.min(r));
+                        let size_bytes = u64::from(count) * 12;
+                        if count > 0
+                            && start_byte.saturating_add(size_bytes) <= width
+                            && let Some(host) = host()
+                            && try_byte_offset_srv(
+                                &host.device,
+                                &shadow.buffer,
+                                format,
+                                start_byte,
+                                size_bytes,
+                                at,
+                            )
+                        {
+                            crate::shows::wrote(
+                                at,
+                                Some(&shadow.buffer),
+                                "as a 12-byte offset buffer view",
+                            );
+                            #[cfg(feature = "diagnostics")]
+                            made_how(
+                                false,
+                                title_format,
+                                (
+                                    structured.FirstElement,
+                                    structured.NumElements,
+                                    structured.StructureByteStride,
+                                    title_raw,
+                                ),
+                                None,
+                                offset,
+                            );
+                            return Some((None, 0));
+                        }
+                    }
+                }
                 once!(
                     offset,
                     element,
@@ -2605,7 +2665,7 @@ fn buffer_srv_on(
                 BUFFER_MADE[MADE_ON_GRID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 BUFFER_MADE[MADE_ON_GRID_12].fetch_add(u64::from(element == 12), std::sync::atomic::Ordering::Relaxed);
             }
-            start = at;
+            start = at_grid;
             on_grid = Some((grid, bytes));
         }
         buffer.FirstElement += start / element;
@@ -2825,16 +2885,151 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
     words
 }
 
+/// Creates a typed buffer SRV at an arbitrary byte `offset` and byte `size`
+/// using `ID3D12Device15::TryCreateShaderResourceView`
+/// (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`, `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`).
+/// Returns `true` only if the device supports byte-offset views and creation
+/// succeeded (refusals return an error HRESULT instead of removing the device).
+fn try_byte_offset_srv(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    offset: u64,
+    size: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+    const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
+    const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
+    const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
+
+    #[repr(C)]
+    struct ByteOffsetDesc {
+        format: DXGI_FORMAT,
+        dimension: D3D12_SRV_DIMENSION,
+        mapping: u32,
+        offset: u64,
+        size: u64,
+        stride: u32,
+        flags: D3D12_BUFFER_SRV_FLAGS,
+    }
+    const _: () = assert!(size_of::<ByteOffsetDesc>() == size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>());
+
+    type TryCreate = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const ByteOffsetDesc,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> HRESULT;
+
+    struct ByOffset {
+        device: IUnknown,
+        create: TryCreate,
+    }
+    // SAFETY: a D3D12 device is free-threaded.
+    unsafe impl Send for ByOffset {}
+    // SAFETY: as above.
+    unsafe impl Sync for ByOffset {}
+
+    static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
+    let Some(by_offset) = BY_OFFSET
+        .get_or_init(|| {
+            let mut options = [0i32; 4];
+            // SAFETY: writes `options` of the given size.
+            let asked = unsafe {
+                device.CheckFeatureSupport(
+                    OPTIONS22,
+                    options.as_mut_ptr().cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            if asked.is_err() || options[1] == 0 {
+                return None;
+            }
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            // SAFETY: live device; `raw` receives a new reference on success.
+            let dev15 = unsafe { device.query(&DEVICE15, &mut raw) }
+                .ok()
+                .ok()
+                .filter(|()| !raw.is_null())
+                // SAFETY: `query` returned a valid `IUnknown` reference.
+                .map(|()| unsafe { IUnknown::from_raw(raw) })?;
+            let index = size_of::<ID3D12Device14_Vtbl>() / size_of::<usize>() + 2;
+            // SAFETY: `ID3D12Device15` adds `TryCreateShaderResourceView` at `index`.
+            let create = unsafe { *(*dev15.as_raw().cast::<*const TryCreate>()).add(index) };
+            Some(ByOffset { device: dev15, create })
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    let desc = ByteOffsetDesc {
+        format,
+        dimension: BYTE_OFFSET,
+        mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        offset,
+        size,
+        stride: 0,
+        flags: D3D12_BUFFER_SRV_FLAG_NONE,
+    };
+    // SAFETY: live device, live buffer, valid descriptor slot.
+    unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &desc, at) }.is_ok()
+}
+
+/// Whether the host supports casting a fully typed texture to another
+/// compatible format in its DXGI format family
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS3::CastingFullyTypedFormatSupported`).
+fn casting_fully_typed() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Some(host) = host() else { return false };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: plain feature query into a struct of its size.
+        let ok = unsafe {
+            host.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS3,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+                .is_ok()
+        };
+        let supported = ok && options.CastingFullyTypedFormatSupported.as_bool();
+        tracing::info!(
+            supported,
+            "format views: casting fully typed sRGB/UNORM texture views (D3D12_OPTIONS3)"
+        );
+        supported
+    })
+}
+
+/// Whether `a` and `b` are a same-family linear UNORM / sRGB format pair.
+fn srgb_unorm_pair(a: u32, b: u32) -> bool {
+    const PAIRS: [(u32, u32); 7] = [
+        (28, 29), // R8G8B8A8_UNORM <-> R8G8B8A8_UNORM_SRGB
+        (71, 72), // BC1_UNORM <-> BC1_UNORM_SRGB
+        (74, 75), // BC2_UNORM <-> BC2_UNORM_SRGB
+        (77, 78), // BC3_UNORM <-> BC3_UNORM_SRGB
+        (87, 91), // B8G8R8A8_UNORM <-> B8G8R8A8_UNORM_SRGB
+        (88, 93), // B8G8R8X8_UNORM <-> B8G8R8X8_UNORM_SRGB
+        (98, 99), // BC7_UNORM <-> BC7_UNORM_SRGB
+    ];
+    PAIRS.iter().any(|&(u, s)| (a == u && b == s) || (a == s && b == u))
+}
+
 /// Whether the host can make a shader (or unordered access) view of
 /// `texture` in `format` (none: the texture's own). The console allows any
 /// view; the host refuses (and removes the device for) views without the
 /// resource's permission, of typed depth, and in another format than a
 /// typed resource's. A view in a format the texture was made castable to
-/// (`casts`, `crate::formatviews`) keeps it. A view of a typed texture in
-/// another format of its family takes the texture's format.
-/// shortcut: such a view (sRGB of UNORM, say) reads without its
-/// conversion; cast with castable formats if colors come out wrong
-/// (counted by pair in the format views' line).
+/// (`casts`, `crate::formatviews`) keeps it. A same-family sRGB/UNORM SRV
+/// of a typed texture without an explicit castable list keeps its format
+/// when `D3D12_OPTIONS3::CastingFullyTypedFormatSupported` is true. Any
+/// other view of a typed texture in another format of its family takes the
+/// texture's format.
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -2890,6 +3085,12 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if let Some(format) = format
         && !typeless
     {
+        // Preserve sRGB <-> UNORM views on fully typed textures (when no
+        // `pCastableFormats` list restricts casting) so albedo/paint textures
+        // keep their hardware gamma conversion instead of crushing to black.
+        if !unordered && casts.is_empty() && view != own && srgb_unorm_pair(own, view) && casting_fully_typed() {
+            return stores(view, unordered);
+        }
         #[cfg(feature = "diagnostics")]
         if view != own {
             crate::formatviews::same_family(own, view);
@@ -3484,10 +3685,16 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
-        // cubes), not always 2D.
+        // cubes), not always 2D. For waiting/unloaded placed texture SRVs of
+        // floating/normalized colour formats, bind a 1x1 neutral (0.5, 0.5,
+        // 0.5, 1.0) stand-in instead of sampling pitch-black zeros.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
-        View::Placed(false, _, desc) => {
-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+        View::Placed(false, resource, desc) => {
+            let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            if try_neutral_placed(resource, words, at) {
+                return;
+            }
+            return null_like(words, at);
         }
         View::Constant(..) => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
@@ -3580,6 +3787,347 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+/// Persistent 1x1 neutral `(0.5, 0.5, 0.5, 1.0)` stand-in texture kinds for
+/// waiting/unloaded placed texture SRVs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Neutral {
+    /// 1x1 2D texture, for 2D and 2D array views.
+    Flat = 0,
+    /// 1-texel 1D texture, for 1D and 1D array views.
+    Line = 1,
+    /// 1x1x1 3D texture, for 3D volume views.
+    Volume = 2,
+    /// 1x1 6-slice 2D texture, for cube and cube array views.
+    Cube = 3,
+}
+
+/// Process-lifetime neutral stand-in resource wrapper (`ID3D12Resource` is
+/// free-threaded for read-only SRV binding).
+struct NeutralTexture(ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded; these are immutable after upload.
+unsafe impl Send for NeutralTexture {}
+// SAFETY: as above.
+unsafe impl Sync for NeutralTexture {}
+
+/// Whether DXGI format `fmt` (after `pc_format`) is a floating-point or
+/// normalized colour format compatible with a float4 `R8G8B8A8_UNORM` neutral
+/// stand-in. Integer (`_UINT`/`_SINT`), depth/stencil, typeless, and planar
+/// formats return `false` so they keep a null (`None`) view.
+fn neutral_format_ok(fmt: u32) -> bool {
+    matches!(
+        fmt,
+        // R32G32B32A32_FLOAT, R32G32B32_FLOAT
+        2 | 6
+        // R16G16B16A16_FLOAT, UNORM, SNORM
+        | 10 | 11 | 13
+        // R32G32_FLOAT
+        | 16
+        // R10G10B10A2_UNORM, R11G11B10_FLOAT
+        | 24 | 26
+        // R8G8B8A8_UNORM, UNORM_SRGB, SNORM
+        | 28 | 29 | 31
+        // R16G16_FLOAT, UNORM, SNORM
+        | 34 | 35 | 37
+        // R32_FLOAT
+        | 41
+        // R8G8_UNORM, SNORM
+        | 49 | 51
+        // R16_FLOAT, UNORM, SNORM
+        | 54 | 56 | 58
+        // R8_UNORM, SNORM
+        | 61 | 63
+        // R1_UNORM, R9G9B9E5_SHAREDEXP
+        | 66 | 67
+        // BC1, BC2, BC3 (UNORM & UNORM_SRGB)
+        | 71 | 72 | 74 | 75 | 77 | 78
+        // BC4, BC5 (UNORM & SNORM)
+        | 80 | 81 | 83 | 84
+        // B5G6R5, B5G5R5A1, B8G8R8A8_UNORM, B8G8R8X8_UNORM
+        | 85 | 86 | 87 | 88
+        // R10G10B10_XR_BIAS_A2_UNORM, B8G8R8A8_UNORM_SRGB, B8G8R8X8_UNORM_SRGB
+        | 89 | 91 | 93
+        // BC6H (UF16, SF16), BC7 (UNORM & UNORM_SRGB)
+        | 95 | 96 | 98 | 99
+        // B4G4R4A4_UNORM
+        | 115
+    )
+}
+
+/// Lazily creates and returns the persistent 1x1 neutral `(0.5, 0.5, 0.5, 1.0)`
+/// `R8G8B8A8_UNORM` stand-in texture of `kind`.
+fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
+    static TEXTURES: [std::sync::OnceLock<Option<NeutralTexture>>; 4] =
+        [const { std::sync::OnceLock::new() }; 4];
+    TEXTURES[kind as usize]
+        .get_or_init(|| make_neutral(kind).map(NeutralTexture))
+        .as_ref()
+        .map(|t| &t.0)
+}
+
+/// Creates a 1x1 `R8G8B8A8_UNORM` texture filled with `[0x80, 0x80, 0x80, 0xFF]`
+/// (`(0.5, 0.5, 0.5, 1.0)`) using a one-shot copy queue and committed 256-byte
+/// upload buffer (no locks held in `host::heaps`), leaving the texture in
+/// `D3D12_RESOURCE_STATE_COMMON` so read-only SRV promotion works anywhere.
+fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
+    use windows::core::Interface;
+
+    let (dimension, depth_or_array) = match kind {
+        Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
+        Neutral::Line => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
+        Neutral::Volume => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1),
+        Neutral::Cube => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6),
+    };
+    let host = host()?;
+    let device = &host.device;
+    // SAFETY: plain D3D12 resource creation, mapping, one-shot copy, and fence
+    // completion wait before the temporary upload/queue/list objects drop.
+    unsafe {
+        let mut upload: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_UPLOAD,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut upload,
+            )
+            .ok()?;
+        let upload = upload?;
+        let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut mapped)).ok()?;
+        let pixels = std::slice::from_raw_parts_mut(mapped.cast::<[u8; 4]>(), 64);
+        pixels.fill([0x80, 0x80, 0x80, 0xFF]);
+        upload.Unmap(0, None);
+
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: dimension,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: depth_or_array,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        crate::host::name(&made, || format!("neutral stand-in {kind:?}"));
+
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
+            .ok()?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&upload),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
+        let subresources = if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(depth_or_array)
+        };
+        for sub in 0..subresources {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&made),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: sub,
+                },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        }
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let cmd: ID3D12CommandList = list.cast().ok()?;
+        queue.ExecuteCommandLists(&[Some(cmd)]);
+        queue.Signal(&fence, 1).ok()?;
+        if fence.GetCompletedValue() < 1 {
+            fence
+                .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+                .ok()?;
+        }
+        tracing::info!("textures: neutral 0.5-grey stand-in made for {kind:?} placed SRVs");
+        Some(made)
+    }
+}
+
+/// Writes a neutral `(0.5, 0.5, 0.5, 1.0)` stand-in SRV at `at` for a waiting
+/// or unloaded placed texture view when its format is a floating/normalized
+/// colour format and its dimension is 1D, 1DArray, 2D, 2DArray, 3D, Cube, or
+/// CubeArray. Returns `false` for integer/depth/MS/unknown views so the caller
+/// writes a true null (`None`) descriptor.
+fn try_neutral_placed(
+    resource: &[u32; 14],
+    words: &[u32; 10],
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    const BUFFER: u32 = 1;
+    const TEXTURE1D: u32 = 2;
+    const TEXTURE1D_ARRAY: u32 = 3;
+    const TEXTURE2D: u32 = 4;
+    const TEXTURE2D_ARRAY: u32 = 5;
+    const TEXTURE3D: u32 = 8;
+    const TEXTURECUBE: u32 = 9;
+    const TEXTURECUBE_ARRAY: u32 = 10;
+
+    if resource[0] == BUFFER {
+        return false;
+    }
+    let raw_fmt = if words[0] != 0 { words[0] } else { resource[8] };
+    if !neutral_format_ok(crate::resource::pc_format(raw_fmt)) {
+        return false;
+    }
+    let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: anonymous,
+    };
+    let (kind, desc) = match words[1] {
+        TEXTURE1D => (
+            Neutral::Line,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE1D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
+        ),
+        TEXTURE1D_ARRAY => (
+            Neutral::Line,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
+        ),
+        TEXTURE2D => (
+            Neutral::Flat,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE2D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
+        ),
+        TEXTURE2D_ARRAY => (
+            Neutral::Flat,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
+        ),
+        TEXTURE3D => (
+            Neutral::Volume,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE3D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
+        ),
+        TEXTURECUBE => (
+            Neutral::Cube,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURECUBE,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCube: D3D12_TEXCUBE_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
+        ),
+        TEXTURECUBE_ARRAY => (
+            Neutral::Cube,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                        MipLevels: 1,
+                        NumCubes: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
+        ),
+        _ => return false,
+    };
+    let (Some(texture), Some(host)) = (neutral_of(kind), host()) else {
+        return false;
+    };
+    // SAFETY: a slot of our heap and a live immutable process-lifetime stand-in.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    crate::shows::wrote(at, Some(texture), "neutral stand-in");
+    true
 }
 
 /// A texture view that reads zeros with the dimension (and mip and array

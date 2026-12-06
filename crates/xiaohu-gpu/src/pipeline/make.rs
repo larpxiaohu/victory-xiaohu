@@ -29,13 +29,171 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// Built-in list of 1,970 early gameplay pipeline keys for build b99f876b74d4a77f
+/// (loading screen through opening gameplay). Kept resident in RAM up to
+/// [`warm_graphics_cap`] so world entry avoids `pipeline: load` bursts.
+const BUILTIN_EARLY_KEYS: &str =
+    include_str!("../../../xiaohu-game/src/early_pipelines/b99f876b74d4a77f.txt");
+
+/// Disk filename beside `created-pipelines.bin` storing additional gameplay
+/// graphics/mesh pipeline keys learned from prior runs.
+const EARLY_FILE: &str = "early-pipelines.txt";
+const EARLY_MORE_FILE: &str = "early-pipelines-more.txt";
+
+/// Maximum keys kept in `early-pipelines.txt` on disk.
+const EARLY_DISK_MAX: usize = 12000;
+
+fn parse_early_keys(text: &str, out: &mut HashSet<String>) {
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out.insert(s.to_ascii_lowercase());
+        }
+    }
+}
+
+/// Set of early gameplay graphics/mesh pipeline keys kept resident in RAM during
+/// menu warmup so Boat/Prison world entry hits `p.made` directly (0 ns).
+fn early_keys() -> &'static HashSet<String> {
+    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys = HashSet::with_capacity(8192);
+        if let Some(dir) = super::blobs::dir() {
+            if let Ok(text) = std::fs::read_to_string(dir.join(EARLY_FILE)) {
+                parse_early_keys(&text, &mut keys);
+            }
+            if let Ok(text) = std::fs::read_to_string(dir.join(EARLY_MORE_FILE)) {
+                parse_early_keys(&text, &mut keys);
+            }
+        }
+        parse_early_keys(BUILTIN_EARLY_KEYS, &mut keys);
+        keys
+    })
+}
+
+fn is_early_key(key: &str) -> bool {
+    early_keys().contains(key)
+}
+
+/// Maximum count of early graphics/mesh pipelines kept resident in RAM at menu
+/// warmup (`VICTORY_WARM_GRAPHICS_CAP` / `XIAOHU_WARM_GRAPHICS_CAP`; `0` off).
+/// Default: 8,000 (~160 MB RAM) on >=24 GB hosts, 5,000 on 20-24 GB hosts,
+/// 2,000 (~40 MB) on <20 GB hosts.
+fn warm_graphics_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let env = std::env::var("VICTORY_WARM_GRAPHICS_CAP")
+            .or_else(|_| std::env::var("XIAOHU_WARM_GRAPHICS_CAP"))
+            .ok();
+        let cap = match env.as_deref().and_then(|s| s.trim().parse::<u64>().ok()) {
+            Some(v) => v.min(16000),
+            None => {
+                if is_low_ram_host() {
+                    2000
+                } else if host_memory_status().is_some_and(|(total, _, _)| total >= (24 << 30)) {
+                    8000
+                } else {
+                    5000
+                }
+            }
+        };
+        tracing::info!(
+            cap,
+            low_ram = is_low_ram_host(),
+            early_known = early_keys().len(),
+            "pipelines: bounded warm graphics working-set cap (VICTORY_WARM_GRAPHICS_CAP)"
+        );
+        cap
+    })
+}
+
+/// Newly drawn gameplay graphics/mesh pipeline keys not already in `early_keys()`,
+/// persisted to `early-pipelines.txt` so subsequent runs warm them before world entry.
+struct LearnedEarly {
+    seen: HashSet<String>,
+    fresh: Vec<String>,
+}
+
+static LEARNED_EARLY: Mutex<Option<LearnedEarly>> = Mutex::new(None);
+
+fn note_early(key: &str) {
+    if super::blobs::dir().is_none() || key.len() != 32 {
+        return;
+    }
+    let mut guard = LEARNED_EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    let learned = guard.get_or_insert_with(|| LearnedEarly {
+        seen: HashSet::new(),
+        fresh: Vec::new(),
+    });
+    if learned.seen.len() < EARLY_DISK_MAX && learned.seen.insert(key.to_owned()) {
+        learned.fresh.push(key.to_owned());
+    }
+}
+
+pub(crate) fn early_waiting() -> bool {
+    LEARNED_EARLY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|l| !l.fresh.is_empty())
+}
+
+pub(crate) fn save_early() {
+    let Some(dir) = super::blobs::dir() else {
+        return;
+    };
+    let fresh = {
+        let mut guard = LEARNED_EARLY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(learned) = guard.as_mut() else {
+            return;
+        };
+        if learned.fresh.is_empty() {
+            return;
+        }
+        std::mem::take(&mut learned.fresh)
+    };
+    let path = dir.join(EARLY_FILE);
+    let mut existing = HashSet::new();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        parse_early_keys(&text, &mut existing);
+    }
+    let remaining = EARLY_DISK_MAX.saturating_sub(existing.len());
+    if remaining == 0 {
+        return;
+    }
+    let to_write: Vec<String> = fresh
+        .into_iter()
+        .filter(|k| existing.insert(k.clone()))
+        .take(remaining)
+        .collect();
+    if to_write.is_empty() {
+        return;
+    }
+    use std::io::Write;
+    let body: String = to_write.iter().map(|k| format!("{k}\n")).collect();
+    if let Err(e) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| f.write_all(body.as_bytes()))
+    {
+        tracing::warn!(error = %e, "pipeline early list: failed to append early-pipelines.txt");
+    }
+}
+
+/// Early graphics/mesh pipelines kept resident in RAM during menu warmup.
+static KEPT_WARM_GRAPHICS: AtomicU64 = AtomicU64::new(0);
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -47,6 +205,14 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    /// True once `start(p, REQUESTED)` has observed `p.asked != u64::MAX` under
+    /// `QUEUE.lock()`, enabling a lock-free fast-path on subsequent draws.
+    asked_queued: AtomicBool,
+    /// First frame that waited (or saw budget exhausted) for this pipeline under
+    /// `VICTORY_PIPELINE_WAIT_ONCE`.
+    waited_frame: AtomicU64,
+    /// Whether this pipeline is in the early gameplay set kept warm in RAM.
+    early: bool,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -69,6 +235,7 @@ unsafe impl Sync for Pending {}
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let early = graphics.is_some() && is_early_key(&key);
         Pending {
             shaders,
             graphics,
@@ -76,6 +243,9 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            asked_queued: AtomicBool::new(false),
+            waited_frame: AtomicU64::new(u64::MAX),
+            early,
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -94,6 +264,9 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            asked_queued: AtomicBool::new(false),
+            waited_frame: AtomicU64::new(u64::MAX),
+            early: base.early,
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -137,22 +310,27 @@ impl Pending {
                 made
             }
         };
-        // A graphics pipeline nothing has asked for is made only for its
-        // blob (released below), so not at all when its blob is there
-        // already (`super::blobs::unless_on_disk`): at a start after the
-        // first, the listed ones were all read and created from their blobs
-        // and released again, 102,687 in 43 to 47 s of the menu's hold
-        // (two runs: 17 GB of blobs read). A draw asking for it
-        // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // A non-early graphics pipeline nothing has asked for is made only for
+        // its blob (released below), so not at all when its blob is there
+        // already (`super::blobs::unless_on_disk`). Early gameplay graphics/mesh
+        // pipelines (up to `warm_graphics_cap()`) are loaded from their cached
+        // blobs at the menu and kept resident in RAM (~40-60 MB) so world entry
+        // hits `p.made` directly without a `pipeline: load` storm.
+        let cap = warm_graphics_cap();
+        let keep_warm = !self.computes()
+            && self.early
+            && KEPT_WARM_GRAPHICS.load(Ordering::Relaxed) < cap;
+        let warming = !self.computes()
+            && !keep_warm
+            && self.asked.load(Ordering::Acquire) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                let asked = self.asked.load(Ordering::Acquire) != u64::MAX;
                 if !asked {
-                    self.warmed.store(true, Ordering::Relaxed);
-                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    self.warmed.store(true, Ordering::Release);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Release);
                 }
                 !asked
             };
@@ -165,12 +343,19 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let warm_kept = made.is_some()
+            && keep_warm
+            && KEPT_WARM_GRAPHICS
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < cap).then_some(n + 1)
+                })
+                .is_ok();
+        let keep = made.is_none() || compute || warm_kept || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+            let asked = self.asked.load(Ordering::Acquire) != u64::MAX;
             if !asked {
-                self.warmed.store(true, Ordering::Relaxed);
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                self.warmed.store(true, Ordering::Release);
+                self.queue_state.store(NOT_QUEUED, Ordering::Release);
             }
             asked
         };
@@ -234,7 +419,7 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(graphics.map_or("", GraphicsState::describe_str).as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -321,13 +506,21 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
+        && p.asked
+            .compare_exchange(u64::MAX, frame, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        } else if !p.computes() && !p.early {
+            note_early(&p.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -345,6 +538,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether `wait_budgeted` gives each pipeline at most one wait-eligible frame
+/// (`VICTORY_PIPELINE_WAIT_ONCE` / `XIAOHU_PIPELINE_WAIT_ONCE`, on by default
+/// when a per-frame wait budget is set; `0` disables).
+fn pipeline_wait_once() -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    *ONCE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PIPELINE_WAIT_ONCE")
+            .or_else(|_| std::env::var("XIAOHU_PIPELINE_WAIT_ONCE"))
+            .ok();
+        let on = !matches!(raw.as_deref().map(str::trim), Some("0"));
+        tracing::info!(
+            on,
+            "pipelines: budgeted waits wait at most one frame per pipeline (VICTORY_PIPELINE_WAIT_ONCE=0 disables)"
+        );
+        on
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -754,6 +965,11 @@ fn bump(p: &Arc<Pending>) {
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
         queue.requested.push_front(p.clone());
+        if URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
+            URGENT_AVAILABLE.notify_one();
+        } else {
+            AVAILABLE.notify_one();
+        }
     }
 }
 
@@ -1211,14 +1427,102 @@ fn wait(p: &Pending, frame: u64) {
     });
 }
 
+/// Outcome of reserving per-frame wait budget in [`wait_budgeted`].
+#[derive(Debug, PartialEq, Eq)]
+enum ReserveWait {
+    /// Proceed with waiting up to the returned duration.
+    Wait(Duration),
+    /// This frame's wait budget is already exhausted (when `once == true`,
+    /// `p.waited_frame` has still been stamped to `frame` so batches of
+    /// unready PSOs never serialize full-budget waits across consecutive frames).
+    BudgetExhausted,
+    /// `VICTORY_PIPELINE_WAIT_ONCE`: `p` already had its one wait-eligible frame.
+    SkippedOnce,
+}
+
+fn reserve_wait_budget(
+    p: &Pending,
+    frame: u64,
+    budget: Duration,
+    once: bool,
+    spent: &mut (u64, Duration),
+) -> ReserveWait {
+    if once {
+        let first = p.waited_frame.load(Ordering::Relaxed);
+        if first != u64::MAX && first != frame {
+            return ReserveWait::SkippedOnce;
+        }
+    }
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = budget.saturating_sub(spent.1);
+    if once {
+        // Stamp `waited_frame` BEFORE checking `left.is_zero()`: when K unready
+        // PSOs arrive in frame F, PSO #1 reserves the shared budget and PSOs
+        // #2..#K record frame F as their one wait-eligible frame instead of
+        // leaving `waited_frame == u64::MAX` and stealing full-budget waits on
+        // consecutive frames F+1..F+K-1.
+        let _ = p
+            .waited_frame
+            .compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    if left.is_zero() {
+        return ReserveWait::BudgetExhausted;
+    }
+    spent.1 += left;
+    ReserveWait::Wait(left)
+}
+
 /// Waits up to `budget` per title frame (shared across all threads) for a
-/// worker to finish `p`, never calling `make_here()` on the title thread.
+/// NORMAL-priority urgent worker to finish `p`, never calling `make_here()`
+/// on the title thread. Honors `VICTORY_PIPELINE_WAIT_ONCE` and uses a
+/// lock-free `EXHAUSTED_FRAME` gate so subsequent draws in an exhausted frame
+/// return in nanoseconds without spinning or locking `SPENT`.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
-    let _zone = xiaohu_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, budget, frame, |left| {
-        until_made(p, left);
-    });
+    static EXHAUSTED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    let once = pipeline_wait_once();
+    if once {
+        let first = p.waited_frame.load(Ordering::Relaxed);
+        if first != u64::MAX && first != frame {
+            return;
+        }
+    }
+    if EXHAUSTED_FRAME.load(Ordering::Relaxed) == frame {
+        if once {
+            let _ = p
+                .waited_frame
+                .compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        return;
+    }
+    let left = {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        match reserve_wait_budget(p, frame, budget, once, &mut spent) {
+            ReserveWait::Wait(left) => left,
+            ReserveWait::BudgetExhausted | ReserveWait::SkippedOnce => return,
+        }
+    };
+    let _zone = xiaohu_tracy::zone!("pipeline: budgeted worker wait");
+    let started = Instant::now();
+    until_made(p, left);
+    let waited = started.elapsed().min(left);
+    {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 == frame {
+            spent.1 = spent.1.saturating_sub(left - waited);
+            if spent.1 >= budget {
+                EXHAUSTED_FRAME.store(frame, Ordering::Relaxed);
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        crate::copystat::C::PipelineWaitUs,
+        started.elapsed().as_micros() as u64,
+    );
 }
 
 /// Where a pipeline stands with the makers.
@@ -1249,7 +1553,7 @@ impl Queue {
         if prev >= priority {
             return None;
         }
-        p.queue_state.store(priority, Ordering::Relaxed);
+        p.queue_state.store(priority, Ordering::Release);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else {
@@ -1258,50 +1562,103 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop_requested(&mut self) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
-        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        p.queue_state.store(MAKING, Ordering::Release);
         Some(p)
+    }
+
+    fn pop_queued(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        let p = std::iter::from_fn(|| self.queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
+        p.queue_state.store(MAKING, Ordering::Release);
+        Some(p)
+    }
+
+    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
+        if let Some(p) = self.pop_requested() {
+            return Some((p, true));
+        }
+        self.pop_queued().map(|p| (p, false))
     }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// Wakes dedicated NORMAL-priority urgent workers servicing live gameplay `REQUESTED` PSOs.
+static URGENT_AVAILABLE: Condvar = Condvar::new();
+static URGENT_WORKERS: AtomicU64 = AtomicU64::new(0);
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    // Fast-path without locking `QUEUE`:
+    // - For background `QUEUED`: skip if already queued/requested/making.
+    // - For `REQUESTED`: skip once `asked_queued` confirms a previous call
+    //   already synchronized `p.asked != u64::MAX` under `QUEUE.lock()` (so no
+    //   worker in `Pending::make` can release `p` and reset `queue_state` back
+    //   to `NOT_QUEUED` anymore).
+    if priority != REQUESTED {
+        if p.queue_state.load(Ordering::Acquire) >= priority {
+            return;
+        }
+    } else if p.asked_queued.load(Ordering::Acquire)
+        && p.queue_state.load(Ordering::Acquire) >= REQUESTED
+    {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED {
             p.make();
         }
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    let pushed = queue.push(p, priority);
+    if priority == REQUESTED && p.asked.load(Ordering::Relaxed) != u64::MAX {
+        p.asked_queued.store(true, Ordering::Release);
+    }
+    if let Some(new) = pushed {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        if priority == REQUESTED && URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
+            URGENT_AVAILABLE.notify_one();
+        } else {
+            AVAILABLE.notify_one();
+        }
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next_urgent() -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        if let Some(p) = queue.pop_requested() {
             return p;
+        }
+        queue = URGENT_AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn next() -> (Arc<Pending>, bool) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        // During active gameplay, leave `REQUESTED` PSOs to the dedicated
+        // NORMAL-priority urgent workers (2-4 threads) so 12-24 background
+        // workers do not convoy on D3D12/driver PSO creation locks.
+        let use_urgent_only = URGENT_WORKERS.load(Ordering::Relaxed) > 0
+            && !HOLD.load(Ordering::Relaxed)
+            && !AT_PHASES.load(Ordering::Relaxed);
+        let popped = if use_urgent_only {
+            queue.pop_queued().map(|p| (p, false))
+        } else {
+            queue.pop()
+        };
+        if let Some(item) = popped {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1344,37 +1701,102 @@ fn worker_count() -> usize {
     workers
 }
 
-fn worker_priority() -> i32 {
+fn explicit_worker_priority() -> Option<i32> {
     std::env::var("VICTORY_PIPELINE_PRIORITY")
         .or_else(|_| std::env::var("XIAOHU_PIPELINE_PRIORITY"))
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
-        .map_or(-1, |p| p.clamp(-2, 2))
+        .map(|p| p.clamp(-2, 2))
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
+fn desired_bg_priority(explicit: Option<i32>, urgent_item: bool) -> i32 {
+    if let Some(p) = explicit {
+        return p;
+    }
+    // Full NORMAL priority while the title is blocked on startup/batch-2
+    // warmup or when servicing an urgent requested pipeline; BELOW_NORMAL for
+    // background gameplay compiles so they never contend with frame rendering.
+    if urgent_item || HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed) {
+        0
+    } else {
+        -1
+    }
+}
+
+fn set_current_thread_priority(priority: i32) {
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority));
+    }
+}
+
+/// Starts the background workers ([`worker_count`]) and dedicated NORMAL-priority
+/// urgent workers on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = worker_count();
-        let priority = worker_priority();
+        let explicit = explicit_worker_priority();
+        // Dedicated NORMAL-priority urgent workers strictly for live gameplay
+        // `REQUESTED` PSOs: never starved behind BELOW_NORMAL threads, never
+        // blocked behind slow background compiles, and bounded to 2-4 threads
+        // to prevent driver PSO-lock convoying during gameplay bursts.
+        let urgent_count = if is_low_ram_host() { 2 } else { 4 };
+        let urgent_prio = explicit.map_or(0, |p| p.max(0));
+        for i in 0..urgent_count {
+            let spawned = std::thread::Builder::new()
+                .name(format!("xiaohu-pipelines-urgent-{i}"))
+                .spawn(move || {
+                    if urgent_prio != 0 {
+                        set_current_thread_priority(urgent_prio);
+                    }
+                    loop {
+                        let asked = Instant::now();
+                        let p = next_urgent();
+                        let began = Instant::now();
+                        BUSY.fetch_add(1, Ordering::Relaxed);
+                        p.make();
+                        BUSY.fetch_sub(1, Ordering::Relaxed);
+                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                        finished();
+                    }
+                });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "host pipeline urgent workers: one not started");
+            } else {
+                URGENT_WORKERS.fetch_add(1, Ordering::Relaxed);
+                WORKERS.fetch_add(1, Ordering::Relaxed);
+                running = true;
+            }
+        }
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("xiaohu-pipelines-{i}"))
                 .spawn(move || {
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    if priority != 0 {
-                        unsafe {
-                            use windows::Win32::System::Threading::*;
-                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority));
-                        }
+                    let mut current_prio = 0;
+                    let init_prio = desired_bg_priority(explicit, false);
+                    if init_prio != current_prio {
+                        set_current_thread_priority(init_prio);
+                        current_prio = init_prio;
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
-                        pace_worker_compile();
+                        let (p, is_requested) = next();
+                        let want_prio = desired_bg_priority(
+                            explicit,
+                            is_requested || p.asked.load(Ordering::Relaxed) != u64::MAX,
+                        );
+                        if want_prio != current_prio {
+                            set_current_thread_priority(want_prio);
+                            current_prio = want_prio;
+                        }
+                        if !is_requested {
+                            pace_worker_compile();
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
@@ -1392,6 +1814,11 @@ fn workers() -> bool {
                 running = true;
             }
         }
+        tracing::info!(
+            bg_workers = workers,
+            urgent_workers = URGENT_WORKERS.load(Ordering::Relaxed),
+            "host pipeline workers: urgent NORMAL-priority pool ready"
+        );
         running
     })
 }
@@ -1414,6 +1841,7 @@ fn say_drained() {
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            kept_warm_graphics = KEPT_WARM_GRAPHICS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1653,5 +2081,49 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn wait_once_stamps_all_cold_psos_when_frame_budget_exhausted() {
+        let psos: Vec<Pending> = (0..4).map(|_| Pending::new(Vec::new(), None)).collect();
+        let budget = Duration::from_millis(33);
+        let mut spent = (u64::MAX, Duration::ZERO);
+
+        assert_eq!(
+            reserve_wait_budget(&psos[0], 100, budget, true, &mut spent),
+            ReserveWait::Wait(budget)
+        );
+        for p in &psos[1..] {
+            assert_eq!(
+                reserve_wait_budget(p, 100, budget, true, &mut spent),
+                ReserveWait::BudgetExhausted
+            );
+        }
+        for p in &psos {
+            assert_eq!(p.waited_frame.load(Ordering::Relaxed), 100);
+        }
+        // Frame 101: all 4 PSOs immediately skip without touching frame 101's budget.
+        for p in &psos {
+            assert_eq!(
+                reserve_wait_budget(p, 101, budget, true, &mut spent),
+                ReserveWait::SkippedOnce
+            );
+        }
+        assert_eq!(spent.0, 100);
+        // A brand-new PSO in frame 101 still gets frame 101's full budget.
+        let fresh = Pending::new(Vec::new(), None);
+        assert_eq!(
+            reserve_wait_budget(&fresh, 101, budget, true, &mut spent),
+            ReserveWait::Wait(budget)
+        );
+        assert_eq!(fresh.waited_frame.load(Ordering::Relaxed), 101);
+    }
+
+    #[test]
+    fn builtin_early_keys_load_and_parse_cleanly() {
+        let mut set = HashSet::new();
+        parse_early_keys(BUILTIN_EARLY_KEYS, &mut set);
+        assert!(set.len() >= 1900);
+        assert!(set.iter().all(|k| k.len() == 32));
     }
 }
