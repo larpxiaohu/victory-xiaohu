@@ -453,11 +453,10 @@ $settings = @{
     # v1.9.1: VICTORY_KEEP_SHOWN unset again (kept unchecked, as before v1.9). With 'checked' a moved slot showed the
     # neutral texture about 250 times a second in v1.9's check runs, where earlier versions kept the old texture until
     # the upload landed. 'checked' through -More is still available (after upstream 4e77a5c5 by 101Leafy).
-    # v1.9: four DirectStorage workers at normal priority (unset: one per processor off the frame's half, below
-    # normal; after upstream PR #4639 by thatblend). Two pairs on the boat: the camera spin had fewer frames over
-    # 50 ms with it in both (91 vs 108, 54 vs 136).
-    VICTORY_DSTORAGE_WORKERS = '4'
-    VICTORY_DSTORAGE_PRIORITY = '0'
+    # DirectStorage workers & priority left unset by default so Xiaohu's core-scaled
+    # worker pool (12-16 workers on multi-core CPUs at below-normal priority -1) runs
+    # unthrottled. Explicit VICTORY_DSTORAGE_WORKERS / VICTORY_DSTORAGE_PRIORITY env
+    # or victory-settings.txt overrides still apply.
     # v1.9: indirect argument and count ranges kept inside the buffers the call names, and the indirect window never
     # clamping records past that end (from upstream #1321; '0' turns it off, as before). A call past its buffer's end
     # is dropped instead of reading what lies after it.
@@ -947,11 +946,20 @@ if ($settings.VICTORY_UPSCALER -eq 'off' -and -not ($More -and $More.ContainsKey
     $settings.Remove('VICTORY_UPSCALER')
 }
 Set-HwRtDefaults $settings $menu $More
-# Mouse and keyboard (VICTORY_MNK=1, F1 > MOUSE AND KEYBOARD): point VICTORY_MNK_BINDINGS and XIAOHU_CONTROLS_INI
-# at %LOCALAPPDATA%\victory\bindings.ini (creating it with defaults on first use) when unset.
+# Mouse and keyboard (F1 > MOUSE AND KEYBOARD):
+# - VICTORY_MNK=1: wire VICTORY_MNK_BINDINGS & XIAOHU_CONTROLS_INI to bindings.ini (seeded if absent)
+# - VICTORY_MNK=foxhound | mapper: use FoxHound controls.txt backend; NEVER leak bindings.ini
+# - VICTORY_MNK=0 | off | '' (unset): off / controller-only; NEVER leak bindings.ini
 $mnkHome = if ($settings['VICTORY_HOME']) { $settings['VICTORY_HOME'] } elseif ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
 $mnkFile = Join-Path $mnkHome 'bindings.ini'
-if ($settings['VICTORY_MNK'] -eq '1') {
+$mnkMode = if ($null -ne $settings['VICTORY_MNK']) {
+    "$($settings['VICTORY_MNK'])".Trim().ToLowerInvariant()
+} elseif ($env:VICTORY_MNK) {
+    "$env:VICTORY_MNK".Trim().ToLowerInvariant()
+} else {
+    ''
+}
+if ($mnkMode -eq '1') {
     if (-not $settings['VICTORY_MNK_BINDINGS']) {
         if (-not (Test-Path -LiteralPath $mnkFile -PathType Leaf)) {
             try {
@@ -1000,10 +1008,28 @@ if ($settings['VICTORY_MNK'] -eq '1') {
     if (-not $settings['XIAOHU_CONTROLS_INI'] -and -not $env:XIAOHU_CONTROLS_INI -and $settings['VICTORY_MNK_BINDINGS']) {
         $settings['XIAOHU_CONTROLS_INI'] = $settings['VICTORY_MNK_BINDINGS']
     }
-} elseif ($settings['VICTORY_MNK'] -eq '0') {
-    if (-not $settings['XIAOHU_CONTROLS'] -and -not $env:XIAOHU_CONTROLS) { $settings['XIAOHU_CONTROLS'] = 'pad' }
-} elseif (-not $settings['XIAOHU_CONTROLS_INI'] -and -not $env:XIAOHU_CONTROLS_INI -and (Test-Path -LiteralPath $mnkFile -PathType Leaf)) {
-    $settings['XIAOHU_CONTROLS_INI'] = $mnkFile
+} elseif ($mnkMode -eq 'foxhound' -or $mnkMode -eq 'mapper') {
+    $settings.Remove('VICTORY_MNK_BINDINGS')
+    $settings.Remove('XIAOHU_CONTROLS_INI')
+    if (-not $settings['XIAOHU_CONTROLS'] -and -not $env:XIAOHU_CONTROLS) { $settings['XIAOHU_CONTROLS'] = $mnkMode }
+    $controlsFile = if ($settings['VICTORY_CONTROLS_FILE']) {
+        $settings['VICTORY_CONTROLS_FILE']
+    } elseif ($env:VICTORY_CONTROLS_FILE) {
+        $env:VICTORY_CONTROLS_FILE
+    } else {
+        Join-Path $mnkHome 'controls.txt'
+    }
+    if ($mnkMode -eq 'mapper') {
+        Write-Host "mouse/keyboard (mapper -> FoxHound): live controls in $controlsFile"
+    } else {
+        Write-Host "mouse/keyboard (FoxHound): live controls in $controlsFile"
+    }
+} else {
+    $settings.Remove('VICTORY_MNK_BINDINGS')
+    $settings.Remove('XIAOHU_CONTROLS_INI')
+    if ($mnkMode -in '0', 'off', 'false', 'pad', 'controller') {
+        if (-not $settings['XIAOHU_CONTROLS'] -and -not $env:XIAOHU_CONTROLS) { $settings['XIAOHU_CONTROLS'] = 'pad' }
+    }
 }
 # An explicit DLSS or FSR 3 choice must not be hijacked by a stale VICTORY_VFG_X left in victory-settings.txt
 # (an explicit -More @{ VICTORY_VFG_X = '...' } override still wins).
@@ -1359,11 +1385,13 @@ foreach ($line in $checkLines) { Write-RunLog "# check: $line" }
 if ($log) { Write-Host "Log: $log" }
 Push-Location $repo
 try {
+    $preloadArgs = @('preload')
+    if ($settings.VICTORY_PRELOAD_USED -eq '0') { $preloadArgs += '--all' } else { $preloadArgs += '--used' }
     if ($PreloadOnly) {
         # Preload missing cached D3D12 pipelines via Xiaohu v3.0 `preload` and exit cleanly without starting the game.
         Write-Host 'Preloading cached D3D12 pipelines for Xiaohu v3.0. This may take a few minutes if new pipelines need compiling.'
         $began = Get-Date
-        & $victory preload 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; $line }
+        & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; $line }
         $preloadCode = $LASTEXITCODE
         $hasCreatedList = $libDir -and (Test-Path -LiteralPath (Join-Path $libDir 'created-pipelines.bin') -PathType Leaf)
         if ($preloadCode -eq 0 -and $hasCreatedList) { Save-PreloadedShaderStamp $victory $menuFile $libDir }
@@ -1377,7 +1405,7 @@ try {
         # Preload missing cached D3D12 pipelines before starting the game; lines go to the log too.
         Write-Host 'Preloading cached D3D12 pipelines before the game starts. This may take a few minutes if new pipelines need compiling.'
         $began = Get-Date
-        & $victory preload 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; $line }
+        & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; $line }
         $preloadCode = $LASTEXITCODE
         $hasCreatedList = $libDir -and (Test-Path -LiteralPath (Join-Path $libDir 'created-pipelines.bin') -PathType Leaf)
         if ($preloadCode -eq 0 -and $hasCreatedList) { Save-PreloadedShaderStamp $victory $menuFile $libDir }

@@ -227,36 +227,41 @@ pub(crate) struct CopyUp {
     pub(crate) len: u64,
 }
 
-/// Disjoint ranges `[from, to)` of one buffer by their start, those that
-/// touch joined.
+/// Sorted, disjoint, non-touching byte intervals `[from, to)` of one buffer.
 #[derive(Default)]
-struct Spans(std::collections::BTreeMap<u64, u64>);
+struct Intervals(Vec<(u64, u64)>);
 
-impl Spans {
-    /// Whether one range holds all of `[from, to)`.
+impl Intervals {
+    /// Whether one interval holds all of `[from, to)`.
     fn covers(&self, from: u64, to: u64) -> bool {
-        self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
+        let idx = self.0.partition_point(|&(a, _)| a <= from);
+        idx > 0 && self.0[idx - 1].1 >= to
     }
 
-    /// Whether a range shares a byte with `[from, to)`.
+    /// Whether an interval shares a byte with `[from, to)`.
     fn meets(&self, from: u64, to: u64) -> bool {
-        self.0.range(..to).next_back().is_some_and(|(_, &end)| end > from)
+        let idx = self.0.partition_point(|&(a, _)| a < to);
+        idx > 0 && self.0[idx - 1].1 > from
     }
 
     fn add(&mut self, mut from: u64, mut to: u64) {
-        if let Some((&a, &b)) = self.0.range(..=from).next_back()
-            && b >= from
-        {
-            from = a;
-            to = to.max(b);
+        let first = self.0.partition_point(|&(_, b)| b < from);
+        let mut last = first;
+        while last < self.0.len() && self.0[last].0 <= to {
+            from = from.min(self.0[last].0);
+            to = to.max(self.0[last].1);
+            last += 1;
         }
-        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
-        for a in inside {
-            if let Some(b) = self.0.remove(&a) {
-                to = to.max(b);
-            }
+        if first == last {
+            self.0.insert(first, (from, to));
+        } else {
+            self.0[first] = (from, to);
+            self.0.drain(first + 1..last);
         }
-        self.0.insert(from, to);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -268,33 +273,107 @@ impl Spans {
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
 fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
-    if copies.is_empty() {
+    let n = copies.len();
+    if n == 0 {
         return Vec::new();
     }
-    if copies.len() == 1 {
+    if n == 1 {
         return vec![vec![0]];
     }
-    let mut later: FastMap<usize, Spans> = FastMap::default();
-    let mut kept = vec![false; copies.len()];
-    for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
-        let later = later.entry(to).or_default();
-        if !later.covers(at, at + len) {
-            kept[i] = true;
-            later.add(at, at + len);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (to_a, at_a, len_a) = copies[a];
+        let (to_b, at_b, len_b) = copies[b];
+        to_a.cmp(&to_b)
+            .then_with(|| at_a.cmp(&at_b))
+            .then_with(|| len_b.cmp(&len_a))
+    });
+
+    // Fast path: when no two copies targeting the same buffer overlap, every
+    // copy survives and all execute in a single command list with zero map/tree
+    // allocations.
+    let mut any_overlap = false;
+    let mut prev_to = copies[order[0]].0;
+    let mut max_end = copies[order[0]].1.saturating_add(copies[order[0]].2);
+    for &idx in &order[1..] {
+        let (to, at, len) = copies[idx];
+        let end = at.saturating_add(len);
+        if to == prev_to && (at < max_end || (len == 0 && at == max_end)) {
+            any_overlap = true;
+            break;
+        }
+        if to != prev_to {
+            prev_to = to;
+            max_end = end;
+        } else {
+            max_end = max_end.max(end);
         }
     }
-    let mut runs: Vec<Vec<usize>> = Vec::new();
-    let mut run: FastMap<usize, Spans> = FastMap::default();
-    for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
-        if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
-            runs.push(Vec::new());
-            run.clear();
+    if !any_overlap {
+        return vec![(0..n).collect()];
+    }
+
+    // Partition sorted indices into independent overlapping clusters per
+    // destination buffer. Disjoint clusters never interfere, so dead-copy
+    // culling and run assignment happen strictly within each cluster >= 2.
+    let mut run_of: Vec<Option<usize>> = vec![Some(0); n];
+    let mut max_run = 0usize;
+    let mut later = Intervals::default();
+    let mut active = Intervals::default();
+
+    let mut start = 0;
+    while start < n {
+        let cur_to = copies[order[start]].0;
+        let mut cur_max_end = copies[order[start]].1.saturating_add(copies[order[start]].2);
+        let mut end = start + 1;
+        while end < n {
+            let (to, at, len) = copies[order[end]];
+            if to != cur_to || !(at < cur_max_end || (len == 0 && at == cur_max_end)) {
+                break;
+            }
+            cur_max_end = cur_max_end.max(at.saturating_add(len));
+            end += 1;
         }
-        run.entry(to).or_default().add(at, at + len);
-        if let Some(last) = runs.last_mut() {
-            last.push(i);
+        if end - start > 1 {
+            let cluster = &mut order[start..end];
+            cluster.sort_unstable();
+            later.clear();
+            for &i in cluster.iter().rev() {
+                let (_, at, len) = copies[i];
+                let stop = at.saturating_add(len);
+                if later.covers(at, stop) {
+                    run_of[i] = None;
+                } else {
+                    later.add(at, stop);
+                }
+            }
+            active.clear();
+            let mut r = 0usize;
+            for &i in cluster.iter() {
+                if run_of[i].is_none() {
+                    continue;
+                }
+                let (_, at, len) = copies[i];
+                let stop = at.saturating_add(len);
+                if active.meets(at, stop) {
+                    r += 1;
+                    active.clear();
+                }
+                active.add(at, stop);
+                run_of[i] = Some(r);
+            }
+            max_run = max_run.max(r);
+        }
+        start = end;
+    }
+
+    let mut runs: Vec<Vec<usize>> = (0..=max_run).map(|_| Vec::new()).collect();
+    for (i, r) in run_of.into_iter().enumerate() {
+        if let Some(r) = r {
+            runs[r].push(i);
         }
     }
+    runs.retain(|r| !r.is_empty());
     runs
 }
 
@@ -6012,11 +6091,46 @@ impl Host {
         (device.as_ref(), *relaxed, *device10)
     }
 
+    /// The host device as `ID3D12Device2`, cached once so mesh and depth-bounds
+    /// pipeline creations do not run COM `QueryInterface`/`Release` tens of
+    /// thousands of times.
+    pub(crate) fn device2(&self) -> Option<&'static ID3D12Device2> {
+        static DEVICE: OnceLock<Option<ID3D12Device2>> = OnceLock::new();
+        DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
+    }
+
     /// The host device as `ID3D12Device10`, whose creation calls take a
     /// texture's first layout (`crate::resource` `host_texture`).
     pub(crate) fn device10(&self) -> Option<&'static ID3D12Device10> {
         static DEVICE: OnceLock<Option<ID3D12Device10>> = OnceLock::new();
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
+    }
+
+    /// Deterministic 32-byte fingerprint of the active GPU adapter (VendorId,
+    /// DeviceId, SubSysId, Revision) and Windows UMD driver version
+    /// (`CheckInterfaceSupport(&IDXGIDevice::IID)`). Used to detect GPU driver
+    /// updates so stale cached pipeline blobs are re-verified cleanly during
+    /// startup hold instead of failing mid-frame.
+    pub(crate) fn driver_stamp(&self) -> [u8; 32] {
+        static STAMP: OnceLock<[u8; 32]> = OnceLock::new();
+        *STAMP.get_or_init(|| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"xiaohu-driver-stamp-v1\0");
+            if let Some(adapter) = &self.adapter {
+                // SAFETY: plain DXGI descriptor query on our live adapter.
+                if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                    h.update(&desc.VendorId.to_le_bytes());
+                    h.update(&desc.DeviceId.to_le_bytes());
+                    h.update(&desc.SubSysId.to_le_bytes());
+                    h.update(&desc.Revision.to_le_bytes());
+                }
+                // SAFETY: `CheckInterfaceSupport` writes the 64-bit UMD driver version.
+                if let Ok(ver) = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) } {
+                    h.update(&ver.to_le_bytes());
+                }
+            }
+            *h.finalize().as_bytes()
+        })
     }
 
     /// Whether the host GPU supports the depth bounds test; logged once.
@@ -13199,6 +13313,16 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
+    /// Dedicated local video memory of the host GPU in MiB, from DXGI `GetDesc1`.
+    pub(crate) fn dedicated_vram_mb(&self) -> Option<u64> {
+        // SAFETY: plain query on the host's live DXGI adapter.
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| (d.DedicatedVideoMemory as u64) >> 20)
+            .filter(|&mb| mb > 0)
+    }
+
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
@@ -13918,6 +14042,115 @@ fn pump() {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that `runs` (1) has no intra-run byte overlap, (2) preserves
+    /// strictly ascending index order within each run, and (3) produces the
+    /// exact same final byte image as executing all `copies` sequentially.
+    fn assert_copy_runs_equivalent(copies: &[(usize, u64, u64)], runs: &[Vec<usize>]) {
+        use std::collections::{HashMap, HashSet};
+        let mut expected: HashMap<(usize, u64), usize> = HashMap::new();
+        for (i, &(to, at, len)) in copies.iter().enumerate() {
+            for b in at..at + len {
+                expected.insert((to, b), i);
+            }
+        }
+        let mut actual: HashMap<(usize, u64), usize> = HashMap::new();
+        for run in runs {
+            assert!(!run.is_empty());
+            assert!(run.windows(2).all(|w| w[0] < w[1]), "run indices not sorted: {run:?}");
+            let mut touched: HashSet<(usize, u64)> = HashSet::new();
+            for &i in run {
+                let (to, at, len) = copies[i];
+                for b in at..at + len {
+                    assert!(
+                        touched.insert((to, b)),
+                        "intra-run overlap on buf {to} byte {b} in run {run:?} for copies {copies:?}"
+                    );
+                    actual.insert((to, b), i);
+                }
+            }
+        }
+        assert_eq!(actual, expected, "final bytes mismatch for copies {copies:?}, runs {runs:?}");
+    }
+
+    #[test]
+    fn copy_runs_handles_disjoint_covering_overlapping_and_out_of_order() {
+        // Empty and single.
+        assert!(copy_runs(&[]).is_empty());
+        assert_eq!(copy_runs(&[(1, 0, 16)]), vec![vec![0]]);
+
+        // Disjoint across buffers and touching non-overlapping spans (fast path).
+        let disjoint = vec![(2, 16, 16), (1, 0, 8), (2, 0, 16), (1, 8, 8)];
+        let runs = copy_runs(&disjoint);
+        assert_eq!(runs, vec![vec![0, 1, 2, 3]]);
+        assert_copy_runs_equivalent(&disjoint, &runs);
+
+        // Exact overwrite: earlier copy is culled.
+        let overwrite = vec![(1, 0, 16), (1, 0, 16)];
+        let runs = copy_runs(&overwrite);
+        assert_eq!(runs, vec![vec![1]]);
+        assert_copy_runs_equivalent(&overwrite, &runs);
+
+        // Earlier copy wholly covered by two later touching copies.
+        let covered = vec![(1, 0, 20), (1, 0, 10), (1, 10, 10)];
+        let runs = copy_runs(&covered);
+        assert_eq!(runs, vec![vec![1, 2]]);
+        assert_copy_runs_equivalent(&covered, &runs);
+
+        // Chain of partial overlaps must serialize into 3 ordered runs.
+        let chain = vec![(1, 0, 10), (1, 5, 10), (1, 10, 10)];
+        let runs = copy_runs(&chain);
+        assert_eq!(runs, vec![vec![0], vec![1], vec![2]]);
+        assert_copy_runs_equivalent(&chain, &runs);
+
+        // Independent overlapping clusters on two different buffers share runs 0 and 1.
+        let two_bufs = vec![(1, 0, 10), (1, 5, 10), (2, 0, 10), (2, 5, 10)];
+        let runs = copy_runs(&two_bufs);
+        assert_eq!(runs, vec![vec![0, 2], vec![1, 3]]);
+        assert_copy_runs_equivalent(&two_bufs, &runs);
+
+        // Out-of-order mixed disjoint + covering + partial overlaps.
+        let mixed = vec![
+            (1, 10, 10), // 0: partially overwritten by 3
+            (2, 0, 8),   // 1: completely covered by 4 + 5
+            (1, 30, 5),  // 2: disjoint
+            (1, 15, 10), // 3: overlaps 0
+            (2, 4, 4),   // 4: covers second half of 1
+            (2, 0, 4),   // 5: covers first half of 1
+            (3, 0, 6),   // 6: disjoint buffer
+        ];
+        let runs = copy_runs(&mixed);
+        assert_copy_runs_equivalent(&mixed, &runs);
+        // Copy 1 was wholly covered by copies 4 and 5, so it must be omitted.
+        assert!(!runs.iter().flatten().any(|&i| i == 1));
+
+        // Deterministic pseudo-random stress check across 64 multi-buffer workloads.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..64 {
+            let count = (next() % 24) as usize;
+            let copies: Vec<(usize, u64, u64)> = (0..count)
+                .map(|_| {
+                    let to = (next() % 4) as usize + 1;
+                    let at = next() % 32;
+                    let len = (next() % 12) + 1;
+                    (to, at, len)
+                })
+                .collect();
+            let runs = copy_runs(&copies);
+            assert_copy_runs_equivalent(&copies, &runs);
         }
     }
 }

@@ -88,8 +88,24 @@ thread_local! {
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] =
-    ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+pub(crate) const BAKE_PIXEL_SHADERS: &[&str] = &[
+    // PS_BakeDecorations_*
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    // PS_DecorationBlend_* (one-time character decoration passes)
+    "fcee612943c008e0",
+    "d126bcae5d5d8d26",
+    // One-time env BRDF / area light / hair phase LUT integration:
+    // dropped once, these targets stay zeroed (black skin, crushed interiors).
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
 
 // A buffer range a shader names through an unordered access view is given
 // to shaders as written (snapshot before the submission, compare and write
@@ -2216,7 +2232,7 @@ impl State {
             return false;
         };
         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
-            && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
+            && !p.stages.first().is_some_and(|s| s.meta().stores || s.meta().stores_images);
         #[cfg(feature = "diagnostics")]
         if out {
             quad_count(QuadN::Skipped, 1);
@@ -2947,6 +2963,7 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            let meta = stage.meta();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
@@ -2969,7 +2986,7 @@ impl State {
             if plan.memory && !plan.structures {
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
-            STORES.set(t.stores);
+            STORES.set(meta.stores);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
@@ -3005,13 +3022,13 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
-            let writes = t.stores;
+            let writes = meta.stores;
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
-                let writes = writes && t.stores_by_address;
+                let writes = writes && meta.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
@@ -3395,14 +3412,19 @@ impl State {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
+        // The list may outlive the title's heap object, which owns the table.
+        // Keep this above the per-list `ONCE` guard so rebinding a second view
+        // heap on the same command list still pins its strides buffer until GPU
+        // completion.
+        if let Some(buffer) = host.strides_buffer()
+            && list.first_use(buffer.as_raw() as usize)
+        {
+            list.keep(buffer);
+        }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
             return Some(gpu);
-        }
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
@@ -3762,8 +3784,8 @@ impl State {
         let roots = self.roots_ref(compute);
         let mut stores = false;
         for stage in &p.stages {
-            let t = stage.translated();
-            stores |= t.stores || t.stores_images;
+            let meta = stage.meta();
+            stores |= meta.stores || meta.stores_images;
             for &(slot, _) in &stage.root_uavs {
                 if slot >= xiaohu_shader::emit::sites::SLOT_RTAS {
                     continue;
@@ -3772,7 +3794,7 @@ impl State {
                     keys.push(ViewKey::Range(address, address.saturating_add(size.max(4))));
                 }
             }
-            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Uav) {
+            for u in meta.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Uav) {
                 let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                     continue;
                 };
@@ -4084,7 +4106,7 @@ impl State {
                 base.push((name, address, (size != 0).then_some(size), host));
             }
         }
-        for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
+        for u in stage.meta().used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
             let kind = format!("{:?}", u.kind).to_ascii_lowercase();
             let name = format!("s{}+{} {kind}", u.slot, u.table_offset_dwords);
             let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
@@ -4332,7 +4354,7 @@ impl State {
                 })
             };
             let targets: Vec<String> = self.targets.iter().filter_map(|&t| described(t)).collect();
-            let _ = write!(text, " targets {targets:?} depth {:?} state [{}]", described(self.depth), p.state);
+            let _ = write!(text, " targets {targets:?} depth {:?} state [{}]", described(self.depth), p.state_str());
             // The title's scissor and viewport at this draw (the first of
             // each): the title draws what it sees through a
             // portal (a window, from inside a room) under the portal's
@@ -4497,7 +4519,8 @@ impl State {
         let mut text = format!("{kind} {}", p.name);
         for stage in &p.stages {
             let t = stage.translated();
-            let _ = write!(text, " | {}: stores {} stores-by-address {}", stage.shader.hash, t.stores, t.stores_by_address);
+            let meta = stage.meta();
+            let _ = write!(text, " | {}: stores {} stores-by-address {}", stage.shader.hash, meta.stores, meta.stores_by_address);
             if t.host.root_srvs.contains(&xiaohu_shader::emit::SLOT_MEMORY) {
                 let _ = write!(text, "; reads title memory by address: {}", crate::memory::where_text());
             }
@@ -4524,7 +4547,7 @@ impl State {
                     }
                 }
             }
-            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
+            for u in meta.used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
                 let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                     let _ = write!(text, "; table {}+{} {:?} not set", u.slot, u.table_offset_dwords, u.kind);
                     continue;
@@ -4625,7 +4648,7 @@ impl State {
                     add(s.placement());
                 }
             }
-            for u in stage.translated().used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
+            for u in stage.meta().used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
                 let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                     continue;
                 };
@@ -4679,8 +4702,15 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    if x > crate::indirect::PART {
+                        once!(
+                            asked = x,
+                            "mesh dispatch: group count exceeds D3D12 65,535 limit, clamping"
+                        );
+                    }
+                    // SAFETY: an open list with everything set; D3D12 caps mesh
+                    // thread groups per dimension at 65,535.
+                    unsafe { l6.DispatchMesh(x.min(crate::indirect::PART), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -5969,8 +5999,7 @@ impl State {
         };
         let mut out = Vec::new();
         for stage in &p.stages {
-            let t = stage.translated();
-            for u in &t.used {
+            for u in &stage.meta().used {
                 let what = match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {
                     (RootType::Table, Some(Root::Table(table))) => {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -6083,12 +6112,15 @@ impl State {
             return;
         }
         crate::query::drawn(list, ran, || match crate::pipeline::host_pipeline(self.pipeline as This) {
-            Some(p) if ran => format!(
-                "{}; {} colour targets, depth target {}",
-                if p.state.is_empty() { "no state" } else { &p.state },
-                self.targets.len(),
-                self.depth != 0
-            ),
+            Some(p) if ran => {
+                let st = p.state_str();
+                format!(
+                    "{}; {} colour targets, depth target {}",
+                    if st.is_empty() { "no state" } else { st },
+                    self.targets.len(),
+                    self.depth != 0
+                )
+            }
             _ => "not drawn".to_owned(),
         });
     }
@@ -6483,7 +6515,7 @@ impl State {
 /// group size, rounded up. The host starts every lane of the last group.
 fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
     let Some(stage) = p.stages.first() else { return threads };
-    let Some(group) = stage.translated().threads.filter(|g| !g.contains(&0)) else {
+    let Some(group) = stage.meta().threads.filter(|g| !g.contains(&0)) else {
         once!(
             pipeline = %p.name,
             "dispatch: counted in threads, of a program without a thread-group size; the counts are dispatched as \

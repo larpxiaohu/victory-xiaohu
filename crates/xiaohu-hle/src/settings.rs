@@ -118,9 +118,9 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.mnk_mode.label",
         label_fallback: "Mouse & keyboard",
         about_key: "setting.mnk_mode.about",
-        about_fallback: "Mouse and keyboard input backend: off, on (standard), FoxHound (raw mouse curve + F2 controls), or Mapper (F4 profiles). Saved to victory-settings.txt; takes effect at next start.",
+        about_fallback: "Mouse and keyboard input backend: off, on (bindings.ini), FoxHound (raw mouse curve + live controls.txt hot-reload; F2/F4 menus in v3), or Mapper (uses FoxHound controls.txt in v2.5.1; F4 profiles in v3). Saved to victory-settings.txt; takes effect at next start.",
         choices: &[
-            ("off", "", "off"),
+            ("off", "0", "off"),
             ("on", "1", "on"),
             ("foxhound", "foxhound", "FoxHound"),
             ("mapper", "mapper", "Mapper"),

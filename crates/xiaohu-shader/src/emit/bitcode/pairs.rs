@@ -26,9 +26,8 @@
 //! one, group memory, a barrier) is refused with its reason, and the program keeps its other
 //! forms.
 
-use std::collections::{HashMap, HashSet};
-
 use super::{Attr, Bin, Inst, Module, Op, Rmw, Term, Ty, TypeDef, V, for_each_operand, map_operands, pred, successors};
+use crate::fx::{FxMap, FxSet};
 
 type Why = &'static str;
 
@@ -137,18 +136,20 @@ fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
 
 struct Pairing<'m> {
     m: &'m mut Module,
+    /// Per function in `m.funcs`: whether calling it writes memory / has a side effect.
+    func_writes: Vec<bool>,
     /// Per instruction of the module as it came: whether its value differs between lanes.
     var: Vec<bool>,
     /// Per block: the block whose per-lane branch opens the region holding it.
     head: Vec<Option<usize>>,
     /// Per such opening block: where its region joins.
-    join: HashMap<usize, usize>,
-    /// The joins.
-    joins: HashSet<usize>,
+    join: FxMap<usize, usize>,
+    /// Per block: whether it is a join of a per-lane region.
+    joins: Vec<bool>,
     /// The two lanes' values of an instruction, where they are not the instruction itself.
-    map: HashMap<u32, [V; 2]>,
+    map: Vec<Option<[V; 2]>>,
     /// The ballots of the first and of the second lanes, by the 64-lane ballot.
-    ballots: HashMap<u32, [V; 2]>,
+    ballots: FxMap<u32, [V; 2]>,
     /// Phis whose operands are named when every block is done: (phi, lane).
     later: Vec<(u32, usize)>,
     /// The console lane and the console thread index of the thread's two lanes.
@@ -200,18 +201,32 @@ impl Module {
 
         // What varies between lanes, and the per-lane regions, to a fixpoint: a region's
         // values and the values joined behind it vary, which can make more branches per-lane.
+        let func_writes: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| super::opt::effect(f) == super::opt::Effect::Writes)
+            .collect();
+        let has_effect = |i: u32| match &self.insts[i as usize].op {
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+            Op::Call(f, _) => func_writes[*f as usize],
+            _ => false,
+        };
         let mut var = vec![false; count];
         let mut head: Vec<Option<usize>> = vec![None; n];
-        let mut join: HashMap<usize, usize> = HashMap::new();
+        let mut join: FxMap<usize, usize> = FxMap::default();
+        let mut is_join = vec![false; n];
         loop {
             let mut changed = false;
+            is_join.fill(false);
+            for &j in join.values() {
+                is_join[j] = true;
+            }
             // values
             loop {
                 let mut more = false;
-                let joins: HashSet<usize> = join.values().copied().collect();
                 for &b in &rpo {
                     let regional = head[b].is_some();
-                    let joined = joins.contains(&b);
+                    let joined = is_join[b];
                     for (k, &i) in self.blocks[b].phis.iter().chain(&self.blocks[b].body).enumerate() {
                         if var[i as usize] {
                             continue;
@@ -227,7 +242,7 @@ impl Module {
                                 }
                                 (Some(WAVE_READ_AT), Op::Call(_, args)) => args.get(2).is_some_and(|&l| is_var(l)),
                                 _ => {
-                                    let mut any = self.effect(i);
+                                    let mut any = has_effect(i);
                                     for_each_operand(&inst.op, |v| any |= is_var(v));
                                     any
                                 }
@@ -290,7 +305,7 @@ impl Module {
         }
 
         // what the rewrite cannot carry
-        let mut ballots: HashSet<u32> = HashSet::new();
+        let mut ballots: FxSet<u32> = FxSet::default();
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
@@ -402,15 +417,23 @@ impl Module {
         let flat_a = self.make(&mut pro, i32t, Op::Bin(Bin::Add, base, lane_a));
         let flat_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, flat_a, k32));
 
-        let joins = join.values().copied().collect();
+        let mut joins = vec![false; n];
+        for &j in join.values() {
+            joins[j] = true;
+        }
         let mut p = Pairing {
+            func_writes: self
+                .funcs
+                .iter()
+                .map(|f| super::opt::effect(f) == super::opt::Effect::Writes)
+                .collect(),
             m: self,
             var,
             head,
             join,
             joins,
-            map: HashMap::new(),
-            ballots: HashMap::new(),
+            map: vec![None; count],
+            ballots: FxMap::default(),
             later: Vec::new(),
             lane: [lane_a, lane_b],
             flat: [flat_a, flat_b],
@@ -420,10 +443,10 @@ impl Module {
             for &i in &p.m.blocks[b].body {
                 match p.m.dx_code(i) {
                     Some(WAVE_LANE_INDEX) => {
-                        p.map.insert(i, p.lane);
+                        p.map[i as usize] = Some(p.lane);
                     }
                     Some(FLAT_THREAD_ID) => {
-                        p.map.insert(i, p.flat);
+                        p.map[i as usize] = Some(p.flat);
                     }
                     _ => {}
                 }
@@ -464,22 +487,12 @@ impl Module {
         V::Inst(i)
     }
 
-    /// Whether instruction `i` does something beyond giving its value (a store, an atomic, a
-    /// call that writes): every lane then does it for itself.
-    fn effect(&self, i: u32) -> bool {
-        match &self.insts[i as usize].op {
-            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => super::opt::effect(&self.funcs[*f as usize]) == super::opt::Effect::Writes,
-            _ => false,
-        }
-    }
-
     /// Whether every value read is defined where it is read (in a block dominating the
     /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
     fn well_formed(&self) -> Result<(), Why> {
-        let (rpo, preds, idom) = self.analyze();
+        let (rpo, mut preds, idom) = self.analyze();
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
         for &b in &rpo {
             let blk = &self.blocks[b];
@@ -503,20 +516,24 @@ impl Module {
             V::Inst(x) => place[x as usize].is_some_and(|(d, _)| dominates(d, b)),
             _ => true,
         };
+        let mut from = Vec::new();
         for &b in &rpo {
             let blk = &self.blocks[b];
+            if !blk.phis.is_empty() {
+                preds[b].sort_unstable();
+                preds[b].dedup();
+            }
+            let want = &preds[b];
             for (k, &i) in blk.phis.iter().chain(&blk.body).enumerate() {
                 let inst = &self.insts[i as usize];
                 if let Op::Phi(inc) = &inst.op {
                     if k >= blk.phis.len() {
                         return Err(MALFORMED);
                     }
-                    let mut from: Vec<usize> = inc.iter().map(|x| x.1).collect();
-                    let mut want = preds[b].clone();
+                    from.clear();
+                    from.extend(inc.iter().map(|x| x.1));
                     from.sort_unstable();
-                    want.sort_unstable();
-                    want.dedup();
-                    if from != want || !inc.iter().all(|&(v, q)| at_end(v, q) && self.type_of(v) == inst.ty) {
+                    if &from != want || !inc.iter().all(|&(v, q)| at_end(v, q) && self.type_of(v) == inst.ty) {
                         return Err(MALFORMED);
                     }
                     continue;
@@ -547,10 +564,35 @@ impl Module {
 }
 
 impl Pairing<'_> {
+    #[inline]
+    fn set_map(&mut self, i: u32, pair: [V; 2]) {
+        let idx = i as usize;
+        if idx >= self.map.len() {
+            self.map.resize(idx + 1, None);
+        }
+        self.map[idx] = Some(pair);
+    }
+
+    #[inline]
+    fn has_effect(&self, i: u32) -> bool {
+        match &self.m.insts[i as usize].op {
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+            Op::Call(f, _) => self.func_writes.get(*f as usize).copied().unwrap_or_else(|| {
+                super::opt::effect(&self.m.funcs[*f as usize]) == super::opt::Effect::Writes
+            }),
+            _ => false,
+        }
+    }
+
     /// `v` in the thread's lane `lane` (0: the first, 1: the second).
+    #[inline]
     fn at(&self, v: V, lane: usize) -> V {
         match v {
-            V::Inst(i) => self.map.get(&i).map_or(v, |x| x[lane]),
+            V::Inst(i) => self
+                .map
+                .get(i as usize)
+                .and_then(|x| *x)
+                .map_or(v, |x| x[lane]),
             _ => v,
         }
     }
@@ -558,7 +600,7 @@ impl Pairing<'_> {
     /// One block all 64 lanes run together, starting with `out`; and, when its branch is one
     /// each lane takes for itself, the region behind it.
     fn block(&mut self, b: usize, mut out: Vec<u32>) -> Result<(), Why> {
-        if !self.joins.contains(&b) {
+        if !self.joins[b] {
             // (a join's phis were made per lane with its region)
             let mut phis = Vec::new();
             for i in std::mem::take(&mut self.m.blocks[b].phis) {
@@ -568,7 +610,7 @@ impl Pairing<'_> {
                     let inst = self.m.insts[i as usize].clone();
                     let V::Inst(second) = self.m.make(&mut phis, inst.ty, inst.op) else { unreachable!() };
                     self.later.push((second, 1));
-                    self.map.insert(i, [V::Inst(i), V::Inst(second)]);
+                    self.set_map(i, [V::Inst(i), V::Inst(second)]);
                 }
             }
             self.m.blocks[b].phis = phis;
@@ -594,8 +636,8 @@ impl Pairing<'_> {
         let own = |m: &Module, i: u32| matches!(m.dx_code(i), Some(WAVE_LANE_INDEX | FLAT_THREAD_ID));
         let first_join = self.m.new_block();
         // the second lane's copy, from the instructions as they came
-        let copy: HashMap<usize, usize> = region.iter().map(|&x| (x, self.m.new_block())).collect();
-        let mut local: HashMap<u32, V> = HashMap::new();
+        let copy: FxMap<usize, usize> = region.iter().map(|&x| (x, self.m.new_block())).collect();
+        let mut local: FxMap<u32, V> = FxMap::default();
         for &x in &region {
             let cx = copy[&x];
             for i in self.m.blocks[x].phis.clone() {
@@ -666,19 +708,18 @@ impl Pairing<'_> {
             let first = self.m.make(&mut phis, inst.ty, Op::Phi(a));
             self.m.blocks[first_join].phis = phis;
             self.m.insts[i as usize].op = Op::Phi(b);
-            self.map.insert(i, [first, V::Inst(i)]);
+            self.set_map(i, [first, V::Inst(i)]);
         }
     }
 
     /// One instruction where all 64 lanes are: once if it is uniform and has no effect, else
     /// once per lane of the thread; a wave operation as the 64-lane wave's.
     fn inst(&mut self, i: u32, out: &mut Vec<u32>) -> Result<(), Why> {
-        let inst = self.m.insts[i as usize].clone();
         let code = self.m.dx_code(i);
-        if let (Some(WAVE_LANE_INDEX | FLAT_THREAD_ID), _) = (code, &inst.op) {
+        if matches!(code, Some(WAVE_LANE_INDEX | FLAT_THREAD_ID)) {
             return Ok(()); // named before (`map`)
         }
-        if let Op::Extract(V::Inst(agg), k) = inst.op
+        if let Op::Extract(V::Inst(agg), k) = self.m.insts[i as usize].op
             && let Some(&halves) = self.ballots.get(&agg)
         {
             // dword 0 is the first lanes' ballot, dword 1 the second lanes'
@@ -686,28 +727,40 @@ impl Pairing<'_> {
             out.push(i);
             return Ok(());
         }
-        if let (Some(code @ WAVE_IS_FIRST_LANE..=WAVE_PREFIX_OP), Op::Call(f, args)) = (code, &inst.op) {
-            return self.wave_op(i, code, *f, args, inst.ty, out);
+        if let (Some(code @ WAVE_IS_FIRST_LANE..=WAVE_PREFIX_OP), Op::Call(f, args)) =
+            (code, &self.m.insts[i as usize].op)
+        {
+            let f = *f;
+            let ty = self.m.insts[i as usize].ty;
+            let args = args.clone();
+            return self.wave_op(i, code, f, &args, ty, out);
         }
-        let (mut a, mut b) = (inst.op.clone(), inst.op);
-        map_operands(&mut a, |v| *v = self.at(*v, 0));
-        map_operands(&mut b, |v| *v = self.at(*v, 1));
-        let twice = self.m.effect(i) || {
-            let mut differ = false;
-            let mut second = Vec::new();
-            for_each_operand(&b, |v| second.push(v));
-            let mut k = 0;
-            for_each_operand(&a, |v| {
-                differ |= second[k] != v;
-                k += 1;
-            });
-            differ
-        };
-        self.m.insts[i as usize].op = a;
-        out.push(i);
+        let mut differ = false;
+        for_each_operand(&self.m.insts[i as usize].op, |v| {
+            differ |= self.at(v, 0) != self.at(v, 1);
+        });
+        let twice = self.has_effect(i) || differ;
+        let ty = self.m.insts[i as usize].ty;
         if twice {
-            let second = self.m.make(out, inst.ty, b);
-            self.map.insert(i, [V::Inst(i), second]);
+            let mut b = self.m.insts[i as usize].op.clone();
+            let map = &self.map;
+            let at = |v: V, lane: usize| match v {
+                V::Inst(x) => map.get(x as usize).and_then(|p| *p).map_or(v, |p| p[lane]),
+                _ => v,
+            };
+            map_operands(&mut self.m.insts[i as usize].op, |v| *v = at(*v, 0));
+            map_operands(&mut b, |v| *v = at(*v, 1));
+            out.push(i);
+            let second = self.m.make(out, ty, b);
+            self.set_map(i, [V::Inst(i), second]);
+        } else {
+            let map = &self.map;
+            let at = |v: V| match v {
+                V::Inst(x) => map.get(x as usize).and_then(|p| *p).map_or(v, |p| p[0]),
+                _ => v,
+            };
+            map_operands(&mut self.m.insts[i as usize].op, |v| *v = at(*v));
+            out.push(i);
         }
         Ok(())
     }
@@ -756,7 +809,7 @@ impl Pairing<'_> {
                 let lane = args.get(2).copied().ok_or(NOT_KNOWN)?;
                 if xa == xb {
                     // every lane holds it
-                    self.map.insert(i, [xa, xa]);
+                    self.set_map(i, [xa, xa]);
                     return Ok(());
                 }
                 let (i1t, i32t) = (self.m.int(1), self.m.int(32));
@@ -771,7 +824,7 @@ impl Pairing<'_> {
                 let (la, lb) = (self.at(lane, 0), self.at(lane, 1));
                 let a = read(self, la);
                 let b = if la == lb { a } else { read(self, lb) };
-                self.map.insert(i, [a, b]);
+                self.set_map(i, [a, b]);
             }
             WAVE_ACTIVE_OP | WAVE_ACTIVE_BIT => {
                 self.m.insts[i as usize].op = with(xa);
@@ -802,7 +855,7 @@ impl Pairing<'_> {
                     (WAVE_ACTIVE_BIT, 2) => self.m.make(out, ty, Op::Bin(Bin::Xor, a, b)),
                     _ => return Err(REDUCTION),
                 };
-                self.map.insert(i, [both, both]);
+                self.set_map(i, [both, both]);
             }
             WAVE_PREFIX_OP => {
                 self.m.insts[i as usize].op = with(xa);
@@ -820,7 +873,7 @@ impl Pairing<'_> {
                 let total = self.m.make(out, ty, Op::Call(g, vec![k, xa, sum, sign]));
                 let below = self.m.make(out, ty, with(xb));
                 let second = self.m.make(out, ty, Op::Bin(Bin::Add, total, below));
-                self.map.insert(i, [V::Inst(i), second]);
+                self.set_map(i, [V::Inst(i), second]);
             }
             _ => return Err(NOT_KNOWN),
         }

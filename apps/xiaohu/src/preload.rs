@@ -214,12 +214,43 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
 }
 
 /// Runs `xiaohu preload`: compiles any missing cached D3D12 pipeline blobs from
-/// `created-pipelines.bin` + `created-shaders.bin` using stock `HostPipeline::new`.
-pub fn run(jobs: Option<usize>, again: bool) -> Result<()> {
+/// `created-pipelines.bin` + `created-shaders.bin` using stock `HostPipeline`.
+pub fn run(jobs: Option<usize>, again: bool, used: bool, all: bool) -> Result<()> {
     let cache_dir = resolve_cache_dir()?;
     let shaders_dir = cache_dir.join("shaders");
     let pipelines_dir = cache_dir.join("pipelines");
     let listed_file = pipelines_dir.join("created-pipelines.bin");
+
+    let used_only = if all {
+        false
+    } else if used {
+        true
+    } else {
+        std::env::var("VICTORY_PRELOAD_USED")
+            .or_else(|_| std::env::var("XIAOHU_PRELOAD_USED"))
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    };
+
+    #[cfg(windows)]
+    {
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "victory.exe".to_owned());
+        if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own)
+            && heap_mb.is_none_or(|mb| mb <= 512)
+        {
+            let mb = heap_mb.unwrap_or(512);
+            tracing::info!(
+                heap_mb = mb,
+                "preload: NVIDIA shader heap is <= 512 MiB; consider `victory.exe nv-profile --mb 2048` (or Fix-NVIDIA-ShaderHeap.cmd)"
+            );
+            println!(
+                "[preload] Advisory: NVIDIA shader heap is {mb} MiB (<= 512 MiB default); run `victory.exe nv-profile --mb 2048` (or Fix-NVIDIA-ShaderHeap.cmd) for smoother compilation and stability."
+            );
+        }
+    }
 
     xiaohu_hle::modules::d3d12x::use_shader_cache(shaders_dir);
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -239,6 +270,7 @@ pub fn run(jobs: Option<usize>, again: bool) -> Result<()> {
         xiaohu_hle::modules::d3d12x::PreloadOptions {
             jobs,
             force: again,
+            used_only,
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

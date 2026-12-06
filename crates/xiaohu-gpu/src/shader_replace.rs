@@ -29,9 +29,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
-use xiaohu_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
+use xiaohu_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, USER_RTAS_HEAP, is_rtas_slot};
 use xiaohu_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
     USER_GROUP_BASE, UserData,
@@ -157,6 +157,8 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free fast-path: false until at least one heap-structure replacement is applied.
+static HAS_HEAP: AtomicBool = AtomicBool::new(false);
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -179,6 +181,138 @@ struct Interface {
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     files().get(&(hash.to_owned(), stage))
+}
+
+/// NVIDIA PCI vendor ID (`0x10DE`).
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Replacement hash skipped on native Windows NVIDIA 616.x–621.x drivers due to
+/// a driver DXIL compiler OOM crash/hang during compute PSO creation.
+const NVIDIA_616_OOM_HASH: &str = "191ecaed66eea3b1";
+const NVIDIA_616_OOM_STAGE: &str = "compute";
+
+/// Extracts the 5-digit NVIDIA Windows driver version (e.g. `61742` for `617.42`,
+/// `56636` for `566.36`) from the 64-bit WDDM UMD version returned by
+/// `IDXGIAdapter::CheckInterfaceSupport(&IDXGIDevice::IID)`.
+///
+/// Windows packs four 16-bit fields `A.B.C.D` into `LARGE_INTEGER`:
+/// `A = ver >> 48`, `B = (ver >> 32) & 0xFFFF`, `C = (ver >> 16) & 0xFFFF`,
+/// `D = ver & 0xFFFF`. NVIDIA encodes its release branch in `C` (`C >= 10`, e.g.
+/// `32.0.16.1742` -> `(16 - 10) * 10000 + 1742 = 61742`).
+fn parse_nvidia_umd_version(umd_version: u64) -> Option<u32> {
+    let hi_word = ((umd_version >> 16) & 0xFFFF) as u32;
+    let lo_word = (umd_version & 0xFFFF) as u32;
+    if hi_word < 10 || lo_word >= 10_000 {
+        return None;
+    }
+    Some((hi_word - 10) * 10_000 + lo_word)
+}
+
+/// Whether a 5-digit NVIDIA Windows driver version falls in the `616.00..621.00`
+/// range known to OOM/hang in the driver shader compiler on `191ecaed66eea3b1.compute`.
+fn is_nvidia_616_oom_driver(version: u32) -> bool {
+    (61_600..62_100).contains(&version)
+}
+
+/// Queries the native Windows NVIDIA driver version (5-digit integer, e.g.
+/// `61742` for `617.42`) for the active hardware adapter, or `None` when not on
+/// native Windows NVIDIA (including Wine/Proton or non-NVIDIA GPUs).
+fn native_nvidia_driver_version() -> Option<u32> {
+    static VERSION: OnceLock<Option<u32>> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        if crate::host::on_wine() {
+            return None;
+        }
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+        };
+        use windows::core::Interface;
+
+        let check_adapter = |adapter: &IDXGIAdapter1| -> Option<u32> {
+            // SAFETY: plain DXGI descriptor and UMD version queries on a live adapter.
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.VendorId != NVIDIA_VENDOR_ID {
+                return None;
+            }
+            // SAFETY: `CheckInterfaceSupport` returns the 64-bit UMD driver version.
+            let ver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()?;
+            parse_nvidia_umd_version(ver as u64)
+        };
+
+        if let Some((adapter, _, _, _)) = crate::dxgi::hardware_adapter_with_luid() {
+            return check_adapter(&adapter);
+        }
+
+        // Fallback: enumerate adapters directly via `CreateDXGIFactory1`.
+        // SAFETY: plain DXGI factory enumeration.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        for i in 0.. {
+            // SAFETY: plain DXGI adapter enumeration.
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+                break;
+            };
+            if let Some(ver) = check_adapter(&adapter) {
+                return Some(ver);
+            }
+        }
+        None
+    })
+}
+
+/// Whether `XIAOHU_FORCE_191ECAED=1` / `VICTORY_FORCE_191ECAED=1` explicitly
+/// overrides the NVIDIA 616.x–621.x driver OOM skip.
+fn force_191ecaed() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| {
+        ["XIAOHU_FORCE_191ECAED", "VICTORY_FORCE_191ECAED"]
+            .into_iter()
+            .any(|v| std::env::var_os(v).is_some_and(|val| val == "1"))
+    })
+}
+
+/// Returns `Some(driver_version)` when the `(hash, stage)` replacement must be
+/// skipped on the current host driver (currently `191ecaed66eea3b1.compute` on
+/// native Windows NVIDIA `616.00..621.00`, unless forced on).
+fn skipped_driver_version(hash: &str, stage: &str) -> Option<u32> {
+    if hash != NVIDIA_616_OOM_HASH || stage != NVIDIA_616_OOM_STAGE {
+        return None;
+    }
+    if force_191ecaed() {
+        return None;
+    }
+    let ver = native_nvidia_driver_version()?;
+    is_nvidia_616_oom_driver(ver).then_some(ver)
+}
+
+/// Like [`skipped_driver_version`], logging a one-time explanation when the
+/// replacement is skipped.
+fn skip_for_driver(hash: &str, stage: &str) -> bool {
+    let Some(ver) = skipped_driver_version(hash, stage) else {
+        return false;
+    };
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            hash,
+            stage,
+            nvidia_driver = format_args!("{}.{:02}", ver / 100, ver % 100),
+            "shader replacement skipped: avoiding NVIDIA 616.x-621.x driver compiler OOM; \
+             falling back to generic translation (set XIAOHU_FORCE_191ECAED=1 to force)"
+        );
+    }
+    true
+}
+
+/// Whether an active replacement shader will be applied for `(hash, stage)`
+/// under the current runtime settings (including `hw_rt()` and driver workarounds).
+pub fn has_active_replacement(hash: &str, stage: &str) -> bool {
+    let Some(f) = file(hash, stage) else {
+        return false;
+    };
+    if f.is_rt() && !xiaohu_shader::emit::hw_rt() {
+        return false;
+    }
+    !skip_for_driver(hash, stage)
 }
 
 /// Reads the folder, once. Called at the start of `xiaohu run`, `preload`, and
@@ -601,11 +735,32 @@ fn fnv1(bytes: &[u8]) -> u64 {
 /// translation are cleared first when `views` is non-empty so that the
 /// replacement's own `.views` slot order always wins without false conflicts.
 fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
-    let mut with = host.clone();
+    // Avoid cloning the potentially large translated DXIL buffer, which `apply`
+    // immediately overwrites with `file.bytes`.
+    let mut with = HostShader {
+        stage: host.stage,
+        dxil: Vec::new(),
+        user_data: host.user_data.clone(),
+        samplers: host.samplers.clone(),
+        static_samplers: host.static_samplers.clone(),
+        root_cbvs: host.root_cbvs.clone(),
+        root_srvs: host.root_srvs.clone(),
+        root_uavs: host.root_uavs.clone(),
+        root_indexed_views: host.root_indexed_views.clone(),
+        half_views: host.half_views.clone(),
+        half_accesses: host.half_accesses,
+        lds_meetings: host.lds_meetings,
+        constant_reads: host.constant_reads.clone(),
+        slot_views: host.slot_views.clone(),
+    };
     if !views.is_empty() {
         let rtas_end = USER_RTAS + u32::from(RTAS_VIEWS);
-        with.user_data
-            .retain(|u| !matches!(u.root, RootType::Other(n) if (USER_RTAS..rtas_end).contains(&n)));
+        with.user_data.retain(|u| {
+            !matches!(
+                u.root,
+                RootType::Other(n) if (USER_RTAS..rtas_end).contains(&n) || n == USER_RTAS_HEAP
+            )
+        });
         with.root_srvs.retain(|&s| !is_rtas_slot(s));
     }
     for v in views {
@@ -636,6 +791,9 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
     if file.is_rt() && !xiaohu_shader::emit::hw_rt() {
+        return None;
+    }
+    if skip_for_driver(hash, stage) {
         return None;
     }
     let with = match with_views(host, &file.views) {
@@ -691,6 +849,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         if !heap.iter().any(|h| h == hash) {
             heap.push(hash.to_owned());
         }
+        HAS_HEAP.store(true, Release);
     }
     tracing::info!(
         hash,
@@ -716,6 +875,9 @@ pub fn untranslated(hash: &str, stage: &str) {
         return;
     };
     if file.is_rt() && !xiaohu_shader::emit::hw_rt() {
+        return;
+    }
+    if skip_for_driver(hash, stage) {
         return;
     }
     if file.interface.is_some() {
@@ -750,6 +912,9 @@ pub fn untranslated(hash: &str, stage: &str) {
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
     if file.is_rt() && !xiaohu_shader::emit::hw_rt() {
+        return None;
+    }
+    if skip_for_driver(hash, stage) {
         return None;
     }
     let f = file.interface.as_ref()?;
@@ -848,7 +1013,47 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
+    if !HAS_HEAP.load(Acquire) {
+        return false;
+    }
     HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+}
+
+/// Deterministic 32-byte digest of all active replacement shaders (paths,
+/// bytecode, `.views` / `.interface` metadata, and `hw_rt()` state). Used by
+/// the pipeline warm-skip manifest so any change in `shader-replace/`
+/// invalidates cached pipeline-key -> blob-name mappings automatically.
+pub(crate) fn digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let hw_rt = xiaohu_shader::emit::hw_rt();
+        let mut h = blake3::Hasher::new();
+        h.update(b"xiaohu-shader-replace-digest-v1\0");
+        h.update(&[u8::from(hw_rt)]);
+        let mut entries: Vec<(&(String, &'static str), &File)> = files().iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for ((hash, stage), file) in entries {
+            if file.is_rt() && !hw_rt {
+                continue;
+            }
+            if skipped_driver_version(hash, stage).is_some() {
+                continue;
+            }
+            h.update(hash.as_bytes());
+            h.update(b":");
+            h.update(stage.as_bytes());
+            h.update(b"\0");
+            h.update(&(file.bytes.len() as u64).to_le_bytes());
+            h.update(&file.bytes);
+            h.update(&[u8::from(file.heap), u8::from(file.interface.is_some())]);
+            h.update(&(file.views.len() as u32).to_le_bytes());
+            for v in &file.views {
+                h.update(&[v.k, v.slot, u8::from(v.positions)]);
+                h.update(&v.dword.to_le_bytes());
+            }
+        }
+        *h.finalize().as_bytes()
+    })
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -858,6 +1063,7 @@ pub fn counts() -> [u64; 3] {
 }
 
 /// The diagnostics report's line.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     let [replaced, refused, untranslated] = counts();
     let without_translation = WITHOUT.load(Relaxed);
@@ -885,6 +1091,7 @@ mod tests {
                 UserData { index: 0, slot: 0, root: RootType::Table, dword: 0 },
                 UserData { index: 1, slot: 1, root: RootType::Other(USER_RTAS), dword: 8 },
                 UserData { index: 2, slot: 1, root: RootType::Other(USER_RTAS + 1), dword: 24 },
+                UserData { index: 3, slot: 0, root: RootType::Other(USER_RTAS_HEAP), dword: 0 },
             ],
             samplers: Vec::new(),
             static_samplers: Vec::new(),
@@ -908,12 +1115,57 @@ mod tests {
         assert!(out.root_uavs.contains(&crate::rt::SLOT_INSTANCES));
         assert!(out.root_uavs.contains(&crate::rt::SLOT_POOL));
         assert!(out.root_uavs.contains(&SLOT_RT_COUNTS));
+        assert!(
+            !out.user_data.iter().any(|u| u.root == RootType::Other(USER_RTAS_HEAP)),
+            "USER_RTAS_HEAP should be stripped when replacement declares its own .views"
+        );
         let k0 = out
             .user_data
             .iter()
             .find(|u| u.root == RootType::Other(USER_RTAS))
             .expect("k=0 user data");
         assert_eq!((k0.slot, k0.dword), (1, 24));
+    }
+
+    #[test]
+    fn nvidia_umd_version_parsing_and_oom_range() {
+        let pack = |a: u64, b: u64, c: u64, d: u64| (a << 48) | (b << 32) | (c << 16) | d;
+
+        // 32.0.16.1742 -> 617.42 (affected)
+        let v61742 = parse_nvidia_umd_version(pack(32, 0, 16, 1742)).expect("617.42");
+        assert_eq!(v61742, 61_742);
+        assert!(is_nvidia_616_oom_driver(v61742));
+
+        // Range boundaries: 616.00..621.00
+        let v61599 = parse_nvidia_umd_version(pack(32, 0, 16, 1599)).expect("615.99");
+        assert_eq!(v61599, 61_599);
+        assert!(!is_nvidia_616_oom_driver(v61599));
+
+        let v61600 = parse_nvidia_umd_version(pack(32, 0, 16, 1600)).expect("616.00");
+        assert_eq!(v61600, 61_600);
+        assert!(is_nvidia_616_oom_driver(v61600));
+
+        let v62099 = parse_nvidia_umd_version(pack(32, 0, 16, 2099)).expect("620.99");
+        assert_eq!(v62099, 62_099);
+        assert!(is_nvidia_616_oom_driver(v62099));
+
+        let v62100 = parse_nvidia_umd_version(pack(32, 0, 16, 2100)).expect("621.00");
+        assert_eq!(v62100, 62_100);
+        assert!(!is_nvidia_616_oom_driver(v62100));
+
+        // 5xx and 7xx branches are unaffected
+        let v56636 = parse_nvidia_umd_version(pack(32, 0, 15, 6636)).expect("566.36");
+        assert_eq!(v56636, 56_636);
+        assert!(!is_nvidia_616_oom_driver(v56636));
+
+        let v70100 = parse_nvidia_umd_version(pack(33, 0, 17, 100)).expect("701.00");
+        assert_eq!(v70100, 70_100);
+        assert!(!is_nvidia_616_oom_driver(v70100));
+
+        // Malformed / non-NVIDIA encodings rejected cleanly
+        assert_eq!(parse_nvidia_umd_version(0), None);
+        assert_eq!(parse_nvidia_umd_version(pack(32, 0, 9, 1742)), None);
+        assert_eq!(parse_nvidia_umd_version(pack(32, 0, 16, 10_000)), None);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 
@@ -11,11 +12,20 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter.id(), converter.version(), &[input])
+    }
+
+    /// Streams `parts` directly into the content hash without concatenating them
+    /// into a temporary buffer; produces the exact same key as [`Self::new`] on
+    /// the concatenated bytes.
+    pub fn from_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        h.update(&version.to_le_bytes());
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -28,6 +38,7 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    shards_ready: std::sync::Arc<OnceLock<()>>,
 }
 
 impl Cache {
@@ -36,12 +47,81 @@ impl Cache {
         let root = root.into();
         xiaohu_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache {
+            root,
+            shards_ready: std::sync::Arc::new(OnceLock::new()),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
         self.root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Pre-creates `00`..`ff` shard directories once so writers never call
+    /// `create_dir_all` on every cache miss.
+    pub fn ensure_shard_dirs(&self) {
+        self.shards_ready.get_or_init(|| {
+            let _ = std::fs::create_dir_all(&self.root);
+            for b in 0u8..=255 {
+                let sub = self.root.join(format!("{b:02x}"));
+                if !sub.is_dir() {
+                    let _ = std::fs::create_dir_all(&sub);
+                }
+            }
+        });
+    }
+
+    /// Reads the cached bytes for `key` directly in a single filesystem call
+    /// (without a separate `is_file()` stat beforehand).
+    pub fn read_bytes(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        std::fs::read(self.path_for(key)).ok()
+    }
+
+    /// Atomically writes `output` for `key` via a unique temporary file and
+    /// rename so concurrent readers never observe partial output.
+    pub fn write_bytes(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
+        self.ensure_shard_dirs();
+        let path = self.path_for(key);
+        let dir = path.parent().expect("hashed path has a parent");
+        let tmp = tempfile_in(dir);
+        let write_once = |tmp: &Path| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(tmp)?;
+            file.write_all(output)
+        };
+        let written = write_once(&tmp).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let _ = std::fs::create_dir_all(dir);
+                write_once(&tmp)
+            } else {
+                Err(e)
+            }
+        });
+        let published = written.and_then(|()| match std::fs::rename(&tmp, &path) {
+            Ok(()) => Ok(()),
+            Err(_) if path.is_file() => {
+                let _ = std::fs::remove_file(&tmp);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        });
+        if published.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        published?;
+        Ok(())
+    }
+
+    /// Removes a corrupt or unreadable entry for `key`, ignoring errors.
+    pub fn remove(&self, key: &CacheKey) {
+        let _ = std::fs::remove_file(self.path_for(key));
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -59,21 +139,7 @@ impl Cache {
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let _zone = xiaohu_tracy::zone!("cache: write");
-        let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output.
-        let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let written = file.write_all(&output);
-        drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        published?;
+        self.write_bytes(&key, &output)?;
         Ok(path)
     }
 }

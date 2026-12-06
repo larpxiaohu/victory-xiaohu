@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -24,6 +24,8 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub mod foxhound;
+pub(crate) mod fox_input;
 pub mod mouse;
 mod playstation;
 mod script;
@@ -99,8 +101,31 @@ const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 32;
+const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+const FAST_POLL: Duration = Duration::from_millis(4);
+/// Minimum spacing between on-demand `GetCurrentReading` fallback refreshes
+/// so intra-frame duplicate reads do not double-drain raw mouse deltas.
+const FRESH_FALLBACK_MIN_US: u64 = 4_000;
+
+/// Fast input mode (default ON; `VICTORY_INPUT_FAST=0` reverts to 8 ms polling
+/// and 25 ms FoxHound smoothing): 4 ms poll cadence, on-demand `GetCurrentReading`
+/// refresh, dedicated `victory-rawinput` thread, and 8 ms/12 ms FoxHound smoothing.
+pub(super) fn fast_input() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| std::env::var_os("VICTORY_INPUT_FAST").is_none_or(|v| v != "0"))
+}
+
+fn poll_interval_for(fast: bool) -> Duration {
+    if fast { FAST_POLL } else { POLL }
+}
+
+/// Whether the title sees one pad that is always connected (`FALLBACK`),
+/// merging every host pad and M&K/keyboard input via max-abs [`merged`]
+/// (default ON; `VICTORY_ONE_PAD=0` exposes each host pad slot separately).
+fn one_pad() -> bool {
+    std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -231,9 +256,14 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    if mouse::mnk_enabled() {
-        return mouse::mnk_pad(keys);
+    match mouse::mnk_backend() {
+        mouse::MnkBackend::FoxHound | mouse::MnkBackend::Mapper => fox_input::sample(keys),
+        mouse::MnkBackend::Standard => mouse::mnk_pad(keys),
+        mouse::MnkBackend::Off => fixed_fallback(keys),
     }
+}
+
+fn fixed_fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -255,18 +285,18 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
-/// A pad with the keyboard's stand-in state on top: its buttons added, and
-/// a trigger or stick the keys drive taking the keys' value while held.
-fn with_keys(pad: PadState, keys: &PadState) -> PadState {
-    let or = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
+/// Two pads merged as one: buttons ORed, each trigger and stick axis taking
+/// whichever side is pushed further from rest (max-abs).
+fn merged(a: PadState, b: PadState) -> PadState {
+    let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
     PadState {
-        buttons: pad.buttons | keys.buttons,
-        left_trigger: or(pad.left_trigger, keys.left_trigger),
-        right_trigger: or(pad.right_trigger, keys.right_trigger),
-        left_x: or(pad.left_x, keys.left_x),
-        left_y: or(pad.left_y, keys.left_y),
-        right_x: or(pad.right_x, keys.right_x),
-        right_y: or(pad.right_y, keys.right_y),
+        buttons: a.buttons | b.buttons,
+        left_trigger: further(a.left_trigger, b.left_trigger),
+        right_trigger: further(a.right_trigger, b.right_trigger),
+        left_x: further(a.left_x, b.left_x),
+        left_y: further(a.left_y, b.left_y),
+        right_x: further(a.right_x, b.right_x),
+        right_y: further(a.right_y, b.right_y),
     }
 }
 
@@ -445,8 +475,9 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index < PADS {
+            // Low and high frequency (plus trigger motors for PlayStation adaptive triggers).
+            // Include `FALLBACK` so `VICTORY_ONE_PAD=1` forwards rumble/triggers to host pads.
+            rumble_motors: if index <= FALLBACK {
                 if playstation::enabled() { 0xF } else { 0x3 }
             } else {
                 0
@@ -573,6 +604,10 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Last polled host pad states, reused by on-demand `GetCurrentReading` refresh.
+    last_pads: [Option<PadState>; PADS],
+    /// Timestamp (microseconds) of the last `FALLBACK` sample.
+    last_fallback_us: u64,
 }
 
 pub struct Hub {
@@ -587,6 +622,11 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Bitmask of currently connected host pad slots (`0..PADS`), for routing
+    /// `FALLBACK` rumble in `VICTORY_ONE_PAD=1` mode without locking `source`.
+    connected_pads: AtomicU8,
+    /// Whether the title sees one unified always-connected pad (`VICTORY_ONE_PAD=1`).
+    one_pad: bool,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -610,7 +650,7 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>) -> &'static Hub {
+    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -619,12 +659,16 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            connected_pads: AtomicU8::new(0),
+            one_pad,
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                last_pads: [None; PADS],
+                last_fallback_us: 0,
             }),
             returned: Condvar::new(),
         }));
@@ -640,15 +684,16 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source);
+        let hub = Hub::new(source, one_pad());
         xiaohu_gpu::on_every_report(stats::report);
         xiaohu_gpu::queue::on_present(stats::presented);
         hub.poll();
+        let interval = poll_interval_for(fast_input());
         std::thread::spawn(move || {
             xiaohu_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(interval);
                 hub.poll();
             }
         });
@@ -700,8 +745,14 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        let mask = pads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.is_some().then_some(1u8 << i))
+            .fold(0u8, |a, b| a | b);
+        self.connected_pads.store(mask, Ordering::Relaxed);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
-        let events = self.state().poll(&self.devices, pads, keys);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
         stats::polled();
         self.deliver(events);
     }
@@ -745,35 +796,79 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
+        one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let any_pad = pads.iter().any(Option::is_some);
+        self.last_pads = pads;
+        self.last_fallback_us = now;
+
+        let muted = crate::settings::is_open() || xiaohu_gpu::pipeline::holding_input();
+        if muted {
+            mouse::clear_motion();
+        }
         // Until a host pad has pressed something: with a pad in the user's
-        // hands the keyboard is a keyboard — unless MnK was explicitly forced
-        // (`VICTORY_MNK=1` / `XIAOHU_CONTROLS=mnk`).
-        let typed = if mouse::controls_mode() != mouse::ControlsMode::Mnk
-            && HOST_PAD_USED.load(Ordering::Relaxed)
-        {
+        // hands the keyboard is a keyboard — unless M&K is explicitly enabled
+        // (`VICTORY_MNK=1|foxhound|mapper` / `XIAOHU_CONTROLS=mnk`).
+        let typed = if muted || (!mouse::mnk_enabled() && HOST_PAD_USED.load(Ordering::Relaxed)) {
             PadState::default()
         } else {
             fallback(&keys)
         };
+        // Block raw keyboard pass-through when the M&K virtual pad is active so
+        // the title never double-processes raw keyboard input alongside the pad.
+        let title_keys = if mouse::mnk_enabled() {
+            Vec::new()
+        } else {
+            keys
+        };
+        if one_pad {
+            let pad = pads.into_iter().flatten().fold(typed, merged);
+            for slot in 0..PADS {
+                self.update(devices, slot, None, now, &mut events);
+            }
+            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+            self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
+            return events;
+        }
+        let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
-            // The keyboard also presses every connected pad: hosts list
-            // pads that press nothing (a keyboard's analog-joystick
-            // interface, a virtual copy of a pad), and with one listed the
-            // stand-in is gone, so a title waiting on "its" pad (at its
-            // start screen) never heard the keyboard.
-            let pad = pad.map(|p| with_keys(p, &typed));
+            let pad = pad.map(|p| merged(p, typed));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then_some(Value::Pad(typed));
         self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
         events
+    }
+
+    /// On-demand `FALLBACK` pad refresh on `GetCurrentReading`: drains freshly
+    /// arrived raw mouse/keyboard state without touching XInput, rate-limited by
+    /// `FRESH_FALLBACK_MIN_US` so duplicate reads in one frame never double-drain.
+    fn refresh_fallback_at(
+        &mut self,
+        devices: &[Device; DEVICES],
+        one_pad: bool,
+        ts: u64,
+        sample_fb: impl FnOnce() -> PadState,
+    ) -> bool {
+        if !self.slots[FALLBACK].connected
+            || ts.saturating_sub(self.last_fallback_us) < FRESH_FALLBACK_MIN_US
+        {
+            return false;
+        }
+        let fb = sample_fb();
+        let pad = if one_pad {
+            self.last_pads.into_iter().flatten().fold(fb, merged)
+        } else {
+            fb
+        };
+        let mut ignored = Vec::new();
+        self.update(devices, FALLBACK, Some(Value::Pad(pad)), ts, &mut ignored);
+        self.last_fallback_us = ts;
+        true
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -906,7 +1001,20 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
-    let state = hub.state();
+    let mut state = hub.state();
+    if fast_input()
+        && kind & GAMEPAD_KIND != 0
+        && mouse::mnk_enabled()
+        && !crate::settings::is_open()
+        && !xiaohu_gpu::pipeline::holding_input()
+        && (device.is_null() || hub.index(device) == Some(FALLBACK))
+    {
+        let ts = now();
+        state.refresh_fallback_at(&hub.devices, hub.one_pad, ts, || {
+            let keys = host::keys();
+            fallback(&keys)
+        });
+    }
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1253,7 +1361,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    if device.index >= PADS {
+    let hub = device.hub();
+    let one_pad = hub.one_pad;
+    if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
@@ -1272,7 +1382,16 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    if one_pad && device.index == FALLBACK {
+        let connected = hub.connected_pads.load(Ordering::Relaxed);
+        for slot in 0..PADS {
+            if connected & (1u8 << slot) != 0 {
+                hub.rumble[slot].store(wanted, Ordering::Relaxed);
+            }
+        }
+    } else {
+        hub.rumble[device.index].store(wanted, Ordering::Relaxed);
+    }
     stats::rumble(asked.elapsed());
 }
 

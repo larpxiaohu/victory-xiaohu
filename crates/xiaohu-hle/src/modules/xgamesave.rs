@@ -136,6 +136,10 @@ fn valid_container(name: &str) -> bool {
 struct Version {
     dir: PathBuf,
     number: u64,
+    /// Highest committed `v{n}` directory number seen in the container (may
+    /// exceed `number` if a newer committed version has an unreadable manifest),
+    /// so the next commit writes `v{highest + 1}` without colliding.
+    highest: u64,
     name: String,
     display: String,
     /// Blob names; blob `i` is the file `i`.
@@ -177,8 +181,12 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
     (out.len() >= 2).then_some(out)
 }
 
-/// The container's newest committed version, if any. Removes what a crash
-/// left: unfinished versions and older ones.
+/// The container's newest readable committed version, if any. Removes
+/// unfinished `.new` directories and committed versions strictly older than
+/// the newest readable version; if a newer version has an unreadable or
+/// corrupt manifest, falls back cleanly to the newest readable older version
+/// and tracks `highest` so the next write creates `v{highest + 1}`. Leaves all
+/// committed directories untouched if none parses.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     for entry in std::fs::read_dir(dir)?.flatten() {
@@ -191,24 +199,54 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         }
     }
     committed.sort_unstable();
-    let Some(&number) = committed.last() else {
+    let Some(&highest) = committed.last() else {
         return Ok(None);
     };
-    for old in &committed[..committed.len() - 1] {
-        std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
-    }
-    let version = dir.join(format!("v{number}"));
     let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad save manifest");
-    let mut names = parse_manifest(&std::fs::read(version.join(MANIFEST))?).ok_or_else(bad)?;
-    let blobs = names.split_off(2);
-    let [name, display] = <[String; 2]>::try_from(names).map_err(|_| bad())?;
-    Ok(Some(Version {
-        dir: version,
-        number,
-        name,
-        display,
-        blobs,
-    }))
+    let mut last_err = None;
+    for &number in committed.iter().rev() {
+        let version = dir.join(format!("v{number}"));
+        let bytes = match std::fs::read(version.join(MANIFEST)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(
+                    dir = %version.display(),
+                    %e,
+                    "game save: unreadable manifest, trying older version"
+                );
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let Some(mut names) = parse_manifest(&bytes) else {
+            tracing::warn!(
+                dir = %version.display(),
+                "game save: corrupt manifest, trying older version"
+            );
+            last_err = Some(bad());
+            continue;
+        };
+        let blobs = names.split_off(2);
+        let Ok([name, display]) = <[String; 2]>::try_from(names) else {
+            last_err = Some(bad());
+            continue;
+        };
+        // Only remove versions strictly older than the newest readable version.
+        for &old in &committed {
+            if old < number {
+                let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            }
+        }
+        return Ok(Some(Version {
+            dir: version,
+            number,
+            highest,
+            name,
+            display,
+            blobs,
+        }));
+    }
+    Err(last_err.unwrap_or_else(bad))
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -461,12 +499,20 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.number + 1);
+        let number = current.as_ref().map_or(1, |v| v.highest + 1);
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
+            if old.number < old.highest {
+                tracing::info!(
+                    dir = %self.dir.display(),
+                    recovered = old.number,
+                    next = number,
+                    "game save: committed new version past unreadable directory"
+                );
+            }
             let _ = std::fs::remove_dir_all(&old.dir);
         }
         S_OK
@@ -922,3 +968,84 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_save_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-xgamesave-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn corrupt_newest_manifest_falls_back_to_valid_older_version() {
+        let root = temp_save_dir("recover");
+        let dir = container_dir(&root, "slot0");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Commit v0 (oldest), v1 (valid fallback), and v2 (newest).
+        commit(&dir, 0, "slot0", "Slot 0", &[("save", Source::Data(b"v0"))]).unwrap();
+        commit(&dir, 1, "slot0", "Slot 0", &[("save", Source::Data(b"v1-good"))]).unwrap();
+        commit(&dir, 2, "slot0", "Slot 0", &[("save", Source::Data(b"v2-partial"))]).unwrap();
+        // Corrupt v2/manifest to simulate a crash/power-loss corruption.
+        std::fs::write(dir.join("v2").join(MANIFEST), b"\xFF\xFF\xFF").unwrap();
+
+        let recovered = current(&dir)
+            .expect("current must recover v1")
+            .expect("v1 must exist");
+        assert_eq!(recovered.number, 1);
+        assert_eq!(recovered.highest, 2);
+        assert_eq!(recovered.dir, dir.join("v1"));
+        assert_eq!(std::fs::read(recovered.blob(0)).unwrap(), b"v1-good");
+        // Strictly older v0 is cleaned up; valid v1 and unreadable v2 are kept.
+        assert!(!dir.join("v0").exists());
+        assert!(dir.join("v1").is_dir());
+        assert!(dir.join("v2").is_dir());
+
+        // Next update commits v3 (highest + 1) cleanly without colliding with v2.
+        let update = Update {
+            name: "slot0".into(),
+            dir: dir.clone(),
+            display: Some("Slot 0".into()),
+            changes: vec![("save".into(), Some(b"v3-fresh".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert!(dir.join("v3").is_dir());
+
+        let latest = current(&dir).unwrap().unwrap();
+        assert_eq!(latest.number, 3);
+        assert_eq!(latest.highest, 3);
+        assert_eq!(std::fs::read(latest.blob(0)).unwrap(), b"v3-fresh");
+        assert!(!dir.join("v2").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_corrupt_manifests_leave_directories_untouched() {
+        let root = temp_save_dir("all-corrupt");
+        let dir = container_dir(&root, "slot1");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        commit(&dir, 1, "slot1", "Slot 1", &[("save", Source::Data(b"v1"))]).unwrap();
+        commit(&dir, 2, "slot1", "Slot 1", &[("save", Source::Data(b"v2"))]).unwrap();
+        std::fs::write(dir.join("v1").join(MANIFEST), b"bad").unwrap();
+        std::fs::write(dir.join("v2").join(MANIFEST), b"bad").unwrap();
+
+        assert!(current(&dir).is_err());
+        assert!(dir.join("v1").is_dir());
+        assert!(dir.join("v2").is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

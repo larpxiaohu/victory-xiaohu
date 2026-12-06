@@ -258,6 +258,25 @@ fn camera_reprojection_enabled() -> bool {
     })
 }
 
+fn parse_pace_made(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+/// Whether generated-frame pacing deadlines anchor to GPU fence completion of
+/// the first generated frame (`VICTORY_FG_PACE_MADE=0` /
+/// `XIAOHU_FG_PACE_MADE=0` disables; default ON).
+fn pace_made_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pace_made(env_var("VICTORY_FG_PACE_MADE", "XIAOHU_FG_PACE_MADE").as_deref());
+        tracing::info!(
+            on,
+            "frame generation: fence-anchored pacing (VICTORY_FG_PACE_MADE=0 / XIAOHU_FG_PACE_MADE=0 disables)"
+        );
+        on
+    })
+}
+
 /// Optional DLSS-G motion-vector scale/sign multiplier (`VICTORY_DLSSG_MV=x,y`).
 fn dlssg_mv_multiplier() -> [f32; 2] {
     static MULT: OnceLock<[f32; 2]> = OnceLock::new();
@@ -1034,10 +1053,60 @@ impl Drop for NgxFeature {
 }
 
 /// One of our pictures to show.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shown {
     Generated(usize),
     Kept,
+}
+
+/// GPU fence completion anchor for the current frame's queued pictures: once
+/// `fence_value` (signalled behind `Shown::Generated(0)`) completes on the GPU,
+/// the remaining queued deadlines shift forward by `min(made_at - base, interval / 4)`
+/// so alternating short/long frame times caused by GPU eval latency smooth out.
+#[derive(Clone, Copy)]
+struct PaceAnchor {
+    fence_value: u64,
+    base: Instant,
+    interval: Duration,
+}
+
+/// Computes the bounded pacing shift from CPU queue time (`base`) to GPU fence
+/// completion (`made_at`), capped at `interval / 4`.
+fn anchor_shift(base: Instant, made_at: Instant, interval: Duration) -> Duration {
+    made_at.saturating_duration_since(base).min(interval / 4)
+}
+
+/// Shifts all queued deadlines in `waiting` forward by `shift`.
+fn shift_waiting(waiting: &mut VecDeque<(Instant, Shown)>, shift: Duration) {
+    if shift.is_zero() {
+        return;
+    }
+    for (at, _) in waiting.iter_mut() {
+        *at += shift;
+    }
+}
+
+/// Takes the next due picture from `waiting` at `now`. When waking late with
+/// multiple due items, skips superseded intermediate `Shown::Generated(_)`
+/// frames while NEVER skipping `Shown::Kept` (the title's own real frame).
+/// Returns `(chosen, skipped_generated_count)`.
+fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> (Option<Shown>, u64) {
+    let mut skipped = 0u64;
+    let mut chosen = None;
+    while let Some(&(at, shown)) = waiting.front() {
+        if at > now {
+            break;
+        }
+        waiting.pop_front();
+        if matches!(chosen, Some(Shown::Generated(_))) {
+            skipped += 1;
+        }
+        chosen = Some(shown);
+        if shown == Shown::Kept {
+            break;
+        }
+    }
+    (chosen, skipped)
 }
 
 /// 5-sample median filter for the title's frame interval: rejects isolated
@@ -1099,6 +1168,8 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
+    /// Optional GPU fence anchor pending for the current batch in `waiting`.
+    anchor: Option<PaceAnchor>,
     /// The title's last present, and the median-filtered time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1194,6 +1265,7 @@ impl Presenting {
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
+            anchor: None,
             last: None,
             interval: Duration::from_micros(33_333),
             interval_filter: IntervalFilter::new(),
@@ -1336,6 +1408,7 @@ impl Presenting {
     /// Drops any still-pending generated pictures (without needing
     /// `SWAP_PRESENT`) and reports whether `Shown::Kept` still waits to be shown.
     fn drop_pending_generated(&mut self) -> bool {
+        self.anchor = None;
         let mut has_kept = false;
         self.waiting.retain(|(_, shown)| match shown {
             Shown::Generated(_) => {
@@ -1354,6 +1427,7 @@ impl Presenting {
     /// pictures are let go and the title's own picture is recorded for immediate
     /// presentation outside [`PRESENTING`]. Caller MUST hold [`SWAP_PRESENT`].
     fn record_catch_up(&mut self, host: &Host) -> Option<IDXGISwapChain3> {
+        self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         let mut to_present = None;
         for (_, shown) in waiting {
@@ -1681,6 +1755,7 @@ fn switch_on(
     }
     match presenting {
         Some(p) => {
+            p.anchor = None;
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
@@ -2125,6 +2200,17 @@ pub(crate) fn present(
                     p.waiting.push_back((base + step * k, Shown::Generated(k as usize)));
                 }
                 p.waiting.push_back((base + step * each, Shown::Kept));
+                p.anchor = if sc.is_some() && pace_made_enabled() {
+                    Some(PaceAnchor {
+                        fence_value: p.sent,
+                        base,
+                        interval,
+                    })
+                } else {
+                    None
+                };
+            } else {
+                p.anchor = None;
             }
             sc
         })
@@ -2147,6 +2233,7 @@ pub(crate) fn before_resize() {
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.anchor = None;
     p.anew = true;
     p.earlier = None;
     p.wait();
@@ -2185,8 +2272,36 @@ impl Drop for HighResTimer {
     }
 }
 
-/// The thread that shows the pictures that wait, each at its time, using a
-/// Windows high-resolution waitable timer + short spin-tail and releasing
+/// RAII handle for the pacer thread's auto-reset GPU fence completion event.
+struct FenceEvent(windows_sys::Win32::Foundation::HANDLE);
+
+impl FenceEvent {
+    fn new() -> Self {
+        // SAFETY: unnamed auto-reset Win32 event owned by the pacer thread.
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        Self(handle)
+    }
+}
+
+impl Drop for FenceEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: owned event handle.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+/// The thread that shows the pictures that wait, each at its time, anchoring
+/// deadlines to the GPU fence completion of the first generated frame, using a
+/// Windows high-resolution waitable timer + short spin-tail, and releasing
 /// [`PRESENTING`] before calling `swap_chain.Present()`.
 fn pacer() {
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
@@ -2194,14 +2309,45 @@ fn pacer() {
         INFINITE, ResetEvent, SetWaitableTimerEx, WaitForMultipleObjects,
     };
 
+    enum Action {
+        Anchor(ID3D12Fence, PaceAnchor),
+        Sleep(Instant, u64),
+        PresentNow,
+    }
+
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let timer = HighResTimer::new();
+    let fence_ev = FenceEvent::new();
     let ev = wake_event();
     loop {
-        let wait_target = {
+        let action = {
             let mut presenting = held(&PRESENTING);
             loop {
+                if let Some(p) = presenting.as_mut()
+                    && let Some(anchor) = p.anchor
+                {
+                    if p.waiting.is_empty() {
+                        p.anchor = None;
+                    } else {
+                        // SAFETY: our live D3D12 fence.
+                        let done = unsafe { p.fence.GetCompletedValue() } >= anchor.fence_value;
+                        if done {
+                            let shift = anchor_shift(anchor.base, Instant::now(), anchor.interval);
+                            shift_waiting(&mut p.waiting, shift);
+                            p.anchor = None;
+                        } else if !fence_ev.0.is_null() && !ev.is_null() {
+                            // Clear wake event under `PRESENTING` before waiting on the
+                            // fence outside the lock so a concurrent `present()` or
+                            // `before_resize()` immediately wakes us.
+                            // SAFETY: valid process-lifetime event handle.
+                            unsafe { ResetEvent(ev) };
+                            break Action::Anchor(p.fence.clone(), anchor);
+                        } else {
+                            p.anchor = None;
+                        }
+                    }
+                }
                 let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
                 match due {
                     None => {
@@ -2217,55 +2363,103 @@ fn pacer() {
                                 // cannot be missed after releasing `PRESENTING`.
                                 // SAFETY: valid process-lifetime event handle.
                                 unsafe { ResetEvent(ev) };
-                                break Some((at, epoch));
+                                break Action::Sleep(at, epoch);
                             }
                             presenting = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
                         } else {
-                            break None;
+                            break Action::PresentNow;
                         }
                     }
                 }
             }
         };
 
-        if let Some((at, epoch)) = wait_target {
-            let now = Instant::now();
-            let mut woken = false;
-            if let Some(sleep_for) = at
-                .checked_duration_since(now)
-                .and_then(|rem| rem.checked_sub(PACER_SPIN_TAIL))
-            {
-                let due_100ns = -(((sleep_for.as_nanos() / 100).min(i64::MAX as u128) as i64).max(1));
-                // SAFETY: valid timer handle and stack `due_100ns`; no completion routine.
-                let ok = unsafe {
-                    SetWaitableTimerEx(timer.0, &due_100ns, 0, None, std::ptr::null(), std::ptr::null(), 0)
-                };
-                if ok != 0 {
-                    let handles = [timer.0, ev];
-                    // SAFETY: two valid Win32 synchronization handles.
-                    let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-                    woken = res == WAIT_OBJECT_0 + 1;
+        match action {
+            Action::Anchor(fence, anchor) => {
+                // Wait up to `interval / 4` (from `anchor.base`) for the first
+                // generated frame to finish on the GPU, waking immediately if a
+                // new frame or resize signals `ev`.
+                let cap_deadline = anchor.base + anchor.interval / 4;
+                let remaining = cap_deadline.saturating_duration_since(Instant::now());
+                let mut woken_by_ev = false;
+                if !remaining.is_zero() {
+                    // SAFETY: our live fence and auto-reset Win32 event handles.
+                    let armed = unsafe {
+                        ResetEvent(fence_ev.0);
+                        fence
+                            .SetEventOnCompletion(
+                                anchor.fence_value,
+                                windows::Win32::Foundation::HANDLE(fence_ev.0),
+                            )
+                            .is_ok()
+                    };
+                    if armed {
+                        let handles = [fence_ev.0, ev];
+                        let timeout_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+                        // SAFETY: two valid Win32 synchronization handles.
+                        let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+                        woken_by_ev = res == WAIT_OBJECT_0 + 1;
+                    }
                 }
-            }
-            if !woken {
-                while Instant::now() < at && WAITING_EPOCH.load(Relaxed) == epoch {
-                    std::hint::spin_loop();
+                if !woken_by_ev {
+                    let shift = anchor_shift(anchor.base, Instant::now(), anchor.interval);
+                    let mut presenting = held(&PRESENTING);
+                    if let Some(p) = presenting.as_mut()
+                        && p.anchor.is_some_and(|a| a.fence_value == anchor.fence_value)
+                    {
+                        shift_waiting(&mut p.waiting, shift);
+                        p.anchor = None;
+                    }
                 }
+                continue;
             }
-            continue;
+            Action::Sleep(at, epoch) => {
+                let now = Instant::now();
+                let mut woken = false;
+                if let Some(sleep_for) = at
+                    .checked_duration_since(now)
+                    .and_then(|rem| rem.checked_sub(PACER_SPIN_TAIL))
+                {
+                    let due_100ns = -(((sleep_for.as_nanos() / 100).min(i64::MAX as u128) as i64).max(1));
+                    // SAFETY: valid timer handle and stack `due_100ns`; no completion routine.
+                    let ok = unsafe {
+                        SetWaitableTimerEx(timer.0, &due_100ns, 0, None, std::ptr::null(), std::ptr::null(), 0)
+                    };
+                    if ok != 0 {
+                        let handles = [timer.0, ev];
+                        // SAFETY: two valid Win32 synchronization handles.
+                        let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                        woken = res == WAIT_OBJECT_0 + 1;
+                    }
+                }
+                if !woken {
+                    while Instant::now() < at && WAITING_EPOCH.load(Relaxed) == epoch {
+                        std::hint::spin_loop();
+                    }
+                }
+                continue;
+            }
+            Action::PresentNow => {}
         }
 
-        // Due now: acquire `SWAP_PRESENT` -> `PRESENTING`, record back-buffer
-        // copy under `PRESENTING`, then release `PRESENTING` BEFORE DWM `Present()`.
+        // Due now: acquire `SWAP_PRESENT` -> `PRESENTING`, pick the latest due
+        // picture (skipping superseded intermediate generated frames while
+        // never skipping `Shown::Kept`), record the back-buffer copy under
+        // `PRESENTING`, then release `PRESENTING` BEFORE DWM `Present()`.
         let _swap = held(&SWAP_PRESENT);
         let to_present = {
             let mut presenting = held(&PRESENTING);
-            if let Some(p) = presenting.as_mut()
-                && p.waiting.front().is_some_and(|(at, _)| *at <= Instant::now())
-                && let Some((_, shown)) = p.waiting.pop_front()
-            {
-                let _zone = xiaohu_tracy::zone!("frame generation: show a waiting picture");
-                p.record_show(host, shown)
+            if let Some(p) = presenting.as_mut() {
+                let (chosen, skipped) = take_due(&mut p.waiting, Instant::now());
+                if skipped > 0 {
+                    DROPPED.fetch_add(skipped, Relaxed);
+                }
+                if let Some(shown) = chosen {
+                    let _zone = xiaohu_tracy::zone!("frame generation: show a waiting picture");
+                    p.record_show(host, shown)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -2439,5 +2633,86 @@ mod tests {
         assert_eq!(parse_headroom_mb(None), DEFAULT_FG_VRAM_HEADROOM_MB);
         assert_eq!(parse_headroom_mb(Some("0")), 0);
         assert_eq!(parse_headroom_mb(Some("768")), 768);
+    }
+
+    #[test]
+    fn pace_anchor_shift_caps_at_quarter_interval_and_shifts_queue() {
+        let base = Instant::now();
+        let interval = Duration::from_millis(32); // cap = 8 ms
+        assert_eq!(anchor_shift(base, base, interval), Duration::ZERO);
+        assert_eq!(
+            anchor_shift(base, base + Duration::from_millis(3), interval),
+            Duration::from_millis(3)
+        );
+        assert_eq!(
+            anchor_shift(base, base + Duration::from_millis(8), interval),
+            Duration::from_millis(8)
+        );
+        // Long GPU delay is capped at interval / 4 (8 ms).
+        assert_eq!(
+            anchor_shift(base, base + Duration::from_millis(25), interval),
+            Duration::from_millis(8)
+        );
+
+        let mut waiting = VecDeque::from([
+            (base + Duration::from_millis(8), Shown::Generated(1)),
+            (base + Duration::from_millis(16), Shown::Kept),
+        ]);
+        shift_waiting(&mut waiting, Duration::from_millis(4));
+        assert_eq!(waiting[0], (base + Duration::from_millis(12), Shown::Generated(1)));
+        assert_eq!(waiting[1], (base + Duration::from_millis(20), Shown::Kept));
+
+        assert!(parse_pace_made(None));
+        assert!(parse_pace_made(Some("1")));
+        assert!(!parse_pace_made(Some("0")));
+        assert!(!parse_pace_made(Some("off")));
+        assert!(!parse_pace_made(Some("false")));
+    }
+
+    #[test]
+    fn take_due_skips_superseded_generated_frames_but_never_skips_kept() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+
+        // Nothing due yet.
+        let mut q = VecDeque::from([
+            (t0 + ms(10), Shown::Generated(1)),
+            (t0 + ms(20), Shown::Kept),
+        ]);
+        assert_eq!(take_due(&mut q, t0 + ms(5)), (None, 0));
+        assert_eq!(q.len(), 2);
+
+        // Single generated frame due: returns it with 0 skipped.
+        assert_eq!(take_due(&mut q, t0 + ms(12)), (Some(Shown::Generated(1)), 0));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].1, Shown::Kept);
+
+        // Waking late with multiple generated frames due: skips intermediate Gen(1), shows Gen(2), keeps Kept.
+        let mut q2 = VecDeque::from([
+            (t0 + ms(10), Shown::Generated(1)),
+            (t0 + ms(15), Shown::Generated(2)),
+            (t0 + ms(25), Shown::Kept),
+        ]);
+        assert_eq!(take_due(&mut q2, t0 + ms(18)), (Some(Shown::Generated(2)), 1));
+        assert_eq!(q2.len(), 1);
+        assert_eq!(q2[0].1, Shown::Kept);
+
+        // Waking late past all frames including Kept: skips both generated frames, returns Kept.
+        let mut q3 = VecDeque::from([
+            (t0 + ms(10), Shown::Generated(1)),
+            (t0 + ms(15), Shown::Generated(2)),
+            (t0 + ms(20), Shown::Kept),
+        ]);
+        assert_eq!(take_due(&mut q3, t0 + ms(30)), (Some(Shown::Kept), 2));
+        assert!(q3.is_empty());
+
+        // Kept followed by another due item: NEVER skips Kept!
+        let mut q4 = VecDeque::from([
+            (t0 + ms(10), Shown::Kept),
+            (t0 + ms(15), Shown::Generated(1)),
+        ]);
+        assert_eq!(take_due(&mut q4, t0 + ms(20)), (Some(Shown::Kept), 0));
+        assert_eq!(q4.len(), 1);
+        assert_eq!(q4[0].1, Shown::Generated(1));
     }
 }

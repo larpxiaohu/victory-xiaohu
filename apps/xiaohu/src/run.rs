@@ -162,9 +162,12 @@ pub fn run(
             if style == xiaohu_game::prompts::Style::KeyCaps
                 && xiaohu_hle::modules::gameinput::mouse::mnk_enabled()
             {
-                xiaohu_game::prompts::use_bound_keys(
-                    xiaohu_hle::modules::gameinput::mouse::bound_keys(),
-                );
+                let keys = if xiaohu_hle::modules::gameinput::mouse::foxhound_active() {
+                    xiaohu_hle::modules::gameinput::foxhound::bound_keys()
+                } else {
+                    xiaohu_hle::modules::gameinput::mouse::bound_keys()
+                };
+                xiaohu_game::prompts::use_bound_keys(keys);
             }
             
             if let Some(b) = build {
@@ -217,6 +220,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::hooks::audio_lock_fix(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::mapmouse::install(image.base()) };

@@ -341,35 +341,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         },
         ..Io::default()
     };
-    let defs: std::collections::HashMap<Value, Site> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .insts
-                .iter()
-                .enumerate()
-                .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
-        })
-        .collect();
-    let phis: std::collections::HashMap<Value, (usize, usize)> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .phis
-                .iter()
-                .enumerate()
-                .map(move |(i, phi)| (phi.value, (b, i)))
-        })
-        .collect();
-    let halves = Halves {
-        p,
-        defs: &defs,
-        phis: &phis,
-    };
+    let mut halves_cache: Option<Halves<'_>> = None;
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
@@ -389,6 +361,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                                 return Err(unsupported(at, "an interpolation operand"));
                             };
                             // The first half's result is this one's old dst.
+                            let halves = halves_cache.get_or_insert_with(|| Halves::build(p));
                             let interp = halves
                                 .pair(
                                     attr,
@@ -410,6 +383,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                             Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
                             _ => None,
                         };
+                        let halves = halves_cache.get_or_insert_with(|| Halves::build(p));
                         let interp = halves
                             .pair(&v.src[0], read(2), read(1), &barycentric)
                             .map_err(|what| unsupported(at, what))?;
@@ -520,11 +494,34 @@ fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
 /// Finds the first halves of interpolations.
 struct Halves<'a> {
     p: &'a Program,
-    defs: &'a std::collections::HashMap<Value, Site>,
-    phis: &'a std::collections::HashMap<Value, (usize, usize)>,
+    defs: Vec<(u32, u32)>,
+    phis: crate::fx::FxMap<Value, (usize, usize)>,
 }
 
-impl Halves<'_> {
+impl<'a> Halves<'a> {
+    fn build(p: &'a Program) -> Self {
+        let mut max_val = 0usize;
+        for blk in &p.blocks {
+            for inst in &blk.insts {
+                for &(_, v) in &inst.writes {
+                    max_val = max_val.max(v.0 as usize + 1);
+                }
+            }
+        }
+        let mut defs = vec![(u32::MAX, 0u32); max_val];
+        let mut phis = crate::fx::FxMap::default();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, phi) in block.phis.iter().enumerate() {
+                phis.insert(phi.value, (b, i));
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                for &(_, v) in &inst.writes {
+                    defs[v.0 as usize] = (b as u32, i as u32);
+                }
+            }
+        }
+        Self { p, defs, phis }
+    }
     /// The interpolation whose second half reads the first half's result
     /// `acc`, the barycentric `j`, and attribute `attr`: every first half
     /// must read the same attribute channel. With j and every first half's
@@ -582,7 +579,10 @@ impl Halves<'_> {
         seen: &mut Vec<Value>,
         out: &mut Vec<Site>,
     ) -> Result<(), &'static str> {
-        if let Some(&site) = self.defs.get(&v) {
+        if let Some(&(b, i)) = self.defs.get(v.0 as usize)
+            && b != u32::MAX
+        {
+            let site = (b as usize, i as usize);
             if !out.contains(&site) {
                 out.push(site);
             }

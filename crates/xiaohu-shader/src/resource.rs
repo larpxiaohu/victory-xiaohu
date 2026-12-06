@@ -235,15 +235,15 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, site).map_err(fail)?;
+                let (source, kept) = t.descriptor(inst, op, site).map_err(fail)?;
                 // A descriptor the code keeps per lane ([`Tracer::lane_copies`])
                 // is the same in every lane: its loop is lowered as it stands
                 // and needs no proof.
-                if !t.kept_per_lane(inst, op) {
+                if !kept {
                     first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
                 }
                 if let Source::Loaded { load, .. } = source
-                    && out.scalar.iter().any(|s| s.0 == load)
+                    && out.scalar.binary_search_by_key(&load, |s| s.0).is_ok()
                     && let Some(v) = t.first_lane_offset(load)
                 {
                     offset.push((v, load));
@@ -463,11 +463,9 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
+        let order = crate::ir::reverse_postorder(&p.blocks);
         let mut rpo = vec![usize::MAX; p.blocks.len()];
-        for (n, b) in crate::ir::reverse_postorder(&p.blocks)
-            .into_iter()
-            .enumerate()
-        {
+        for (n, &b) in order.iter().enumerate() {
             rpo[b] = n;
         }
         let mut t = Tracer {
@@ -486,21 +484,67 @@ impl<'a> Tracer<'a> {
             at: Default::default(),
             exec: Default::default(),
         };
-        t.origin = t.propagate_copies(n)?;
+        t.origin = t.propagate_copies(n, &order)?;
         Ok(t)
     }
 
     /// Optimistic copy propagation: a move's result is its source's
     /// origin, a phi's the one origin its arguments agree on.
-    fn propagate_copies(&self, n: usize) -> Result<Vec<Term>, ShaderError> {
+    fn propagate_copies(&self, n: usize, order: &[usize]) -> Result<Vec<Term>, ShaderError> {
         let mut o: Vec<Option<Term>> = vec![None; n];
         for &(_, v) in &self.p.inputs {
             o[v.0 as usize] = Some(Term::Value(v));
         }
-        let order = crate::ir::reverse_postorder(&self.p.blocks);
-        for _ in 0..MAX_ROUNDS {
+        // Static copy edges per block (in RPO order); non-copies and constant copies are
+        // fixed once and never re-evaluated across fixpoint rounds.
+        let mut copy_edges: Vec<Vec<(Value, Value)>> = Vec::with_capacity(order.len());
+        let mut changed = false;
+        for &b in order {
+            let block = &self.p.blocks[b];
+            for phi in &block.phis {
+                let own = Term::Value(phi.value);
+                let mut args = phi
+                    .args
+                    .iter()
+                    .filter_map(|a| o[a.0 as usize])
+                    .filter(|&t| t != own);
+                let new = args
+                    .next()
+                    .map(|first| if args.all(|t| t == first) { first } else { own });
+                if new.is_some() && new != o[phi.value.0 as usize] {
+                    o[phi.value.0 as usize] = new;
+                    changed = true;
+                }
+            }
+            let mut edges = Vec::new();
+            for inst in &block.insts {
+                for (k, &(_, v)) in inst.writes.iter().enumerate() {
+                    let new = match copy_source(inst, k).or_else(|| self.restored(inst)) {
+                        Some(Moved::Const(c)) => Some(Term::Const(c)),
+                        Some(Moved::Value(s)) => {
+                            edges.push((v, s));
+                            o[s.0 as usize]
+                        }
+                        None => Some(Term::Value(v)),
+                    };
+                    if new.is_some() && new != o[v.0 as usize] {
+                        o[v.0 as usize] = new;
+                        changed = true;
+                    }
+                }
+            }
+            copy_edges.push(edges);
+        }
+        if !changed {
+            return Ok(o
+                .into_iter()
+                .enumerate()
+                .map(|(v, t)| t.unwrap_or(Term::Value(Value(v as u32))))
+                .collect());
+        }
+        for _ in 1..MAX_ROUNDS {
             let mut changed = false;
-            for &b in &order {
+            for (&b, edges) in order.iter().zip(&copy_edges) {
                 let block = &self.p.blocks[b];
                 for phi in &block.phis {
                     let own = Term::Value(phi.value);
@@ -517,17 +561,11 @@ impl<'a> Tracer<'a> {
                         changed = true;
                     }
                 }
-                for inst in &block.insts {
-                    for (k, &(_, v)) in inst.writes.iter().enumerate() {
-                        let new = match copy_source(inst, k).or_else(|| self.restored(inst)) {
-                            Some(Moved::Const(c)) => Some(Term::Const(c)),
-                            Some(Moved::Value(s)) => o[s.0 as usize],
-                            None => Some(Term::Value(v)),
-                        };
-                        if new.is_some() && new != o[v.0 as usize] {
-                            o[v.0 as usize] = new;
-                            changed = true;
-                        }
+                for &(v, s) in edges {
+                    let new = o[s.0 as usize];
+                    if new.is_some() && new != o[v.0 as usize] {
+                        o[v.0 as usize] = new;
+                        changed = true;
                     }
                 }
             }
@@ -1118,8 +1156,14 @@ impl<'a> Tracer<'a> {
         self.address(lo, hi, extra)
     }
 
-    /// The source of the descriptor operand `op` of `inst`, the instruction at `site`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, site: Site) -> Result<Source, &'static str> {
+    /// The source of the descriptor operand `op` of `inst`, the instruction at `site`,
+    /// and whether the code keeps that descriptor per lane ([`Self::lane_copies`]).
+    fn descriptor(
+        &self,
+        inst: &Inst,
+        op: &Operand,
+        site: Site,
+    ) -> Result<(Source, bool), &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
@@ -1132,9 +1176,10 @@ impl<'a> Tracer<'a> {
         let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
         // and of those only the lanes in EXEC there ([`Self::phi`]).
         self.exec.set(self.lanes.and_then(|l| l.guards.get(at)?.get(i).copied().flatten()));
-        let source = self.classify(&words, &mut Vec::new(), &mut known);
+        let mut kept = false;
+        let source = self.classify_with(&words, &mut Vec::new(), &mut known, Some(&mut kept));
         self.exec.set(None);
-        source
+        source.map(|s| (s, kept))
     }
 
     /// The source of a descriptor's words; `joins` are the phi blocks
@@ -1144,6 +1189,16 @@ impl<'a> Tracer<'a> {
         words: &[Term],
         joins: &mut Vec<usize>,
         known: &mut Known,
+    ) -> Result<Source, &'static str> {
+        self.classify_with(words, joins, known, None)
+    }
+
+    fn classify_with(
+        &self,
+        words: &[Term],
+        joins: &mut Vec<usize>,
+        known: &mut Known,
+        top_kept: Option<&mut bool>,
     ) -> Result<Source, &'static str> {
         if let Some(source) = self.phi(words, joins, known)? {
             return Ok(source);
@@ -1158,6 +1213,9 @@ impl<'a> Tracer<'a> {
         if let Some(sources) = words.iter().map(read).collect::<Option<Vec<_>>>() {
             // One descriptor the code keeps per lane: the lanes agree.
             if let Some(source) = self.lane_copies(words) {
+                if let Some(k) = top_kept {
+                    *k = true;
+                }
                 return Ok(source);
             }
             // Read from the first active lane, as a waterfall loop does: the
@@ -1531,18 +1589,6 @@ impl<'a> Tracer<'a> {
             Term::Value(v) if self.first_lane_source(v).is_some() => Some(v),
             _ => None,
         }
-    }
-
-    /// Whether the descriptor operand `op` of `inst` is one the code keeps
-    /// per lane ([`Self::lane_copies`]).
-    fn kept_per_lane(&self, inst: &Inst, op: &Operand) -> bool {
-        let Operand::Scalar { code, dwords } = *op else {
-            return false;
-        };
-        (0..dwords)
-            .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
-            .collect::<Option<Vec<_>>>()
-            .is_some_and(|words| self.lane_copies(&words).is_some())
     }
 
     /// The `v_readfirstlane_b32` results the descriptor operand `op` of
@@ -1935,7 +1981,7 @@ impl<'a> Tracer<'a> {
     /// itself only through a back edge).
     fn reaches(&self, from: usize, to: usize) -> bool {
         let mut seen = vec![false; self.p.blocks.len()];
-        let mut stack = self.p.blocks[from].exit.successors();
+        let mut stack = self.p.blocks[from].exit.successors().to_vec();
         while let Some(x) = stack.pop() {
             if x == to {
                 return true;

@@ -724,9 +724,13 @@ struct Registry {
     /// console's slot names the released memory until the title writes it.
     lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
-    /// the handle's entry until a drain has sent their texture's copies
-    /// ([`handle_shows`], [`handle_sent`]).
+    /// the handle's entry (or wait to become its first entry) until a drain
+    /// has sent their texture's copies ([`handle_shows`], [`handle_sent`]).
     waiting: BTreeMap<u64, Vec<Entry>>,
+    /// By mip handle: title slots mirrored while the handle's first texture
+    /// waited in [`Registry::waiting`], remade when [`slots_showing`] runs
+    /// after [`handle_sent`].
+    waiting_slots: BTreeMap<u64, Vec<u64>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
@@ -776,6 +780,9 @@ impl Registry {
             for e in waiting {
                 e.hosted.leave();
             }
+        }
+        if !self.waiting_slots.is_empty() {
+            self.waiting_slots.remove(&address);
         }
     }
 
@@ -1635,7 +1642,12 @@ fn find(r: &Registry, view: &View) -> Found {
     }
     let key = crate::resource::placed_desc_key(resource);
     let e = match r.entries.get(&address) {
-        Some(e) if e.key == key => e,
+        Some(e) if e.key == key => {
+            if crate::mips::is_handle(address) && !e.hosted.ready() {
+                return Found::none(Miss::Creation, Some(CREATION_NULL));
+            }
+            e
+        }
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
         None => return Found::none(Miss::NoEntry, Some(NO_TEXTURE_NONE)),
@@ -2009,11 +2021,25 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = r
+            .entries
+            .get(&address)
+            .filter(|e| e.key == new_key && (!crate::mips::is_handle(address) || e.hosted.ready()))
+            .map(|e| e.hosted.clone())
+        else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
                 r.show(handle, view, &texture);
+            }
+            // If this mip handle has an unsent texture waiting for its drain,
+            // remember this slot so `slots_showing` remakes it once
+            // `handle_sent` promotes the entry into `r.entries`.
+            if !r.waiting.is_empty() && r.waiting.contains_key(&address) {
+                let slots = r.waiting_slots.entry(address).or_default();
+                if !slots.contains(&handle) {
+                    slots.push(handle);
+                }
             }
             return (texture, Err(released));
         };
@@ -2038,9 +2064,6 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             Some(_) => SHOWED_OTHER,
         };
-        if released && showing.is_some() {
-            add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
-        }
         // Judged on the entry's texture while a newer one of the handle
         // waits for the drain that sends it ([`handle_shows`]).
         #[cfg(feature = "diagnostics")]
@@ -2073,8 +2096,14 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         #[cfg(not(feature = "diagnostics"))]
         let diag = ();
         // Held on what it shows (below), or made of `texture` and noted so.
+        // Hold every early transition (including copied and different-texture
+        // rewrites) so an uncopied recycled texheap slice is never exposed to
+        // in-flight readers through a volatile host descriptor slot.
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-        let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
+        let keep = early.is_some() && class != SHOWED_SAME;
+        if released && showing.is_some() {
+            add(LINGER_MADE + usize::from(keep), 1);
+        }
         if !keep {
             r.show(handle, view, &texture);
         }
@@ -2139,7 +2168,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
         HOLDING.fetch_sub(1, Relaxed);
         match class {
-            SHOWED_IN_PLACE | SHOWED_MOVED => h.flipped(),
+            SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_COPIED | SHOWED_OTHER => h.flipped(),
             SHOWED_NOTHING if h.nothing => h.flipped(),
             SHOWED_NOTHING => h.given_up(GAVE_UP_NOTHING),
             // (The same texture: a later record names what it waited for.)
@@ -2542,15 +2571,17 @@ pub(crate) fn handle_released(handle: u64) {
 /// submission in its drain among them.
 ///
 /// A texture already sent (a kept one drained before) replaces the entry
-/// at once, and those waiting before it are passed over; so does any
-/// texture at a handle with no entry yet (its first: no older texture to
-/// show; the records written before it are its creation view, null).
+/// at once, and those waiting before it are passed over. Any unsent texture
+/// (`sent == 0`) — including a handle's first entry — waits in
+/// [`Registry::waiting`] until the drain that sends its copies promotes it
+/// into `entries` ([`handle_sent`]), so neither volatile title slots nor
+/// staged views can bind an uncopied `COPY_DEST` texture.
 /// Either way a staged view of the handle is made again at its next use.
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let waits = hosted.sent.load(Relaxed) == 0;
         hosted.enter();
         let entry = Entry {
             key,
@@ -2587,10 +2618,11 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 
 /// A drain sent `hosted`'s copies ahead of its submission's lists
 /// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
-/// slots showing `handle` again): if it waits behind the handle's entry
-/// ([`handle_shows`]), it is the entry from now on, and those that waited
-/// before it, exchanged earlier and never shown, are passed over. One
-/// that waits behind it stays, for the drain that sends it.
+/// slots showing `handle` again): if it waited in [`Registry::waiting`]
+/// ([`handle_shows`]), it becomes the handle's entry from now on (inserted
+/// if this is the handle's first entry, or replacing the previous entry),
+/// and any earlier waiting entries are passed over. One that waits behind it
+/// stays, for the drain that sends it.
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     let made = with_registry(|r| {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
@@ -2604,13 +2636,9 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
         for e in ahead {
             e.hosted.leave();
         }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
+        if let Some(old) = r.entries.insert(handle, entry) {
+            old.hosted.leave();
+        }
         add(HANDLE_SENT, 1);
         true
     });
@@ -2620,9 +2648,21 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 }
 
 /// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
+/// `address` (a mip handle's, `crate::mips`), plus any slots mirrored while
+/// the handle's first texture waited for its drain ([`Registry::waiting_slots`]).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+    with_registry(|r| {
+        let mut slots: Vec<u64> =
+            r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default();
+        if let Some(waiting) = r.waiting_slots.remove(&address) {
+            for handle in waiting {
+                if !slots.contains(&handle) {
+                    slots.push(handle);
+                }
+            }
+        }
+        slots
+    })
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -2649,6 +2689,22 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         for a in &gone {
             r.remove_entry(*a);
             told(*a);
+        }
+        // Also remove any handles whose first entry is still waiting for its
+        // drain (`r.waiting`) so a later `handle_sent` cannot resurrect a
+        // released handle.
+        if !r.waiting.is_empty() {
+            let gone_waiting: Vec<u64> = r.waiting.range(start..end).map(|(a, _)| *a).collect();
+            for a in gone_waiting {
+                r.remove_entry(a);
+                told(a);
+            }
+        }
+        if !r.waiting_slots.is_empty() {
+            let gone_slots: Vec<u64> = r.waiting_slots.range(start..end).map(|(a, _)| *a).collect();
+            for a in gone_slots {
+                r.waiting_slots.remove(&a);
+            }
         }
         add(REMOVED, gone.len() as u64);
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {

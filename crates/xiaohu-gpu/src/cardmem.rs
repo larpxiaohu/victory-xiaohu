@@ -129,9 +129,10 @@ impl Figures {
     }
 }
 
-/// The least margin between the budget and the target: 512 MiB by default
-/// so WDDM keeps comfortable headroom and avoids PCIe paging hitches.
-const MARGIN_LEAST: u64 = 512 << 20;
+/// The least margin between the budget and the target: 256 MiB by default
+/// (larger cards scale automatically via `budget / 16` in [`Figures::target`],
+/// while <= 12 GiB cards keep extra texture residency before eviction).
+const MARGIN_LEAST: u64 = 256 << 20;
 
 /// Configured margin floor (`XIAOHU_CARD_MARGIN_MB`, default [`MARGIN_LEAST`]).
 fn margin_least() -> u64 {

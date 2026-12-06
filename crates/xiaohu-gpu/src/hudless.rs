@@ -155,7 +155,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
             let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
             tracing::info!(
                 pipeline = %pipeline.name,
-                state = %pipeline.state,
+                state = %pipeline.state_str(),
                 triangle,
                 hashes = ?hashes,
                 after_the_copy_in_its_list = list.hudless() != 0,
@@ -214,7 +214,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
             height = desc.Height,
             format = desc.Format.0,
             pipeline = %pipeline.name,
-            state = %pipeline.state,
+            state = %pipeline.state_str(),
             "frame generation: the colour without the interface is copied in front of the title's \
              interface composite (first time)"
         );

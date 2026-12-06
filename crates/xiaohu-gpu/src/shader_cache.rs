@@ -14,10 +14,12 @@
 //! are ignored anyway).
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
-use xiaohu_pipeline::{Cache, Converter};
+use xiaohu_pipeline::{Cache, CacheKey};
 use xiaohu_shader::emit::{HostShader, StaticSampler, UserData};
 use xiaohu_shader::resource::RootIndexedView;
 use xiaohu_shader::{HwStage, RootType};
@@ -25,6 +27,74 @@ use xiaohu_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static PENDING_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of background writer shards for translated shader cache files.
+const SHADER_WRITER_SHARDS: usize = 4;
+
+struct WriteJob {
+    cache: Cache,
+    key: CacheKey,
+    bytes: Vec<u8>,
+}
+
+fn shader_writers() -> &'static [Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRITER_SHARDS] {
+    static WRITERS: OnceLock<[Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRITER_SHARDS]> =
+        OnceLock::new();
+    WRITERS.get_or_init(|| {
+        std::array::from_fn(|shard| {
+            // Bounded queue prevents unbounded RAM buildup during cold preloads.
+            let (tx, rx) = sync_channel::<WriteJob>(256);
+            let spawned = std::thread::Builder::new()
+                .name(format!("xiaohu-shader-cache-{shard}"))
+                .spawn(move || {
+                    for job in rx {
+                        if let Err(e) = job.cache.write_bytes(&job.key, &job.bytes) {
+                            tracing::debug!(error = %e, "shader cache: background write failed");
+                        }
+                        PENDING_WRITES.fetch_sub(1, Ordering::Relaxed);
+                    }
+                });
+            match spawned {
+                Ok(_) => Some(Mutex::new(tx)),
+                Err(e) => {
+                    tracing::warn!(error = %e, shard, "shader cache: writer thread not started");
+                    None
+                }
+            }
+        })
+    })
+}
+
+fn enqueue_write(cache: &Cache, key: CacheKey, bytes: Vec<u8>) {
+    let hex_first = key.to_hex().as_bytes().first().copied().unwrap_or(0) as usize;
+    let shard = hex_first % SHADER_WRITER_SHARDS;
+    if let Some(sender) = &shader_writers()[shard] {
+        PENDING_WRITES.fetch_add(1, Ordering::Relaxed);
+        let sent = sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(WriteJob {
+                cache: cache.clone(),
+                key,
+                bytes,
+            })
+            .is_ok();
+        if sent {
+            return;
+        }
+        PENDING_WRITES.fetch_sub(1, Ordering::Relaxed);
+    } else if let Err(e) = cache.write_bytes(&key, &bytes) {
+        tracing::debug!(error = %e, "shader cache: direct write failed");
+    }
+}
+
+/// Waits until all queued translated shader cache writes have completed.
+pub(crate) fn flush_writer() {
+    while PENDING_WRITES.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -41,9 +111,36 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Explicit encoding-format version tag hashed into [`build`] instead of
+/// `include_str!("shader_cache.rs")` so I/O-only edits to this file never
+/// invalidate every cached shader translation on disk.
+const SHADER_CACHE_FORMAT_TAG: &[u8] = b"xiaohu-vsh1-format-v2";
+
+/// Normalized boolean helper matching `apps/xiaohu/src/preload.rs` so unset
+/// and explicit default values (`"0"` / `"1"`) produce identical shader cache
+/// keys instead of triggering spurious full re-translations.
+fn normalized_bool(xiaohu: &str, victory: &str, default_on: bool) -> u8 {
+    let raw = std::env::var(xiaohu)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var(victory).ok().filter(|s| !s.trim().is_empty()));
+    let on = match raw.as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default_on,
+    };
+    u8::from(on)
+}
+
+/// Public crate-internal accessor for the deterministic translator build digest
+/// (used by the pipeline warm-skip manifest).
+pub(crate) fn build_digest() -> &'static [u8; 32] {
+    build()
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`xiaohu_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
+/// program's key takes its own, [`cached`]), of the entry format tag, of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `XIAOHU_` switch a translation reads, `xiaohu_shader::SWITCHES`).
@@ -58,10 +155,12 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in xiaohu_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        for source in xiaohu_shader::sources().iter().copied() {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
+        hash.update(&(SHADER_CACHE_FORMAT_TAG.len() as u64).to_le_bytes());
+        hash.update(SHADER_CACHE_FORMAT_TAG);
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
@@ -74,10 +173,29 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(xiaohu_shader::emit::host_uses_wave32())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
+        // Normalized boolean switches so unset and explicit defaults share entries.
+        let norm: &[(&str, u8)] = &[
+            ("hw_rt", normalized_bool("XIAOHU_HW_RT", "VICTORY_HW_RT", false)),
+            ("hw_rt_lift", normalized_bool("XIAOHU_HW_RT_LIFT", "VICTORY_HW_RT_LIFT", true)),
+            ("hwrt_min_t", normalized_bool("XIAOHU_HWRT_MIN_T", "VICTORY_HWRT_MIN_T", true)),
+            ("bvh_miss", normalized_bool("XIAOHU_BVH_MISS", "VICTORY_BVH_MISS", true)),
+        ];
+        for &(name, val) in norm {
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            hash.update(&[val, 0]);
+        }
+        const NORMALIZED_SWITCHES: &[&str] = &[
+            "XIAOHU_HW_RT",
+            "XIAOHU_HW_RT_LIFT",
+            "XIAOHU_HWRT_MIN_T",
+            "XIAOHU_BVH_MISS",
+        ];
+        // Remaining switches a translation reads.
         for name in xiaohu_shader::SWITCHES {
+            if NORMALIZED_SWITCHES.contains(name) {
+                continue;
+            }
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {
@@ -95,7 +213,17 @@ fn build() -> &'static [u8; 32] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| xiaohu_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    // Reflect the live thread-local `hw_rt_lift()` state in the per-call cache id
+    // (because `build()` hashes the startup env switch once in a `OnceLock`), so
+    // an active replacement translating under `with_hw_rt_lift(false, ...)` never
+    // receives or poisons a lifted `HostShader` entry, while default un-overridden
+    // keys remain identical to existing cache entries on disk.
+    let id = if xiaohu_shader::emit::hw_rt_lift() {
+        "shader.dxil"
+    } else {
+        "shader-unlifted.dxil"
+    };
+    translation(container, id, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -103,7 +231,12 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| xiaohu_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    let id = if xiaohu_shader::emit::hw_rt_lift() {
+        "shader-quad-mask.dxil"
+    } else {
+        "shader-quad-mask-unlifted.dxil"
+    };
+    translation(container, id, translate)
 }
 
 fn translation(
@@ -126,35 +259,8 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-}
-
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = xiaohu_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
-    }
-}
-
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
+/// Converter version for shader cache entries (v2 distinguishes 32-lane hosts).
+const SHADER_CACHE_VERSION: u32 = 2;
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -172,36 +278,41 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
+    let wave_b = [u8::from(wave32)];
+    let diag_b = [u8::from(diagnostics)];
+    let key = {
+        let _zone = xiaohu_tracy::zone!("shader cache: key");
+        CacheKey::from_parts(
+            id,
+            SHADER_CACHE_VERSION,
+            &[&build[..], &wave_b, &diag_b, &rules[..], container],
+        )
     };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = xiaohu_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
+    // Single-syscall hit path: read directly without a redundant `is_file()` stat.
+    {
+        let _zone = xiaohu_tracy::zone!("shader cache: read");
+        if let Some(bytes) = cache.read_bytes(&key) {
+            if let Some(shader) = decode(&bytes) {
+                HITS.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
+                return Ok(shader);
+            }
+            tracing::debug!(key = %key.to_hex(), "shader cache: entry unreadable, translated again");
+            cache.remove(&key);
         }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
     }
+    // Miss path: translate once, return the in-memory `HostShader` directly, and
+    // dispatch the encoded bytes to a background writer (no synchronous disk
+    // re-read or decode, and no blocking worker threads on NTFS create/rename).
+    let shader = translate(container)?;
+    let encoded = {
+        let _zone = xiaohu_tracy::zone!("shader cache: encode");
+        encode(&shader)
+    };
+    enqueue_write(cache, key, encoded);
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    tracing::trace!(key = %key.to_hex(), "shader cache: translated and cached");
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -242,7 +353,13 @@ fn root_type(code: u32) -> RootType {
 
 /// Little-endian words and length-prefixed lists.
 fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let mut out = Vec::with_capacity(
+        64 + s.dxil.len()
+            + s.user_data.len() * 16
+            + s.samplers.len() * 16
+            + s.static_samplers.len() * 40,
+    );
+    out.extend_from_slice(MAGIC);
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
