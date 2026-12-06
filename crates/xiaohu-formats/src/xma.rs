@@ -63,6 +63,16 @@ pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
     })
 }
 
+/// Metadata returned by [`read_frame_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameMeta {
+    pub bits: usize,
+    /// Bit offset in the buffer where it starts, and where the next frame
+    /// starts (`None` when the buffer has no further frame).
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
 /// One frame's bits gathered out of its packets.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -99,7 +109,22 @@ impl Cursor<'_> {
         Some(bit as u32)
     }
 
+    #[inline(always)]
     fn bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        let in_packet = self.pos % PACKET_BITS;
+        if n <= 24
+            && in_packet > 0
+            && in_packet + (n as usize) <= PACKET_BITS
+            && let Some(chunk) = self.data.get((self.pos >> 3)..(self.pos >> 3) + 4)
+        {
+            let shift = self.pos & 7;
+            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            self.pos += n as usize;
+            return Some((raw << shift) >> (32 - n));
+        }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
 
@@ -125,14 +150,17 @@ impl Cursor<'_> {
 }
 
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
-/// payload) of `data`, a buffer of whole packets of one stream.
-pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+/// payload) of `data`, a buffer of whole packets of one stream, into `out`
+/// (cleared and reused), returning its length and next-frame offset.
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    let need = bits.div_ceil(8);
+    out.reserve(need);
     let mut cursor = Cursor { data, pos: start };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -171,11 +199,19 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
+    Some(FrameMeta { bits, start, next })
+}
+
+/// Reads the frame starting at bit `start` (a frame start inside a packet's
+/// payload) of `data`, a buffer of whole packets of one stream.
+pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let meta = read_frame_into(data, start, &mut out)?;
     Some(Frame {
         data: out,
-        bits,
-        start,
-        next,
+        bits: meta.bits,
+        start: meta.start,
+        next: meta.next,
     })
 }
 
@@ -187,9 +223,17 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     let header = packet(data, index)?;
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     let mut number = 0;
+    let packet_end = (index + 1) * PACKET_BITS;
     while at < start {
-        let mut cursor = Cursor { data, pos: at };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        let bits = if at + LENGTH_BITS as usize <= packet_end
+            && let Some(chunk) = data.get((at >> 3)..(at >> 3) + 4)
+        {
+            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            ((raw << (at & 7)) >> (32 - LENGTH_BITS)) as usize
+        } else {
+            let mut cursor = Cursor { data, pos: at };
+            cursor.bits(LENGTH_BITS)? as usize
+        };
         // The same rule as `read_frame`: a length that does not cover its own
         // field is not a frame. A zero length would never move `at`, so a
         // damaged packet would loop here for good.
@@ -201,15 +245,22 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     }
     let last = number + 1 >= header.frames;
     let mut end = end;
+    let end_packet = end / PACKET_BITS;
     // A frame that ends in a packet where no frame begins (the tail of a frame
     // that crossed packets, then padding) is the last one before the next
     // packet that has frames.
     let ends_in_packet_without_frames =
-        end / PACKET_BITS != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end / PACKET_BITS)?.frames == 0;
-    if end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) || ends_in_packet_without_frames {
+        end_packet != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end_packet)?.frames == 0;
+    if end.is_multiple_of(PACKET_BITS) || (last && end_packet == index) || ends_in_packet_without_frames {
         // The next frame begins in the next packet of this stream that has one;
         // a packet with none (a frame spans all of it) holds no start.
-        let mut next = (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
+        let last_packet = (end - 1) / PACKET_BITS;
+        let skip = if last_packet == index {
+            header.skip
+        } else {
+            packet(data, last_packet)?.skip
+        } as usize;
+        let mut next = last_packet + 1 + skip;
         let mut header = packet(data, next)?;
         while header.frames == 0 {
             next += 1 + header.skip as usize;
@@ -434,33 +485,16 @@ fn log2(v: usize) -> u32 {
 
 // The inverse transform.
 
-/// Half-length inverse MDCT as FFmpeg defines it (`av_tx` MDCT, inverse):
-/// `n` coefficients to the middle `n` samples of the 2n-sample window,
-/// negated and scaled by `scale`. Computed as a DCT-IV through an
-/// n/2-point complex FFT.
-///
-/// The rotations come from [`Rotations`], built once per subframe size, so
-/// a subframe costs no sines or cosines and no allocation.
-fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+#[inline]
+fn imdct_half_inner(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    rotations: &Rotations,
+    re: &mut [f64],
+    im: &mut [f64],
+) {
     let n = input.len();
-    let m = n / 2;
-    let built;
-    let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
-        Some(r) if r.pre_re.len() == m => r,
-        _ => {
-            built = Rotations::new(n);
-            &built
-        }
-    };
-    let mut stack = [0f64; FRAME_SAMPLES];
-    let mut heap = Vec::new();
-    let (re, im) = if m <= stack.len() / 2 {
-        stack.split_at_mut(m)
-    } else {
-        heap.resize(2 * m, 0f64);
-        heap.split_at_mut(m)
-    };
-    let im = &mut im[..m];
     // Pre-rotation, each point stored at its bit-reversed place, which is
     // where the FFT's input permutation would move it.
     let pre = rotations
@@ -480,6 +514,51 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
         out[n - 1 - 2 * k] = (wr as f32) * scale;
         out[2 * k] = -(wi as f32) * scale;
+    }
+}
+
+/// Cold fallback for synthetic transform sizes larger than [`FRAME_SAMPLES`].
+#[cold]
+#[inline(never)]
+fn imdct_half_large(input: &[f32], out: &mut [f32], scale: f32) {
+    let n = input.len();
+    let m = n / 2;
+    let built = Rotations::new(n);
+    if m <= 1024 {
+        let mut re = [0f64; 1024];
+        let mut im = [0f64; 1024];
+        imdct_half_inner(input, out, scale, &built, &mut re[..m], &mut im[..m]);
+    } else {
+        let mut re = vec![0f64; m];
+        let mut im = vec![0f64; m];
+        imdct_half_inner(input, out, scale, &built, &mut re, &mut im);
+    }
+}
+
+/// Half-length inverse MDCT as FFmpeg defines it (`av_tx` MDCT, inverse):
+/// `n` coefficients to the middle `n` samples of the 2n-sample window,
+/// negated and scaled by `scale`. Computed as a DCT-IV through an
+/// n/2-point complex FFT.
+///
+/// The rotations come from [`Rotations`], built once per subframe size, so
+/// a subframe costs no sines or cosines and no allocation.
+fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    let n = input.len();
+    let m = n / 2;
+    if m > FRAME_SAMPLES / 2 {
+        imdct_half_large(input, out, scale);
+        return;
+    }
+    let mut re = [0f64; FRAME_SAMPLES / 2];
+    let mut im = [0f64; FRAME_SAMPLES / 2];
+    match rotations().get(log2(n).wrapping_sub(7) as usize) {
+        Some(r) if r.pre_re.len() == m => {
+            imdct_half_inner(input, out, scale, r, &mut re[..m], &mut im[..m]);
+        }
+        _ => {
+            let built = Rotations::new(n);
+            imdct_half_inner(input, out, scale, &built, &mut re[..m], &mut im[..m]);
+        }
     }
 }
 
@@ -2234,5 +2313,40 @@ mod tests {
             );
             assert!(errors == 0 && snr > 40.0);
         }
+    }
+
+    #[test]
+    fn read_frame_into_reuses_buffer_and_matches_read_frame() {
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        let (stream, written) = noise_stream(&mut noise, 4, 0);
+        assert!(written > 4);
+        let first_at = HEADER_BITS + packet(&stream, 0).unwrap().first_frame_bit as usize;
+
+        let mut scratch = Vec::with_capacity(1024);
+        let initial_cap = scratch.capacity();
+        let mut at = Some(first_at);
+        let mut count = 0;
+        while let Some(bit) = at {
+            let meta = read_frame_into(&stream, bit, &mut scratch).expect("frame meta");
+            let frame = read_frame(&stream, bit).expect("frame");
+            assert_eq!(
+                (meta.bits, meta.start, meta.next),
+                (frame.bits, frame.start, frame.next),
+                "frame {count}"
+            );
+            assert_eq!(scratch, frame.data, "frame {count}");
+            assert_eq!(
+                scratch.capacity(),
+                initial_cap,
+                "frame {count} reallocated scratch buffer"
+            );
+            count += 1;
+            at = meta.next;
+        }
+        assert_eq!(count, written);
+        // Invalid/past-end offset clears scratch and returns None.
+        assert!(read_frame_into(&stream, stream.len() * 8, &mut scratch).is_none());
+        assert!(scratch.is_empty());
+        assert_eq!(scratch.capacity(), initial_cap);
     }
 }

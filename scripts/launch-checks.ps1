@@ -130,10 +130,10 @@ function Test-VirtualCard([string]$Name) {
 function Test-IntegratedCard([string]$Name) {
     if (-not $Name) { return $false }
     if (Test-VirtualCard $Name) { return $true }
-    if ($Name -match 'NVIDIA|GeForce|Quadro|TITAN|Tesla|Radeon(?:\(TM\))?\s+(?:RX|PRO|VII|R[579]\b|Instinct)|Arc(?:\(TM\))?\s+[AB]\d{3}\b') { return $false }
+    if ($Name -match 'NVIDIA|GeForce|Quadro|TITAN|Tesla|Radeon(?:\(TM\))?\s+(?:RX|PRO|VII|R[579]\b|Instinct)|\bArc(?:\(TM\))?\s+(?:Pro\b|Mobile\b|[AB]\d{2,3}M?\b)') { return $false }
     return ($Name -match '^AMD\s+Radeon(?:\(TM\))?\s+Graphics\b') -or
         ($Name -match 'Radeon(?:\(TM\))?\s+(?:\d{3}M|80[56]0S|Vega\s*\d+\s*Graphics|R[234567]\s+Graphics)\b') -or
-        ($Name -match 'Intel(?:\(R\))?\s+(?:(?:UHD|Iris|HD)\s+)?Graphics\b') -or
+        ($Name -match 'Intel(?:\(R\))?\s+(?:(?:UHD|HD)\s+Graphics\b|Iris(?:\(R\))?(?:\s+(?:Plus|Pro|Xe))?\s+Graphics\b|Graphics\b)') -or
         ($Name -match 'Intel(?:\(R\))?\s+Arc(?:\(TM\))?\s+(?:Graphics\b|1[34]0[VT]\b)')
 }
 
@@ -171,7 +171,7 @@ function Select-BestCard($Candidates, [string]$Named = '', [int64]$SmiMB = 0) {
         if ($hw.Count -eq 0) { $hw = $norm }
         $discrete = @($hw | Where-Object {
             (-not (Test-IntegratedCard $_.Name)) -and
-            ($_.DedicatedMB -ge 2048 -or $_.DedicatedMB -eq -1 -or $_.Name -match 'NVIDIA|GeForce|Quadro|TITAN|Radeon(?:\(TM\))?\s+(?:RX|PRO|VII)|Arc(?:\(TM\))?\s+[AB]\d{3}\b')
+            ($_.DedicatedMB -ge 2048 -or $_.DedicatedMB -eq -1 -or $_.Name -match 'NVIDIA|GeForce|Quadro|TITAN|Radeon(?:\(TM\))?\s+(?:RX|PRO|VII)|\bArc(?:\(TM\))?\s+(?:Pro\b|Mobile\b|[AB]\d{2,3}M?\b)')
         })
         $pool = if ($discrete.Count -gt 0) { $discrete } else { $hw }
         if ($pool.Count -gt 1) {
@@ -356,7 +356,7 @@ function Get-FsrDir([string]$Repo, [switch]$IncludeUpscaler) {
 function Initialize-FsrFiles([string]$Name, [string]$FgType, [string]$Dir) {
     try {
         if (-not (Test-NeedsFsrFiles $Name $FgType)) { return }
-        $needUpscaler = ($FgType -eq 'fsr4') -or (Test-AmdFsr4Card $Name)
+        $needUpscaler = ($FgType -eq 'fsr4') -or (Test-AmdFsr4Card $Name) -or (Test-CardWithoutDlss $Name)
         $have = if ($needUpscaler) { Test-PcFsrFiles $Dir } else { Test-FsrFiles $Dir }
         if ($have) { return }
         Write-Host "Getting AMD's FidelityFX FSR 3.1 / FSR 4 upscaler and frame generation files (about 85 MB, once) ..."

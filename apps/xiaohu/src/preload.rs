@@ -43,8 +43,9 @@ fn read_settings_kv(path: &Path) -> BTreeMap<String, String> {
 }
 
 /// Computes the deterministic 64-hex BLAKE3 fingerprint of the shader translator
-/// sources, version, and normalized shader switches (reading only `settings_file`
-/// when `Some` so GUI and launcher env produce identical hashes).
+/// sources, version, active replacement shaders (`shader-replace/`), and
+/// normalized shader switches (reading only `settings_file` when `Some` so GUI
+/// and launcher env produce identical hashes).
 pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"xiaohu-v3-shader-key-v2\n");
@@ -78,8 +79,9 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
 
     // Normalized boolean switches so unset and explicit default ("0" or "1")
     // produce the exact same cache key.
+    let hw_rt_val = bool_on("XIAOHU_HW_RT", "VICTORY_HW_RT", false);
     let norm: &[(&str, &str)] = &[
-        ("hw_rt", bool_on("XIAOHU_HW_RT", "VICTORY_HW_RT", false)),
+        ("hw_rt", hw_rt_val),
         ("hw_rt_lift", bool_on("XIAOHU_HW_RT_LIFT", "VICTORY_HW_RT_LIFT", true)),
         ("hwrt_min_t", bool_on("XIAOHU_HWRT_MIN_T", "VICTORY_HWRT_MIN_T", true)),
         ("bvh_miss", bool_on("XIAOHU_BVH_MISS", "VICTORY_BVH_MISS", true)),
@@ -119,6 +121,19 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
         }
         hasher.update(b"\n");
     }
+
+    // Mix active `shader-replace/` contents (`.dxil`, `.views`, `.interface`)
+    // so any replacement shader update invalidates `shader-key` and
+    // `preloaded-keys.txt` on the very first launch.
+    let _ = xiaohu_hle::modules::d3d12x::shader_replace::open();
+    let replace_digest = if settings_file.is_some() {
+        xiaohu_hle::modules::d3d12x::shader_replace::digest_for_hw_rt(hw_rt_val == "1")
+    } else {
+        xiaohu_hle::modules::d3d12x::shader_replace::digest()
+    };
+    hasher.update(b"shader_replace=");
+    hasher.update(&replace_digest);
+    hasher.update(b"\n");
 
     hasher.finalize().to_hex().to_string()
 }

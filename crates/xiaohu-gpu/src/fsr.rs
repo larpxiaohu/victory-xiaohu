@@ -103,9 +103,9 @@ static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VictoryFgPlan {
-    /// `None` = auto (DLSS if available, else FSR), `Some(2)` = FSR, `Some(3)` = MVFG.
+    /// `None` = auto (DLSS if available, else FSR/MVFG), `Some(2)` = FSR, `Some(3)` = MVFG.
     generator: Option<u32>,
-    /// Generated frames per title frame (`0` = off, `1` = 2x, `2` = 3x, `3` = 4x).
+    /// Generated frames per title frame (`0` = off, `1` = 2x, `2` = 3x, `3` = 4x, `4` = 5x, `5` = 6x).
     count: u32,
     source: &'static str,
 }
@@ -114,6 +114,26 @@ fn env_is_truthy(val: Option<&str>) -> bool {
     val.map(str::trim).is_some_and(|v| {
         v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
     })
+}
+
+fn parse_fg_multiplier(val: Option<&str>) -> Option<u32> {
+    let raw = val?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0),
+        "1" | "on" | "true" | "yes" | "2" | "2x" => Some(1),
+        "3" | "3x" => Some(2),
+        "4" | "4x" => Some(3),
+        "5" | "5x" => Some(4),
+        "6" | "6x" => Some(5),
+        _ => None,
+    }
+}
+
+fn env_is_fg_enabled(val: Option<&str>) -> bool {
+    parse_fg_multiplier(val).is_some_and(|c| c > 0)
 }
 
 fn plan_victory_fg_env(
@@ -134,12 +154,14 @@ fn plan_victory_fg_env(
             source: "VICTORY_MVFG",
         });
     }
-    let dlss_fg_on = env_is_truthy(victory_fg);
+    let dlss_fg_on = env_is_fg_enabled(victory_fg);
     match crate::fsrfg::parse_env_mode(victory_fsr_fg) {
         crate::fsrfg::EnvMode::Analytical | crate::fsrfg::EnvMode::Ml => {
             if dlss_fg_on {
-                // Xiaohu combo: DLSS FG where supported (RTX 40/50), else FSR 3 FG (RTX 20/30 / AMD).
-                let count = crate::mvfg::parse_multiplier(victory_fg_x).filter(|&c| c > 0).unwrap_or(1);
+                // Xiaohu combo: auto generator (DLSS MFG on RTX 50, MVFG for >2x, else FSR 3/4 on 2x).
+                let count = parse_fg_multiplier(victory_fg_x)
+                    .or_else(|| parse_fg_multiplier(victory_fg))
+                    .unwrap_or(1);
                 return Some(VictoryFgPlan { generator: None, count, source: "VICTORY_FRAMEGEN+VICTORY_FSR_FRAMEGEN" });
             }
             return Some(VictoryFgPlan { generator: Some(2), count: 1, source: "VICTORY_FSR_FRAMEGEN" });
@@ -622,12 +644,53 @@ mod tests {
             Some(VictoryFgPlan { generator: Some(2), count: 1, source: "VICTORY_FSR_FRAMEGEN" })
         );
 
-        // VICTORY_FRAMEGEN=1 + VICTORY_FSR_FRAMEGEN=1 uses auto generator (DLSS if RTX 40/50 else FSR 3).
+        // VICTORY_FRAMEGEN=1 + VICTORY_FSR_FRAMEGEN=1 uses auto generator and supports up to 6x (count 5).
         assert_eq!(
             plan_victory_fg_env(false, None, Some("1"), Some("4"), Some("1"), Some("3")),
             Some(VictoryFgPlan {
                 generator: None,
                 count: 2,
+                source: "VICTORY_FRAMEGEN+VICTORY_FSR_FRAMEGEN",
+            })
+        );
+        assert_eq!(
+            plan_victory_fg_env(false, None, Some("1"), None, Some("1"), Some("5")),
+            Some(VictoryFgPlan {
+                generator: None,
+                count: 4,
+                source: "VICTORY_FRAMEGEN+VICTORY_FSR_FRAMEGEN",
+            })
+        );
+        assert_eq!(
+            plan_victory_fg_env(false, None, Some("1"), None, Some("1"), Some("6")),
+            Some(VictoryFgPlan {
+                generator: None,
+                count: 5,
+                source: "VICTORY_FRAMEGEN+VICTORY_FSR_FRAMEGEN",
+            })
+        );
+        assert_eq!(
+            plan_victory_fg_env(false, None, Some("1"), None, Some("1"), Some("0")),
+            Some(VictoryFgPlan {
+                generator: None,
+                count: 0,
+                source: "VICTORY_FRAMEGEN+VICTORY_FSR_FRAMEGEN",
+            })
+        );
+        // Multiplier values in VICTORY_FRAMEGEN ("2".."6" / "2x".."6x") count as enabled.
+        assert_eq!(
+            plan_victory_fg_env(false, None, Some("1"), None, Some("4x"), None),
+            Some(VictoryFgPlan {
+                generator: None,
+                count: 3,
+                source: "VICTORY_FRAMEGEN+VICTORY_FSR_FRAMEGEN",
+            })
+        );
+        assert_eq!(
+            plan_victory_fg_env(false, None, Some("1"), None, Some("6"), None),
+            Some(VictoryFgPlan {
+                generator: None,
+                count: 5,
                 source: "VICTORY_FRAMEGEN+VICTORY_FSR_FRAMEGEN",
             })
         );
@@ -637,7 +700,8 @@ mod tests {
             plan_victory_fg_env(false, None, None, Some("4"), None, None),
             Some(VictoryFgPlan { generator: Some(3), count: 3, source: "VICTORY_VFG_X" })
         );
-        // Stale VICTORY_VFG_X does not hijack VICTORY_FRAMEGEN=1.
+        // Stale VICTORY_VFG_X does not hijack VICTORY_FRAMEGEN=1 or VICTORY_FRAMEGEN=3.
         assert_eq!(plan_victory_fg_env(false, None, None, Some("4"), Some("1"), None), None);
+        assert_eq!(plan_victory_fg_env(false, None, None, Some("4"), Some("3"), None), None);
     }
 }

@@ -28,7 +28,10 @@
 //! bits): a branch on such a scalar counts as one at which lanes may part, so no barrier is
 //! put behind it.
 //!
-//! Only used for the programs `by_hash` names (`by_hash::ALIKE`).
+//! Disabled by default during lowering (see `lower::branches_around_of`), kept callable
+//! for unit tests.
+
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
 
@@ -87,13 +90,10 @@ impl Alike {
         for (d, region) in &self.regions {
             if !self.together[*d] && needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
                 // A branch on a scalar the lanes do not hold alike is not one the halves can
-                // vote on. It may only be so because the wave does not stand together where
-                // the scalar is made (a wave OR that steers the loop the branch closes): the
-                // branches on lane masks are taken by the wave first, and it is looked at
-                // again.
-                if st.wave_any.get(*d).copied().flatten().is_some() {
-                    out.push(*d);
-                }
+                // vote on: fail instead of silently leaving a divergent branch unwidened around
+                // cross-lane / `split_lds` barriers.
+                st.wave_any.get(*d).copied().flatten()?;
+                out.push(*d);
             }
         }
         Some(out)
@@ -181,8 +181,109 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         }
         (0..n).filter(|&x| fwd[x] && back[x]).collect()
     };
-    let joins: HashMap<usize, Vec<usize>> =
-        (0..n).filter(|&b| reached(b) && !p.blocks[b].phis.is_empty()).map(|b| (b, between(b))).collect();
+    let region_of: Vec<Option<usize>> = {
+        let mut m = vec![None; n];
+        for (idx, &(d, _)) in regions.iter().enumerate() {
+            m[d] = Some(idx);
+        }
+        m
+    };
+    // Exact join-edge divergence filter: a branch `x` can send two lanes to join `b` via
+    // different predecessors in `allowed` only if both arms of `x` reach at least one pred in
+    // `allowed` before reconverging at a post-dominator of `x` (staying inside `x`'s region),
+    // and the two arms together reach at least two distinct preds. Unrelated inner per-lane
+    // branches that reconverge before `b` are excluded, preventing false scalar-branch
+    // conservatism.
+    let split_branches = |b: usize, candidates: &[usize], allowed: &[bool], restrict_in: Option<&[bool]>| -> Vec<usize> {
+        let allowed_count = allowed.iter().filter(|&&v| v).count();
+        if allowed_count <= 1 {
+            return Vec::new();
+        }
+        let reach_arm = |x: usize, arm: usize, r_x: &[bool]| -> Vec<usize> {
+            if arm == b {
+                return if allowed[x] { vec![x] } else { Vec::new() };
+            }
+            if !r_x[arm] || restrict_in.is_some_and(|m| !m[arm]) {
+                return Vec::new();
+            }
+            let mut seen = vec![false; n];
+            let mut stack = vec![arm];
+            let mut out = Vec::new();
+            seen[arm] = true;
+            while let Some(u) = stack.pop() {
+                for s in succ(u) {
+                    if s == b {
+                        if allowed[u] && !out.contains(&u) {
+                            out.push(u);
+                        }
+                    } else if r_x[s] && !seen[s] && restrict_in.is_none_or(|m| m[s]) {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            out
+        };
+        let mut out = Vec::new();
+        for &x in candidates {
+            let LaneExit::Branch { taken, not_taken, .. } = st.exits[x] else {
+                continue;
+            };
+            let Some(ri) = region_of[x] else {
+                continue;
+            };
+            let r_x = &regions[ri].1;
+            let t = reach_arm(x, taken, r_x);
+            if t.is_empty() {
+                continue;
+            }
+            let f = reach_arm(x, not_taken, r_x);
+            if f.is_empty() {
+                continue;
+            }
+            if t.len() == 1 && f.len() == 1 && t[0] == f[0] {
+                continue;
+            }
+            out.push(x);
+        }
+        out
+    };
+    let mut join_outer: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut join_inner: HashMap<usize, Vec<usize>> = HashMap::new();
+    for b in (0..n).filter(|&b| reached(b) && !p.blocks[b].phis.is_empty()) {
+        let lp = loops.iter().position(|l| l.header == b);
+        let btw = between(b);
+        match lp {
+            Some(l) => {
+                let lo = &loops[l];
+                let mut entry_preds = vec![false; n];
+                let mut latch_preds = vec![false; n];
+                for &q in &p.blocks[b].preds {
+                    if !reached(q) {
+                        continue;
+                    }
+                    if dominates(b, q) {
+                        latch_preds[q] = true;
+                    } else {
+                        entry_preds[q] = true;
+                    }
+                }
+                let outer_cands: Vec<usize> = btw.into_iter().filter(|&x| !lo.blocks[x]).collect();
+                let inner_cands: Vec<usize> = (0..n).filter(|&x| lo.blocks[x]).collect();
+                join_outer.insert(b, split_branches(b, &outer_cands, &entry_preds, None));
+                join_inner.insert(b, split_branches(b, &inner_cands, &latch_preds, Some(&lo.blocks)));
+            }
+            None => {
+                let mut all_preds = vec![false; n];
+                for &q in &p.blocks[b].preds {
+                    if reached(q) {
+                        all_preds[q] = true;
+                    }
+                }
+                join_outer.insert(b, split_branches(b, &btw, &all_preds, None));
+            }
+        }
+    }
     // ---- everything alike until a rule says otherwise ----
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let mut def: HashMap<Value, usize> = HashMap::new();
@@ -253,19 +354,9 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             let block = &p.blocks[b];
             // joins: every lane arrives by the same edge, with a value alike on it
             if !block.phis.is_empty() {
-                let lp = a.loops.iter().position(|l| l.header == b);
-                let latches = block.preds.iter().filter(|&&q| reached(q) && dominates(b, q)).count();
-                let arrive = match lp {
-                    Some(l) => {
-                        let lo = &a.loops[l];
-                        let entries = block.preds.iter().filter(|&&q| reached(q)).count() - latches;
-                        let inner = latches <= 1
-                            || (0..n).all(|x| !lo.blocks[x] || a.together[x]);
-                        let outer = entries <= 1 || joins[&b].iter().all(|&x| lo.blocks[x] || a.together[x]);
-                        inner && outer
-                    }
-                    None => joins[&b].iter().all(|&x| a.together[x]),
-                };
+                let outer = join_outer[&b].iter().all(|&x| a.together[x]);
+                let inner = join_inner.get(&b).is_none_or(|xs| xs.iter().all(|&x| a.together[x]));
+                let arrive = inner && outer;
                 for phi in &block.phis {
                     if !a.same.contains(&phi.value) {
                         continue;
@@ -337,10 +428,39 @@ fn rule(
         let lo = st.highs.get(&v).copied().unwrap_or(v);
         st.masks.get(&lo).is_some_and(|&m| bool_alike(a, m, b))
     };
-    // every register the instruction reads as an operand (not EXEC, which masks it, nor the
-    // old value of a VGPR it writes, which only lanes outside EXEC keep)
+    // Every register the instruction reads as an operand (not EXEC, which masks it, nor the
+    // old value of a VGPR it purely overwrites), INCLUDING read-modify-write destinations
+    // (`v_fmac_*`, `v_mac_*`, `v_dot*c_*`, 16-bit partial writes that preserve the other half,
+    // and `_d16`/`_d16_hi` partial loads).
     let operands = || {
-        let regs = crate::ir::operand_reads(p, inst);
+        let mut regs = super::made::operands(p, inst);
+        match &inst.fields {
+            Fields::Valu(v)
+                if (super::made::partial(name) || v.opsel >> 3 & 1 != 0)
+                    && let Some(Operand::Vector { reg, dwords }) = v.dst =>
+            {
+                for k in 0..dwords {
+                    regs.push(Reg::V(reg + k));
+                }
+            }
+            Fields::Buffer {
+                data: Some(Operand::Vector { reg, dwords }),
+                ..
+            } if name.ends_with("_d16") || name.ends_with("_d16_hi") => {
+                for k in 0..*dwords {
+                    regs.push(Reg::V(reg + k));
+                }
+            }
+            Fields::Image {
+                data: Operand::Vector { reg, dwords },
+                ..
+            } if name.ends_with("_d16_hi") => {
+                for k in 0..*dwords {
+                    regs.push(Reg::V(reg + k));
+                }
+            }
+            _ => {}
+        }
         inst.reads.iter().filter(|r| regs.contains(&r.0) && !exec(r.0)).all(|&(reg, x)| match reg {
             Reg::S(_) if is_mask(x) => mask_alike(x),
             _ => a.holds(x, b),
@@ -402,11 +522,17 @@ fn rule(
                 || name.starts_with("v_mbcnt")
                 || name.starts_with("v_cmpx")
                 || name.contains("lane")
+                || name.starts_with("v_movrel")
+                || name.starts_with("v_swap")
+                || name.starts_with("v_interp")
             {
                 return (false, false);
             }
-            // (EXEC named as a source is a lane mask read lane by lane)
-            if v.src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)) {
+            // (EXEC named as a source — or `execz` const 252 — is a lane mask read lane by lane)
+            if v.src.iter().any(|o| {
+                matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)
+                    || *o == Operand::Const(252)
+            }) {
                 return (false, false);
             }
             let ops = operands();

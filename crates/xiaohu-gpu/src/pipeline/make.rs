@@ -89,34 +89,92 @@ fn is_early_key(key: &str) -> bool {
     early_keys().contains(key)
 }
 
-/// Resolves [`warm_graphics_cap`] from an optional env override and total host
-/// physical RAM in bytes. Explicit values clamp at `120,000`; default scales
-/// smoothly with host RAM (`2,000` on `<20 GB`, `5,000` on `20-24 GB`,
-/// `8,000` on `24-48 GB`, `16,000` on `>=48 GB`).
-fn resolve_warm_graphics_cap(env_raw: Option<&str>, total_phys: Option<u64>) -> u64 {
-    match env_raw.and_then(|s| s.trim().parse::<u64>().ok()) {
-        Some(v) => v.min(120_000),
-        None => match total_phys {
-            Some(total) if total > 0 && total < (20 << 30) => 2000,
-            Some(total) if total >= (48 << 30) => 16000,
-            Some(total) if total >= (24 << 30) => 8000,
-            _ => 5000,
-        },
+/// Physical-RAM safety ceiling for [`warm_graphics_cap`]: prevents oversized
+/// explicit settings (e.g. `VICTORY_WARM_GRAPHICS_CAP=90000`) from OOM-thrashing
+/// 16–32 GB systems unless `VICTORY_WARM_GRAPHICS_CAP_FORCE=1` is set.
+fn warm_graphics_ram_ceiling(total_phys: Option<u64>) -> u64 {
+    match total_phys {
+        Some(total) if total > 0 && total < (20 << 30) => 4_000,
+        Some(total) if total >= (44 << 30) => 120_000,
+        Some(total) if total >= (24 << 30) => 24_000,
+        _ => 8_000,
     }
+}
+
+/// Resolves `(cap, clamped_from)` for [`warm_graphics_cap`] from an optional
+/// env override, force escape hatch, and total host physical RAM in bytes.
+///
+/// Defaults scale with physical RAM (`2,000` on `<20 GiB`, `5,000` on
+/// `20-24 GiB`, `8,000` on `24-44 GiB`, `16,000` on `>=44 GiB`). Even explicit
+/// values clamp against the physical-RAM safety ceiling (`4,000` / `8,000` /
+/// `24,000` / `120,000`) unless `force == true` (`VICTORY_WARM_GRAPHICS_CAP_FORCE=1`,
+/// which still clamps at `120,000`).
+fn resolve_warm_graphics_cap_with_force(
+    env_raw: Option<&str>,
+    force: bool,
+    total_phys: Option<u64>,
+) -> (u64, Option<u64>) {
+    match env_raw.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(v) => {
+            let ceiling = if force {
+                120_000
+            } else {
+                warm_graphics_ram_ceiling(total_phys)
+            };
+            let clamped = v.min(ceiling);
+            let clamped_from = (clamped < v).then_some(v);
+            (clamped, clamped_from)
+        }
+        None => {
+            let default = match total_phys {
+                Some(total) if total > 0 && total < (20 << 30) => 2_000,
+                Some(total) if total >= (44 << 30) => 16_000,
+                Some(total) if total >= (24 << 30) => 8_000,
+                _ => 5_000,
+            };
+            (default, None)
+        }
+    }
+}
+
+/// Resolves [`warm_graphics_cap`] from an optional env override and total host
+/// physical RAM in bytes (applying the physical-RAM safety ceiling).
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_warm_graphics_cap(env_raw: Option<&str>, total_phys: Option<u64>) -> u64 {
+    resolve_warm_graphics_cap_with_force(env_raw, false, total_phys).0
 }
 
 /// Maximum count of early graphics/mesh pipelines kept resident in RAM at menu
 /// warmup (`VICTORY_WARM_GRAPHICS_CAP` / `XIAOHU_WARM_GRAPHICS_CAP`; `0` off).
-/// Default: 16,000 on >=48 GB hosts, 8,000 (~160 MB RAM) on 24-48 GB hosts,
-/// 5,000 on 20-24 GB hosts, 2,000 (~40 MB) on <20 GB hosts.
+/// Default: 16,000 on >=44 GiB hosts, 8,000 (~160 MB RAM) on 24-44 GiB hosts,
+/// 5,000 on 20-24 GiB hosts, 2,000 (~40 MB) on <20 GiB hosts. Explicit values
+/// are clamped to the physical-RAM safety ceiling unless
+/// `VICTORY_WARM_GRAPHICS_CAP_FORCE=1` is set.
 fn warm_graphics_cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| {
         let env = std::env::var("VICTORY_WARM_GRAPHICS_CAP")
             .or_else(|_| std::env::var("XIAOHU_WARM_GRAPHICS_CAP"))
             .ok();
+        let force = std::env::var("VICTORY_WARM_GRAPHICS_CAP_FORCE")
+            .or_else(|_| std::env::var("XIAOHU_WARM_GRAPHICS_CAP_FORCE"))
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
         let total_phys = host_memory_status().map(|(total, _, _)| total);
-        let cap = resolve_warm_graphics_cap(env.as_deref(), total_phys);
+        let (cap, clamped_from) =
+            resolve_warm_graphics_cap_with_force(env.as_deref(), force, total_phys);
+        if let Some(requested) = clamped_from {
+            tracing::info!(
+                requested,
+                clamped = cap,
+                ram_gib = format_args!(
+                    "{:.1}",
+                    total_phys.unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
+                "pipelines: clamped VICTORY_WARM_GRAPHICS_CAP to physical-RAM safety ceiling \
+                 (set VICTORY_WARM_GRAPHICS_CAP_FORCE=1 to override)"
+            );
+        }
         tracing::info!(
             cap,
             low_ram = is_low_ram_host(),
@@ -226,6 +284,12 @@ pub(crate) struct Pending {
     dropped_once: AtomicBool,
     /// Whether this pipeline is in the early gameplay set kept warm in RAM.
     early: bool,
+    /// Whether this is a fullscreen/screen/postprocess graphics pass
+    /// (wait-protected under [`compile_drop`] so screen-wide passes never drop).
+    screen: bool,
+    /// True while a worker is actively running a cold driver compile
+    /// (`Create*PipelineState(None)`) for this pipeline ([`compile_begins`]).
+    compiling: AtomicBool,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -248,7 +312,16 @@ unsafe impl Sync for Pending {}
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Self::new_with_key(shaders, graphics, key)
+    }
+
+    fn new_with_key(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        key: String,
+    ) -> Pending {
         let early = graphics.is_some() && is_early_key(&key);
+        let screen = is_screen_pass(&shaders, graphics.as_deref());
         Pending {
             shaders,
             graphics,
@@ -260,6 +333,8 @@ impl Pending {
             waited_frame: AtomicU64::new(u64::MAX),
             dropped_once: AtomicBool::new(false),
             early,
+            screen,
+            compiling: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -282,6 +357,8 @@ impl Pending {
             waited_frame: AtomicU64::new(u64::MAX),
             dropped_once: AtomicBool::new(false),
             early: base.early,
+            screen: base.screen,
+            compiling: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -311,6 +388,11 @@ impl Pending {
             notify_done();
             return;
         }
+        let prev_making = MAKING_HERE.with(|m| m.replace(std::ptr::from_ref(self)));
+        let _making_over = MakingOver {
+            current: std::ptr::from_ref(self),
+            prev: prev_making,
+        };
         let host = || match &self.base {
             None => HostPipeline::new_for_pending(&self.shaders, self.graphics.as_deref(), false, &self.key),
             Some(base) => {
@@ -370,6 +452,7 @@ impl Pending {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Acquire) != u64::MAX;
             if !asked {
+                self.compiling.store(false, Ordering::Release);
                 self.warmed.store(true, Ordering::Release);
                 self.queue_state.store(NOT_QUEUED, Ordering::Release);
             }
@@ -379,6 +462,7 @@ impl Pending {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
+            self.compiling.store(false, Ordering::Release);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -417,6 +501,18 @@ impl Pending {
         self.computes() || self.early || self.base.is_some() || self.lasting()
     }
 
+    /// Whether this pipeline is eligible for compile-drop (a non-lasting,
+    /// non-screen world graphics/mesh pipeline when [`compile_drop`] is on).
+    fn can_compile_drop(&self) -> bool {
+        can_compile_drop_with(self, compile_drop())
+    }
+
+    /// Whether draws with this pipeline should drop immediately while a
+    /// background worker is compiling it from scratch ([`compile_begins`]).
+    fn dropped_while_compiled(&self) -> bool {
+        self.compiling.load(Ordering::Acquire) && self.made.get().is_none() && self.can_compile_drop()
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]
@@ -428,6 +524,150 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// Whether a graphics pipeline is a fullscreen/screen/postprocess pass:
+/// non-mesh, no vertex input layout, at least one render target, triangle or
+/// console rectangle topology, and no depth/stencil test (or no DSV format).
+/// Wait-protected under [`compile_drop`] so screen-wide passes never drop.
+fn is_screen_pass(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> bool {
+    let Some(g) = graphics else {
+        return false;
+    };
+    if shaders.iter().any(|s| s.stage == "mesh") {
+        return false;
+    }
+    if g.targets.NumRenderTargets == 0 {
+        return false;
+    }
+    const CONSOLE_RECTANGLES: i32 = 19;
+    let topo = g.topology.0;
+    if topo != windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0
+        && topo != CONSOLE_RECTANGLES
+    {
+        return false;
+    }
+    let desc = g.describe_str();
+    if !desc.contains(" [] ") {
+        return false;
+    }
+    let no_dsv = desc.contains("} 0 DXGI_SAMPLE_DESC");
+    let no_depth_stencil =
+        desc.contains("DepthEnable: BOOL(0)") && desc.contains("StencilEnable: BOOL(0)");
+    no_dsv || no_depth_stencil
+}
+
+fn parse_compile_drop(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+/// Drop draws for cold unknown non-lasting world graphics pipelines while
+/// the driver compiles them in the background (`XIAOHU_COMPILE_DROP` /
+/// `VICTORY_COMPILE_DROP`, default ON; `0`/`off`/`false` disables).
+/// Fast disk blob hits still wait synchronously; compute, decoration-bake,
+/// one-time LUT, and fullscreen/postprocess passes remain wait-protected.
+fn compile_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_COMPILE_DROP")
+            .or_else(|_| std::env::var("VICTORY_COMPILE_DROP"))
+            .ok();
+        let on = parse_compile_drop(raw.as_deref());
+        tracing::info!(
+            on,
+            "pipelines: compile-drop for cold unknown world graphics pipelines \
+             (XIAOHU_COMPILE_DROP=0 / VICTORY_COMPILE_DROP=0 disables)"
+        );
+        on
+    })
+}
+
+fn can_compile_drop_with(p: &Pending, enabled: bool) -> bool {
+    enabled && !p.computes() && !p.lasting() && !p.screen
+}
+
+thread_local! {
+    /// Pipeline currently being built on this thread inside [`Pending::make`].
+    static MAKING_HERE: std::cell::Cell<*const Pending> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Restores [`MAKING_HERE`] and clears `compiling` when [`Pending::make`] exits.
+struct MakingOver {
+    current: *const Pending,
+    prev: *const Pending,
+}
+
+impl Drop for MakingOver {
+    fn drop(&mut self) {
+        MAKING_HERE.with(|m| m.set(self.prev));
+        if !self.current.is_null() {
+            // SAFETY: `self.current` borrows `&Pending` for the entire lifetime
+            // of `Pending::make`, which outlives this guard.
+            unsafe { (*self.current).compiling.store(false, Ordering::Release) };
+        }
+    }
+}
+
+/// Cold graphics pipelines whose draws were dropped while the driver compiled them.
+static COMPILE_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Called by `super::blobs::pipeline` right before invoking the driver's cold
+/// `Create*PipelineState(None)` compiler. Wakes title threads waiting on a
+/// compile-droppable graphics pipeline so their draw drops cleanly instead of
+/// freezing for 0.5-4.7 s.
+pub(super) fn compile_begins() {
+    let ptr = MAKING_HERE.with(std::cell::Cell::get);
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: set by `Pending::make` on this thread for the duration of the
+    // build and cleared on drop (`MakingOver`).
+    let p = unsafe { &*ptr };
+    p.compiling.store(true, Ordering::Release);
+    if p.dropped_while_compiled() {
+        let n = COMPILE_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                key = %p.key,
+                "pipeline: cold unknown graphics pipeline compiling in background; draws dropped until ready \
+                 (XIAOHU_COMPILE_DROP=0 disables)"
+            );
+        }
+        notify_done();
+    }
+}
+
+/// Short per-frame probe budget for unknown graphics PSOs absent from
+/// `warm_map`: lets an urgent worker finish a legacy disk-blob hit (~1-5 ms)
+/// with zero pop-in while cold misses wake immediately via [`compile_begins`].
+const COMPILE_DROP_PROBE: Duration = Duration::from_millis(16);
+
+fn wait_compile_drop(p: &Arc<Pending>, frame: u64) {
+    if p.dropped_while_compiled() {
+        return;
+    }
+    notify_urgent();
+    if INTEL_SERIALIZED.load(Ordering::Acquire) {
+        bump(p);
+    }
+    // If all urgent workers are already busy compiling other cold PSOs and none
+    // has picked up `p` yet, drop immediately rather than stalling behind them.
+    let urgent_total = URGENT_WORKERS.load(Ordering::Relaxed);
+    if urgent_total > 0
+        && URGENT_BUSY.load(Ordering::Relaxed) >= urgent_total
+        && p.queue_state.load(Ordering::Acquire) != MAKING
+    {
+        return;
+    }
+    static PROBE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    run_with_frame_budget(&PROBE_SPENT, COMPILE_DROP_PROBE, frame, |left| {
+        until_made(p, left);
+    });
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -583,18 +823,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        let must_wait = p.dropped_once.load(Ordering::Relaxed);
-        if let Some(budget) = budget_for_ready(p, pipeline_wait_budget()) {
-            wait_budgeted(p, frame, budget);
-            if p.made.get().is_none() {
-                p.dropped_once.store(true, Ordering::Relaxed);
-            }
-        } else if must_wait || waits_for_all() {
-            wait_for(p, frame);
+        if p.dropped_while_compiled() {
+            return p.made.get()?.as_ref();
+        }
+        if p.can_compile_drop() && !super::blobs::warm_map_hit(&p.key) {
+            wait_compile_drop(p, frame);
         } else {
-            wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                wait_lasting(p, frame);
+            let must_wait = p.dropped_once.load(Ordering::Relaxed);
+            if let Some(budget) = budget_for_ready(p, pipeline_wait_budget()) {
+                wait_budgeted(p, frame, budget);
+                if p.made.get().is_none() && !p.dropped_while_compiled() {
+                    p.dropped_once.store(true, Ordering::Relaxed);
+                }
+            } else if must_wait || waits_for_all() {
+                wait_for(p, frame);
+            } else {
+                wait(p, frame);
+                if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    wait_lasting(p, frame);
+                }
             }
         }
     }
@@ -682,7 +929,7 @@ pub(crate) fn fast_start() -> bool {
 }
 
 /// Queries `(total_phys, avail_phys, avail_page_file)` in bytes via `GlobalMemoryStatusEx`.
-fn host_memory_status() -> Option<(u64, u64, u64)> {
+pub(crate) fn host_memory_status() -> Option<(u64, u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut ms = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -838,6 +1085,17 @@ fn made_so_far() -> u64 {
 /// "host pipelines: all made" line).
 static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Wakes the dedicated NORMAL-priority urgent worker pool immediately
+/// (or the background pool if no urgent workers are running).
+fn notify_urgent() {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
+        URGENT_AVAILABLE.notify_all();
+    } else {
+        AVAILABLE.notify_all();
+    }
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -873,16 +1131,23 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
+    // Ensure dedicated NORMAL-priority urgent workers are immediately awake
+    // whenever a title thread waits for any pipeline.
+    notify_urgent();
+    let allow_here = !p.can_compile_drop() || super::blobs::warm_map_hit(&p.key);
+    if allow_here && claim(p) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
+        if INTEL_SERIALIZED.load(Ordering::Acquire) {
+            bump(p);
+        }
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let _waiter = DoneWaiterGuard::enter();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while p.made.get().is_none() && !p.dropped_while_compiled() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -998,6 +1263,7 @@ fn feeder() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("xiaohu-watchdog-feed".into()).spawn(|| {
+            xiaohu_core::threads::hint_background();
             let mut fed = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
@@ -1090,6 +1356,9 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
+    if INTEL_SERIALIZED.load(Ordering::Acquire) && WORKERS.load(Ordering::Relaxed) > 0 {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
@@ -1117,6 +1386,7 @@ static MADE_HERE: AtomicU64 = AtomicU64::new(0);
 /// now, and workers started ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
+static URGENT_BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines being made now, by workers and by title threads.
@@ -1209,7 +1479,7 @@ fn until_made(p: &Pending, left: Duration) {
     let _waiter = DoneWaiterGuard::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.dropped_while_compiled() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1304,10 +1574,17 @@ fn pipeline_weight(p: &Pending) -> usize {
     p.shaders.iter().map(|s| shader_weight(s, quad)).sum()
 }
 
+/// Caps startup scan / pretranslation concurrency so it never oversubscribes
+/// the CPU or starves `Host::submit` / Windows / D3D12.
+fn pretranslate_worker_count(workers: usize, logical: usize) -> usize {
+    workers.min((logical / 2).max(2)).clamp(1, 32)
+}
+
 /// Phase 1: collects unique `(Arc<Shader>, quad)` pairs needed by `items`
 /// (excluding items where `skip(p)` is true), sorts descending by
 /// `shader.container_len()` (LPT), and pre-translates in parallel across
-/// `workers` threads so PSO compilation never stalls on `OnceLock` convoys.
+/// `workers` BELOW_NORMAL-priority threads so PSO compilation never stalls on
+/// `OnceLock` convoys without starving `Host::submit` / Windows / D3D12.
 fn pretranslate_unique_shaders(
     items: &[Arc<Pending>],
     workers: usize,
@@ -1348,15 +1625,23 @@ fn pretranslate_unique_shaders(
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some((shader, quad)) = unique.get(i) else {
-                    break;
-                };
-                if *quad {
-                    let _ = shader.quad_translated();
-                } else {
-                    let _ = shader.translated();
+            s.spawn(|| {
+                // THREAD_PRIORITY_BELOW_NORMAL (-1) + E-core hint so shader
+                // translation never starves live D3D12 submission or title threads.
+                xiaohu_core::threads::hint_background();
+                set_current_thread_priority(-1);
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((shader, quad)) = unique.get(i) else {
+                        break;
+                    };
+                    if *quad {
+                        if shader.quad.get().is_none() {
+                            let _ = shader.quad_translated();
+                        }
+                    } else if shader.translated.get().is_none() {
+                        let _ = shader.translated();
+                    }
                 }
             });
         }
@@ -1412,10 +1697,262 @@ fn build_grouped_lpt_chunks(
     chunks
 }
 
+fn parse_tier2_trickle(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
+/// Background Tier-2 trickle toggle (`VICTORY_TIER2_TRICKLE` /
+/// `XIAOHU_TIER2_TRICKLE`, default OFF to avoid driver compiler lock and `.pak`
+/// flush contention during live play; `1`/`true`/`on` opts in when `two_tier()` is active).
+fn tier2_trickle_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_TIER2_TRICKLE")
+            .or_else(|_| std::env::var("XIAOHU_TIER2_TRICKLE"))
+            .ok();
+        let on = parse_tier2_trickle(raw.as_deref());
+        tracing::info!(
+            on,
+            "pipelines: background Tier-2 trickle compiler (opt-in; VICTORY_TIER2_TRICKLE=1 / XIAOHU_TIER2_TRICKLE=1 enables)"
+        );
+        on
+    })
+}
+
+/// Minimum free physical RAM (`1.5 GiB`) and free commit (`2.0 GiB`) required
+/// for the background Tier-2 trickle thread to compile another pipeline.
+const TRICKLE_MIN_AVAIL_PHYS: u64 = 1536 << 20;
+const TRICKLE_MIN_AVAIL_COMMIT: u64 = 2 << 30;
+
+/// Returns `true` when the opt-in Tier-2 trickle thread must pause immediately
+/// (any live title wait, any requested PSO, active menu/phase hold, active
+/// Tier-1 queue work, or memory pressure `< 1.5 GiB` phys / `< 2.0 GiB` commit).
+fn trickle_should_pause(
+    in_wait: u64,
+    has_requested: bool,
+    hold_or_phases: bool,
+    waiting_tier1: u64,
+    mem_status: Option<(u64, u64, u64)>,
+) -> bool {
+    if in_wait > 0 || has_requested || hold_or_phases || waiting_tier1 > 0 {
+        return true;
+    }
+    if let Some((_, avail_phys, avail_commit)) = mem_status
+        && (avail_phys < TRICKLE_MIN_AVAIL_PHYS || avail_commit < TRICKLE_MIN_AVAIL_COMMIT)
+    {
+        return true;
+    }
+    false
+}
+
+/// Inter-PSO yield duration for the opt-in Tier-2 trickle thread: `50 ms` on
+/// `<20 GiB` RAM or `<= 8` logical cores, `25 ms` otherwise.
+fn trickle_yield_duration(total_phys: Option<u64>, logical_cores: usize) -> Duration {
+    let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
+    if low_ram || logical_cores <= 8 {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(25)
+    }
+}
+
+fn queue_has_requested() -> bool {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue
+        .requested
+        .iter()
+        .any(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+}
+
+struct TrickleItem {
+    key: String,
+    body_offset: u64,
+    body_len: u32,
+}
+
+struct TricklePlan {
+    items: Vec<TrickleItem>,
+    shader_index: super::created::ShaderDiskIndex,
+}
+
+static TIER2_TRICKLE_PLAN: Mutex<Option<TricklePlan>> = Mutex::new(None);
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+static TRICKLE_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Spawns the single `THREAD_PRIORITY_BELOW_NORMAL` (`-1`) Tier-2 trickle thread
+/// when opted in (`VICTORY_TIER2_TRICKLE=1` / `XIAOHU_TIER2_TRICKLE=1`) once
+/// menu `HOLD`, `LISTED_QUEUED`, and render-phase `AT_PHASES` have finished
+/// (world running) and unwarmed Tier-2 graphics candidates exist.
+fn maybe_start_tier2_trickle() {
+    if !two_tier() || !tier2_trickle_enabled() {
+        return;
+    }
+    if HOLD.load(Ordering::Acquire)
+        || AT_PHASES.load(Ordering::Acquire)
+        || !PHASES_DONE.load(Ordering::Acquire)
+        || !LISTED_QUEUED.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let plan = {
+        let mut guard = TIER2_TRICKLE_PLAN.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let Some(plan) = plan else {
+        return;
+    };
+    if plan.items.is_empty() || plan.shader_index.is_empty() {
+        return;
+    }
+    if TRICKLE_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let total = plan.items.len();
+    let spawned = std::thread::Builder::new()
+        .name("xiaohu-pipelines-trickle".into())
+        .spawn(move || {
+            // THREAD_PRIORITY_BELOW_NORMAL (-1) + E-core hint: avoids Windows
+            // priority inversion on the D3D12 compiler lock and `.pak` flushes
+            // that THREAD_PRIORITY_IDLE (-15) can trigger under contention.
+            xiaohu_core::threads::hint_background();
+            set_current_thread_priority(-1);
+            let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let total_phys = host_memory_status().map(|(total, _, _)| total);
+            let yield_dur = trickle_yield_duration(total_phys, logical);
+            let began = Instant::now();
+
+            let Some(mut pipelines_file) = super::created::open_pipelines_file() else {
+                tracing::debug!(
+                    "pipelines: tier-2 trickle skipped (could not open created-pipelines.bin)"
+                );
+                return;
+            };
+            let mut shaders_file: Option<std::fs::File> = None;
+
+            tracing::info!(
+                candidates = total,
+                yield_ms = yield_dur.as_millis() as u64,
+                "pipelines: background Tier-2 trickle compiler started (BELOW_NORMAL)"
+            );
+
+            let mut compiled_or_loaded = 0u64;
+            let mut skipped_warm = 0u64;
+            let mut skipped_other = 0u64;
+            let mut failed = 0u64;
+
+            for item in plan.items {
+                if super::blobs::warm_map_hit(&item.key) {
+                    skipped_warm += 1;
+                    continue;
+                }
+
+                while trickle_should_pause(
+                    IN_WAIT.load(Ordering::Relaxed),
+                    queue_has_requested(),
+                    HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed),
+                    WAITING.load(Ordering::Relaxed),
+                    host_memory_status(),
+                ) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+
+                if super::blobs::warm_map_hit(&item.key) {
+                    skipped_warm += 1;
+                    continue;
+                }
+
+                let Some(listed_rec) = super::created::read_listed_at(
+                    &mut pipelines_file,
+                    item.body_offset,
+                    item.body_len,
+                ) else {
+                    skipped_other += 1;
+                    continue;
+                };
+                let Some(graphics) = listed_rec.graphics() else {
+                    skipped_other += 1;
+                    continue;
+                };
+                let shaders: Option<Vec<Arc<Shader>>> = listed_rec
+                    .shaders
+                    .iter()
+                    .map(|(stage, hash)| {
+                        plan.shader_index
+                            .resolve_lazy(&mut shaders_file, stage, hash)
+                    })
+                    .collect();
+                let Some(shaders) = shaders else {
+                    skipped_other += 1;
+                    continue;
+                };
+                if shaders.is_empty()
+                    || left_out(&shaders).is_some()
+                    || super::skipped_shader(&shaders).is_some()
+                {
+                    skipped_other += 1;
+                    continue;
+                }
+
+                // Compile with `warming = true` via `HostPipeline::preload_one`:
+                // writes `.pak` blob + updates `warm_map` + immediately drops
+                // `ID3D12PipelineState` without inserting into `SHARED`.
+                let (ok, passed) = super::blobs::unless_on_disk(true, || {
+                    HostPipeline::preload_one(&shaders, Some(graphics.as_ref()), false, &item.key)
+                });
+                if passed {
+                    skipped_warm += 1;
+                } else if ok {
+                    compiled_or_loaded += 1;
+                } else {
+                    failed += 1;
+                }
+                drop(graphics);
+                drop(shaders);
+                drop(listed_rec);
+
+                std::thread::sleep(yield_dur);
+            }
+
+            tracing::info!(
+                candidates = total,
+                compiled_or_loaded,
+                skipped_warm,
+                skipped_other,
+                failed,
+                s = format_args!("{:.1}", began.elapsed().as_secs_f64()),
+                "pipelines: background Tier-2 trickle compiler finished"
+            );
+        });
+    if let Err(e) = spawned {
+        TRICKLE_STARTED.store(false, Ordering::Release);
+        tracing::warn!(error = %e, "pipelines: failed to start Tier-2 trickle thread");
+    }
+}
+
+/// Checks whether a lightweight `Listed` record belongs to Tier-1 (compute,
+/// early gameplay graphics, or decoration-bake shaders) BEFORE resolving its
+/// shader containers from `created-shaders.bin` into permanent `SHADERS`.
+fn listed_is_tier1(item: &super::created::Listed, has_graphics: bool, key: &str) -> bool {
+    if matches!(item.shaders.as_slice(), [(stage, _)] if *stage == "compute") {
+        return true;
+    }
+    if has_graphics && is_early_key(key) {
+        return true;
+    }
+    item.shaders
+        .iter()
+        .any(|(_, hash)| crate::draw::BAKE_PIXEL_SHADERS.contains(&hash.as_str()))
+}
+
 /// Queues the pipelines the list of earlier runs names (`super::created`) on a
 /// thread of its own, and starts the progress ([`progress`]). Under two-tier
 /// mode (default on), only Tier-1 pipelines (compute, early gameplay, quad-mask
-/// variants, decoration bake) are queued; Tier-2 compiles lazily on first draw.
+/// variants, decoration bake) are resolved and queued at startup; unwarmed
+/// Tier-2 graphics pipelines are recorded by lightweight disk offset for the
+/// opt-in background Tier-2 trickle compiler once the world is running.
 ///
 /// Prewarm quad mask variants ([`Pending::quad_of`]) only for pipeline
 /// keys a previous draw requested. Many pipelines share render targets
@@ -1425,87 +1962,183 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     super::blobs::set_preload_priority(true);
     let spawned = std::thread::Builder::new().name("xiaohu-pipelines-listed".into()).spawn(|| {
+        xiaohu_core::threads::hint_background();
         let began = Instant::now();
         let (list, whole) = super::created::list_with_whole();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new_and_cache_disk(&bytes);
         let with_variant = super::created::quads();
+        super::created::cache_scanned_quads(&with_variant);
         let use_two_tier = two_tier();
-
-        let mut resolved: Vec<Option<Vec<Arc<Shader>>>> = Vec::with_capacity(list.len());
-        let mut without_shader = 0u64;
-        for item in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = item
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            if shaders.is_none() {
-                without_shader += 1;
-            }
-            resolved.push(shaders);
-        }
-        drop(stored);
-        drop(bytes);
+        let collect_trickle = use_two_tier && tier2_trickle_enabled();
 
         let _ = early_keys();
+        if collect_trickle {
+            // Initialize warm-map + driver stamp once before parallel lookup.
+            let _ = super::blobs::warm_map_hit("00000000000000000000000000000000");
+        }
 
-        // Build `Pending` objects (`Listed::graphics()` + `describe_str()` + `key_of()`)
-        // and collect every parsed pipeline key in parallel across threads.
-        let mut all_keys: HashSet<String> = HashSet::with_capacity(list.len());
-        let mut raw_selected: Vec<(Arc<Pending>, bool)> = Vec::new();
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let scan_threads = pretranslate_worker_count(worker_count(), logical);
+
+        struct Tier1Candidate {
+            list_idx: usize,
+            key: String,
+            keep_base: bool,
+            has_quad: bool,
+        }
+
+        // Step 1: Scan lightweight `Listed` metadata FIRST to compute pipeline
+        // keys and identify Tier-1 vs unwarmed Tier-2 BEFORE loading or copying
+        // ~197 MB of `created-shaders.bin` containers into permanent `SHADERS`.
+        let mut all_keys: HashSet<[u8; 16]> = HashSet::with_capacity(list.len());
+        let mut tier1_candidates: Vec<Tier1Candidate> = Vec::new();
+        let mut raw_tier2: Vec<(usize, TrickleItem)> = Vec::new();
+
         if !list.is_empty() {
-            let threads = worker_count().min(list.len()).max(1);
+            let threads = scan_threads.min(list.len()).max(1);
             let chunk_size = list.len().div_ceil(threads);
-            let mut pairs: Vec<(&super::created::Listed, Option<Vec<Arc<Shader>>>)> =
-                list.iter().zip(resolved).collect();
-            let results: Vec<(Vec<String>, Vec<(Arc<Pending>, bool)>)> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(threads);
-                let mut slice = pairs.as_mut_slice();
-                while !slice.is_empty() {
-                    let take = chunk_size.min(slice.len());
-                    let (chunk, rest) = slice.split_at_mut(take);
-                    slice = rest;
-                    let with_variant = &with_variant;
-                    handles.push(s.spawn(move || {
-                        let mut local_keys = Vec::with_capacity(chunk.len());
-                        let mut local_selected = Vec::new();
-                        for (item, shaders_opt) in chunk.iter_mut() {
-                            let Some(shaders) = shaders_opt.take() else {
-                                local_keys.push(item.key());
-                                continue;
-                            };
-                            let p = Pending::new(shaders, item.graphics());
-                            local_keys.push(p.key.clone());
-                            let has_quad = p.graphics.is_some() && with_variant.contains(p.key());
-                            let keep_base = !use_two_tier || p.is_tier1();
-                            if keep_base || has_quad {
-                                let arc = Arc::new(p);
-                                if keep_base {
-                                    local_selected.push((arc.clone(), false));
+            let results: Vec<(Vec<[u8; 16]>, Vec<Tier1Candidate>, Vec<(usize, TrickleItem)>)> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(threads);
+                    let mut offset = 0usize;
+                    while offset < list.len() {
+                        let end = (offset + chunk_size).min(list.len());
+                        let slice = &list[offset..end];
+                        let base_idx = offset;
+                        let with_variant = &with_variant;
+                        handles.push(s.spawn(move || {
+                            xiaohu_core::threads::hint_background();
+                            set_current_thread_priority(-1);
+                            let mut local_keys = Vec::with_capacity(slice.len());
+                            let mut local_tier1 = Vec::new();
+                            let mut local_tier2 = Vec::new();
+                            for (rel_idx, item) in slice.iter().enumerate() {
+                                let idx = base_idx + rel_idx;
+                                let graphics = item.graphics();
+                                let has_graphics = graphics.is_some();
+                                let key = key_of(
+                                    item.shaders.iter().map(|(st, h)| (*st, h.as_str())),
+                                    graphics.as_deref(),
+                                );
+                                drop(graphics);
+                                if let Some(k16) = super::created::parse_hex16(&key) {
+                                    local_keys.push(k16);
                                 }
-                                if has_quad {
-                                    local_selected.push((Arc::new(Pending::quad_of(&arc)), true));
+                                let has_quad = has_graphics && with_variant.contains(&key);
+                                let is_tier1 = listed_is_tier1(item, has_graphics, &key);
+                                let keep_base = !use_two_tier || is_tier1;
+                                if keep_base || has_quad {
+                                    local_tier1.push(Tier1Candidate {
+                                        list_idx: idx,
+                                        key: key.clone(),
+                                        keep_base,
+                                        has_quad,
+                                    });
+                                }
+                                if collect_trickle
+                                    && !keep_base
+                                    && has_graphics
+                                    && !item.shaders.is_empty()
+                                    && !super::blobs::warm_map_hit(&key)
+                                {
+                                    local_tier2.push((
+                                        idx,
+                                        TrickleItem {
+                                            key,
+                                            body_offset: item.body_offset,
+                                            body_len: item.body_len,
+                                        },
+                                    ));
                                 }
                             }
-                        }
-                        (local_keys, local_selected)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
-            for (lk, ls) in results {
+                            (local_keys, local_tier1, local_tier2)
+                        }));
+                        offset = end;
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_default())
+                        .collect()
+                });
+            for (lk, lt1, lt2) in results {
                 all_keys.extend(lk);
-                raw_selected.extend(ls);
+                tier1_candidates.extend(lt1);
+                raw_tier2.extend(lt2);
             }
         }
 
         super::created::cache_scanned_pipeline_keys(all_keys, whole);
 
-        // Batch-insert selected items into `SHARED` under ONE lock.
+        // Step 2: Open `created-shaders.bin` ONCE, seed `created` disk shader
+        // set, resolve ONLY Tier-1 containers into permanent `SHADERS`, and
+        // build the compact disk-offset index for lazy Tier-2 trickle before
+        // immediately releasing the ~197 MB shader buffer and `list`.
+        let mut raw_selected: Vec<(Arc<Pending>, bool)> = Vec::with_capacity(tier1_candidates.len());
+        let mut without_shader = 0u64;
+        let mut tier2_items: Vec<TrickleItem> = Vec::new();
+        let tier2_shader_index = if !list.is_empty() {
+            let bytes = super::created::container_bytes();
+            let mut stored = super::created::ListedShaders::new_and_cache_disk(&bytes);
+
+            for cand in tier1_candidates {
+                let item = &list[cand.list_idx];
+                let shaders: Option<Vec<Arc<Shader>>> = item
+                    .shaders
+                    .iter()
+                    .map(|(stage, hash)| stored.resolve(stage, hash))
+                    .collect();
+                let Some(shaders) = shaders else {
+                    without_shader += 1;
+                    continue;
+                };
+                let arc = Arc::new(Pending::new_with_key(shaders, item.graphics(), cand.key));
+                if cand.keep_base {
+                    raw_selected.push((arc.clone(), false));
+                }
+                if cand.has_quad {
+                    raw_selected.push((Arc::new(Pending::quad_of(&arc)), true));
+                }
+            }
+
+            if collect_trickle && !raw_tier2.is_empty() {
+                let mut seen_t2: HashSet<String> = HashSet::with_capacity(raw_tier2.len());
+                tier2_items.reserve(raw_tier2.len());
+                for (idx, t2) in raw_tier2 {
+                    let item = &list[idx];
+                    if !item.shaders.iter().all(|(_, h)| stored.contains(h)) {
+                        continue;
+                    }
+                    if seen_t2.insert(t2.key.clone()) {
+                        tier2_items.push(t2);
+                    }
+                }
+            }
+
+            let idx = if !tier2_items.is_empty() {
+                Some(stored.into_disk_index())
+            } else {
+                drop(stored);
+                None
+            };
+            drop(bytes);
+            idx
+        } else {
+            None
+        };
+        let listed_count = list.len();
+        drop(list);
+        drop(with_variant);
+
+        let tier2_count = tier2_items.len();
+        if let Some(shader_index) = tier2_shader_index
+            && !tier2_items.is_empty()
+        {
+            *TIER2_TRICKLE_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(TricklePlan {
+                items: tier2_items,
+                shader_index,
+            });
+        }
+
+        // Batch-insert selected Tier-1 items into `SHARED` under ONE lock.
         let mut queued = 0u64;
         let mut variants = 0u64;
         let selected: Vec<Arc<Pending>> = {
@@ -1527,54 +2160,17 @@ fn listed() {
             deduped
         };
 
-        // Phase 1: pre-translate unique shaders in parallel (LPT by container size),
-        // skipping pipelines that will warm-skip via `warm_map_hit`.
-        let cap = warm_graphics_cap();
-        let mut early_budget = 0u64;
-        let mut skip_pretranslate: HashSet<String> = HashSet::new();
-        for p in &selected {
-            if left_out(&p.shaders).is_some()
-                || super::skipped_shader(&p.shaders).is_some()
-                || p.shaders.is_empty()
-            {
-                skip_pretranslate.insert(p.key.clone());
-                continue;
-            }
-            let keep_warm = if !p.computes() && p.early && early_budget < cap {
-                early_budget += 1;
-                true
-            } else {
-                false
-            };
-            let will_warm = !p.computes()
-                && !keep_warm
-                && p.asked.load(Ordering::Acquire) == u64::MAX;
-            if will_warm && super::blobs::warm_map_hit(p.key()) {
-                skip_pretranslate.insert(p.key.clone());
-            }
-        }
-        let pretranslated = pretranslate_unique_shaders(&selected, worker_count(), |p| {
-            skip_pretranslate.contains(p.key())
-        });
-
-        // Phase 2: LPT unique-tuple-grouped ordering, then batch-push into `QUEUE`
-        // under ONE lock and wake BOTH background and urgent worker pools.
+        // Group & order Tier-1 pipelines (compute first, descending container
+        // size) and push into `QUEUE` IMMEDIATELY so `xiaohu-pipelines-*` and
+        // urgent workers start compiling right away instead of sitting idle
+        // behind a synchronous pretranslation stall.
         let ordered: Vec<Arc<Pending>> = build_grouped_lpt_chunks(selected, LPT_GROUP_CHUNK_MAX)
             .into_iter()
             .flatten()
             .collect();
 
-        if !workers() {
-            for p in &ordered {
-                if !p.warmed.load(Ordering::Relaxed)
-                    && super::skipped_shader(&p.shaders).is_none()
-                    && !p.shaders.is_empty()
-                    && p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED
-                {
-                    p.make();
-                }
-            }
-        } else {
+        let workers_active = workers();
+        if workers_active {
             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let mut newly_queued = 0u64;
             for p in &ordered {
@@ -1599,16 +2195,71 @@ fn listed() {
         }
 
         tracing::info!(
-            listed = list.len(),
+            listed = listed_count,
             two_tier = use_two_tier,
             queued,
             quad_mask_variants = variants,
-            pretranslated_shaders = pretranslated,
+            tier2_trickle_candidates = tier2_count,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
         LISTED_QUEUED.store(true, Ordering::Release);
+        maybe_start_tier2_trickle();
+
+        // Overlap BELOW_NORMAL unique-shader pretranslation with active D3D12
+        // workers so translation and driver compiles pipeline concurrently.
+        if !ordered.is_empty() {
+            set_current_thread_priority(-1);
+            let cap = warm_graphics_cap();
+            let mut early_budget = 0u64;
+            let mut skip_pretranslate: HashSet<String> = HashSet::new();
+            for p in &ordered {
+                if left_out(&p.shaders).is_some()
+                    || super::skipped_shader(&p.shaders).is_some()
+                    || p.shaders.is_empty()
+                {
+                    skip_pretranslate.insert(p.key.clone());
+                    continue;
+                }
+                let keep_warm = if !p.computes() && p.early && early_budget < cap {
+                    early_budget += 1;
+                    true
+                } else {
+                    false
+                };
+                let will_warm = !p.computes()
+                    && !keep_warm
+                    && p.asked.load(Ordering::Acquire) == u64::MAX;
+                if will_warm && super::blobs::warm_map_hit(p.key()) {
+                    skip_pretranslate.insert(p.key.clone());
+                }
+            }
+            let pt_began = Instant::now();
+            let pretranslated = pretranslate_unique_shaders(&ordered, scan_threads, |p| {
+                skip_pretranslate.contains(p.key())
+            });
+            if pretranslated > 0 {
+                tracing::debug!(
+                    pretranslated_shaders = pretranslated,
+                    threads = scan_threads,
+                    ms = pt_began.elapsed().as_millis() as u64,
+                    "pipelines: overlapped startup shader pretranslation finished"
+                );
+            }
+        }
+
+        if !workers_active {
+            for p in &ordered {
+                if !p.warmed.load(Ordering::Relaxed)
+                    && super::skipped_shader(&p.shaders).is_none()
+                    && !p.shaders.is_empty()
+                    && p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED
+                {
+                    p.make();
+                }
+            }
+        }
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
@@ -1659,14 +2310,20 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    if waiting > 0 && URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
+    if waiting > 0 {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        URGENT_AVAILABLE.notify_all();
+        if URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
+            URGENT_AVAILABLE.notify_all();
+        } else {
+            AVAILABLE.notify_all();
+        }
     }
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
-    AT_PHASES.store(false, Ordering::Relaxed);
+    AT_PHASES.store(false, Ordering::Release);
+    PHASES_DONE.store(true, Ordering::Release);
+    maybe_start_tier2_trickle();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1694,6 +2351,7 @@ fn progress() {
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("xiaohu-pipelines-progress".into()).spawn(|| {
+        xiaohu_core::threads::hint_background();
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
@@ -1717,9 +2375,10 @@ fn progress() {
                     HOLD_EMPTY
                 };
                 if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= hold_empty {
-                    HOLD.store(false, Ordering::Relaxed);
+                    HOLD.store(false, Ordering::Release);
                     super::blobs::set_preload_priority(false);
                     super::blobs::commit_driver_stamp();
+                    maybe_start_tier2_trickle();
                     tracing::info!(
                         made,
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -1746,8 +2405,9 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
+        HOLD.store(false, Ordering::Release);
         super::blobs::set_preload_priority(false);
+        maybe_start_tier2_trickle();
     }
 }
 
@@ -1829,7 +2489,8 @@ fn wait(p: &Pending, frame: u64) {
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
+        let allow_here = !p.can_compile_drop() || super::blobs::warm_map_hit(&p.key);
+        if !p.computes() && allow_here && claim(p) {
             make_here(p);
         } else {
             until_made(p, left);
@@ -1945,6 +2606,7 @@ const MAKING: u8 = 3;
 
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
+    compute_queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -1952,11 +2614,15 @@ impl Queue {
     const fn new() -> Self {
         Self {
             queued: VecDeque::new(),
+            compute_queued: VecDeque::new(),
             requested: VecDeque::new(),
         }
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
+    /// Compute pipelines enter a dedicated compute-first lane ahead of
+    /// background graphics pipelines so slow compute compiles start immediately
+    /// while all workers are free.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
@@ -1966,6 +2632,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Release);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if p.computes() {
+            self.compute_queued.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -1981,9 +2649,14 @@ impl Queue {
     }
 
     fn pop_queued(&mut self) -> Option<Arc<Pending>> {
+        // Pop order: `compute_queued` ahead of graphics `queued`.
         // A queued entry can have been asked for since, and claimed.
-        let p = std::iter::from_fn(|| self.queued.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
+        let p = std::iter::from_fn(|| {
+            self.compute_queued
+                .pop_front()
+                .or_else(|| self.queued.pop_front())
+        })
+        .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
         p.queue_state.store(MAKING, Ordering::Release);
         Some(p)
     }
@@ -2084,57 +2757,197 @@ fn next() -> (Arc<Pending>, bool) {
     }
 }
 
-fn resolve_worker_count(default_workers: usize) -> usize {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let env_val = std::env::var("VICTORY_PIPELINE_WORKERS")
+/// Physical-RAM ceiling on concurrent pipeline compile workers: prevents
+/// 400–600 MB/worker driver compiler pagefile thrashing on 16–32 GB systems.
+fn ram_worker_cap(total_phys: Option<u64>) -> usize {
+    const GIB_16_5: u64 = (16 << 30) + (512 << 20);
+    const GIB_24_5: u64 = (24 << 30) + (512 << 20);
+    const GIB_32_5: u64 = (32 << 30) + (512 << 20);
+    const GIB_64_5: u64 = (64 << 30) + (512 << 20);
+    match total_phys {
+        Some(total) if total > 0 && total <= GIB_16_5 => 4,
+        Some(total) if total > 0 && total <= GIB_24_5 => 6,
+        Some(total) if total > 0 && total <= GIB_32_5 => 12,
+        Some(total) if total > 0 && total <= GIB_64_5 => 16,
+        Some(total) if total > GIB_64_5 => 24,
+        _ => 8,
+    }
+}
+
+fn worker_env_val() -> Option<String> {
+    std::env::var("VICTORY_PIPELINE_WORKERS")
+        .or_else(|_| std::env::var("XIAOHU_PIPELINE_WORKERS"))
         .or_else(|_| std::env::var("VICTORY_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("VICTORY_PRELOAD_CPU"))
         .or_else(|_| std::env::var("XIAOHU_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("XIAOHU_PRELOAD_CPU"))
-        .ok();
-    match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        .ok()
+}
+
+fn worker_count_forced() -> bool {
+    std::env::var("VICTORY_PIPELINE_WORKERS_FORCE")
+        .or_else(|_| std::env::var("XIAOHU_PIPELINE_WORKERS_FORCE"))
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+}
+
+/// Opt-in override allowing concurrent PSO compilation on Intel adapters
+/// (`VICTORY_INTEL_PARALLEL_PSO=1` / `XIAOHU_INTEL_PARALLEL_PSO=1`, or
+/// `VICTORY_PIPELINE_WORKERS_FORCE=1`).
+fn intel_parallel_pso_override() -> bool {
+    worker_count_forced()
+        || std::env::var("VICTORY_INTEL_PARALLEL_PSO")
+            .or_else(|_| std::env::var("XIAOHU_INTEL_PARALLEL_PSO"))
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+/// True once [`workers`] has serialized live PSO compilation to a single worker
+/// for Intel GPUs (prevents title threads from compiling concurrently in `claim`).
+static INTEL_SERIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Resolves `(bg_workers, urgent_workers, intel_serialized)` for [`workers`].
+///
+/// Intel's DXIL compiler (`igc-default64.dll`) crashes (`0xC0000409` /
+/// `0xC0000005`) under concurrent PSO compilation. Unless explicitly overridden
+/// by env var, Intel adapters serialize compilation to `1` background worker
+/// and `0` urgent workers (with urgent `REQUESTED` PSOs routed straight to the
+/// front of the single worker's queue). Explicit single-worker configs (`bg == 1`)
+/// likewise spawn `0` urgent workers so serialization is honored.
+fn resolve_worker_pool(
+    bg_workers: usize,
+    low_ram: bool,
+    is_intel: bool,
+    allow_intel_parallel: bool,
+) -> (usize, usize, bool) {
+    if is_intel && !allow_intel_parallel {
+        return (1, 0, true);
+    }
+    let bg = bg_workers.max(1);
+    let urgent = if bg <= 1 {
+        0
+    } else if low_ram {
+        2
+    } else {
+        4
+    };
+    (bg, urgent, false)
+}
+
+fn parse_worker_env(default_workers: usize, logical: usize, env_val: Option<&str>) -> usize {
+    match env_val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => (logical / 4).max(1),
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or(default_workers),
+        Some(n) => n
+            .parse::<usize>()
+            .ok()
+            .map(|v| v.clamp(1, 32))
+            .unwrap_or(default_workers),
         None => default_workers,
     }
 }
 
-/// How many background workers make pipelines: three quarters of the logical
-/// processors, 2 to 24 (paired with 4 NORMAL-priority urgent workers that also
-/// help drain startup/batch-2 warmup during `HOLD || AT_PHASES`).
+/// Resolves `(workers, clamped_from)` for [`worker_count`] given logical CPU
+/// count, optional env override, total physical RAM, and explicit force flag.
+fn resolve_worker_count_for(
+    logical: usize,
+    env_val: Option<&str>,
+    total_phys: Option<u64>,
+    force: bool,
+) -> (usize, Option<usize>) {
+    let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
+    let default_workers = if low_ram {
+        (logical / 2).clamp(2, 8)
+    } else {
+        (logical * 3 / 4).clamp(2, 24)
+    };
+    let raw = parse_worker_env(default_workers, logical, env_val);
+    if force {
+        return (raw, None);
+    }
+    let ram_cap = ram_worker_cap(total_phys);
+    let capped = raw.min(ram_cap).max(1);
+    let clamped_from = (capped < raw).then_some(raw);
+    (capped, clamped_from)
+}
+
+/// How many background workers make pipelines: capped by physical RAM
+/// (`<=16.5 GiB -> 4`, `<=24.5 GiB -> 6`, `<=32.5 GiB -> 12`,
+/// `<=64.5 GiB -> 16`, `>64.5 GiB -> 24`) unless
+/// `VICTORY_PIPELINE_WORKERS_FORCE=1` is set (paired with 2–4 NORMAL-priority
+/// urgent workers that also help drain startup/batch-2 warmup during
+/// `HOLD || AT_PHASES`), and serialized to `1` on Intel adapters unless
+/// explicitly overridden.
 fn worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = if is_low_ram_host() {
-            (logical / 2).clamp(2, 8)
-        } else {
-            (logical * 3 / 4).clamp(2, 24)
-        };
-        let workers = resolve_worker_count(default_workers);
-        tracing::info!(workers, low_ram = is_low_ram_host(), "host pipeline workers: started");
+        let total_phys = host_memory_status().map(|(total, _, _)| total);
+        let env_val = worker_env_val();
+        let force = worker_count_forced();
+        let ram_cap = ram_worker_cap(total_phys);
+        let (mut workers, clamped_from) =
+            resolve_worker_count_for(logical, env_val.as_deref(), total_phys, force);
+        if crate::device::is_intel_adapter() && !intel_parallel_pso_override() {
+            tracing::info!(
+                requested_workers = workers,
+                workers = 1,
+                urgent_workers = 0,
+                "host pipeline workers: Intel adapter detected; serializing PSO compilation to 1 worker / 0 urgent workers to avoid igc-default64.dll concurrent compile crashes (set VICTORY_INTEL_PARALLEL_PSO=1 or VICTORY_PIPELINE_WORKERS_FORCE=1 to override)"
+            );
+            workers = 1;
+        } else if env_val.is_some()
+            && let Some(requested) = clamped_from
+        {
+            tracing::info!(
+                requested,
+                workers,
+                ram_cap,
+                "host pipeline workers: capped by physical RAM (set VICTORY_PIPELINE_WORKERS_FORCE=1 to override)"
+            );
+        }
+        tracing::info!(
+            workers,
+            ram_cap,
+            low_ram = is_low_ram_host(),
+            "host pipeline workers: started"
+        );
         workers
     })
 }
 
 /// Worker count for offline `preload`: honors explicit worker env vars
 /// identically to [`worker_count`], otherwise uses all logical cores
-/// (`logical.clamp(2, 32)`) on `>=24 GB` hosts and `(logical / 2).clamp(2, 8)`
-/// on `<20 GB` low-RAM hosts.
+/// (`logical.clamp(2, 32)`) on `>=24 GiB` hosts and caps `<20 GiB` low-RAM
+/// hosts by [`ram_worker_cap`] unless forced, serializing to `1` on Intel
+/// adapters unless explicitly overridden.
 fn preload_worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let total_phys = host_memory_status().map(|(total, _, _)| total);
+    let ram_cap = ram_worker_cap(total_phys);
     let default_workers = if is_low_ram_host() {
-        (logical / 2).clamp(2, 8)
-    } else if host_memory_status().is_some_and(|(total, _, _)| total >= (24 << 30)) {
+        (logical / 2).clamp(2, ram_cap.max(2))
+    } else if total_phys.is_some_and(|total| total >= (24 << 30)) {
         logical.clamp(2, 32)
     } else {
         (logical * 3 / 4).clamp(2, 24)
     };
-    let workers = resolve_worker_count(default_workers);
-    tracing::info!(workers, low_ram = is_low_ram_host(), "offline preload workers: configured");
+    let env_val = worker_env_val();
+    let mut workers = parse_worker_env(default_workers, logical, env_val.as_deref());
+    if is_low_ram_host() && !worker_count_forced() {
+        workers = workers.min(ram_cap).max(1);
+    }
+    if crate::device::is_intel_adapter() && !intel_parallel_pso_override() {
+        tracing::info!(
+            requested_workers = workers,
+            workers = 1,
+            "offline preload workers: Intel adapter detected; serializing PSO compilation to 1 worker to avoid igc-default64.dll concurrent compile crashes (set VICTORY_INTEL_PARALLEL_PSO=1 or VICTORY_PIPELINE_WORKERS_FORCE=1 to override)"
+        );
+        workers = 1;
+    }
+    tracing::info!(workers, ram_cap, low_ram = is_low_ram_host(), "offline preload workers: configured");
     workers
 }
 
@@ -2174,13 +2987,21 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count();
+        let requested_bg = worker_count();
         let explicit = explicit_worker_priority();
+        let is_intel = crate::device::is_intel_adapter();
+        let allow_intel_parallel = intel_parallel_pso_override();
+        let (workers, urgent_count, intel_serialized) =
+            resolve_worker_pool(requested_bg, is_low_ram_host(), is_intel, allow_intel_parallel);
+        if intel_serialized {
+            INTEL_SERIALIZED.store(true, Ordering::Release);
+        }
         // Dedicated NORMAL-priority urgent workers strictly for live gameplay
         // `REQUESTED` PSOs (and helping drain startup/batch-2 warmup while
         // `HOLD || AT_PHASES` is active): never starved behind BELOW_NORMAL
-        // threads, and bounded to 2-4 threads during gameplay bursts.
-        let urgent_count = if is_low_ram_host() { 2 } else { 4 };
+        // threads, bounded to 2-4 threads during gameplay bursts, and disabled
+        // (`0`) when serialized on Intel or single-worker configs so urgent
+        // requests route cleanly through the single worker queue.
         let urgent_prio = explicit.map_or(0, |p| p.max(0));
         for i in 0..urgent_count {
             let spawned = std::thread::Builder::new()
@@ -2192,13 +3013,15 @@ fn workers() -> bool {
                     loop {
                         let asked = Instant::now();
                         let (p, is_requested) = next_urgent();
-                        if !is_requested {
+                        if !is_requested && !super::blobs::warm_map_hit(&p.key) {
                             pace_worker_compile();
                         }
                         let began = Instant::now();
+                        URGENT_BUSY.fetch_add(1, Ordering::Relaxed);
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        URGENT_BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -2217,6 +3040,7 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("xiaohu-pipelines-{i}"))
                 .spawn(move || {
+                    xiaohu_core::threads::hint_background();
                     let mut current_prio = 0;
                     let init_prio = desired_bg_priority(explicit, false);
                     if init_prio != current_prio {
@@ -2234,7 +3058,7 @@ fn workers() -> bool {
                             set_current_thread_priority(want_prio);
                             current_prio = want_prio;
                         }
-                        if !is_requested {
+                        if !is_requested && !super::blobs::warm_map_hit(&p.key) {
                             pace_worker_compile();
                         }
                         let began = Instant::now();
@@ -2257,7 +3081,8 @@ fn workers() -> bool {
         tracing::info!(
             bg_workers = workers,
             urgent_workers = URGENT_WORKERS.load(Ordering::Relaxed),
-            "host pipeline workers: urgent NORMAL-priority pool ready"
+            intel_serialized,
+            "host pipeline workers: pool ready"
         );
         running
     })
@@ -2288,6 +3113,7 @@ fn say_drained() {
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
+            compile_dropped = COMPILE_DROPPED.load(Ordering::Relaxed),
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
@@ -2621,6 +3447,16 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     }
 
     super::blobs::wait_for_writer_idle();
+    let drain_began = Instant::now();
+    while super::blobs::queued_writes() > 0 && drain_began.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if super::blobs::queued_writes() > 0 {
+        tracing::warn!(
+            remaining = super::blobs::queued_writes(),
+            "preload: timed out after 60 s waiting for .pak blob writer queue to drain"
+        );
+    }
     super::blobs::commit_driver_stamp();
     let cached = (super::blobs::LOADED.load(Ordering::Relaxed) as usize)
         .saturating_sub(base_loaded)
@@ -2767,21 +3603,202 @@ mod tests {
     }
 
     #[test]
-    fn warm_graphics_cap_scales_with_ram_and_clamps_to_120k() {
+    fn warm_graphics_cap_scales_with_ram_and_clamps_to_ram_ceiling() {
         let gib = 1u64 << 30;
-        assert_eq!(resolve_warm_graphics_cap(None, Some(16 * gib)), 2000);
-        assert_eq!(resolve_warm_graphics_cap(None, Some(19 * gib)), 2000);
-        assert_eq!(resolve_warm_graphics_cap(None, Some(20 * gib)), 5000);
-        assert_eq!(resolve_warm_graphics_cap(None, Some(23 * gib)), 5000);
-        assert_eq!(resolve_warm_graphics_cap(None, None), 5000);
-        assert_eq!(resolve_warm_graphics_cap(None, Some(24 * gib)), 8000);
-        assert_eq!(resolve_warm_graphics_cap(None, Some(32 * gib)), 8000);
-        assert_eq!(resolve_warm_graphics_cap(None, Some(47 * gib)), 8000);
-        assert_eq!(resolve_warm_graphics_cap(None, Some(48 * gib)), 16000);
-        assert_eq!(resolve_warm_graphics_cap(None, Some(64 * gib)), 16000);
+        // Default tiers when env is unset.
+        assert_eq!(resolve_warm_graphics_cap(None, Some(16 * gib)), 2_000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(19 * gib)), 2_000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(20 * gib)), 5_000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(23 * gib)), 5_000);
+        assert_eq!(resolve_warm_graphics_cap(None, None), 5_000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(24 * gib)), 8_000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(32 * gib)), 8_000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(43 * gib)), 8_000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(44 * gib)), 16_000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(48 * gib)), 16_000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(64 * gib)), 16_000);
+
+        // Explicit values clamp against physical-RAM safety ceiling unless forced.
         assert_eq!(resolve_warm_graphics_cap(Some("0"), Some(64 * gib)), 0);
-        assert_eq!(resolve_warm_graphics_cap(Some("90000"), Some(32 * gib)), 90_000);
+        assert_eq!(resolve_warm_graphics_cap(Some("3000"), Some(16 * gib)), 3_000);
+        assert_eq!(resolve_warm_graphics_cap(Some("90000"), Some(16 * gib)), 4_000);
+        assert_eq!(resolve_warm_graphics_cap(Some("90000"), Some(22 * gib)), 8_000);
+        assert_eq!(resolve_warm_graphics_cap(Some("90000"), None), 8_000);
+        assert_eq!(resolve_warm_graphics_cap(Some("20000"), Some(32 * gib)), 20_000);
+        assert_eq!(resolve_warm_graphics_cap(Some("90000"), Some(32 * gib)), 24_000);
+        assert_eq!(resolve_warm_graphics_cap(Some("90000"), Some(44 * gib)), 90_000);
         assert_eq!(resolve_warm_graphics_cap(Some("200000"), Some(64 * gib)), 120_000);
+
+        // Explicit escape hatch (`VICTORY_WARM_GRAPHICS_CAP_FORCE=1`) bypasses RAM ceiling up to 120k.
+        assert_eq!(
+            resolve_warm_graphics_cap_with_force(Some("90000"), false, Some(16 * gib)),
+            (4_000, Some(90_000))
+        );
+        assert_eq!(
+            resolve_warm_graphics_cap_with_force(Some("90000"), true, Some(16 * gib)),
+            (90_000, None)
+        );
+        assert_eq!(
+            resolve_warm_graphics_cap_with_force(Some("200000"), true, Some(16 * gib)),
+            (120_000, Some(200_000))
+        );
+    }
+
+    #[test]
+    fn worker_count_capped_by_physical_ram_unless_forced() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+
+        // Boundary RAM caps.
+        assert_eq!(ram_worker_cap(Some(16 * gib)), 4);
+        assert_eq!(ram_worker_cap(Some(16 * gib + 512 * mib)), 4);
+        assert_eq!(ram_worker_cap(Some(16 * gib + 513 * mib)), 6);
+        assert_eq!(ram_worker_cap(Some(24 * gib + 512 * mib)), 6);
+        assert_eq!(ram_worker_cap(Some(25 * gib)), 12);
+        assert_eq!(ram_worker_cap(Some(32 * gib + 512 * mib)), 12);
+        assert_eq!(ram_worker_cap(Some(33 * gib)), 16);
+        assert_eq!(ram_worker_cap(Some(64 * gib + 512 * mib)), 16);
+        assert_eq!(ram_worker_cap(Some(65 * gib)), 24);
+        assert_eq!(ram_worker_cap(Some(128 * gib)), 24);
+
+        // 16 GB PCs clamp default and env values (including launcher's 6) to 4 unless forced.
+        assert_eq!(resolve_worker_count_for(16, None, Some(16 * gib), false), (4, Some(8)));
+        assert_eq!(resolve_worker_count_for(16, Some("6"), Some(16 * gib), false), (4, Some(6)));
+        assert_eq!(resolve_worker_count_for(16, Some("12"), Some(16 * gib), true), (12, None));
+        assert_eq!(resolve_worker_count_for(4, None, Some(16 * gib), false), (2, None));
+
+        // 24 / 32 / 64 / 96 GB PCs cap concurrency safely by RAM tier.
+        assert_eq!(resolve_worker_count_for(32, Some("high"), Some(24 * gib), false), (6, Some(24)));
+        assert_eq!(resolve_worker_count_for(24, None, Some(32 * gib), false), (12, Some(18)));
+        assert_eq!(resolve_worker_count_for(32, None, Some(64 * gib), false), (16, Some(24)));
+        assert_eq!(resolve_worker_count_for(32, None, Some(96 * gib), false), (24, None));
+    }
+
+    #[test]
+    fn queue_pops_requested_before_compute_before_graphics() {
+        let vs1 = super::super::shader("vertex", b"queue-test-vs-1");
+        let ps1 = super::super::shader("pixel", b"queue-test-ps-1");
+        let vs2 = super::super::shader("vertex", b"queue-test-vs-2");
+        let ps2 = super::super::shader("pixel", b"queue-test-ps-2");
+        let vs3 = super::super::shader("vertex", b"queue-test-vs-3");
+        let ps3 = super::super::shader("pixel", b"queue-test-ps-3");
+        let cs1 = super::super::shader("compute", b"queue-test-cs-1");
+        let cs2 = super::super::shader("compute", b"queue-test-cs-2");
+
+        let gfx1 = Arc::new(Pending::new(vec![vs1, ps1], Some(Box::new(GraphicsState::default()))));
+        let gfx2 = Arc::new(Pending::new(vec![vs2, ps2], Some(Box::new(GraphicsState::default()))));
+        let gfx_req = Arc::new(Pending::new(vec![vs3, ps3], Some(Box::new(GraphicsState::default()))));
+        let comp1 = Arc::new(Pending::new(vec![cs1], None));
+        let comp2 = Arc::new(Pending::new(vec![cs2], None));
+
+        let mut q = Queue::new();
+        // Push graphics first, then compute, then a requested graphics PSO.
+        assert_eq!(q.push(&gfx1, QUEUED), Some(true));
+        assert_eq!(q.push(&gfx2, QUEUED), Some(true));
+        assert_eq!(q.push(&comp1, QUEUED), Some(true));
+        assert_eq!(q.push(&comp2, QUEUED), Some(true));
+        assert_eq!(q.push(&gfx_req, REQUESTED), Some(true));
+        // Upgrade already-queued `gfx2` to `REQUESTED` — should pop ahead of compute and not duplicate.
+        assert_eq!(q.push(&gfx2, REQUESTED), Some(false));
+
+        let (p0, req0) = q.pop().expect("first requested");
+        assert!(req0);
+        assert_eq!(p0.key(), gfx_req.key());
+
+        let (p1, req1) = q.pop().expect("upgraded requested");
+        assert!(req1);
+        assert_eq!(p1.key(), gfx2.key());
+
+        let (p2, req2) = q.pop().expect("compute 1 ahead of graphics");
+        assert!(!req2);
+        assert!(p2.computes());
+        assert_eq!(p2.key(), comp1.key());
+
+        let (p3, req3) = q.pop().expect("compute 2 ahead of graphics");
+        assert!(!req3);
+        assert!(p3.computes());
+        assert_eq!(p3.key(), comp2.key());
+
+        let (p4, req4) = q.pop().expect("remaining graphics");
+        assert!(!req4);
+        assert!(!p4.computes());
+        assert_eq!(p4.key(), gfx1.key());
+
+        // Upgraded `gfx2` entry left in `queued` must be skipped cleanly.
+        assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn trickle_pauses_on_wait_requested_hold_and_memory_pressure() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let healthy = Some((16 * gib, 4 * gib, 6 * gib));
+
+        // Healthy gameplay state: trickle runs.
+        assert!(!trickle_should_pause(0, false, false, 0, healthy));
+        // Exact boundary (1.5 GiB phys, 2.0 GiB commit): allowed.
+        assert!(!trickle_should_pause(
+            0,
+            false,
+            false,
+            0,
+            Some((16 * gib, 1536 * mib, 2 * gib))
+        ));
+        // Unknown memory status never deadlocks trickle.
+        assert!(!trickle_should_pause(0, false, false, 0, None));
+
+        // Active wait / requested PSO / hold-or-phases / Tier-1 queue pauses immediately.
+        assert!(trickle_should_pause(1, false, false, 0, healthy));
+        assert!(trickle_should_pause(0, true, false, 0, healthy));
+        assert!(trickle_should_pause(0, false, true, 0, healthy));
+        assert!(trickle_should_pause(0, false, false, 1, healthy));
+
+        // Memory pressure (< 1.5 GiB phys or < 2.0 GiB commit) pauses immediately.
+        assert!(trickle_should_pause(
+            0,
+            false,
+            false,
+            0,
+            Some((16 * gib, 1535 * mib, 6 * gib))
+        ));
+        assert!(trickle_should_pause(
+            0,
+            false,
+            false,
+            0,
+            Some((16 * gib, 4 * gib, 2047 * mib))
+        ));
+
+        // Tier-2 trickle defaults OFF and only enables on explicit opt-in.
+        assert!(!parse_tier2_trickle(None));
+        assert!(!parse_tier2_trickle(Some("")));
+        assert!(!parse_tier2_trickle(Some("0")));
+        assert!(!parse_tier2_trickle(Some("false")));
+        assert!(!parse_tier2_trickle(Some("off")));
+        assert!(parse_tier2_trickle(Some("1")));
+        assert!(parse_tier2_trickle(Some(" true ")));
+        assert!(parse_tier2_trickle(Some("ON")));
+
+        // Inter-PSO yield scales with RAM and logical core count (50 ms low-RAM / <=8 cores, 25 ms otherwise).
+        assert_eq!(trickle_yield_duration(Some(16 * gib), 16), Duration::from_millis(50));
+        assert_eq!(trickle_yield_duration(Some(32 * gib), 8), Duration::from_millis(50));
+        assert_eq!(trickle_yield_duration(Some(32 * gib), 16), Duration::from_millis(25));
+        assert_eq!(trickle_yield_duration(None, 12), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn intel_adapter_serializes_pso_workers_unless_overridden() {
+        // Non-Intel hosts keep bg workers + 2 (low RAM) or 4 urgent workers.
+        assert_eq!(resolve_worker_pool(8, false, false, false), (8, 4, false));
+        assert_eq!(resolve_worker_pool(4, true, false, false), (4, 2, false));
+        // Explicit 1-worker config disables urgent workers so serialization is honored.
+        assert_eq!(resolve_worker_pool(1, false, false, false), (1, 0, false));
+        // Intel adapters force 1 worker and 0 urgent workers by default.
+        assert_eq!(resolve_worker_pool(12, false, true, false), (1, 0, true));
+        assert_eq!(resolve_worker_pool(4, true, true, false), (1, 0, true));
+        // Explicit Intel parallel override restores normal worker pool counts.
+        assert_eq!(resolve_worker_pool(8, false, true, true), (8, 4, false));
+        assert_eq!(resolve_worker_pool(4, true, true, true), (4, 2, false));
     }
 
     #[test]
@@ -2799,5 +3816,70 @@ mod tests {
         let cs = super::super::shader("compute", &[3u8; 64]);
         let pc = Pending::new(vec![cs], None);
         assert_eq!(budget_for_ready(&pc, budget), None);
+    }
+
+    #[test]
+    fn compile_drop_env_gating_and_lasting_or_screen_protection() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+
+        // Defaults ON; 0 / off / false disable.
+        assert!(parse_compile_drop(None));
+        assert!(parse_compile_drop(Some("")));
+        assert!(parse_compile_drop(Some("1")));
+        assert!(parse_compile_drop(Some("on")));
+        assert!(parse_compile_drop(Some("true")));
+        assert!(!parse_compile_drop(Some("0")));
+        assert!(!parse_compile_drop(Some(" 0 ")));
+        assert!(!parse_compile_drop(Some("off")));
+        assert!(!parse_compile_drop(Some("OFF")));
+        assert!(!parse_compile_drop(Some("false")));
+
+        let vs = super::super::shader("vertex", b"cd-vs-world");
+        let ms = super::super::shader("mesh", b"cd-ms-world");
+        let ps = super::super::shader("pixel", b"cd-ps-world");
+        let cs = super::super::shader("compute", b"cd-cs-world");
+
+        // Regular world graphics pipeline (depth-only / undefined topo) and mesh pipeline:
+        // eligible for compile-drop when enabled, disabled when opted out.
+        let world_gfx = Pending::new(vec![vs.clone(), ps.clone()], Some(Box::new(GraphicsState::default())));
+        assert!(!world_gfx.screen);
+        assert!(!world_gfx.lasting());
+        assert!(can_compile_drop_with(&world_gfx, true));
+        assert!(!can_compile_drop_with(&world_gfx, false));
+
+        let mut mesh_state = GraphicsState::default();
+        mesh_state.targets.NumRenderTargets = 1;
+        mesh_state.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let world_mesh = Pending::new(vec![ms, ps.clone()], Some(Box::new(mesh_state)));
+        assert!(!world_mesh.screen, "mesh shader draws are never screen passes");
+        assert!(can_compile_drop_with(&world_mesh, true));
+
+        // Fullscreen / postprocess graphics pass (no inputs, no DSV, >=1 RT, triangle topo):
+        // wait-protected under compile-drop.
+        let mut screen_state = GraphicsState::default();
+        screen_state.targets.NumRenderTargets = 1;
+        screen_state.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let screen_pso = Pending::new(vec![vs.clone(), ps], Some(Box::new(screen_state)));
+        assert!(screen_pso.screen);
+        assert!(!can_compile_drop_with(&screen_pso, true));
+
+        // Compute pipeline: lasting and wait-protected.
+        let compute_pso = Pending::new(vec![cs], None);
+        assert!(compute_pso.lasting());
+        assert!(!can_compile_drop_with(&compute_pso, true));
+
+        // Bake / decoration-blend / one-time LUT pixel shader: lasting and wait-protected.
+        let bake_ps = Arc::new(Shader {
+            stage: "pixel",
+            hash: crate::draw::BAKE_PIXEL_SHADERS[0].to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            native_meta: OnceLock::new(),
+            quad_mask_ps: OnceLock::new(),
+        });
+        let bake_pso = Pending::new(vec![vs, bake_ps], Some(Box::new(GraphicsState::default())));
+        assert!(bake_pso.lasting());
+        assert!(!can_compile_drop_with(&bake_pso, true));
     }
 }

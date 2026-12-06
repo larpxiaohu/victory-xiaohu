@@ -1793,6 +1793,11 @@ pub(crate) fn pipeline(
         MissKind::Refused(note) => note,
     };
 
+    // No cached blob was usable; the host driver will compile this pipeline
+    // from scratch. Notify `pipeline::make` so waiting draws on compile-droppable
+    // world graphics PSOs wake and drop cleanly instead of freezing.
+    super::make::compile_begins();
+
     let created = Instant::now();
     let pso = {
         let _call = call(CALL_MAKE, &call_key);
@@ -1849,8 +1854,21 @@ pub(crate) fn pipeline(
 // Sharded bounded writer threads & dynamic priority control
 // ---------------------------------------------------------------------------
 
-/// Maximum queued jobs per writer shard before backpressure kicks in.
-const WRITER_CHANNEL_BOUND: usize = 512;
+/// Scales the maximum queued jobs per writer shard before backpressure kicks in
+/// by host physical RAM: `64` on `<20 GiB` (saving ~200 MB peak RAM on 16 GB),
+/// `256` on `20..44 GiB`, and `512` on `>=44 GiB`.
+fn resolve_writer_channel_bound(total_phys: Option<u64>) -> usize {
+    match total_phys {
+        Some(total) if total > 0 && total < (20 << 30) => 64,
+        Some(total) if total >= (44 << 30) => 512,
+        _ => 256,
+    }
+}
+
+fn writer_channel_bound() -> usize {
+    let total_phys = super::make::host_memory_status().map(|(total, _, _)| total);
+    resolve_writer_channel_bound(total_phys)
+}
 
 /// Target batch size for sequential `.pak` + `.idx` writes per flush.
 const BATCH_MAX_BYTES: usize = 1024 * 1024;
@@ -1938,11 +1956,13 @@ fn forget_key(key: [u8; 16]) {
 
 fn writers() -> &'static [Option<SyncSender<Job>>; WRITER_SHARDS] {
     WRITERS.get_or_init(|| {
+        let bound = writer_channel_bound();
         std::array::from_fn(|shard| {
-            let (sender, jobs) = sync_channel::<Job>(WRITER_CHANNEL_BOUND);
+            let (sender, jobs) = sync_channel::<Job>(bound);
             let spawned = std::thread::Builder::new()
                 .name(format!("xiaohu-pipeline-blobs-{shard}"))
                 .spawn(move || {
+                    xiaohu_core::threads::hint_background();
                     let mut is_high = apply_writer_priority(PRELOAD_PRIORITY.load(Acquire));
                     let mut writer = entries().map(|dir| PackShardWriter::new(&dir, shard));
                     let mut batch: Vec<PendingEntry> = Vec::with_capacity(64);
@@ -2172,10 +2192,17 @@ pub fn count_blobs_in_cache(pipelines_dir: &Path) -> usize {
     count_blobs_in_dir(&dir)
 }
 
-/// Waits until all sharded blob writers have flushed every queued blob to disk,
-/// then persists the warm-skip manifest, commits the GPU driver stamp, and
-/// flushes the background shader cache writer.
+/// Number of compiled pipeline blobs currently queued for background `.pak`
+/// writer shards.
+pub(crate) fn queued_writes() -> u64 {
+    COUNTS.queue.load(Relaxed)
+}
+
+/// Waits until all sharded blob writers have flushed every queued blob to disk
+/// (up to 60 s), then persists the warm-skip manifest, commits the GPU driver
+/// stamp, and flushes the background shader cache writer.
 pub(crate) fn wait_for_writer_idle() {
+    let deadline = Instant::now() + Duration::from_secs(60);
     if let Some(shards) = WRITERS.get() {
         let mut barriers = Vec::with_capacity(WRITER_SHARDS);
         for sender in shards.iter().flatten() {
@@ -2188,11 +2215,21 @@ pub(crate) fn wait_for_writer_idle() {
             let (lock, cv) = &*done;
             let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !*finished {
-                finished = cv.wait(finished).unwrap_or_else(|e| e.into_inner());
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let (guard, timeout) = cv
+                    .wait_timeout(finished, left)
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = guard;
+                if timeout.timed_out() {
+                    break;
+                }
             }
         }
     }
-    while COUNTS.queue.load(Relaxed) > 0 {
+    while COUNTS.queue.load(Relaxed) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     save_warm_map();
@@ -2519,5 +2556,19 @@ mod tests {
         assert_eq!(driver_changed_map.lookup(&pairs[0].0), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_channel_bound_scales_with_ram() {
+        let gib = 1u64 << 30;
+        assert_eq!(resolve_writer_channel_bound(Some(16 * gib)), 64);
+        assert_eq!(resolve_writer_channel_bound(Some(19 * gib)), 64);
+        assert_eq!(resolve_writer_channel_bound(Some(20 * gib)), 256);
+        assert_eq!(resolve_writer_channel_bound(Some(32 * gib)), 256);
+        assert_eq!(resolve_writer_channel_bound(Some(43 * gib)), 256);
+        assert_eq!(resolve_writer_channel_bound(None), 256);
+        assert_eq!(resolve_writer_channel_bound(Some(0)), 256);
+        assert_eq!(resolve_writer_channel_bound(Some(44 * gib)), 512);
+        assert_eq!(resolve_writer_channel_bound(Some(64 * gib)), 512);
     }
 }

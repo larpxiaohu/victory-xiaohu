@@ -1198,11 +1198,12 @@ fn thread() -> String {
     format!("thread {id}")
 }
 
-/// Clean-room save export/import helper for the Xiaohu F1 settings menu.
-/// Exports `<data>\<title>\{saves,storage}` (excluding `SettingsProfileSettings*`)
-/// into a `.zip` under `Saves` beside the game executable, and stages imports
-/// safely into `import-pending` after backing up the current save.
-pub(super) mod save_share {
+/// Clean-room save export/import helper for the Xiaohu F1 settings menu and
+/// startup / CLI save importer. Exports `<data>\<title>\{saves,storage}`
+/// (excluding `SettingsProfileSettings*`) into a `.zip`, stages imports safely
+/// into `import-pending`, and atomically swaps pending imports into place
+/// before the title starts while preserving existing `SettingsProfileSettings*`.
+pub mod save_share {
     use std::io;
     use std::path::{Component, Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1210,11 +1211,84 @@ pub(super) mod save_share {
     const PARTS: [&str; 2] = ["saves", "storage"];
     const NEEDED: &str = "saves";
     const PENDING: &str = "import-pending";
+    const BACKUPS: &str = "save-backups";
     const SETTINGS_PREFIX: &str = "SettingsProfileSettings";
     const MAX_UNPACK_BYTES: u64 = 1 << 30;
+    /// Default Xbox title ID used when no manifest title ID is set.
+    pub const DEFAULT_TITLE_ID: &str = "7952987A";
+
+    /// Outcome of applying a staged save import.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AppliedImport {
+        /// Backup `.zip` created from the previous saves before swapping, if any existed.
+        pub backup: Option<PathBuf>,
+        /// Replaced directory parts (always starts with `"saves"`, optionally `"storage"`).
+        pub parts: Vec<String>,
+    }
+
+    /// Canonical 16-hex XUID directory name for Xiaohu's local offline user (`xuser::XUID`).
+    pub fn default_user() -> String {
+        format!("{:016X}", crate::modules::xuser::XUID)
+    }
+
+    /// Canonical Xbox service configuration ID directory name for an 8-hex title ID.
+    pub fn scid_for_title(title_id: &str) -> String {
+        format!(
+            "00000000-0000-0000-0000-0000{}",
+            title_id.trim().to_ascii_lowercase()
+        )
+    }
+
+    fn current_title_id() -> String {
+        let id = crate::runtime::title().id;
+        if id != 0 {
+            format!("{id:08X}")
+        } else {
+            DEFAULT_TITLE_ID.to_owned()
+        }
+    }
 
     fn is_settings(name: &str) -> bool {
         name.starts_with(SETTINGS_PREFIX)
+    }
+
+    fn is_hex(text: &str, len: usize) -> bool {
+        text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    fn is_scid(name: &str) -> bool {
+        let mut segs = name.split('-');
+        matches!(
+            (
+                segs.next(),
+                segs.next(),
+                segs.next(),
+                segs.next(),
+                segs.next(),
+                segs.next()
+            ),
+            (Some(a), Some(b), Some(c), Some(d), Some(e), None)
+                if is_hex(a, 8)
+                    && is_hex(b, 4)
+                    && is_hex(c, 4)
+                    && is_hex(d, 4)
+                    && is_hex(e, 12)
+        )
+    }
+
+    fn is_other_scid(name: &str, title_id: &str) -> bool {
+        is_scid(name) && !name.eq_ignore_ascii_case(&scid_for_title(title_id))
+    }
+
+    fn is_container_dir(name: &str) -> bool {
+        name.split_once('~')
+            .is_some_and(|(kind, id)| !kind.is_empty() && is_hex(id, 16))
+    }
+
+    fn is_bad_segment(p: &str) -> bool {
+        p == ".."
+            || p.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c))
+            || p.ends_with([' ', '.'])
     }
 
     fn data_dir() -> Option<PathBuf> {
@@ -1239,7 +1313,7 @@ pub(super) mod save_share {
     }
 
     /// UTC timestamp safe for Windows file names (`YYYY-MM-DD HH-MM-SS`).
-    fn stamp() -> String {
+    pub fn stamp() -> String {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1307,7 +1381,7 @@ pub(super) mod save_share {
             // Local file header.
             out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
             out.extend_from_slice(&20u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
             out.extend_from_slice(&method.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
@@ -1323,7 +1397,7 @@ pub(super) mod save_share {
             central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
             central.extend_from_slice(&20u16.to_le_bytes());
             central.extend_from_slice(&20u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x0800u16.to_le_bytes());
             central.extend_from_slice(&method.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
@@ -1355,9 +1429,18 @@ pub(super) mod save_share {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = dest.with_extension("zip.new");
+        let mut tmp_os = dest.as_os_str().to_os_string();
+        tmp_os.push(".new");
+        let tmp = PathBuf::from(tmp_os);
         std::fs::write(&tmp, &out)?;
-        std::fs::rename(&tmp, dest)
+        std::fs::rename(&tmp, dest).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    }
+
+    /// Writes `(relative_path, bytes)` entries into a deflate-compressed `.zip` file atomically.
+    pub fn write_zip_file(dest: &Path, entries: &[(String, Vec<u8>)]) -> io::Result<()> {
+        write_zip(dest, entries)
     }
 
     fn inflate_raw(packed: &[u8], expected_len: usize) -> Option<Vec<u8>> {
@@ -1417,6 +1500,7 @@ pub(super) mod save_share {
             if pos + 46 > bytes.len() || u32_at(pos) != 0x0201_4b50 {
                 return Err(bad("corrupt zip central directory"));
             }
+            let flags = u16_at(pos + 8);
             let method = u16_at(pos + 10);
             let crc = u32_at(pos + 16);
             let comp_len = u32_at(pos + 20) as usize;
@@ -1428,12 +1512,16 @@ pub(super) mod save_share {
             if pos + 46 + name_len + extra_len + comment_len > bytes.len() {
                 return Err(bad("truncated zip entry"));
             }
-            let name = std::str::from_utf8(&bytes[pos + 46..pos + 46 + name_len])
-                .map_err(|_| bad("non-utf8 zip entry name"))?
-                .to_owned();
+            let name = String::from_utf8_lossy(&bytes[pos + 46..pos + 46 + name_len]).into_owned();
             pos += 46 + name_len + extra_len + comment_len;
 
-            if name.ends_with('/') {
+            if flags & 1 != 0 {
+                return Err(bad("encrypted zip archives are not supported"));
+            }
+            if comp_len == 0xffff_ffff || orig_len == 0xffff_ffff {
+                return Err(bad("zip64 archives are not supported"));
+            }
+            if name.ends_with('/') || name.ends_with('\\') {
                 continue;
             }
             total_bytes = total_bytes.saturating_add(orig_len as u64);
@@ -1451,7 +1539,7 @@ pub(super) mod save_share {
             }
             let body = &bytes[data_start..data_start + comp_len];
             let data = match method {
-                0 => body.to_vec(),
+                0 if comp_len == orig_len => body.to_vec(),
                 8 => inflate_raw(body, orig_len).ok_or_else(|| bad("deflate decode failed"))?,
                 _ => return Err(bad("unsupported zip compression method")),
             };
@@ -1463,24 +1551,368 @@ pub(super) mod save_share {
         Ok(entries)
     }
 
-    fn normalize_save_entry(raw_name: &str) -> Option<PathBuf> {
+    /// Reads and validates every file entry from an in-memory `.zip` archive.
+    pub fn read_zip_bytes(bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+        read_zip(bytes)
+    }
+
+    fn inside_saves(parts: &[&str], title_id: &str) -> Option<PathBuf> {
+        let user = default_user();
+        let scid = scid_for_title(title_id);
+        let search_limit = parts.len().min(3);
+
+        // 1. Entry starts at (or wraps) `<XUID>/<SCID>/...` (remapping any foreign 16-hex XUID).
+        if let Some(at) = (0..search_limit).find(|&i| {
+            i + 1 < parts.len()
+                && ((parts[i].eq_ignore_ascii_case(&user) && !is_other_scid(parts[i + 1], title_id))
+                    || (is_hex(parts[i], 16) && parts[i + 1].eq_ignore_ascii_case(&scid)))
+        }) {
+            let mut out = PathBuf::from(NEEDED);
+            out.push(&user);
+            if parts[at + 1].eq_ignore_ascii_case(&scid) {
+                out.push(&scid);
+                for p in &parts[at + 2..] {
+                    out.push(p);
+                }
+            } else {
+                for p in &parts[at + 1..] {
+                    out.push(p);
+                }
+            }
+            return Some(out);
+        }
+
+        // 2. Entry starts at (or wraps) `<SCID>/<Container>~<16hex>/...`.
+        if let Some(at) = (0..search_limit)
+            .find(|&i| i + 1 < parts.len() && parts[i].eq_ignore_ascii_case(&scid))
+        {
+            let mut out = PathBuf::from(NEEDED);
+            out.push(&user);
+            out.push(&scid);
+            for p in &parts[at + 1..] {
+                out.push(p);
+            }
+            return Some(out);
+        }
+
+        // 3. Entry starts at (or wraps) `<Container>~<16hex>/...`.
+        if let Some(at) = (0..search_limit)
+            .find(|&i| i + 1 < parts.len() && is_container_dir(parts[i]))
+        {
+            let mut out = PathBuf::from(NEEDED);
+            out.push(&user);
+            out.push(&scid);
+            for p in &parts[at..] {
+                out.push(p);
+            }
+            return Some(out);
+        }
+
+        None
+    }
+
+    /// Normalizes a zip or folder save entry path into `<saves|storage>/...` for `title_id`.
+    ///
+    /// Supports archives rooted at `saves/` or `storage/` (with optional wrapper folder),
+    /// as well as archives starting inside `saves/` at `<XUID>`, `<SCID>`, or
+    /// `<Container>~<16hex>`. Remaps foreign 16-hex XUID folders to Xiaohu's local XUID,
+    /// strips `SettingsProfileSettings*`, and rejects path traversal or wrong-title SCIDs.
+    pub fn normalize_save_entry_for_title(raw_name: &str, title_id: &str) -> Option<PathBuf> {
         let parts: Vec<&str> = raw_name
             .split(['/', '\\'])
             .filter(|s| !s.is_empty() && *s != ".")
             .collect();
-        if parts.iter().any(|&p| p == ".." || is_settings(p)) {
+        if parts.is_empty()
+            || parts
+                .iter()
+                .any(|&p| is_bad_segment(p) || is_settings(p) || is_other_scid(p, title_id))
+        {
             return None;
         }
-        let start = parts
-            .iter()
-            .position(|&p| PARTS.iter().any(|&want| p.eq_ignore_ascii_case(want)))?;
-        let mut out = PathBuf::new();
-        for p in &parts[start..] {
-            out.push(p);
-        }
+
+        let out = if let Some((start, canonical_part)) =
+            parts.iter().enumerate().find_map(|(i, &p)| {
+                PARTS
+                    .iter()
+                    .find(|&&want| p.eq_ignore_ascii_case(want))
+                    .map(|&want| (i, want))
+            }) {
+            let rest = &parts[start + 1..];
+            if rest.is_empty() {
+                return None;
+            }
+            let mut out = PathBuf::from(canonical_part);
+            if canonical_part == NEEDED {
+                let user = default_user();
+                let scid = scid_for_title(title_id);
+                if rest.len() >= 2
+                    && is_hex(rest[0], 16)
+                    && rest[1].eq_ignore_ascii_case(&scid)
+                {
+                    out.push(&user);
+                    out.push(&scid);
+                    for p in &rest[2..] {
+                        out.push(p);
+                    }
+                } else {
+                    for p in rest {
+                        out.push(p);
+                    }
+                }
+            } else {
+                for p in rest {
+                    out.push(p);
+                }
+            }
+            out
+        } else {
+            inside_saves(&parts, title_id)?
+        };
+
         (!out.as_os_str().is_empty()
             && out.components().all(|c| matches!(c, Component::Normal(_))))
         .then_some(out)
+    }
+
+    pub fn normalize_save_entry(raw_name: &str) -> Option<PathBuf> {
+        normalize_save_entry_for_title(raw_name, DEFAULT_TITLE_ID)
+    }
+
+    struct WorkDir {
+        path: PathBuf,
+        keep: bool,
+    }
+
+    impl WorkDir {
+        fn new_in(parent: &Path, prefix: &str) -> io::Result<Self> {
+            let pid = std::process::id();
+            for n in 0..1000u32 {
+                let dir = parent.join(format!("{prefix}{pid}-{n}"));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Ok(Self { path: dir, keep: false }),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate temporary staging directory",
+            ))
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn into_kept_path(mut self) -> PathBuf {
+            self.keep = true;
+            self.path.clone()
+        }
+    }
+
+    impl Drop for WorkDir {
+        fn drop(&mut self) {
+            if !self.keep {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    fn copy_dir(from: &Path, to: &Path, include_settings: bool) -> io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let target = to.join(&name);
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                if !include_settings && is_settings(&name.to_string_lossy()) {
+                    continue;
+                }
+                copy_dir(&entry.path(), &target, include_settings)?;
+            } else if ft.is_file() {
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursively copies any `SettingsProfileSettings*` containers from `old` into
+    /// the matching paths under `new`, preserving the player's own game settings across imports.
+    fn keep_settings(old: &Path, new: &Path) -> io::Result<()> {
+        for entry in std::fs::read_dir(old)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let target = new.join(&name);
+            if is_settings(&name.to_string_lossy()) {
+                if !target.exists() {
+                    copy_dir(&entry.path(), &target, true)?;
+                }
+            } else {
+                keep_settings(&entry.path(), &target)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn unique_backup_path(backups_dir: &Path, stamp: &str) -> PathBuf {
+        let base = format!("saves-backup-{stamp}");
+        let first = backups_dir.join(format!("{base}.zip"));
+        if !first.exists() {
+            return first;
+        }
+        for n in 1..1000u32 {
+            let cand = backups_dir.join(format!("{base}-{n}.zip"));
+            if !cand.exists() {
+                return cand;
+            }
+        }
+        backups_dir.join(format!("{base}-{}.zip", std::process::id()))
+    }
+
+    /// Zips any existing saves under `<title_dir>/saves` (excluding `SettingsProfileSettings*`)
+    /// into `<backups_dir>/saves-backup-<timestamp>.zip`. Returns `Ok(None)` when no save files exist.
+    pub fn backup_saves_zip(title_dir: &Path, backups_dir: &Path) -> io::Result<Option<PathBuf>> {
+        let saves_dir = title_dir.join(NEEDED);
+        if !saves_dir.is_dir() {
+            return Ok(None);
+        }
+        let mut entries = Vec::new();
+        collect_files(&saves_dir, Path::new(NEEDED), &mut entries)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let compact_stamp = stamp().replace(' ', "_");
+        let dest = unique_backup_path(backups_dir, &compact_stamp);
+        write_zip(&dest, &entries)?;
+        Ok(Some(dest))
+    }
+
+    /// Atomically swaps `staged_dir` (which must contain `saves/`, and optionally `storage/`)
+    /// into `title_dir`, with full rollback on failure.
+    ///
+    /// When `keep_existing_settings` is true, existing `SettingsProfileSettings*` containers in
+    /// `title_dir` are copied into the replacement before the swap. When `backups_dir` is `Some`,
+    /// any existing saves are zipped into `<backups_dir>/saves-backup-<timestamp>.zip` first.
+    /// On success, `staged_dir` is removed cleanly.
+    pub fn apply_staged_dir(
+        title_dir: &Path,
+        staged_dir: &Path,
+        backups_dir: Option<&Path>,
+        keep_existing_settings: bool,
+    ) -> Result<Option<AppliedImport>, String> {
+        if !staged_dir.join(NEEDED).is_dir() {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(title_dir)
+            .map_err(|e| format!("create title data dir {}: {e}", title_dir.display()))?;
+
+        let parts: Vec<&str> = PARTS
+            .into_iter()
+            .filter(|&part| part == NEEDED || staged_dir.join(part).is_dir())
+            .collect();
+        let work = WorkDir::new_in(title_dir, ".import-apply-")
+            .map_err(|e| format!("create apply work dir: {e}"))?;
+        let prepared = work.path().join("prepared");
+        let previous = work.path().join("previous");
+        std::fs::create_dir(&prepared).map_err(|e| format!("create prepared dir: {e}"))?;
+        std::fs::create_dir(&previous).map_err(|e| format!("create previous dir: {e}"))?;
+
+        let mut originals: Vec<&str> = Vec::with_capacity(parts.len());
+        for &part in &parts {
+            let old = title_dir.join(part);
+            let next = prepared.join(part);
+            copy_dir(&staged_dir.join(part), &next, false)
+                .map_err(|e| format!("prepare {part}: {e}"))?;
+            match std::fs::metadata(&old) {
+                Ok(meta) if meta.is_dir() => {
+                    if keep_existing_settings {
+                        keep_settings(&old, &next)
+                            .map_err(|e| format!("preserve settings in {part}: {e}"))?;
+                    }
+                    originals.push(part);
+                }
+                Ok(_) => {
+                    return Err(format!("{}: expected a save directory", old.display()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("inspect {}: {e}", old.display())),
+            }
+        }
+
+        let backup = if let Some(bdir) = backups_dir {
+            backup_saves_zip(title_dir, bdir)
+                .map_err(|e| format!("backup existing saves: {e}"))?
+        } else {
+            None
+        };
+
+        // Retain original directories and the staged folder until every replacement is in place.
+        // On any rename failure, reverse every rename that already succeeded.
+        let mut moves: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(2 * parts.len() + 1);
+        let mut move_path = |from: PathBuf, to: PathBuf| -> io::Result<()> {
+            std::fs::rename(&from, &to)?;
+            moves.push((from, to));
+            Ok(())
+        };
+        let applied = (|| -> io::Result<()> {
+            for &part in &originals {
+                move_path(title_dir.join(part), previous.join(part))?;
+            }
+            for &part in &parts {
+                move_path(prepared.join(part), title_dir.join(part))?;
+            }
+            move_path(staged_dir.to_path_buf(), work.path().join("queued"))?;
+            Ok(())
+        })();
+
+        if let Err(err) = applied {
+            let mut restore_err = None;
+            for (from, to) in moves.into_iter().rev() {
+                if let Err(re) = std::fs::rename(&to, &from) {
+                    let _ = restore_err.get_or_insert(re);
+                }
+            }
+            if let Some(re) = restore_err {
+                let recovery = work.into_kept_path();
+                return Err(format!(
+                    "could not apply save import ({err}); rollback failed ({re}); recovery files are at {}",
+                    recovery.display()
+                ));
+            }
+            return Err(format!("could not apply save import ({err})"));
+        }
+
+        Ok(Some(AppliedImport {
+            backup,
+            parts: parts.into_iter().map(str::to_owned).collect(),
+        }))
+    }
+
+    /// Checks `<data_dir>/<title_id>/import-pending`, atomically swaps it into
+    /// `<data_dir>/<title_id>/saves` (and `storage` if present) with rollback on failure,
+    /// preserves existing `SettingsProfileSettings*` containers, backs up existing saves
+    /// into `<data_dir>/<title_id>/save-backups/`, and removes `import-pending`.
+    pub fn apply_pending_import(data_dir: &Path, title_id: &str) -> Result<Option<String>, String> {
+        let title_dir = data_dir.join(title_id);
+        let pending = title_dir.join(PENDING);
+        let backups_dir = title_dir.join(BACKUPS);
+        let Some(applied) = apply_staged_dir(&title_dir, &pending, Some(&backups_dir), true)?
+        else {
+            return Ok(None);
+        };
+        let parts_list = applied.parts.join(", ");
+        let msg = match applied.backup {
+            Some(backup) => format!(
+                "applied pending save import ({parts_list}); previous saves backed up to {}",
+                backup.display()
+            ),
+            None => format!("applied pending save import ({parts_list})"),
+        };
+        Ok(Some(msg))
     }
 
     /// Exports the current title's `saves` and `storage` to a timestamped `.zip`
@@ -1553,9 +1985,10 @@ pub(super) mod save_share {
             out
         };
 
+        let title_id = current_title_id();
         let normalized: Vec<(PathBuf, Vec<u8>)> = raw_entries
             .into_iter()
-            .filter_map(|(k, v)| normalize_save_entry(&k).map(|p| (p, v)))
+            .filter_map(|(k, v)| normalize_save_entry_for_title(&k, &title_id).map(|p| (p, v)))
             .collect();
         let has_saves = normalized.iter().any(|(p, _)| {
             p.components()
@@ -1594,5 +2027,220 @@ pub(super) mod save_share {
         }
         println!("save_share     staged {} files from {} into {}", normalized.len(), name, pending.display());
         Ok(format!("Staged {name} ({} files) — applies on next start", normalized.len()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(label: &str) -> Self {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "xiaohu-save-share-{label}-{}-{n}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn write_file(path: &Path, text: &str) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        #[test]
+        fn normalize_save_entry_handles_xuid_scid_container_and_rejects_bad_paths() {
+            let user = default_user();
+            let scid = scid_for_title(DEFAULT_TITLE_ID);
+            let want = PathBuf::from(format!(
+                "saves/{user}/{scid}/Player~333dc56ddffd8ea0/v4/0"
+            ));
+
+            // Standard saves/ path, uppercase Saves/, wrapped folder, and foreign XUID remapping.
+            assert_eq!(
+                normalize_save_entry(&format!(
+                    "saves/{user}/{scid}/Player~333dc56ddffd8ea0/v4/0"
+                )),
+                Some(want.clone())
+            );
+            assert_eq!(
+                normalize_save_entry(&format!(
+                    "backup-wrap\\Saves\\0009000000000ABC\\{scid}\\Player~333dc56ddffd8ea0\\v4\\0"
+                )),
+                Some(want.clone())
+            );
+
+            // Starting inside saves at <XUID>, foreign <XUID>, <SCID>, or <Container>~<16hex>.
+            assert_eq!(
+                normalize_save_entry(&format!(
+                    "{user}/{scid}/Player~333dc56ddffd8ea0/v4/0"
+                )),
+                Some(want.clone())
+            );
+            assert_eq!(
+                normalize_save_entry(&format!(
+                    "0009000000000ABC/{scid}/Player~333dc56ddffd8ea0/v4/0"
+                )),
+                Some(want.clone())
+            );
+            assert_eq!(
+                normalize_save_entry(&format!("{scid}/Player~333dc56ddffd8ea0/v4/0")),
+                Some(want.clone())
+            );
+            assert_eq!(
+                normalize_save_entry("Player~333dc56ddffd8ea0/v4/0"),
+                Some(want.clone())
+            );
+            assert_eq!(
+                normalize_save_entry("wrapped/Player~333dc56ddffd8ea0/v4/0"),
+                Some(want)
+            );
+
+            // Storage is normalized to lowercase.
+            assert_eq!(
+                normalize_save_entry("outer/STORAGE/settings/a"),
+                Some(PathBuf::from("storage/settings/a"))
+            );
+
+            // SettingsProfileSettings*, traversal, wrong-title SCID, bare "saves", and junk files are rejected.
+            assert_eq!(
+                normalize_save_entry(&format!(
+                    "saves/{user}/{scid}/SettingsProfileSettings~0b4e25fca06268d0/v1/0"
+                )),
+                None
+            );
+            assert_eq!(normalize_save_entry("saves/../../evil.dll"), None);
+            assert_eq!(normalize_save_entry("saves/C:/evil"), None);
+            assert_eq!(normalize_save_entry("saves"), None);
+            assert_eq!(
+                normalize_save_entry(
+                    "00000000-0000-0000-0000-000012345678/Player~333dc56ddffd8ea0/v1/0"
+                ),
+                None
+            );
+            assert_eq!(normalize_save_entry("readme.txt"), None);
+        }
+
+        #[test]
+        fn apply_pending_import_swaps_saves_preserves_settings_and_backs_up() {
+            let root = TempDir::new("apply");
+            let data_dir = root.path();
+            let title_id = DEFAULT_TITLE_ID;
+            let title_dir = data_dir.join(title_id);
+            let user = default_user();
+            let scid = scid_for_title(title_id);
+
+            // Nothing pending yet -> Ok(None).
+            assert_eq!(apply_pending_import(data_dir, title_id), Ok(None));
+
+            // Existing live save + player's own SettingsProfileSettings*.
+            let live_slot = title_dir
+                .join("saves")
+                .join(&user)
+                .join(&scid)
+                .join("Player~333dc56ddffd8ea0/v10/0");
+            let live_old_slot = title_dir
+                .join("saves")
+                .join(&user)
+                .join(&scid)
+                .join("SARC0000~f3a9b4e1a0576c96/v1/0");
+            let live_settings = title_dir
+                .join("saves")
+                .join(&user)
+                .join(&scid)
+                .join("SettingsProfileSettings~0b4e25fca06268d0/v3/0");
+            write_file(&live_slot, "old progress");
+            write_file(&live_old_slot, "old extra slot");
+            write_file(&live_settings, "my display and audio settings");
+
+            // Staged import-pending with new progress and foreign settings (which must NOT overwrite ours).
+            let pending_slot = title_dir
+                .join(PENDING)
+                .join("saves")
+                .join(&user)
+                .join(&scid)
+                .join("Player~333dc56ddffd8ea0/v4/0");
+            let pending_settings = title_dir
+                .join(PENDING)
+                .join("saves")
+                .join(&user)
+                .join(&scid)
+                .join("SettingsProfileSettings~0b4e25fca06268d0/v1/0");
+            write_file(&pending_slot, "imported progress");
+            write_file(&pending_settings, "foreign settings must be ignored");
+
+            let msg = apply_pending_import(data_dir, title_id)
+                .unwrap()
+                .expect("expected pending import to be applied");
+            assert!(msg.contains("saves"), "unexpected message: {msg}");
+
+            // New save is live, old slots gone, SettingsProfileSettings* preserved, import-pending removed.
+            assert_eq!(
+                std::fs::read_to_string(
+                    title_dir
+                        .join("saves")
+                        .join(&user)
+                        .join(&scid)
+                        .join("Player~333dc56ddffd8ea0/v4/0")
+                )
+                .unwrap(),
+                "imported progress"
+            );
+            assert!(!live_slot.exists(), "old version should not linger");
+            assert!(!live_old_slot.exists(), "old save container should be replaced");
+            assert_eq!(
+                std::fs::read_to_string(&live_settings).unwrap(),
+                "my display and audio settings"
+            );
+            assert!(
+                !title_dir.join(PENDING).exists(),
+                "import-pending should be removed after applying"
+            );
+
+            // A backup zip of the previous save exists in save-backups/.
+            let backups: Vec<PathBuf> = std::fs::read_dir(title_dir.join(BACKUPS))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "zip"))
+                .collect();
+            assert_eq!(backups.len(), 1, "expected 1 backup zip: {backups:?}");
+            let backup_bytes = std::fs::read(&backups[0]).unwrap();
+            let backup_entries = read_zip_bytes(&backup_bytes).unwrap();
+            assert!(
+                backup_entries
+                    .iter()
+                    .any(|(k, v)| k.ends_with("Player~333dc56ddffd8ea0/v10/0")
+                        && v == b"old progress"),
+                "backup should contain replaced progress"
+            );
+            assert!(
+                !backup_entries
+                    .iter()
+                    .any(|(k, _)| k.contains(SETTINGS_PREFIX)),
+                "backup should not include SettingsProfileSettings"
+            );
+
+            // Second call is a no-op.
+            assert_eq!(apply_pending_import(data_dir, title_id), Ok(None));
+        }
     }
 }

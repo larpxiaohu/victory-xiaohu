@@ -21,7 +21,7 @@ param(
     [string]$Preview = '',
     # With -Preview: the window's size in pixels at 100 % (960x520 is a 1920x1080 screen at 200 %).
     [string]$PreviewSize = '1200x800',
-    [ValidateSet('Play', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
+    [ValidateSet('Play', 'Saves', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
     # With -SelfTest: leave the report run out (it reads the newest log; it never saves or touches the clipboard).
     [switch]$NoReport,
     # Tests only: the real window, shown off-screen without taking the focus, closed after this many seconds; prints what
@@ -304,8 +304,8 @@ $ReadPc = {
     param([string]$Scripts, [string]$Repo, [string]$SettingsFile)
     $ErrorActionPreference = 'Continue'
     $o = @{ Checks = $false; GpuName = ''; CardMB = [int64]0; Card8BelowMB = 10000; NoDlss = $false; RamMB = [int64]0; CommitMB = [int64]0
-        Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; TomlGame = ''; Dlss = $false; Fsr = $false; Built = ''; BuiltPath = ''
-        Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
+        Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; TomlGame = ''; Dlss = $false; Fsr = $false; NeedsFsr = $false; D3d12 = $false
+        Built = ''; BuiltPath = ''; BuiltFullPath = ''; Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
     catch { $o.Errors += "launch-checks.ps1: $($_.Exception.Message)" }
     if ($o.Checks) { $o.Card8BelowMB = $card8BelowMB }
@@ -410,13 +410,27 @@ $ReadPc = {
     $o.Dlss = if ($o.Checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl }
         else { (Test-Path -LiteralPath (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) }
     if ($o.Checks) { try { $o.Vfg = [bool](Test-VfgFiles (Get-VfgDir $Repo)) } catch { } }
-    if ($o.Checks -and $o.NoDlss) { try { $o.Fsr = [bool](Test-FsrFiles (Get-FsrDir $Repo)) } catch { } }
+    $o.NeedsFsr = if ($o.Checks -and $o.GpuName -and (Get-Command Test-NeedsFsrFiles -ErrorAction SilentlyContinue)) {
+        [bool](Test-NeedsFsrFiles $o.GpuName 'auto')
+    } else { [bool]$o.NoDlss }
+    if ($o.Checks -and (Get-Command Test-FsrFiles -ErrorAction SilentlyContinue)) {
+        try {
+            $fsrDir = Get-FsrDir $Repo -IncludeUpscaler:([bool]$o.NoDlss)
+            if ($o.NoDlss -and (Get-Command Test-PcFsrFiles -ErrorAction SilentlyContinue)) { $o.Fsr = [bool](Test-PcFsrFiles $fsrDir) }
+            else { $o.Fsr = [bool](Test-FsrFiles $fsrDir) }
+        } catch { }
+    }
     $exePath = if ($o.Checks -and (Get-Command Resolve-XiaohuExe -ErrorAction SilentlyContinue)) { Resolve-XiaohuExe $Repo 'release' } else { '' }
     if (-not $exePath) {
         $v1 = Join-Path $Repo 'target\release\victory.exe'
-        $v2 = Join-Path $Repo 'target\release\victory.exe'
+        $v2 = Join-Path $Repo 'bin\victory.exe'
         $exePath = if (Test-Path -LiteralPath $v1) { $v1 } elseif (Test-Path -LiteralPath $v2) { $v2 } else { '' }
     }
+    $o.BuiltFullPath = $exePath
+    $o.D3d12 = ($exePath -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $exePath) 'D3D12\D3D12Core.dll') -PathType Leaf)) -or
+        (Test-Path -LiteralPath (Join-Path $Repo 'target\release\D3D12\D3D12Core.dll') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $Repo 'D3D12\D3D12Core.dll') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $Repo 'bin\D3D12\D3D12Core.dll') -PathType Leaf)
     if ($exePath -and (Test-Path -LiteralPath $exePath)) {
         $o.Built = (Get-Item -LiteralPath $exePath).LastWriteTime.ToString('d MMM yyyy, HH:mm', [Globalization.CultureInfo]::InvariantCulture)
         $o.BuiltPath = if ($exePath.StartsWith($Repo, [StringComparison]::OrdinalIgnoreCase)) { $exePath.Substring($Repo.Length).TrimStart('\') } else { [IO.Path]::GetFileName($exePath) }
@@ -500,6 +514,47 @@ $RunNvHeapFix = {
     }
 }
 
+# Spawns an SDK helper .cmd (Get-NVIDIA-DLSS.cmd, Get-AMD-FSR.cmd, Get-D3D12.cmd, Get-NVIDIA-VFG.cmd)
+# in its own visible console window and waits for it to exit so This PC can refresh automatically.
+$RunSdkCmd = {
+    param([string]$CmdPath, [string]$Repo, [string]$Label, [string]$ButtonName)
+    $ErrorActionPreference = 'Continue'
+    try {
+        $p = Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"`"$CmdPath`"`"" -WorkingDirectory $Repo -PassThru -ErrorAction Stop
+        $p.WaitForExit()
+        return @{ Ok = ($p.ExitCode -eq 0); Code = $p.ExitCode; Error = ''; Label = $Label; ButtonName = $ButtonName }
+    } catch {
+        return @{ Ok = $false; Code = -1; Error = $_.Exception.Message; Label = $Label; ButtonName = $ButtonName }
+    }
+}
+
+# Runs `victory.exe import-save <chosen>` in the background and returns stdout/stderr and exit code.
+$RunImportSave = {
+    param([string]$ExePath, [string]$SourcePath, [string]$Repo)
+    $ErrorActionPreference = 'Continue'
+    try {
+        $safe = "$SourcePath".TrimEnd('\')
+        if ($safe -match '^[A-Za-z]:$') { $safe += '\\' }
+        $psi = New-Object Diagnostics.ProcessStartInfo($ExePath, "import-save `"$safe`"")
+        $psi.WorkingDirectory = $Repo
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEndAsync()
+        $err = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(120000)) {
+            try { $p.Kill() } catch { }
+            return @{ Ok = $false; Code = -1; Output = 'Timed out waiting for victory.exe import-save.' }
+        }
+        $text = ("$($out.Result)`n$($err.Result)").Trim()
+        return @{ Ok = ($p.ExitCode -eq 0); Code = $p.ExitCode; Output = $text }
+    } catch {
+        return @{ Ok = $false; Code = -1; Output = $_.Exception.Message }
+    }
+}
+
 $script:Jobs = New-Object System.Collections.ArrayList
 function Start-Background([scriptblock]$Work, [object[]]$ArgList, [scriptblock]$Done) {
     $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -569,7 +624,8 @@ $SysRows = @(
     @{ Id = 'Hags'; Label = 'GPU SCHEDULING (HAGS)' }
     @{ Id = 'Cpu'; Label = 'PROCESSOR (AVX2)' }
     @{ Id = 'Game'; Label = 'GAME FOLDER' }
-    @{ Id = 'Dlss'; Label = 'DLSS FILES' }
+    @{ Id = 'Dlss'; Label = 'DLSS / FSR FILES' }
+    @{ Id = 'D3d12'; Label = 'D3D12 AGILITY SDK' }
     @{ Id = 'Built'; Label = 'XIAOHU v3.0 ENGINE' }
 )
 function New-SysRowXaml($r) {
@@ -577,7 +633,9 @@ function New-SysRowXaml($r) {
     if ($r.Id -eq 'Game') {
         $extra = '<WrapPanel Margin="0,8,0,0"><Button x:Name="GameBrowse" Content="Browse..." Padding="12,5" ToolTip="Pick game_scarlett_master.exe in your game folder; saved in game_dir.txt"/><Button x:Name="GameOpen" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="10,5" Margin="6,0,0,0" IsEnabled="False"/></WrapPanel>'
     } elseif ($r.Id -eq 'Dlss') {
-        $extra = '<WrapPanel x:Name="VfgActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="VfgGet" Content="Get NVIDIA VFG" Padding="12,5" ToolTip="Run Get-NVIDIA-VFG.cmd to fetch optional NVIDIA VFG files (about 210 MB, once; Ada/Blackwell only)"/></WrapPanel>'
+        $extra = '<WrapPanel x:Name="SdkActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="DlssGet" Style="{StaticResource AccentBtn}" Content="Get NVIDIA DLSS" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-NVIDIA-DLSS.cmd to download NVIDIA Streamline and DLSS files (about 70 MB, once)"/><Button x:Name="FsrGet" Style="{StaticResource AccentBtn}" Content="Get AMD FSR" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-AMD-FSR.cmd to download AMD FidelityFX FSR 3 / FSR 4 files (about 85 MB, once)"/><Button x:Name="VfgGet" Content="Get NVIDIA VFG" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-NVIDIA-VFG.cmd to fetch optional NVIDIA VFG files (about 210 MB, once; Ada/Blackwell only)"/></WrapPanel>'
+    } elseif ($r.Id -eq 'D3d12') {
+        $extra = '<WrapPanel x:Name="D3d12Actions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="D3d12Get" Style="{StaticResource AccentBtn}" Content="Get D3D12" Padding="12,5" ToolTip="Run Get-D3D12.cmd to download Microsoft Direct3D 12 Agility SDK (D3D12Core.dll, about 25 MB, once)"/></WrapPanel>'
     } elseif ($r.Id -eq 'NvHeap') {
         $extra = '<WrapPanel x:Name="NvHeapActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="NvHeapFixBtn" Style="{StaticResource AccentBtn}" Content="Fix Shader Heap (2 GB)" Padding="12,5" AutomationProperties.Name="Fix Shader Heap (2 GB)" ToolTip="Run Fix-NVIDIA-ShaderHeap.cmd (UAC prompt) to set the NVIDIA driver shader heap to 2048 MiB and prevent 0x887A0005 crashes"/></WrapPanel>'
     }
@@ -844,9 +902,10 @@ $Xaml = @'
         <DockPanel Grid.Column="0" Background="#080A0F" LastChildFill="False">
           <StackPanel DockPanel.Dock="Top" Margin="12,10,12,0">
             <RadioButton x:Name="NavPlay" Style="{StaticResource Nav}" Tag="&#xE768;" Content="_Play" IsChecked="True" ToolTip="Ctrl+1"/>
-            <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Content="_Settings" ToolTip="Ctrl+2"/>
-            <RadioButton x:Name="NavReport" Style="{StaticResource Nav}" Tag="&#xE8A5;" Content="_Report" ToolTip="Ctrl+3"/>
-            <RadioButton x:Name="NavHelp" Style="{StaticResource Nav}" Tag="&#xE897;" Content="_Help" ToolTip="Ctrl+4"/>
+            <RadioButton x:Name="NavSaves" Style="{StaticResource Nav}" Tag="&#xE74E;" Content="Sa_ves" ToolTip="Ctrl+2"/>
+            <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Content="_Settings" ToolTip="Ctrl+3"/>
+            <RadioButton x:Name="NavReport" Style="{StaticResource Nav}" Tag="&#xE8A5;" Content="_Report" ToolTip="Ctrl+4"/>
+            <RadioButton x:Name="NavHelp" Style="{StaticResource Nav}" Tag="&#xE897;" Content="_Help" ToolTip="Ctrl+5"/>
           </StackPanel>
           <StackPanel DockPanel.Dock="Bottom" Margin="12,0,12,14">
             <TextBlock Text="QUICK LINKS" Style="{StaticResource Caps}" Margin="12,0,0,6"/>
@@ -946,6 +1005,44 @@ $Xaml = @'
              </Grid>
            </Border>
           </Grid>
+
+          <!-- SAVES -->
+          <ScrollViewer x:Name="PageSaves" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+            <StackPanel>
+              <TextBlock Text="Saves" Style="{StaticResource H1}"/>
+              <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,16" Text="Import Xbox game saves from another install folder or an exported .zip archive. Existing saves are backed up automatically into save-backups before replacing, foreign XUID folders are remapped automatically, and your game settings (SettingsProfileSettings) are preserved."/>
+              <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                <StackPanel>
+                  <TextBlock Text="Save locations" Style="{StaticResource H2}"/>
+                  <TextBlock Text="SAVE FOLDER" Style="{StaticResource Caps}" Margin="0,12,0,4"/>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBox x:Name="SavesPathText" IsReadOnly="True" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
+                    <Button x:Name="SavesOpenBtn" Grid.Column="1" Content="Open Save Folder" Margin="10,0,0,0"/>
+                  </Grid>
+                  <TextBlock Text="BACKUPS FOLDER" Style="{StaticResource Caps}" Margin="0,12,0,4"/>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBox x:Name="BackupsPathText" IsReadOnly="True" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
+                    <Button x:Name="BackupsOpenBtn" Grid.Column="1" Content="Open Backups Folder" Margin="10,0,0,0"/>
+                  </Grid>
+                  <TextBlock x:Name="SavesInfoText" Style="{StaticResource Muted}" FontSize="13" Margin="2,10,0,0" Text="Checking save folder..."/>
+                </StackPanel>
+              </Border>
+              <Border Style="{StaticResource Card}">
+                <StackPanel>
+                  <TextBlock Text="Import a save" Style="{StaticResource H2}"/>
+                  <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,12" Text="Pick an install folder (or its data, 7952987A, saves, XUID, SCID, or containers folder) or a .zip archive exported by the F1 menu. Close the game before importing."/>
+                  <WrapPanel Margin="0,0,0,10">
+                    <Button x:Name="SavesImportFolderBtn" Style="{StaticResource AccentBtn}" Content="Import Save Folder" Margin="0,0,10,6" AutomationProperties.Name="Import Save Folder" ToolTip="Select a save folder and run victory.exe import-save"/>
+                    <Button x:Name="SavesImportZipBtn" Style="{StaticResource AccentBtn}" Content="Import Save Zip" Margin="0,0,10,6" AutomationProperties.Name="Import Save Zip" ToolTip="Select a .zip save archive and run victory.exe import-save"/>
+                  </WrapPanel>
+                  <TextBlock x:Name="SavesStatus" Style="{StaticResource Muted}" FontSize="13" Margin="2,2,0,8" Text="Ready to import."/>
+                  <TextBox x:Name="SavesOutput" IsReadOnly="True" FontFamily="Consolas" FontSize="12.5" TextWrapping="Wrap" AcceptsReturn="True" MinHeight="110" MaxHeight="260" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="10,8" AutomationProperties.Name="Save import output"/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
 
           <!-- SETTINGS -->
           <ScrollViewer x:Name="PageSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
@@ -1101,7 +1198,7 @@ $Xaml = @'
               <Border Style="{StaticResource Card}" Margin="0,0,12,14">
                 <StackPanel>
                   <TextBlock Text="In this window" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="Ctrl+1 to Ctrl+4 (or Alt+P, Alt+S, Alt+R, Alt+H): the pages. Ctrl+Enter: PLAY. F5: read this PC again. Tab moves between controls, the arrow keys between the modes, Space or Enter presses."/>
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="Ctrl+1 to Ctrl+5 (or Alt+P, Alt+V, Alt+S, Alt+R, Alt+H): the pages. Ctrl+Enter: PLAY. F5: read this PC again. Tab moves between controls, the arrow keys between the modes, Space or Enter presses."/>
                 </StackPanel>
               </Border>
               <Border Style="{StaticResource Card}" Margin="0,0,12,0">
@@ -1197,8 +1294,142 @@ function Open-Logs {
 # ---- Pages and layout -------------------------------------------------------------------------------------------
 
 function Show-Page([string]$Name) {
-    foreach ($p in 'PagePlay', 'PageSettings', 'PageReport', 'PageHelp') { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
+    foreach ($p in 'PagePlay', 'PageSaves', 'PageSettings', 'PageReport', 'PageHelp') { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
     if ($Name -eq 'Settings') { Update-SettingsUi -IfChanged }
+    elseif ($Name -eq 'Saves') { Update-SavesUi }
+}
+
+function Get-SavePaths {
+    $dataDir = ''
+    try {
+        $sp = Get-SettingsPath
+        if (Test-Path -LiteralPath $sp -PathType Leaf) {
+            foreach ($line in [IO.File]::ReadAllLines($sp)) {
+                if ($line -match '^\s*(?:XIAOHU|VICTORY)_DATA_DIR\s*=(.+)$') {
+                    $v = $Matches[1].Trim().Trim('"').Trim("'")
+                    if ($v) { $dataDir = $v }
+                }
+            }
+        }
+    } catch { }
+    if (-not $dataDir -and $env:XIAOHU_DATA_DIR) { $dataDir = $env:XIAOHU_DATA_DIR }
+    if (-not $dataDir -and $env:VICTORY_DATA_DIR) { $dataDir = $env:VICTORY_DATA_DIR }
+    if (-not $dataDir) {
+        $homeDir = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($env:XIAOHU_HOME) { $env:XIAOHU_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' } else { '' }
+        if ($homeDir) { $dataDir = Join-Path $homeDir 'data' }
+    }
+    $titleDir = if ($dataDir) { Join-Path $dataDir '7952987A' } else { '' }
+    return @{
+        DataDir    = $dataDir
+        TitleDir   = $titleDir
+        SavesDir   = if ($titleDir) { Join-Path $titleDir 'saves' } else { '' }
+        BackupsDir = if ($titleDir) { Join-Path $titleDir 'save-backups' } else { '' }
+    }
+}
+
+function Resolve-VictoryBinary {
+    if ($script:Readings -and $script:Readings.BuiltFullPath -and (Test-Path -LiteralPath $script:Readings.BuiltFullPath -PathType Leaf)) {
+        return [string]$script:Readings.BuiltFullPath
+    }
+    foreach ($rel in @('target\release\victory.exe', 'bin\victory.exe', 'target\debug\victory.exe')) {
+        $cand = Join-Path $repo $rel
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+    }
+    return ''
+}
+
+function Update-SavesUi {
+    $p = Get-SavePaths
+    $ui.SavesPathText.Text = if ($p.SavesDir) { $p.SavesDir } else { '(unavailable)' }
+    $ui.BackupsPathText.Text = if ($p.BackupsDir) { $p.BackupsDir } else { '(unavailable)' }
+    $containers = 0
+    if ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) {
+        try {
+            $scidDir = Join-Path $p.SavesDir '0009000000000001\00000000-0000-0000-0000-00007952987a'
+            if (Test-Path -LiteralPath $scidDir -PathType Container) {
+                $containers = @(Get-ChildItem -LiteralPath $scidDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*~*' -and $_.Name -notlike 'SettingsProfileSettings*' }).Count
+            }
+        } catch { }
+    }
+    $backups = 0
+    if ($p.BackupsDir -and (Test-Path -LiteralPath $p.BackupsDir -PathType Container)) {
+        try {
+            $backups = @(Get-ChildItem -LiteralPath $p.BackupsDir -File -Filter '*.zip' -ErrorAction SilentlyContinue).Count
+        } catch { }
+    }
+    $saveNote = if ($containers -gt 0) { "$containers save container(s) found" } elseif ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) { 'Save folder exists (no containers yet)' } else { 'No saves yet (created at first launch or import)' }
+    $bakNote = if ($backups -gt 0) { "$backups backup archive(s) in save-backups" } else { 'no backups yet' }
+    $ui.SavesInfoText.Text = "$saveNote; $bakNote."
+}
+
+function Start-SdkTool([string]$CmdFile, [string]$Label, [string]$ButtonName) {
+    $cmd = Join-Path $repo $CmdFile
+    if (-not (Test-Path -LiteralPath $cmd -PathType Leaf)) {
+        Set-Status "$CmdFile is not in this folder."
+        return
+    }
+    if ($ButtonName -and $ui.ContainsKey($ButtonName)) { $ui[$ButtonName].IsEnabled = $false }
+    Set-Status "Started $CmdFile in a console window. This PC will refresh when it finishes."
+    Start-Background $RunSdkCmd @($cmd, $repo, $Label, $ButtonName) {
+        param($res, $err)
+        $btnName = if ($res -and $res.ButtonName) { [string]$res.ButtonName } else { '' }
+        $lbl = if ($res -and $res.Label) { [string]$res.Label } else { 'SDK' }
+        if ($btnName -and $ui.ContainsKey($btnName)) { $ui[$btnName].IsEnabled = $true }
+        else { foreach ($k in 'DlssGet', 'FsrGet', 'D3d12Get', 'VfgGet') { if ($ui.ContainsKey($k)) { $ui[$k].IsEnabled = $true } } }
+        if ($err) {
+            Set-Status "$lbl installer error: $err"
+        } elseif ($res -and $res.Ok) {
+            Set-Status "$lbl helper finished. Refreshing This PC..."
+        } else {
+            $code = if ($res) { $res.Code } else { -1 }
+            Set-Status "$lbl helper closed (exit code $code). Refreshing This PC..."
+        }
+        Start-Readings
+    }
+}
+
+function Start-SaveImport([string]$ChosenPath) {
+    if (-not $ChosenPath) { return }
+    if (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue) {
+        $msg = 'Close the running game before importing saves.'
+        $ui.SavesStatus.Text = $msg
+        $ui.SavesStatus.Foreground = $Brush.warn
+        Set-Status $msg
+        return
+    }
+    $exe = Resolve-VictoryBinary
+    if (-not $exe) {
+        $msg = 'Xiaohu v3.0 engine (victory.exe) is not built yet. Build it first, then try importing again.'
+        $ui.SavesStatus.Text = $msg
+        $ui.SavesStatus.Foreground = $Brush.warn
+        Set-Status $msg
+        return
+    }
+    $ui.SavesImportFolderBtn.IsEnabled = $false
+    $ui.SavesImportZipBtn.IsEnabled = $false
+    $ui.SavesStatus.Text = "Importing save from $ChosenPath..."
+    $ui.SavesStatus.Foreground = $Brush.accent
+    $ui.SavesOutput.Text = ''
+    Set-Status 'Running victory.exe import-save...'
+    Start-Background $RunImportSave @($exe, $ChosenPath, $repo) {
+        param($res, $err)
+        $ui.SavesImportFolderBtn.IsEnabled = $true
+        $ui.SavesImportZipBtn.IsEnabled = $true
+        $outText = if ($res -and $res.Output) { [string]$res.Output } elseif ($err) { [string]$err } else { '' }
+        $ui.SavesOutput.Text = $outText
+        if ($res -and $res.Ok) {
+            $ui.SavesStatus.Text = 'Save imported successfully. Existing saves were backed up and game settings were preserved.'
+            $ui.SavesStatus.Foreground = $Brush.ok
+            Set-Status 'Save imported successfully.'
+        } else {
+            $firstLine = @($outText -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -First 1) -join ''
+            $why = if ($firstLine) { $firstLine } elseif ($err) { $err } else { 'Import failed' }
+            $ui.SavesStatus.Text = "Save import failed: $why"
+            $ui.SavesStatus.Foreground = $Brush.bad
+            Set-Status "Save import failed: $why"
+        }
+        Update-SavesUi
+    }
 }
 
 # Side by side when there is room, one above the other when not (large text scaling, a small screen).
@@ -1401,6 +1632,8 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true) {
 function Start-Readings {
     foreach ($r in $SysRows) { Set-Row $r.Id 'none' 'reading...' '' }
     $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false
+    $ui.SdkActions.Visibility = 'Collapsed'; $ui.DlssGet.Visibility = 'Collapsed'; $ui.FsrGet.Visibility = 'Collapsed'; $ui.VfgGet.Visibility = 'Collapsed'
+    $ui.D3d12Actions.Visibility = 'Collapsed'
     $ui.RecTitle.Text = 'Reading this PC...'; $ui.RecWhy.Text = ''; $ui.RecUse.IsEnabled = $false
     $ui.CheckList.ItemsSource = $null
     $ui.ShaderPillText.Text = 'CHECKING'; $ui.ShaderTitle.Text = 'Checking shader cache...'; $ui.ShaderDetail.Visibility = 'Collapsed'
@@ -1455,15 +1688,36 @@ function Show-Readings($r, $err) {
         if ($r.TomlGame) { $sub += " victory.toml names $($r.TomlGame), but PLAY_FRAMEGEN.cmd reads game_dir.txt: Browse there to save it." }
         Set-Row 'Game' 'warn' 'Not set' $sub
     }
-    # DLSS (Auto probes DLSS-G first and falls back to native AMD FSR 3 on stock RTX 20/30)
-    $ui.VfgActions.Visibility = if ($r.VfgAuto -and -not $r.Vfg) { 'Visible' } else { 'Collapsed' }
-    if ($r.NoDlss) { Set-Row 'Dlss' 'none' 'Not used on this card' $(if ($r.Fsr) { "AMD's FSR 3 files are present." } else { "AMD's FSR 3 files are fetched at the first start (about 30 MB)." }) }
-    elseif ($r.Dlss -and $r.VfgAuto) {
+    # DLSS / FSR (Auto probes DLSS-G first and falls back to native AMD FSR 3 on stock RTX 20/30)
+    $needDlssBtn = (-not $r.NoDlss) -and (-not $r.Dlss)
+    $needFsrBtn = ($r.NeedsFsr -or $r.NoDlss) -and (-not $r.Fsr)
+    $needVfgBtn = $r.VfgAuto -and (-not $r.Vfg)
+    $ui.DlssGet.Visibility = if ($needDlssBtn) { 'Visible' } else { 'Collapsed' }
+    $ui.FsrGet.Visibility = if ($needFsrBtn) { 'Visible' } else { 'Collapsed' }
+    $ui.VfgGet.Visibility = if ($needVfgBtn) { 'Visible' } else { 'Collapsed' }
+    $ui.SdkActions.Visibility = if ($needDlssBtn -or $needFsrBtn -or $needVfgBtn) { 'Visible' } else { 'Collapsed' }
+    if ($r.NoDlss) {
+        if ($r.Fsr) { Set-Row 'Dlss' 'ok' 'AMD FSR present' "DLSS is not used on this card; AMD FidelityFX FSR files are ready." }
+        else { Set-Row 'Dlss' 'warn' 'AMD FSR not installed' "Click Get AMD FSR below (about 85 MB, once), or fetched on first start." }
+    } elseif ($r.Dlss -and $r.VfgAuto) {
         $vfgNote = if ($r.Vfg) { 'Optional NVIDIA VFG files present (Ada/Blackwell only).' } else { 'Optional NVIDIA VFG files not installed.' }
-        Set-Row 'Dlss' 'ok' 'Present' "nvidia-sdk\Streamline present. $vfgNote"
+        $fsrNote = if ($needFsrBtn) { ' AMD FSR 3 files not installed yet.' } else { '' }
+        Set-Row 'Dlss' $(if ($needFsrBtn) { 'warn' } else { 'ok' }) 'Present' "nvidia-sdk\Streamline present. $vfgNote$fsrNote"
+    } elseif ($r.Dlss) {
+        if ($needFsrBtn) { Set-Row 'Dlss' 'warn' 'DLSS present; AMD FSR missing' 'nvidia-sdk\Streamline present. Click Get AMD FSR below for FSR 3 frame generation.' }
+        else { Set-Row 'Dlss' 'ok' 'Present' 'nvidia-sdk\Streamline (NVIDIA''s files, fetched once)' }
+    } else {
+        $subDlss = if ($needFsrBtn) { 'Click Get NVIDIA DLSS (about 70 MB) and Get AMD FSR (about 85 MB) below, or fetched on first start.' }
+            else { 'Click Get NVIDIA DLSS below (about 70 MB, once), or fetched on first start.' }
+        Set-Row 'Dlss' 'warn' 'Not installed' $subDlss
     }
-    elseif ($r.Dlss) { Set-Row 'Dlss' 'ok' 'Present' 'nvidia-sdk\Streamline (NVIDIA''s files, fetched once)' }
-    else { Set-Row 'Dlss' 'warn' 'Not yet' 'Fetched from NVIDIA at the first start (about 70 MB), or now with Get-NVIDIA-DLSS.cmd.' }
+    # Direct3D 12 Agility SDK (D3D12Core.dll, SDK 620)
+    $ui.D3d12Actions.Visibility = if ($r.D3d12) { 'Collapsed' } else { 'Visible' }
+    if ($r.D3d12) {
+        Set-Row 'D3d12' 'ok' 'Present' 'D3D12Core.dll (Direct3D 12 Agility SDK) found.'
+    } else {
+        Set-Row 'D3d12' 'warn' 'Not installed' 'Required for ID3D12Device15 on Windows 10/11. Click Get D3D12 below (about 25 MB, once).'
+    }
     # Xiaohu v3.0 engine (victory.exe preferred, victory.exe fallback)
     if ($r.Built) {
         $bp = if ($r.BuiltPath) { $r.BuiltPath } else { 'target\release\victory.exe' }
@@ -1720,6 +1974,7 @@ $window.Add_Activated({ if ($ui.PageSettings.Visibility -eq 'Visible') { Update-
 $ui.Pages.Add_SizeChanged({ Update-Layout })
 
 $ui.NavPlay.Add_Checked({ Show-Page 'Play' })
+$ui.NavSaves.Add_Checked({ Show-Page 'Saves' })
 $ui.NavSettings.Add_Checked({ Show-Page 'Settings' })
 $ui.NavReport.Add_Checked({ Show-Page 'Report' })
 $ui.NavHelp.Add_Checked({ Show-Page 'Help' })
@@ -1765,12 +2020,58 @@ $ui.GameBrowse.Add_Click({
         }
     })
 $ui.GameOpen.Add_Click({ if ($script:Readings -and $script:Readings.GameDir) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($script:Readings.GameDir)`"" | Out-Null } })
-$ui.VfgGet.Add_Click({
-        $cmd = Join-Path $repo 'Get-NVIDIA-VFG.cmd'
-        if (Test-Path -LiteralPath $cmd) {
-            Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"`"$cmd`"`"" -WorkingDirectory $repo | Out-Null
-            Set-Status 'Started Get-NVIDIA-VFG.cmd in a console window. Press F5 when it finishes.'
-        } else { Set-Status 'Get-NVIDIA-VFG.cmd is not in this folder.' }
+$ui.DlssGet.Add_Click({ Start-SdkTool 'Get-NVIDIA-DLSS.cmd' 'NVIDIA DLSS' 'DlssGet' })
+$ui.FsrGet.Add_Click({ Start-SdkTool 'Get-AMD-FSR.cmd' 'AMD FSR' 'FsrGet' })
+$ui.VfgGet.Add_Click({ Start-SdkTool 'Get-NVIDIA-VFG.cmd' 'NVIDIA VFG' 'VfgGet' })
+$ui.D3d12Get.Add_Click({ Start-SdkTool 'Get-D3D12.cmd' 'D3D12 Agility SDK' 'D3d12Get' })
+$ui.SavesOpenBtn.Add_Click({
+        $p = Get-SavePaths
+        $target = if ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) { $p.SavesDir }
+            elseif ($p.TitleDir -and (Test-Path -LiteralPath $p.TitleDir -PathType Container)) { $p.TitleDir }
+            elseif ($p.DataDir -and (Test-Path -LiteralPath $p.DataDir -PathType Container)) { $p.DataDir }
+            else { '' }
+        if ($target) {
+            Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$target`"" | Out-Null
+            Set-Status "Opened $target"
+        } else {
+            Set-Status "Save folder does not exist yet: $($p.SavesDir)"
+        }
+    })
+$ui.BackupsOpenBtn.Add_Click({
+        $p = Get-SavePaths
+        if ($p.BackupsDir -and (Test-Path -LiteralPath $p.BackupsDir -PathType Container)) {
+            Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($p.BackupsDir)`"" | Out-Null
+            Set-Status "Opened $($p.BackupsDir)"
+        } elseif ($p.TitleDir -and (Test-Path -LiteralPath $p.TitleDir -PathType Container)) {
+            Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($p.TitleDir)`"" | Out-Null
+            Set-Status 'No save backups yet (created automatically on save import). Opened title data folder.'
+        } else {
+            Set-Status "Backups folder does not exist yet: $($p.BackupsDir)"
+        }
+    })
+$ui.SavesImportFolderBtn.Add_Click({
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dlg.Description = 'Select a save folder (install root, data, 7952987A, saves, XUID, SCID, or containers folder)'
+            $dlg.ShowNewFolderButton = $false
+            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
+                Start-SaveImport $dlg.SelectedPath
+            }
+        } catch {
+            $ui.SavesStatus.Text = "Could not open folder picker: $($_.Exception.Message)"
+            $ui.SavesStatus.Foreground = $Brush.bad
+        }
+    })
+$ui.SavesImportZipBtn.Add_Click({
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Title = 'Select a save .zip archive to import'
+        $dlg.Filter = 'Save archives (*.zip)|*.zip|All files (*.*)|*.*'
+        $p = Get-SavePaths
+        if ($p.BackupsDir -and (Test-Path -LiteralPath $p.BackupsDir -PathType Container)) { $dlg.InitialDirectory = $p.BackupsDir }
+        if ($dlg.ShowDialog($window) -eq $true -and $dlg.FileName) {
+            Start-SaveImport $dlg.FileName
+        }
     })
 $ui.NvHeapFixBtn.Add_Click({
         $cmd = Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd'
@@ -1868,9 +2169,10 @@ $window.Add_PreviewKeyDown({
         if ($e.Key -eq $K::F5) { Start-Readings; $e.Handled = $true; return }
         if (-not $ctrl) { return }
         if ($e.Key -eq $K::D1 -or $e.Key -eq $K::NumPad1) { $ui.NavPlay.IsChecked = $true; $e.Handled = $true }
-        elseif ($e.Key -eq $K::D2 -or $e.Key -eq $K::NumPad2) { $ui.NavSettings.IsChecked = $true; $e.Handled = $true }
-        elseif ($e.Key -eq $K::D3 -or $e.Key -eq $K::NumPad3) { $ui.NavReport.IsChecked = $true; $e.Handled = $true }
-        elseif ($e.Key -eq $K::D4 -or $e.Key -eq $K::NumPad4) { $ui.NavHelp.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D2 -or $e.Key -eq $K::NumPad2) { $ui.NavSaves.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D3 -or $e.Key -eq $K::NumPad3) { $ui.NavSettings.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D4 -or $e.Key -eq $K::NumPad4) { $ui.NavReport.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D5 -or $e.Key -eq $K::NumPad5) { $ui.NavHelp.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { Start-Game; $e.Handled = $true } }
     })
 
@@ -1881,6 +2183,7 @@ function Initialize-Window {
     $script:ModeSaved = $ModeIds -contains $ini['mode']
     Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } else { '3' })
     Update-SettingsUi
+    Update-SavesUi
     Start-Readings
 }
 
@@ -1898,8 +2201,10 @@ function Invoke-SelfTest {
     $check = { param($cond, [string]$what) if ($cond) { Write-Host "ok: $what" } else { Write-Host "FAIL: $what"; $fails.Add($what) } }
     Write-Host "self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
     & $check ($null -ne $window) 'window built from the XAML'
-    $need = @('RootBorder', 'VersionText', 'NavPlay', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+    $need = @('RootBorder', 'VersionText', 'NavPlay', 'NavSaves', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
+        'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
+        'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
         'LinkLogs', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'NvHeapActions', 'NvHeapFixBtn', 'StatusText', 'GameState')
@@ -1907,6 +2212,7 @@ function Invoke-SelfTest {
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"
     & $check (@($Modes).Count -eq 8 -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_FRAMEGEN.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_16GB.cmd'))) '8 mode cards; PLAY_FRAMEGEN.cmd and PLAY_16GB.cmd are here'
+    & $check ((Test-Path -LiteralPath (Join-Path $repo 'Get-NVIDIA-DLSS.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-AMD-FSR.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-D3D12.cmd'))) 'Get-NVIDIA-DLSS.cmd, Get-AMD-FSR.cmd, and Get-D3D12.cmd present'
     & $check ((Test-Path -LiteralPath (Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd')) -and (Test-Path -LiteralPath (Join-Path $scripts 'fix-nvidia-shader-heap.ps1'))) 'Fix-NVIDIA-ShaderHeap.cmd and scripts\fix-nvidia-shader-heap.ps1 present'
     & $check ($window.Title -eq 'Xiaohu v3.0 Launcher' -and (Test-Path -LiteralPath (Join-Path $repo 'Xiaohu-Launcher.cmd'))) 'Xiaohu v3.0 Launcher branding and Xiaohu-Launcher.cmd present'
     $ascii = [IO.File]::ReadAllBytes($PSCommandPath) | Where-Object { $_ -gt 127 } | Select-Object -First 1

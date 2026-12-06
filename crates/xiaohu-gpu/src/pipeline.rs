@@ -104,6 +104,13 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))
 }
 
+/// Returns an already-loaded shared shader container by full content hash
+/// without copying or inserting new bytes.
+fn find_shader(full: blake3::Hash) -> Option<Arc<Shader>> {
+    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    shaders.as_ref()?.get(full.as_bytes()).cloned()
+}
+
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1002,6 +1009,8 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+
+pub(crate) use make::host_memory_status;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

@@ -376,34 +376,110 @@ pub fn resolve_settings_updates(
         }
     }
 
-    // 3. Frame generation (`VICTORY_FRAMEGEN`, `VICTORY_MENU_FRAMEGEN`,
-    //    `VICTORY_FSR_FRAMEGEN`, `VICTORY_MENU_FG_TYPE`).
-    if let Some(fg_type) = effective.get("VICTORY_MENU_FG_TYPE") {
-        match fg_type.to_ascii_lowercase().as_str() {
+    // 3. Frame generation (`VICTORY_FRAMEGEN`, `VICTORY_FRAMEGEN_X`,
+    //    `VICTORY_MENU_FRAMEGEN`, `VICTORY_FSR_FRAMEGEN`, `VICTORY_MENU_FG_TYPE`,
+    //    `VICTORY_MVFG`, `VICTORY_VFG_X`).
+    let explicit_fg_type = effective
+        .get("VICTORY_MENU_FG_TYPE")
+        .map(|v| v.trim().to_ascii_lowercase());
+    if let Some(ref fg_type) = explicit_fg_type {
+        match fg_type.as_str() {
             "dlss" => set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "dlss".to_owned()),
             "fsr" | "fsr3" | "fsr4" => {
                 set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "fsr".to_owned())
             }
-            "mvfg" => set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "mvfg".to_owned()),
+            "mvfg" | "vfg" => set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "mvfg".to_owned()),
             _ => {}
         }
     }
-    let dlss_fg_asked = effective.get("VICTORY_FRAMEGEN").is_some_and(|v| is_truthy(v));
-    if let Some(fsr_fg) = effective.get("VICTORY_FSR_FRAMEGEN")
-        && !is_falsy(fsr_fg)
-    {
-        if !dlss_fg_asked {
-            set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "fsr".to_owned());
-        }
-        if let Some(mapped) = map_framegen_value(fsr_fg) {
-            set_mapped(&mut updates, "XIAOHU_FRAME_GENERATION", mapped.to_owned());
-        }
-    }
-    if let Some(fg) = effective
+    let dlss_fg_asked = effective
         .get("VICTORY_FRAMEGEN")
-        .or_else(|| effective.get("VICTORY_MENU_FRAMEGEN"))
-        && let Some(mapped) = map_framegen_value(fg)
+        .is_some_and(|v| is_framegen_enabled(v));
+    let fg_falsy = effective
+        .get("VICTORY_FRAMEGEN")
+        .is_some_and(|v| is_falsy(v));
+    let fsr_fg_on = effective
+        .get("VICTORY_FSR_FRAMEGEN")
+        .is_some_and(|v| !is_falsy(v));
+    let explicit_mvfg = explicit_fg_type
+        .as_deref()
+        .is_some_and(|t| matches!(t, "mvfg" | "vfg"));
+    let explicit_dlss_or_fsr = explicit_fg_type
+        .as_deref()
+        .is_some_and(|t| matches!(t, "dlss" | "fsr" | "fsr3" | "fsr4"));
+    let mvfg_allowed = explicit_mvfg || (!explicit_dlss_or_fsr && !dlss_fg_asked);
+    let vfg_allowed = explicit_mvfg || (!explicit_dlss_or_fsr && !dlss_fg_asked && !fsr_fg_on);
+
+    if mvfg_allowed
+        && effective
+            .get("VICTORY_MVFG")
+            .is_some_and(|v| is_framegen_enabled(v))
     {
+        set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "mvfg".to_owned());
+    }
+    if fsr_fg_on && !dlss_fg_asked {
+        set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "fsr".to_owned());
+    }
+    if vfg_allowed
+        && effective
+            .get("VICTORY_VFG_X")
+            .is_some_and(|v| is_framegen_enabled(v))
+    {
+        set_mapped(&mut updates, "XIAOHU_FRAME_GENERATOR", "mvfg".to_owned());
+    }
+
+    let mvfg_present_on = mvfg_allowed
+        && effective
+            .get("VICTORY_MVFG")
+            .is_some_and(|v| !is_falsy(v));
+    let vfg_x_present_on = vfg_allowed
+        && effective
+            .get("VICTORY_VFG_X")
+            .is_some_and(|v| !is_falsy(v));
+
+    let fg_mapped = if fg_falsy && !fsr_fg_on && !mvfg_present_on && !vfg_x_present_on {
+        Some("off")
+    } else if !fg_falsy
+        && let Some(mapped) = effective
+            .get("VICTORY_FRAMEGEN_X")
+            .and_then(|v| map_framegen_value(v))
+    {
+        Some(mapped)
+    } else if mvfg_allowed
+        && let Some(mapped) = effective
+            .get("VICTORY_MVFG")
+            .and_then(|v| map_framegen_value(v))
+    {
+        Some(mapped)
+    } else if vfg_allowed
+        && let Some(mapped) = effective
+            .get("VICTORY_VFG_X")
+            .and_then(|v| map_framegen_value(v))
+    {
+        Some(mapped)
+    } else if let Some(mapped) = effective
+        .get("VICTORY_FRAMEGEN")
+        .filter(|v| is_framegen_multiplier(v))
+        .and_then(|v| map_framegen_value(v))
+    {
+        Some(mapped)
+    } else if let Some(mapped) = effective
+        .get("VICTORY_MENU_FRAMEGEN")
+        .and_then(|v| map_framegen_value(v))
+    {
+        Some(mapped)
+    } else if effective
+        .get("VICTORY_FRAMEGEN")
+        .is_some_and(|v| is_truthy(v))
+    {
+        Some("2x")
+    } else if fsr_fg_on {
+        // NOTE: VICTORY_FSR_FRAMEGEN=4 selects FSR 4 ML, not a 4x multiplier; FSR FG is always 2x.
+        Some("2x")
+    } else {
+        None
+    };
+    if let Some(mapped) = fg_mapped {
         set_mapped(&mut updates, "XIAOHU_FRAME_GENERATION", mapped.to_owned());
     }
 
@@ -546,19 +622,32 @@ fn has_non_empty(map: &BTreeMap<String, String>, key: &str) -> bool {
 }
 
 fn is_truthy(v: &str) -> bool {
-    matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
 fn is_falsy(v: &str) -> bool {
-    matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+fn is_framegen_multiplier(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "2" | "2x" | "3" | "3x" | "4" | "4x" | "5" | "5x" | "6" | "6x"
+    )
+}
+
+fn is_framegen_enabled(v: &str) -> bool {
+    is_truthy(v) || is_framegen_multiplier(v)
 }
 
 fn map_framegen_value(v: &str) -> Option<&'static str> {
-    match v.to_ascii_lowercase().as_str() {
-        "0" | "off" | "false" => Some("off"),
-        "1" | "2" | "2x" | "on" | "true" => Some("2x"),
+    match v.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some("off"),
+        "1" | "2" | "2x" | "on" | "true" | "yes" => Some("2x"),
         "3" | "3x" => Some("3x"),
-        "4" | "4x" | "5" | "5x" | "6" | "6x" => Some("4x"),
+        "4" | "4x" => Some("4x"),
+        "5" | "5x" => Some("5x"),
+        "6" | "6x" => Some("6x"),
         _ => None,
     }
 }
@@ -710,8 +799,10 @@ mod tests {
         // Mapped toggles from victory-settings.txt:
         assert_eq!(updates.get("VICTORY_HW_RT").map(String::as_str), Some("1"));
         assert_eq!(updates.get("XIAOHU_HW_RT").map(String::as_str), Some("1"));
-        assert_eq!(updates.get("XIAOHU_FRAME_GENERATOR").map(String::as_str), Some("fsr"));
-        assert_eq!(updates.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("2x"));
+        // VICTORY_FRAMEGEN=3 counts as DLSS FG enabled, so VICTORY_FSR_FRAMEGEN=1
+        // keeps generator auto (None) and does NOT clobber 3x down to 2x.
+        assert_eq!(updates.get("XIAOHU_FRAME_GENERATOR"), None);
+        assert_eq!(updates.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("3x"));
         assert_eq!(updates.get("XIAOHU_REFLEX").map(String::as_str), Some("boost"));
         assert_eq!(updates.get("XIAOHU_CONTROLS").map(String::as_str), Some("mnk"));
         assert_eq!(updates.get("XIAOHU_CORES").map(String::as_str), Some("hybrid"));
@@ -727,6 +818,59 @@ mod tests {
         let entries = parse_settings_file("VICTORY_FRAMEGEN=3\n");
         let updates = resolve_settings_updates(&empty, &entries);
         assert_eq!(updates.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("3x"));
+
+        // VICTORY_FRAMEGEN=1 + VICTORY_FRAMEGEN_X=4 + VICTORY_FSR_FRAMEGEN=1 must stay 4x (auto).
+        let combo_4x = parse_settings_file(
+            "VICTORY_FRAMEGEN=1\nVICTORY_FRAMEGEN_X=4\nVICTORY_FSR_FRAMEGEN=1\n",
+        );
+        let u_combo = resolve_settings_updates(&empty, &combo_4x);
+        assert_eq!(u_combo.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("4x"));
+        assert_eq!(u_combo.get("XIAOHU_FRAME_GENERATOR"), None);
+
+        // VICTORY_FRAMEGEN=1 + VICTORY_FRAMEGEN_X=0 (ready, off) -> "off".
+        let ready_off = parse_settings_file("VICTORY_FRAMEGEN=1\nVICTORY_FRAMEGEN_X=0\n");
+        let u_ready_off = resolve_settings_updates(&empty, &ready_off);
+        assert_eq!(u_ready_off.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("off"));
+
+        // Boolean VICTORY_FRAMEGEN=1 must not clobber VICTORY_MENU_FRAMEGEN=4.
+        let menu_4x = parse_settings_file("VICTORY_FRAMEGEN=1\nVICTORY_MENU_FRAMEGEN=4\n");
+        let u_menu4 = resolve_settings_updates(&empty, &menu_4x);
+        assert_eq!(u_menu4.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("4x"));
+
+        // 5x and 6x must NOT be clamped down to 4x.
+        let x5 = parse_settings_file("VICTORY_FRAMEGEN_X=5\n");
+        let u_x5 = resolve_settings_updates(&empty, &x5);
+        assert_eq!(u_x5.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("5x"));
+        let x6 = parse_settings_file("VICTORY_FRAMEGEN_X=6\n");
+        let u_x6 = resolve_settings_updates(&empty, &x6);
+        assert_eq!(u_x6.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("6x"));
+
+        // VICTORY_FSR_FRAMEGEN=4 means FSR 4 ML (NOT 4x multiplier) -> "2x" + "fsr".
+        let fsr4 = parse_settings_file("VICTORY_FSR_FRAMEGEN=4\n");
+        let u_fsr4 = resolve_settings_updates(&empty, &fsr4);
+        assert_eq!(u_fsr4.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("2x"));
+        assert_eq!(u_fsr4.get("XIAOHU_FRAME_GENERATOR").map(String::as_str), Some("fsr"));
+
+        // VICTORY_MENU_FG_TYPE=vfg and mvfg + VICTORY_VFG_X=4 -> "mvfg" + "4x".
+        for fg_type in ["vfg", "mvfg"] {
+            let vfg = parse_settings_file(&format!(
+                "VICTORY_MENU_FG_TYPE={fg_type}\nVICTORY_VFG_X=4\n"
+            ));
+            let u_vfg = resolve_settings_updates(&empty, &vfg);
+            assert_eq!(u_vfg.get("XIAOHU_FRAME_GENERATOR").map(String::as_str), Some("mvfg"));
+            assert_eq!(u_vfg.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("4x"));
+        }
+
+        // VICTORY_MVFG=3x (without explicit dlss/fsr or VICTORY_FRAMEGEN) -> "mvfg" + "3x".
+        let mvfg = parse_settings_file("VICTORY_MVFG=3x\n");
+        let u_mvfg = resolve_settings_updates(&empty, &mvfg);
+        assert_eq!(u_mvfg.get("XIAOHU_FRAME_GENERATOR").map(String::as_str), Some("mvfg"));
+        assert_eq!(u_mvfg.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("3x"));
+
+        // Explicit falsy VICTORY_FRAMEGEN=0 with no FSR/VFG -> "off".
+        let fg_off = parse_settings_file("VICTORY_FRAMEGEN=0\nVICTORY_FRAMEGEN_X=4\n");
+        let u_off = resolve_settings_updates(&empty, &fg_off);
+        assert_eq!(u_off.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("off"));
 
         // 0 and 1000 mean uncapped in Xiaohu and must not set XIAOHU_FRAME_RATE.
         let uncapped = parse_settings_file("VICTORY_FPS_CAP=0\nVICTORY_MENU_FPS=1000\n");

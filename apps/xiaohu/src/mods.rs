@@ -42,15 +42,20 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
+fn mfg_unlocker_enabled() -> bool {
+    std::env::var("XIAOHU_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1")
+        || std::env::var("VICTORY_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1")
+}
+
 fn find_mfg_dll() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("XIAOHU_MFG_UNLOCKER_DLL")
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
     {
         return Some(explicit);
     }
-    let enabled = std::env::var("XIAOHU_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1");
-    if !enabled {
+    if !mfg_unlocker_enabled() {
         return None;
     }
     let mut candidates = Vec::new();
@@ -62,7 +67,18 @@ fn find_mfg_dll() -> Option<PathBuf> {
             }
         }
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+    if let Some(home) = std::env::var_os("VICTORY_HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("XIAOHU_HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+    {
+        candidates.push(home.join("mfg-unlocker").join("MFGUnlocker.dll"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        candidates.push(local.join("victory").join("mfg-unlocker").join("MFGUnlocker.dll"));
         candidates.push(local.join("xiaohu").join("mfg").join("winmm.dll"));
         candidates.push(local.join("darner").join("mfg").join("winmm.dll"));
     }
@@ -72,9 +88,9 @@ fn find_mfg_dll() -> Option<PathBuf> {
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when requested.
 pub fn load_mfg() {
     let Some(dll) = find_mfg_dll() else {
-        if std::env::var("XIAOHU_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1") {
+        if mfg_unlocker_enabled() {
             tracing::warn!(
-                "XIAOHU_MFG_UNLOCKER=1 set, but winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\xiaohu\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
+                "XIAOHU_MFG_UNLOCKER=1 / VICTORY_MFG_UNLOCKER=1 set, but MFGUnlocker.dll / winmm.dll was not found in mfg\\, %LOCALAPPDATA%\\victory\\mfg-unlocker\\, %LOCALAPPDATA%\\xiaohu\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
             );
         }
         return;

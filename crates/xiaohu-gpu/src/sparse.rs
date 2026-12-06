@@ -78,46 +78,112 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// Resolves the idle timeout (in microseconds) before unmapping unused sparse
 /// tiles, honoring `VICTORY_SPARSE_IDLE_MS` / `XIAOHU_SPARSE_IDLE_MS` when set
-/// and otherwise scaling with dedicated VRAM so high-VRAM GPUs avoid tile/heap
-/// churn during brief pauses.
-fn resolve_idle_us(env_raw: Option<&str>, vram_mb: Option<u64>) -> u64 {
+/// and otherwise scaling with dedicated VRAM (and live DXGI VRAM pressure on
+/// `<= 10 GiB` cards) so GPUs avoid unnecessary `UpdateTileMappings` churn.
+fn resolve_idle_us(
+    env_raw: Option<&str>,
+    vram_mb: Option<u64>,
+    usage_and_budget: Option<(u64, u64)>,
+) -> u64 {
     if let Some(ms) = env_raw.and_then(|s| s.trim().parse::<u64>().ok()) {
         return ms.min(3_600_000) * 1_000;
     }
     let gib = vram_mb.map_or(0, |mb| (mb + 512) / 1024);
     match gib {
-        0..=10 => 2_000_000,
+        0..=10 => match usage_and_budget {
+            Some((used, budget)) if budget > 0 => {
+                if u128::from(used) * 10 < u128::from(budget) * 9 {
+                    6_000_000
+                } else {
+                    2_000_000
+                }
+            }
+            _ => 5_000_000,
+        },
         11..=14 => 15_000_000,
         15..=20 => 60_000_000,
         _ => 300_000_000,
     }
 }
 
-/// How long a mapped chunk stands with no user before it is unmapped, in
-/// microseconds. Cached once on first use; overridable via
-/// `VICTORY_SPARSE_IDLE_MS` / `XIAOHU_SPARSE_IDLE_MS`.
-fn idle_us() -> u64 {
-    static IDLE: OnceLock<u64> = OnceLock::new();
-    *IDLE.get_or_init(|| {
+/// Maximum idle chunks unmapped in a single [`send`] submission, scaled by
+/// GPU VRAM so long idle windows never expire in one large `UpdateTileMappings`
+/// + `SEND_TILES` compute-barrier spike.
+fn resolve_max_unmaps_per_submit(vram_mb: Option<u64>) -> usize {
+    let gib = vram_mb.map_or(0, |mb| (mb + 512) / 1024);
+    match gib {
+        0..=10 => 4,
+        11..=14 => 6,
+        _ => 8,
+    }
+}
+
+struct IdleConfig {
+    env_override_us: Option<u64>,
+    vram_mb: Option<u64>,
+    max_unmaps: usize,
+}
+
+fn idle_config(host: &crate::host::Host) -> &'static IdleConfig {
+    static CONFIG: OnceLock<IdleConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| {
         let env = std::env::var("VICTORY_SPARSE_IDLE_MS")
             .or_else(|_| std::env::var("XIAOHU_SPARSE_IDLE_MS"))
             .ok();
-        let dedicated = crate::host::host().and_then(crate::host::Host::dedicated_vram_mb);
-        let vram_mb = match (dedicated, crate::cardmem::figures()) {
+        let env_override_us = env
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|ms| ms.min(3_600_000) * 1_000);
+        let dedicated = host.dedicated_vram_mb();
+        let figures = crate::cardmem::figures();
+        let vram_mb = match (dedicated, figures) {
             (Some(d), Some(f)) if f.budget < f.system => Some(d.min(f.budget >> 20)),
             (Some(d), _) => Some(d),
             (None, Some(f)) if f.budget > 0 => Some(f.budget >> 20),
             _ => None,
         };
-        let us = resolve_idle_us(env.as_deref(), vram_mb);
-        tracing::info!(
-            idle_s = format_args!("{:.1}", us as f64 / 1_000_000.0),
-            vram_mb = vram_mb.unwrap_or(0),
-            override_env = env.is_some(),
-            "sparse buffers: idle tile-unmap timeout configured (VICTORY_SPARSE_IDLE_MS / XIAOHU_SPARSE_IDLE_MS)"
+        let max_unmaps = resolve_max_unmaps_per_submit(vram_mb);
+        let initial_us = resolve_idle_us(
+            env.as_deref(),
+            vram_mb,
+            figures.map(|f| (f.used, f.budget)),
         );
-        us
+        tracing::info!(
+            idle_s = format_args!("{:.1}", initial_us as f64 / 1_000_000.0),
+            max_unmaps,
+            vram_mb = vram_mb.unwrap_or(0),
+            override_env = env_override_us.is_some(),
+            "sparse buffers: idle tile-unmap timeout and per-submit unmap cap configured (VICTORY_SPARSE_IDLE_MS / XIAOHU_SPARSE_IDLE_MS)"
+        );
+        IdleConfig {
+            env_override_us,
+            vram_mb,
+            max_unmaps,
+        }
     })
+}
+
+/// How long a mapped chunk stands with no user before it is unmapped, in
+/// microseconds. Overridable via `VICTORY_SPARSE_IDLE_MS` /
+/// `XIAOHU_SPARSE_IDLE_MS`; adapts to live DXGI VRAM headroom on `<= 10 GiB`
+/// GPUs.
+fn idle_us(host: &crate::host::Host) -> u64 {
+    let cfg = idle_config(host);
+    if let Some(us) = cfg.env_override_us {
+        return us;
+    }
+    let gib = cfg.vram_mb.map_or(0, |mb| (mb + 512) / 1024);
+    let usage_and_budget = if gib <= 10 {
+        crate::cardmem::figures().map(|f| (f.used, f.budget))
+    } else {
+        None
+    };
+    resolve_idle_us(None, cfg.vram_mb, usage_and_budget)
+}
+
+/// Maximum number of idle chunks unmapped per [`send`] submission.
+fn max_unmaps_per_submit(host: &crate::host::Host) -> usize {
+    idle_config(host).max_unmaps
 }
 
 /// What a buffer is for, for the counts.
@@ -477,7 +543,8 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let now = crate::host::now_us();
-    let idle_timeout = idle_us();
+    let idle_timeout = idle_us(host);
+    let max_unmaps = max_unmaps_per_submit(host);
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -504,7 +571,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
+        let mut idle_unmapped = 0usize;
+        while idle_unmapped < max_unmaps {
+            let Some(&(at, id, c)) = idle.front() else {
+                break;
+            };
             if at.saturating_add(idle_timeout) > now {
                 break;
             }
@@ -521,6 +592,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            idle_unmapped += 1;
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -632,21 +704,34 @@ mod tests {
 
     #[test]
     fn sparse_idle_timeout_scales_by_vram_and_honors_override() {
-        assert_eq!(resolve_idle_us(None, None), 2_000_000);
-        assert_eq!(resolve_idle_us(None, Some(8_192)), 2_000_000);
-        assert_eq!(resolve_idle_us(None, Some(10_067)), 2_000_000);
-        assert_eq!(resolve_idle_us(None, Some(10_240)), 2_000_000);
-        assert_eq!(resolve_idle_us(None, Some(11_264)), 15_000_000);
-        assert_eq!(resolve_idle_us(None, Some(12_000)), 15_000_000);
-        assert_eq!(resolve_idle_us(None, Some(14_336)), 15_000_000);
-        assert_eq!(resolve_idle_us(None, Some(15_360)), 60_000_000);
-        assert_eq!(resolve_idle_us(None, Some(16_050)), 60_000_000);
-        assert_eq!(resolve_idle_us(None, Some(20_480)), 60_000_000);
-        assert_eq!(resolve_idle_us(None, Some(21_504)), 300_000_000);
-        assert_eq!(resolve_idle_us(None, Some(24_142)), 300_000_000);
-        assert_eq!(resolve_idle_us(None, Some(32_200)), 300_000_000);
-        assert_eq!(resolve_idle_us(Some("5000"), Some(32_768)), 5_000_000);
-        assert_eq!(resolve_idle_us(Some("0"), Some(24_576)), 0);
-        assert_eq!(resolve_idle_us(Some("99999999"), Some(8_192)), 3_600_000_000);
+        let gib = 1u64 << 30;
+        // <= 10 GiB VRAM adapts to live DXGI usage (< 90% => 6 s, >= 90% => 2 s, unknown => 5 s).
+        assert_eq!(resolve_idle_us(None, None, None), 5_000_000);
+        assert_eq!(resolve_idle_us(None, Some(8_192), None), 5_000_000);
+        assert_eq!(resolve_idle_us(None, Some(8_192), Some((6 * gib, 8 * gib))), 6_000_000);
+        assert_eq!(resolve_idle_us(None, Some(8_192), Some((7_100 << 20, 8_000 << 20))), 6_000_000);
+        assert_eq!(resolve_idle_us(None, Some(8_192), Some((7_200 << 20, 8_000 << 20))), 2_000_000);
+        assert_eq!(resolve_idle_us(None, Some(10_240), Some((8 * gib, 10 * gib))), 6_000_000);
+        assert_eq!(resolve_idle_us(None, Some(10_067), Some((9_500 << 20, 10_000 << 20))), 2_000_000);
+        assert_eq!(resolve_idle_us(None, Some(11_264), None), 15_000_000);
+        assert_eq!(resolve_idle_us(None, Some(12_000), None), 15_000_000);
+        assert_eq!(resolve_idle_us(None, Some(14_336), None), 15_000_000);
+        assert_eq!(resolve_idle_us(None, Some(15_360), None), 60_000_000);
+        assert_eq!(resolve_idle_us(None, Some(16_050), None), 60_000_000);
+        assert_eq!(resolve_idle_us(None, Some(20_480), None), 60_000_000);
+        assert_eq!(resolve_idle_us(None, Some(21_504), None), 300_000_000);
+        assert_eq!(resolve_idle_us(None, Some(24_142), None), 300_000_000);
+        assert_eq!(resolve_idle_us(None, Some(32_200), None), 300_000_000);
+        assert_eq!(resolve_idle_us(Some("5000"), Some(32_768), None), 5_000_000);
+        assert_eq!(resolve_idle_us(Some("0"), Some(24_576), None), 0);
+        assert_eq!(resolve_idle_us(Some("99999999"), Some(8_192), None), 3_600_000_000);
+
+        assert_eq!(resolve_max_unmaps_per_submit(None), 4);
+        assert_eq!(resolve_max_unmaps_per_submit(Some(8_192)), 4);
+        assert_eq!(resolve_max_unmaps_per_submit(Some(10_240)), 4);
+        assert_eq!(resolve_max_unmaps_per_submit(Some(12_288)), 6);
+        assert_eq!(resolve_max_unmaps_per_submit(Some(14_336)), 6);
+        assert_eq!(resolve_max_unmaps_per_submit(Some(16_384)), 8);
+        assert_eq!(resolve_max_unmaps_per_submit(Some(24_576)), 8);
     }
 }

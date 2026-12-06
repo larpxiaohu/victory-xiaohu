@@ -227,6 +227,9 @@ pub fn status() -> String {
 /// to the driver first.
 fn api() -> Option<&'static Api> {
     let (wanted, interval_us) = wanted_effective();
+    if !crate::device::is_discrete_nvidia() && GIVEN.load(Relaxed) == wanted {
+        return None;
+    }
     if GIVEN.load(Relaxed) != wanted || GIVEN_INTERVAL_US.load(Relaxed) != interval_us {
         give(wanted, interval_us);
     }
@@ -291,6 +294,9 @@ fn give(wanted: u8, interval_us: u32) {
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
+    if !crate::device::is_discrete_nvidia() {
+        return Err("the active card is not a discrete NVIDIA GPU".into());
+    }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };

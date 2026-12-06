@@ -108,6 +108,10 @@ pub(crate) struct Shadow {
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
     owned: bool,
+    /// For loose windows that do not themselves cover a taken ask: skip any
+    /// `Owner::Taken` sub-ranges during [`Shadow::copy`] so later-taken buffers
+    /// inside an existing window never cause stale reads.
+    skip_taken: bool,
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
@@ -221,9 +225,48 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
-/// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// The most bytes of copies in the card's memory on `>= 20 GiB` RAM (their
+/// "before" twins not counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+
+/// Total host physical RAM in bytes (queried once via `GlobalMemoryStatusEx`).
+fn total_physical_ram() -> u64 {
+    static TOTAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data filled by the Win32 call.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: sized structure.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            m.ullTotalPhys
+        } else {
+            0
+        }
+    })
+}
+
+/// Physical-RAM- and VRAM-budget-scaled cap on card copies:
+/// - system RAM `< 20 GiB` -> `384 MiB` (otherwise [`CARD_MOST`] = `1024 MiB`),
+/// - VRAM budget `<= 6.5 GiB` -> `256 MiB`, `<= 9 GiB` -> `384 MiB` (leaving
+///   12 GB+ cards untouched at [`CARD_MOST`]),
+/// taking the lower of both caps.
+fn card_most_for(total_phys: u64, vram_budget: Option<u64>) -> u64 {
+    const GIB: u64 = 1 << 30;
+    const LOW_RAM: u64 = 20 << 30;
+    const VRAM_6_5_GIB: u64 = (6 << 30) + (512 << 20);
+    const VRAM_9_GIB: u64 = 9 * GIB;
+    const LOW_CARD_MOST: u64 = 384 << 20;
+    const TINY_VRAM_MOST: u64 = 256 << 20;
+
+    let ram_cap = if total_phys != 0 && total_phys < LOW_RAM { LOW_CARD_MOST } else { CARD_MOST };
+    let vram_cap = match vram_budget {
+        Some(b) if b > 0 && b <= VRAM_6_5_GIB => TINY_VRAM_MOST,
+        Some(b) if b > 0 && b <= VRAM_9_GIB => LOW_CARD_MOST,
+        _ => CARD_MOST,
+    };
+    ram_cap.min(vram_cap)
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -261,7 +304,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let vram_budget = crate::cardmem::figures().map(|f| f.budget);
+    let (least, most) = (CARD_LEAST, card_most_for(total_physical_ram(), vram_budget));
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -305,9 +349,43 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// buffers"; counted on the memory line if one does: it works, slowly),
 /// and diagnostics.
 ///
-/// A window is mapped while the bytes are under this number and the card
-/// has room by the layer's budget, as for title buffers (`card_for`).
+/// A window is mapped while the bytes are under this number (scaled by VRAM
+/// budget via [`window_mapped_most`]) and the card has room by the layer's
+/// budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+
+/// Optional environment override (`VICTORY_WINDOWS_BAR_MB`, in MiB) for the
+/// mapped-window BAR cap.
+fn window_mapped_override() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())?;
+        let bytes = mb.min(16_384) << 20;
+        tracing::info!("shadow: mapped window cap {} MiB (VICTORY_WINDOWS_BAR_MB)", bytes >> 20);
+        Some(bytes)
+    })
+}
+
+/// VRAM-budget-scaled cap on mapped windows in card memory:
+/// `<= 9 GiB -> 256 MiB`, `<= 13 GiB -> 1,024 MiB`, `<= 18 GiB -> 1,536 MiB`,
+/// `> 18 GiB -> 4,096 MiB`.
+fn window_mapped_most_for(budget: Option<u64>) -> u64 {
+    const GIB: u64 = 1 << 30;
+    match budget {
+        Some(b) if b <= 9 * GIB => 256 << 20,
+        Some(b) if b <= 13 * GIB => 1024 << 20,
+        Some(b) if b <= 18 * GIB => 1536 << 20,
+        Some(_) => WINDOW_MAPPED_MOST,
+        None => 1024 << 20,
+    }
+}
+
+fn window_mapped_most() -> u64 {
+    window_mapped_override()
+        .unwrap_or_else(|| window_mapped_most_for(crate::cardmem::figures().map(|f| f.budget)))
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -371,7 +449,8 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let limit = window_mapped_most();
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > limit {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -709,10 +788,26 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
+/// Physical-RAM-scaled ceiling for kept snapshot buffers:
+/// `128 MiB` on `< 20 GiB` RAM, `256 MiB` on `20-48 GiB`, `512 MiB` on `>= 48 GiB`.
+fn snapshot_pool_kept_for(total_phys: u64) -> usize {
+    const GIB: u64 = 1 << 30;
+    if total_phys == 0 {
+        return 256 << 20;
+    }
+    if total_phys < 20 * GIB {
+        128 << 20
+    } else if total_phys < 48 * GIB {
+        256 << 20
+    } else {
+        512 << 20
+    }
+}
+
 /// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// of those the largest one and the next ones up to the RAM-scaled ceiling.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let kept = snapshot_pool_kept_for(total_physical_ram());
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
@@ -721,7 +816,7 @@ fn give_back(v: Vec<u8>) {
     pool.retain(|v| {
         seen += 1;
         total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
+        seen == 1 || total <= kept
     });
 }
 
@@ -926,11 +1021,23 @@ fn next_job(batches: &mut Vec<WideBatch>) -> Option<(Job, Arc<WideSync>)> {
     Some((job, sync))
 }
 
+/// Computes the `xiaohu-wide-*` worker count: `logical / 4` clamped to `2..=6`,
+/// capped to `(fast_cores - 1).max(1)` on hybrid CPUs so P-cores are never
+/// oversubscribed.
+fn wide_worker_count(logical: usize, hybrid_fast_cores: Option<usize>) -> usize {
+    let base = (logical / 4).clamp(2, 6);
+    match hybrid_fast_cores {
+        Some(fast) => base.min(fast.saturating_sub(1).max(1)),
+        None => base,
+    }
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let logical = std::thread::available_parallelism().map_or(16, |n| n.get());
+        let count = wide_worker_count(logical, xiaohu_core::threads::hybrid_fast_cores());
         Workers {
             jobs: Mutex::new(Vec::new()),
             more: std::sync::Condvar::new(),
@@ -1357,8 +1464,17 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
+/// byte is. Dispatches to an AVX2 fast path when supported at runtime.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime-verified AVX2 support above.
+        return unsafe { changed_runs_avx2(now, was) };
+    }
+    changed_runs_scalar(now, was)
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -1377,6 +1493,108 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn equal_mask_avx2(a: *const u8, b: *const u8, at: usize) -> u32 {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    // SAFETY: caller guarantees AVX2 and `at + 32` is within both slices.
+    unsafe {
+        let x = _mm256_loadu_si256(a.add(at).cast::<__m256i>());
+        let y = _mm256_loadu_si256(b.add(at).cast::<__m256i>());
+        _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn common_prefix_avx2(a: &[u8], b: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    };
+    let n = a.len().min(b.len());
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    let mut at = 0usize;
+    while at + 128 <= n {
+        // SAFETY: `at + 128 <= n <= a.len().min(b.len())`.
+        let all_eq = unsafe {
+            let c0 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(at).cast::<__m256i>()),
+                _mm256_loadu_si256(pb.add(at).cast::<__m256i>()),
+            );
+            let c1 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(at + 32).cast::<__m256i>()),
+                _mm256_loadu_si256(pb.add(at + 32).cast::<__m256i>()),
+            );
+            let c2 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(at + 64).cast::<__m256i>()),
+                _mm256_loadu_si256(pb.add(at + 64).cast::<__m256i>()),
+            );
+            let c3 = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(pa.add(at + 96).cast::<__m256i>()),
+                _mm256_loadu_si256(pb.add(at + 96).cast::<__m256i>()),
+            );
+            let combined = _mm256_and_si256(_mm256_and_si256(c0, c1), _mm256_and_si256(c2, c3));
+            _mm256_movemask_epi8(combined) as u32
+        };
+        if all_eq != u32::MAX {
+            break;
+        }
+        at += 128;
+    }
+    while at + 32 <= n {
+        // SAFETY: `at + 32 <= n` and AVX2 is enabled.
+        let eq_mask = unsafe { equal_mask_avx2(pa, pb, at) };
+        if eq_mask != u32::MAX {
+            return at + (!eq_mask).trailing_zeros() as usize;
+        }
+        at += 32;
+    }
+    while at < n && a[at] == b[at] {
+        at += 1;
+    }
+    at
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn differing_prefix_avx2(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    let mut at = 0usize;
+    while at + 32 <= n {
+        // SAFETY: `at + 32 <= n` and AVX2 is enabled.
+        let eq_mask = unsafe { equal_mask_avx2(pa, pb, at) };
+        if eq_mask != 0 {
+            return at + eq_mask.trailing_zeros() as usize;
+        }
+        at += 32;
+    }
+    while at < n && a[at] != b[at] {
+        at += 1;
+    }
+    at
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len().min(was.len());
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: AVX2 is enabled on this function.
+        i += unsafe { common_prefix_avx2(&now[i..n], &was[i..n]) };
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // SAFETY: AVX2 is enabled on this function.
+        i += unsafe { differing_prefix_avx2(&now[i..n], &was[i..n]) };
         runs.push((first, i - first));
     }
     runs
@@ -1567,12 +1785,22 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Per-sweep loose-window eviction cap: `32` normally, raised to `128` when
+/// available physical RAM drops below `2 GiB`.
+fn eviction_cap_for(avail_phys: Option<u64>) -> usize {
+    const MAX_EVICTIONS_PER_SWEEP: usize = 32;
+    const MAX_EVICTIONS_LOW_RAM: usize = 128;
+    const LOW_AVAIL_RAM: u64 = 2 << 30;
+    if avail_phys.is_some_and(|b| b < LOW_AVAIL_RAM) {
+        MAX_EVICTIONS_LOW_RAM
+    } else {
+        MAX_EVICTIONS_PER_SWEEP
+    }
+}
+
 pub(crate) fn let_go_idle() {
     let _zone = xiaohu_tracy::zone!("shadow: let_go_idle");
     const IDLE_FRAMES: u64 = 4;
-    // Cap evictions per sweep so scene transitions never drop hundreds of
-    // shadow windows in a single frame.
-    const MAX_EVICTIONS_PER_SWEEP: usize = 32;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1580,7 +1808,9 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let avail_ram = crate::host::available_physical_ram();
+        let idle_ms = crate::host::ram_idle_ms(avail_ram);
+        let max_evictions = eviction_cap_for(avail_ram);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -1591,7 +1821,7 @@ pub(crate) fn let_go_idle() {
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
-            .take(MAX_EVICTIONS_PER_SWEEP)
+            .take(max_evictions)
             .map(|(key, _)| *key)
             .collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
@@ -1858,6 +2088,7 @@ impl Shadow {
             window: false,
             mapped: false,
             owned: false,
+            skip_taken: false,
             taken: false,
             pieces: false,
             fed: false,
@@ -2950,19 +3181,46 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
-    fn copy(&self, from: usize, to: usize) -> usize {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+    /// Copies a contiguous taken-free slice `[from, to)` of title memory
+    /// into the copy (`start == self.start as usize`).
+    fn copy_piece(&self, start: usize, from: usize, to: usize) -> usize {
+        if from >= to {
+            return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// For loose windows with `skip_taken`, splits around any `Owner::Taken`
+    /// ranges so taken GPU-owned memory is never read or overwritten.
+    fn copy(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        if !self.owned && self.skip_taken && crate::regions::touches_taken(from, to - from) {
+            let taken = crate::regions::taken_in(from, to);
+            let mut copied = 0;
+            let mut cursor = from;
+            for (ts, te) in taken {
+                if cursor < ts {
+                    copied += self.copy_piece(start, cursor, ts);
+                }
+                cursor = cursor.max(te);
+            }
+            if cursor < to {
+                copied += self.copy_piece(start, cursor, to);
+            }
+            return copied;
+        }
+        self.copy_piece(start, from, to)
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -3264,22 +3522,159 @@ struct Entry {
     object: Option<Arc<crate::bufobj::Object>>,
 }
 
+/// Segment tree over [`Buffers::map`] keys storing the maximum `end` in each
+/// subtree so innermost-buffer queries (`holding`) and exact `Kept` span
+/// queries (`holding_span`) run in O(log n) with no nesting-depth cap.
+struct BufferIndex {
+    keys: Vec<(u64, usize)>,
+    ends: Vec<u64>,
+    size: usize,
+}
+
+impl BufferIndex {
+    fn of(map: &BTreeMap<(u64, usize), Entry>) -> Self {
+        let size = map.len().next_power_of_two().max(1);
+        let mut ends = vec![0u64; 2 * size];
+        let mut keys = Vec::with_capacity(map.len());
+        for (at, (key, entry)) in map.iter().enumerate() {
+            keys.push(*key);
+            ends[size + at] = entry.end;
+        }
+        for node in (1..size).rev() {
+            ends[node] = ends[2 * node].max(ends[2 * node + 1]);
+        }
+        Self { keys, ends, size }
+    }
+
+    /// Maximum `end` over `keys[l..r]` (0 if `l >= r`).
+    fn range_max(&self, mut l: usize, mut r: usize) -> u64 {
+        let mut best = 0u64;
+        l += self.size;
+        r += self.size;
+        while l < r {
+            if l & 1 == 1 {
+                best = best.max(self.ends[l]);
+                l += 1;
+            }
+            if r & 1 == 1 {
+                r -= 1;
+                best = best.max(self.ends[r]);
+            }
+            l >>= 1;
+            r >>= 1;
+        }
+        best
+    }
+
+    /// Finds `(holder_idx, below)` where `below` is the count of buffers
+    /// starting at or below `address`, and `holder_idx < below` is the
+    /// rightmost entry whose `end >= end_want`.
+    fn find_idx(&self, address: u64, end: u64) -> Option<(usize, usize)> {
+        let below = self.keys.partition_point(|key| *key <= (address, usize::MAX));
+        let mut node = self.size + below.checked_sub(1)?;
+        if self.ends[node] < end {
+            loop {
+                if node == 1 {
+                    return None;
+                }
+                if node & 1 == 1 && self.ends[node - 1] >= end {
+                    node -= 1;
+                    break;
+                }
+                node >>= 1;
+            }
+            while node < self.size {
+                node = if self.ends[2 * node + 1] >= end {
+                    2 * node + 1
+                } else {
+                    2 * node
+                };
+            }
+        }
+        let idx = node - self.size;
+        (idx < self.keys.len()).then_some((idx, below))
+    }
+
+    fn find(&self, address: u64, end: u64) -> Option<(u64, usize)> {
+        let (idx, _) = self.find_idx(address, end)?;
+        Some(self.keys[idx])
+    }
+
+    fn find_span(&self, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+        let (idx, below) = self.find_idx(address, end)?;
+        let from = self.keys[below - 1].0;
+        let passed = self.range_max(idx + 1, below);
+        let until = self.keys.get(below).map_or(u64::MAX, |k| k.0);
+        Some((self.keys[idx], from.max(passed), until))
+    }
+}
+
+struct Buffers {
+    map: BTreeMap<(u64, usize), Entry>,
+    index: std::sync::OnceLock<BufferIndex>,
+}
+
+impl Buffers {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            index: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn index(&self) -> &BufferIndex {
+        self.index.get_or_init(|| BufferIndex::of(&self.map))
+    }
+
+    fn invalidate(&mut self) {
+        self.index = std::sync::OnceLock::new();
+    }
+
+    fn insert(&mut self, key: (u64, usize), entry: Entry) -> Option<Entry> {
+        self.invalidate();
+        self.map.insert(key, entry)
+    }
+
+    fn remove(&mut self, key: &(u64, usize)) -> Option<Entry> {
+        self.invalidate();
+        self.map.remove(key)
+    }
+
+    fn get_mut(&mut self, key: &(u64, usize)) -> Option<&mut Entry> {
+        self.map.get_mut(key)
+    }
+
+    fn range_mut<R: std::ops::RangeBounds<(u64, usize)>>(
+        &mut self,
+        range: R,
+    ) -> std::collections::btree_map::RangeMut<'_, (u64, usize), Entry> {
+        self.map.range_mut(range)
+    }
+}
+
+impl std::ops::Deref for Buffers {
+    type Target = BTreeMap<(u64, usize), Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
 /// Title buffers by (start address, resource), with their copy once made.
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
-
-type Buffers = BTreeMap<(u64, usize), Entry>;
+static BUFFERS: RwLock<Buffers> = RwLock::new(Buffers::new());
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
-    // ([`Kept`]) is given no more.
+    // ([`Kept`]) is given no more, and the lazy [`BufferIndex`] is invalidated.
+    map.invalidate();
     OPENED.fetch_add(1, Ordering::Release);
     map
 }
@@ -3880,12 +4275,11 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let end = address.checked_add(1)?;
+    let map = buffers();
+    let key = holding(&map, address, end)?;
+    let entry = map.get(&key)?;
+    Some((key.0, entry.end - key.0))
 }
 
 /// The copy of the innermost title buffer holding `[address, address +
@@ -4011,9 +4405,9 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
 }
 
 /// The innermost title buffer holding `[address, end)`: as [`lookup`]
-/// finds it, among the 64 that start at or below `address`.
+/// finds it, in O(log n) via the lazy [`BufferIndex`].
 fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
-    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+    map.index().find(address, end)
 }
 
 /// The outermost registered title buffer of the graphics heap that holds
@@ -4038,20 +4432,7 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
 fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
-    let mut from = None;
-    let mut passed = 0;
-    for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
-        let from = *from.get_or_insert(k.0);
-        if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
-        }
-        passed = passed.max(e.end);
-    }
-    None
+    map.index().find_span(address, end)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -4341,7 +4722,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             let Some((key, from, until)) = holding_span(&map, address, end) else {
                 return missed(map, address, end, len);
             };
-            let entry = &map[&key];
+            let entry = &map.map[&key];
             if let Some(shadow) = &entry.shadow {
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
@@ -4584,7 +4965,7 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
     // registered buffer and ends beyond it.
     #[cfg(feature = "diagnostics")]
     let crossing = crate::bufobj::counts_miss(address as usize).then(|| {
-        map.range(..=(address, usize::MAX)).rev().take(64).any(|(k, e)| k.0 <= address && e.end > address)
+        address.checked_add(1).is_some_and(|one| holding(&map, address, one).is_some())
     });
     drop(map);
     // An ask in the first 64 KiB, which nothing maps (one run: a window
@@ -4660,7 +5041,7 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let (mut start, mut len) = window_of(address, end, WINDOW);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -4703,18 +5084,36 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
+    // Partly over a taken buffer (`crate::wcheap`): clamp the loose window to
+    // the maximal taken-free subrange covering `[address, end)` so it neither
+    // overlaps taken memory nor logs `window_over_taken`. Only fire
+    // `window_over_taken` when `[address, end)` itself hits a taken buffer.
+    let mut over_taken = false;
     if crate::regions::touches_taken(start as usize, len as usize) {
-        crate::regions::window_over_taken(
+        if let Some((clamped_start, clamped_end)) = crate::regions::clamp_outside_taken(
             address as usize,
-            (end - address) as usize,
+            end as usize,
             start as usize,
-            len as usize,
-            std::panic::Location::caller(),
-        );
+            (start + len) as usize,
+        ) {
+            start = clamped_start as u64;
+            len = (clamped_end - clamped_start) as u64;
+            if let Some(shadow) = map.get(&(start, len)) {
+                note(shadow);
+                return Some(shadow.clone());
+            }
+        } else {
+            over_taken = true;
+            crate::regions::window_over_taken(
+                address as usize,
+                (end - address) as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
+        }
     }
-    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+    // Mapped in the card's memory, with room (`window_mapped_most`).
     let mapped = window_mapped_for(len);
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
@@ -4736,6 +5135,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
+    shadow.skip_taken = !over_taken;
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
@@ -4773,4 +5173,202 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_caps_scale_with_vram_and_ram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(window_mapped_most_for(Some(8 * GIB)), 256 << 20);
+        assert_eq!(window_mapped_most_for(Some(9 * GIB)), 256 << 20);
+        assert_eq!(window_mapped_most_for(Some(12 * GIB)), 1024 << 20);
+        assert_eq!(window_mapped_most_for(Some(13 * GIB)), 1024 << 20);
+        assert_eq!(window_mapped_most_for(Some(16 * GIB)), 1536 << 20);
+        assert_eq!(window_mapped_most_for(Some(18 * GIB)), 1536 << 20);
+        assert_eq!(window_mapped_most_for(Some(24 * GIB)), 4096 << 20);
+        assert_eq!(window_mapped_most_for(None), 1024 << 20);
+
+        assert_eq!(card_most_for(16 * GIB, None), 384 << 20);
+        assert_eq!(card_most_for(32 * GIB, None), 1024 << 20);
+        assert_eq!(card_most_for(0, None), 1024 << 20);
+        // VRAM-budget tiers: <= 6.5 GiB -> 256 MiB, <= 9 GiB -> 384 MiB, 12 GiB+ untouched.
+        let gib_6_5 = 6 * GIB + (512 << 20);
+        assert_eq!(card_most_for(32 * GIB, Some(6 * GIB)), 256 << 20);
+        assert_eq!(card_most_for(32 * GIB, Some(gib_6_5)), 256 << 20);
+        assert_eq!(card_most_for(16 * GIB, Some(6 * GIB)), 256 << 20);
+        assert_eq!(card_most_for(32 * GIB, Some(7 * GIB)), 384 << 20);
+        assert_eq!(card_most_for(32 * GIB, Some(8 * GIB)), 384 << 20);
+        assert_eq!(card_most_for(32 * GIB, Some(9 * GIB)), 384 << 20);
+        assert_eq!(card_most_for(32 * GIB, Some(12 * GIB)), 1024 << 20);
+        assert_eq!(card_most_for(32 * GIB, Some(24 * GIB)), 1024 << 20);
+        assert_eq!(card_most_for(16 * GIB, Some(12 * GIB)), 384 << 20);
+
+        assert_eq!(snapshot_pool_kept_for(16 * GIB), 128 << 20);
+        assert_eq!(snapshot_pool_kept_for(32 * GIB), 256 << 20);
+        assert_eq!(snapshot_pool_kept_for(64 * GIB), 512 << 20);
+        assert_eq!(snapshot_pool_kept_for(0), 256 << 20);
+
+        assert_eq!(eviction_cap_for(Some(GIB)), 128);
+        assert_eq!(eviction_cap_for(Some(2 * GIB)), 32);
+        assert_eq!(eviction_cap_for(None), 32);
+    }
+
+    #[test]
+    fn wide_worker_count_caps_to_hybrid_fast_cores() {
+        assert_eq!(wide_worker_count(8, None), 2);
+        assert_eq!(wide_worker_count(16, None), 4);
+        assert_eq!(wide_worker_count(32, None), 6);
+        assert_eq!(wide_worker_count(24, Some(8)), 6);
+        assert_eq!(wide_worker_count(20, Some(6)), 5);
+        assert_eq!(wide_worker_count(16, Some(4)), 3);
+        assert_eq!(wide_worker_count(16, Some(2)), 1);
+        assert_eq!(wide_worker_count(16, Some(1)), 1);
+    }
+
+    fn make_test_entry(end: u64) -> Entry {
+        Entry {
+            end,
+            shadow: None,
+            taken: false,
+            upload: false,
+            object: None,
+        }
+    }
+
+    fn walk_holding_span(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+        let mut from = None;
+        let mut passed = 0u64;
+        for (k, e) in map.range(..=(address, usize::MAX)).rev() {
+            let from = *from.get_or_insert(k.0);
+            if e.end >= end {
+                let until = map
+                    .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+                    .next()
+                    .map_or(u64::MAX, |(k, _)| k.0);
+                return Some((*k, from.max(passed), until));
+            }
+            passed = passed.max(e.end);
+        }
+        None
+    }
+
+    #[test]
+    fn buffer_index_finds_outer_past_100_nested_buffers_and_matches_walk() {
+        let mut b = Buffers::new();
+        assert_eq!(holding(&b, 0x1000, 0x1040), None);
+        assert_eq!(holding_span(&b, 0x1000, 0x1040), None);
+
+        // One large outer buffer containing 150 small inner buffers (would miss with `.take(64)`).
+        let outer_start = 0x1_0000_0000_u64;
+        let outer_end = outer_start + (16 << 20);
+        b.insert((outer_start, 1), make_test_entry(outer_end));
+        for i in 0..150usize {
+            let s = outer_start + ((i as u64 + 1) * 0x1000);
+            b.insert((s, 100 + i), make_test_entry(s + 0x800));
+        }
+        // Query after the 150th inner buffer: must find outer buffer `(outer_start, 1)`.
+        let query_addr = outer_start + 150 * 0x1000 + 0x900;
+        let query_end = query_addr + 0x100;
+        assert_eq!(holding(&b, query_addr, query_end), Some((outer_start, 1)));
+        assert_eq!(
+            holding_span(&b, query_addr, query_end),
+            walk_holding_span(&b.map, query_addr, query_end)
+        );
+        // Query spanning past the 150th inner buffer's end also resolves to outer.
+        let span_addr = outer_start + 150 * 0x1000 + 0x400;
+        assert_eq!(holding(&b, span_addr, span_addr + 0x800), Some((outer_start, 1)));
+        assert_eq!(
+            holding_span(&b, span_addr, span_addr + 0x800),
+            walk_holding_span(&b.map, span_addr, span_addr + 0x800)
+        );
+
+        // Differential fuzz across inserts, replacements, same-start keys, and removals.
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut state = Buffers::new();
+        let base = 0x7d00_0000_0000_u64;
+        let mut live: Vec<(u64, usize)> = Vec::new();
+        for round in 0..20 {
+            for _ in 0..40 {
+                let id = 1 + (next() % 40) as usize;
+                let start = base + (next() % 1024) * 64;
+                let len = match next() % 8 {
+                    0 => 64 << 10,
+                    1 => 4 << 10,
+                    _ => 64 + (next() % 8) * 64,
+                };
+                state.insert((start, id), make_test_entry(start + len));
+                live.push((start, id));
+            }
+            for _ in 0..(round % 3) * 15 {
+                let key = live.swap_remove((next() % live.len() as u64) as usize);
+                state.remove(&key);
+            }
+            for _ in 0..300 {
+                let address = base - 512 + next() % (1024 * 64 + (80 << 10));
+                let end = address + 1 + next() % 300;
+                let want = walk_holding_span(&state.map, address, end);
+                assert_eq!(holding_span(&state, address, end), want, "round {round}: {address:#x}..{end:#x}");
+                assert_eq!(holding(&state, address, end), want.map(|(k, _, _)| k));
+            }
+        }
+    }
+
+    #[test]
+    fn changed_runs_avx2_matches_scalar() {
+        let check = |a: &[u8], b: &[u8]| {
+            let scalar = changed_runs_scalar(a, b);
+            assert_eq!(changed_runs(a, b), scalar);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: runtime-verified AVX2 above.
+                let vec_runs = unsafe { changed_runs_avx2(a, b) };
+                assert_eq!(vec_runs, scalar);
+            }
+        };
+
+        // Empty and edge lengths (including unaligned tails around 32B / 128B).
+        check(&[], &[]);
+        for len in [1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 513] {
+            let zeros = vec![0u8; len];
+            let ones = vec![0xAAu8; len];
+            check(&zeros, &zeros);
+            check(&zeros, &ones);
+            check(&zeros[..len - 1], &ones);
+        }
+
+        // Single-byte differences at every offset 0..270 inside a 300-byte slice.
+        let base = vec![0x42u8; 300];
+        for pos in 0..270 {
+            let mut mutated = base.clone();
+            mutated[pos] ^= 0xFF;
+            check(&mutated, &base);
+        }
+
+        // Alternating bytes and multi-run pseudo-random pattern across 4 KiB.
+        let mut a = vec![0u8; 4096];
+        let mut b = vec![0u8; 4096];
+        for i in 0..a.len() {
+            a[i] = (i.wrapping_mul(37) ^ (i >> 3)) as u8;
+            b[i] = a[i];
+        }
+        // Inject varied runs: 1B, 3B, 31B, 32B, 33B, 130B, alternating.
+        for &(off, len) in &[(0, 1), (17, 3), (31, 2), (64, 32), (127, 33), (300, 130), (4090, 6)] {
+            for k in off..off + len {
+                b[k] ^= 0x5A;
+            }
+        }
+        for k in (1000..1120).step_by(2) {
+            b[k] ^= 0x01;
+        }
+        check(&a, &b);
+    }
 }

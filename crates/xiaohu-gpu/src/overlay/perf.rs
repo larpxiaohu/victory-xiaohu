@@ -42,7 +42,6 @@ fn pill_flag() -> &'static AtomicBool {
         // Default ON matching Xiaohu v2.3.1 (`VICTORY_FPS_LINE=0` disables it).
         let on = env_truthy("VICTORY_FPS_LINE")
             .or_else(|| env_truthy("XIAOHU_FPS_LINE"))
-            .or_else(|| env_truthy("XIAOHU_FPS_LINE"))
             .unwrap_or(true);
         AtomicBool::new(on)
     })
@@ -142,6 +141,193 @@ mod sampler {
     const LOWS_LEAST: usize = 100;
     const PRESENT_SAMPLES: usize = 5;
 
+    /// Available OS commit floor (`GlobalMemoryStatusEx::ullAvailPageFile < 2 GiB`)
+    /// below which allocations begin failing with `0x8007000E`.
+    const LOW_COMMIT_BYTES: u64 = 2 << 30;
+    /// DXGI `NON_LOCAL` shared GPU usage warning thresholds (% of shared budget).
+    const SHARED_WARN_PCT: u64 = 90;
+    const SHARED_CRIT_PCT: u64 = 95;
+    /// Cadence for checking `GlobalMemoryStatusEx` / warning state (1 Hz).
+    const MEM_WARN_CHECK_MS: u64 = 1000;
+    /// Periodic throttle between repeated `tracing::warn!` entries while pressure persists.
+    const MEM_WARN_LOG_REPEAT_MS: u64 = 30_000;
+    const ALERT_RED: [u8; 3] = [255, 88, 88];
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SharedSeverity {
+        Normal,
+        /// `>= 90%` and `< 95%` of DXGI `NON_LOCAL` shared GPU budget (amber).
+        Warn,
+        /// `>= 95%` (including `>= 100%`) of DXGI `NON_LOCAL` shared GPU budget (red).
+        Critical,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MemoryWarning {
+        /// Available OS commit in bytes when `ullAvailPageFile < 2 GiB`.
+        low_commit_bytes: Option<u64>,
+        /// Severity of DXGI `NON_LOCAL` shared GPU memory usage.
+        shared_severity: SharedSeverity,
+        /// `(used_bytes, budget_bytes)` when `shared_severity != Normal`.
+        shared_usage: Option<(u64, u64)>,
+    }
+
+    impl MemoryWarning {
+        fn is_active(self) -> bool {
+            self.low_commit_bytes.is_some() || self.shared_severity != SharedSeverity::Normal
+        }
+    }
+
+    fn classify_shared_gpu(shared_used: u64, shared_budget: u64) -> SharedSeverity {
+        if shared_budget == 0 {
+            return SharedSeverity::Normal;
+        }
+        let used = u128::from(shared_used);
+        let budget = u128::from(shared_budget);
+        if used * 100 >= budget * u128::from(SHARED_CRIT_PCT) {
+            SharedSeverity::Critical
+        } else if used * 100 >= budget * u128::from(SHARED_WARN_PCT) {
+            SharedSeverity::Warn
+        } else {
+            SharedSeverity::Normal
+        }
+    }
+
+    fn classify_low_commit(avail_page_file: Option<u64>) -> Option<u64> {
+        avail_page_file.filter(|&avail| avail < LOW_COMMIT_BYTES)
+    }
+
+    fn classify_memory_warning(
+        avail_page_file: Option<u64>,
+        shared_used: u64,
+        shared_budget: u64,
+    ) -> MemoryWarning {
+        let low_commit_bytes = classify_low_commit(avail_page_file);
+        let shared_severity = classify_shared_gpu(shared_used, shared_budget);
+        let shared_usage = (shared_severity != SharedSeverity::Normal)
+            .then_some((shared_used, shared_budget));
+        MemoryWarning {
+            low_commit_bytes,
+            shared_severity,
+            shared_usage,
+        }
+    }
+
+    fn shared_tone(severity: SharedSeverity) -> Tone {
+        match severity {
+            SharedSeverity::Normal => Tone::Value,
+            SharedSeverity::Warn => Tone::Fixed,
+            SharedSeverity::Critical => Tone::Rgb(ALERT_RED),
+        }
+    }
+
+    /// Formats concise live crash-warning overlay lines fitting cleanly inside
+    /// `COLUMNS` (30 chars) when OS commit `< 2 GiB` or DXGI shared GPU `>= 90%`.
+    fn warning_overlay_lines(warn: MemoryWarning) -> Vec<(String, Tone)> {
+        if !warn.is_active() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(4);
+        if let Some(avail) = warn.low_commit_bytes {
+            out.push((format!("! LOW COMMIT: {:.1} GB LEFT", gb(avail)), Tone::Rgb(ALERT_RED)));
+        }
+        if let Some((used, budget)) = warn.shared_usage {
+            let pct = (u128::from(used) * 100 / u128::from(budget.max(1))).min(999);
+            out.push((
+                format!("! SHARED GPU {pct}% {:.1}/{:.1}G", gb(used), gb(budget)),
+                shared_tone(warn.shared_severity),
+            ));
+        }
+        out.push(("Close apps; sys pagefile".to_owned(), Tone::Fixed));
+        out.push(("& ~30 GB free disk space".to_owned(), Tone::Dim));
+        out
+    }
+
+    fn should_emit_log(last_logged_ms: Option<u64>, now_ms: u64) -> bool {
+        match last_logged_ms {
+            None => true,
+            Some(prev) => now_ms.saturating_sub(prev) >= MEM_WARN_LOG_REPEAT_MS,
+        }
+    }
+
+    fn query_avail_page_file() -> Option<u64> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain zeroed Win32 struct with `dwLength` initialized.
+        let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        ms.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: valid sized `MEMORYSTATUSEX` buffer.
+        (unsafe { GlobalMemoryStatusEx(&mut ms) } != 0).then_some(ms.ullAvailPageFile)
+    }
+
+    struct MemWarnMonitor {
+        last: MemoryWarning,
+        commit_logged_ms: Option<u64>,
+        shared_logged_ms: Option<u64>,
+    }
+
+    static MEM_WARN_LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static HIDDEN_CHECK_FRAMES: AtomicU64 = AtomicU64::new(0);
+    static MEM_WARN: Mutex<MemWarnMonitor> = Mutex::new(MemWarnMonitor {
+        last: MemoryWarning {
+            low_commit_bytes: None,
+            shared_severity: SharedSeverity::Normal,
+            shared_usage: None,
+        },
+        commit_logged_ms: None,
+        shared_logged_ms: None,
+    });
+
+    /// Checks OS commit (`< 2 GiB`) and DXGI `NON_LOCAL` shared GPU (`>= 90%`)
+    /// at most once per second (1 Hz) and emits a one-shot (plus 30 s throttled)
+    /// `tracing::warn!` when either triggers.
+    fn sample_memory_warning(shared: Option<(u64, u64)>) -> MemoryWarning {
+        let now_ms = epoch().elapsed().as_millis() as u64;
+        let prev_ms = MEM_WARN_LAST_MS.load(Ordering::Relaxed);
+        if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < MEM_WARN_CHECK_MS {
+            let mut m = MEM_WARN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((used, budget)) = shared {
+                let sev = classify_shared_gpu(used, budget);
+                m.last.shared_severity = sev;
+                m.last.shared_usage = (sev != SharedSeverity::Normal).then_some((used, budget));
+            }
+            return m.last;
+        }
+        let avail = query_avail_page_file();
+        let (shared_used, shared_budget) = shared.unwrap_or_else(|| {
+            crate::host::host()
+                .and_then(|h| h.video_memory())
+                .map_or((0, 0), |[_, _, sb, su]| (su, sb))
+        });
+        let warn = classify_memory_warning(avail, shared_used, shared_budget);
+        let mut m = MEM_WARN.lock().unwrap_or_else(|e| e.into_inner());
+        m.last = warn;
+        MEM_WARN_LAST_MS.store(now_ms.max(1), Ordering::Release);
+
+        if let Some(left) = warn.low_commit_bytes
+            && should_emit_log(m.commit_logged_ms, now_ms)
+        {
+            m.commit_logged_ms = Some(now_ms);
+            tracing::warn!(
+                avail_commit_mb = left >> 20,
+                avail_commit_gb = format_args!("{:.2}", gb(left)),
+                "low Windows commit memory (< 2 GiB left): close background apps and ensure a system-managed pagefile with ~30 GB free disk space to avoid 0x8007000E crashes"
+            );
+        }
+        if let Some((used, budget)) = warn.shared_usage
+            && should_emit_log(m.shared_logged_ms, now_ms)
+        {
+            m.shared_logged_ms = Some(now_ms);
+            let pct = (u128::from(used) * 100 / u128::from(budget.max(1))).min(999) as u64;
+            tracing::warn!(
+                shared_used_mb = used >> 20,
+                shared_budget_mb = budget >> 20,
+                shared_pct = pct,
+                "DXGI shared GPU memory at {pct}% (>= 90% of budget): lower texture quality or disable frame generation, close background apps, and ensure a system-managed pagefile with ~30 GB free disk space to avoid 0x8007000E crashes"
+            );
+        }
+        warn
+    }
+
     fn epoch() -> Instant {
         static EPOCH: OnceLock<Instant> = OnceLock::new();
         *EPOCH.get_or_init(Instant::now)
@@ -158,8 +344,10 @@ mod sampler {
         PILL_LAST_PRESENTS.store(PRESENTS.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
-    /// Builds the sleek Xiaohu 1 Hz corner FPS + FG pill panel.
-    fn pill_panel(fps: f64, fg_fps: Option<f64>) -> Panel {
+    /// Builds the sleek Xiaohu 1 Hz corner FPS + FG pill panel (appending
+    /// concise crash-warning lines only while OS commit `< 2 GiB` or DXGI
+    /// shared GPU `>= 90%`).
+    fn pill_panel(fps: f64, fg_fps: Option<f64>, warn: MemoryWarning) -> Panel {
         let fps_val = format!("{fps:.1}");
         let mut spans = vec![
             span(0, "FPS:", Tone::Dim),
@@ -174,10 +362,16 @@ mod sampler {
             spans.push(span(col, fg_val.clone(), Tone::Rgb([255, 214, 88])));
             col += fg_val.len() as u16;
         }
-        Panel {
-            columns: col.max(10),
-            rows: vec![Row { band: Band::Pill, spans }],
+        let mut columns = col.max(10);
+        let mut rows = vec![Row { band: Band::Pill, spans }];
+        for (text, tone) in warning_overlay_lines(warn) {
+            columns = columns.max(xiaohu_core::i18n::display_width(&text) as u16);
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![span(0, text, tone)],
+            });
         }
+        Panel { columns, rows }
     }
 
     /// What the full stats panel is made from, kept while it shows.
@@ -202,6 +396,11 @@ mod sampler {
         let full_on = toggles() % 2 == 1;
         if !full_on {
             if !pill_enabled() {
+                // Still emit 1 Hz low-commit / shared-GPU log warnings even when
+                // the corner overlay is hidden (checked every 64 frames).
+                if HIDDEN_CHECK_FRAMES.fetch_add(1, Ordering::Relaxed) & 63 == 0 {
+                    let _ = sample_memory_warning(None);
+                }
                 return;
             }
             // Fast 1 Hz corner FPS + FG pill path (lock-free until 1 s elapses).
@@ -241,7 +440,8 @@ mod sampler {
             } else {
                 None
             };
-            super::super::show_in_corner(pill_panel(fps, fg_fps));
+            let warn = sample_memory_warning(None);
+            super::super::show_in_corner(pill_panel(fps, fg_fps, warn));
             return;
         }
 
@@ -462,18 +662,32 @@ mod sampler {
             }
 
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+            let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+            let warn = sample_memory_warning(groups.map(|g| (g[1][1], g[1][0])));
+            if let Some(g) = groups {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1]);
-                if g[1][1] >= 1 << 29 {
+                let shared_sev = classify_shared_gpu(g[1][1], g[1][0]);
+                if g[1][1] >= (1 << 29) || shared_sev != SharedSeverity::Normal {
                     rows.push(line(
                         xiaohu_core::i18n::text("perf.shared"),
                         format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
-                        over(g[1]),
+                        shared_tone(shared_sev),
                     ));
                 }
+            }
+            for (idx, (text, tone)) in warning_overlay_lines(warn).into_iter().enumerate() {
+                let band = if idx == 0 {
+                    Band::Notice { amber: true }
+                } else {
+                    Band::Plain
+                };
+                rows.push(Row {
+                    band,
+                    spans: vec![span(0, text, tone)],
+                });
             }
 
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
@@ -487,6 +701,71 @@ mod sampler {
                 ));
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        #[test]
+        fn shared_gpu_and_low_commit_classifiers_trigger_before_oom() {
+            let shared_budget = 8_000 * MIB;
+            // Below 90%: normal.
+            assert_eq!(classify_shared_gpu(shared_budget * 89 / 100, shared_budget), SharedSeverity::Normal);
+            assert_eq!(classify_shared_gpu(0, 0), SharedSeverity::Normal);
+            // 90%-94%: amber warning before hitting 100% / 0x8007000E.
+            assert_eq!(classify_shared_gpu(shared_budget * 90 / 100, shared_budget), SharedSeverity::Warn);
+            assert_eq!(classify_shared_gpu(shared_budget * 94 / 100, shared_budget), SharedSeverity::Warn);
+            // >= 95% and > 100%: red critical alert.
+            assert_eq!(classify_shared_gpu(shared_budget * 95 / 100, shared_budget), SharedSeverity::Critical);
+            assert_eq!(classify_shared_gpu(shared_budget + 256 * MIB, shared_budget), SharedSeverity::Critical);
+
+            assert_eq!(shared_tone(SharedSeverity::Normal), Tone::Value);
+            assert_eq!(shared_tone(SharedSeverity::Warn), Tone::Fixed);
+            assert_eq!(shared_tone(SharedSeverity::Critical), Tone::Rgb(ALERT_RED));
+
+            // OS commit warning triggers strictly below 2 GiB.
+            assert_eq!(classify_low_commit(None), None);
+            assert_eq!(classify_low_commit(Some(2 * GIB)), None);
+            assert_eq!(classify_low_commit(Some(4 * GIB)), None);
+            assert_eq!(classify_low_commit(Some(2 * GIB - 1)), Some(2 * GIB - 1));
+            assert_eq!(classify_low_commit(Some(512 * MIB)), Some(512 * MIB));
+        }
+
+        #[test]
+        fn warning_overlay_lines_fit_panel_columns_and_include_pagefile_guidance() {
+            let ok = classify_memory_warning(Some(8 * GIB), 4 * GIB, 8 * GIB);
+            assert!(!ok.is_active());
+            assert!(warning_overlay_lines(ok).is_empty());
+
+            let low_commit = classify_memory_warning(Some(1_400 * MIB), 4 * GIB, 8 * GIB);
+            assert!(low_commit.is_active());
+            let lines = warning_overlay_lines(low_commit);
+            assert!(lines[0].0.contains("LOW COMMIT"), "{lines:?}");
+            assert!(lines.iter().any(|(l, _)| l.contains("pagefile")), "{lines:?}");
+            assert!(lines.iter().any(|(l, _)| l.contains("30 GB")), "{lines:?}");
+            for (l, _) in &lines {
+                assert!(l.chars().count() <= usize::from(COLUMNS), "line too wide for panel: {l:?}");
+            }
+
+            let high_shared = classify_memory_warning(Some(10 * GIB), 7_400 * MIB, 7_900 * MIB);
+            assert!(high_shared.is_active());
+            assert_eq!(high_shared.shared_severity, SharedSeverity::Warn);
+            let shared_lines = warning_overlay_lines(high_shared);
+            assert!(shared_lines[0].0.contains("SHARED GPU"), "{shared_lines:?}");
+            assert!(shared_lines.iter().any(|(l, _)| l.contains("30 GB")), "{shared_lines:?}");
+            for (l, _) in &shared_lines {
+                assert!(l.chars().count() <= usize::from(COLUMNS), "line too wide for panel: {l:?}");
+            }
+
+            // One-shot + 30s throttle check.
+            assert!(should_emit_log(None, 0));
+            assert!(!should_emit_log(Some(1_000), 10_000));
+            assert!(should_emit_log(Some(1_000), 31_000));
         }
     }
 }

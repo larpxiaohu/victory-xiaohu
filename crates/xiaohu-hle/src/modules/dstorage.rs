@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, DerefMut};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -643,6 +643,7 @@ fn try_dispatch_strip(task: Box<dyn FnOnce() + Send>) -> Result<(), Box<dyn FnOn
         std::thread::Builder::new()
             .name("xiaohu-bcpack-strip".into())
             .spawn(move || {
+                xiaohu_core::threads::hint_background();
                 #[cfg(windows)]
                 {
                     use windows_sys::Win32::System::Threading::{
@@ -808,6 +809,8 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Number of worker threads started in the pool.
+    workers: AtomicUsize,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -815,6 +818,47 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+
+/// Whether submitted batch segments are sorted Longest-Processing-Time first
+/// (costliest/largest reads first within each segment between status/fence
+/// markers). Enabled by default; `VICTORY_DSTORAGE_LPT=0` or
+/// `XIAOHU_DSTORAGE_LPT=0` restores FIFO enqueue order.
+fn lpt_batch_sort_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = ["VICTORY_DSTORAGE_LPT", "XIAOHU_DSTORAGE_LPT"]
+            .iter()
+            .any(|k| std::env::var(k).ok().is_some_and(|v| v.trim() == "0"));
+        !off
+    })
+}
+
+/// Estimated relative worker cost of a read request (roughly nanoseconds on a
+/// reference core) for LPT batch scheduling. Prioritizes heavy BCPack
+/// decompression (especially BC7/BC6H) and larger reads so big textures start
+/// immediately instead of tail-stalling batch completion.
+fn read_cost(request: &Request) -> u64 {
+    let options = request.options;
+    let io_cost = if options & MEMORY_SOURCE != 0 {
+        0
+    } else {
+        2 * u64::from(request.source_size) + 50_000
+    };
+    // Approximate picoseconds per output byte for each decompression path.
+    let per_byte_ps = match ((options & BCPACK) >> 1, options & ZLIB != 0) {
+        (0, true) => 1_200,
+        (0, false) => 100,
+        (bc, zlib) => {
+            let bc_ps = match bc {
+                1 | 4 => 4_100,
+                3 | 5 => 4_500,
+                _ => 7_400,
+            };
+            bc_ps + if zlib { 800 } else { 0 }
+        }
+    };
+    io_cost + u64::from(request.destination_size) * per_byte_ps / 1000
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -829,12 +873,16 @@ struct Lanes {
     starved: bool,
     /// Threads currently waiting on `Scheduler::finished` (`close_lane` or full queue).
     finished_waiters: usize,
+    /// Workers currently sleeping on `Scheduler::work` (tracked under the lanes mutex).
+    idle_workers: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
+    /// Sort reads costliest-first within each batch segment between status markers.
+    lpt: bool,
 }
 
 /// A queue's requests in the scheduler.
@@ -893,12 +941,15 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or_else(|| staging_cap().map_or(STAGING, |c| STAGING.min(c))),
                     starved: false,
                     finished_waiters: 0,
+                    idle_workers: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
+                    lpt: lpt_batch_sort_enabled(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                workers: AtomicUsize::new(0),
             })
         })
         .as_ref()?;
@@ -929,10 +980,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        scheduler.workers.store(started, Ordering::Release);
         tracing::info!(
             workers = started,
             priority,
             low_ram = is_low_ram_host(),
+            lpt_sort = lpt_batch_sort_enabled(),
             "dstorage: workers started"
         );
         #[cfg(feature = "diagnostics")]
@@ -944,6 +997,15 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Selectively wakes up to `added.min(worker_count).min(idle)` sleeping
+    /// workers so small batches avoid thundering-herd wakeups.
+    fn wake_workers(&self, added: usize, idle: usize) {
+        let count = added.min(self.workers.load(Ordering::Acquire)).min(idle);
+        for _ in 0..count {
+            self.work.notify_one();
+        }
     }
 }
 
@@ -968,6 +1030,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, priority: i32) {
+    xiaohu_core::threads::hint_background();
     #[cfg(windows)]
     if priority != 0 {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -978,11 +1041,13 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            lanes.idle_workers += 1;
             let (guard, timeout) = scheduler
                 .work
                 .wait_timeout(lanes, Duration::from_secs(30))
                 .unwrap_or_else(|e| e.into_inner());
             lanes = guard;
+            lanes.idle_workers -= 1;
             if timeout.timed_out() && lanes.staged == 0 {
                 drop(lanes);
                 buffer_pool::drain_idle();
@@ -1094,10 +1159,14 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills). Sorts each batch segment between
+    /// status/fence markers Longest-Processing-Time first (`read_cost`
+    /// descending) without ever reordering across markers.
+    ///
+    /// Returns the number of read requests newly made runnable.
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -1109,26 +1178,41 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let lpt = self.lpt;
+        let sort_segment =
+            |reads: &mut VecDeque<(u64, Request, Stamp, Option<Destination>)>, from: usize| {
+                if lpt && reads.len() - from > 1 {
+                    let slice = reads.make_contiguous();
+                    slice[from..].sort_by_key(|(_, r, _, _)| std::cmp::Reverse(read_cost(r)));
+                }
+            };
         let next_seq = &mut self.next_seq;
+        let before = lane.reads.len();
+        let mut from = before;
         for command in lane.unsubmitted.drain(..) {
             let seq = *next_seq;
             *next_seq += 1;
             match command {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
+                    sort_segment(&mut lane.reads, from);
+                    from = lane.reads.len();
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
+        sort_segment(&mut lane.reads, from);
+        let added = lane.reads.len() - before;
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        added
     }
 }
 
@@ -1384,8 +1468,8 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let added = lanes.submit(id);
+            scheduler.wake_workers(added, lanes.idle_workers);
             continue;
         }
         lanes.finished_waiters += 1;
@@ -1410,11 +1494,14 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let (added, idle) = {
+        let mut lanes = scheduler.lock();
+        let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
+        tracing::trace!(commands = pending, "dstorage: submit");
+        let added = lanes.submit(id);
+        (added, lanes.idle_workers)
+    };
+    scheduler.wake_workers(added, idle);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1711,6 +1798,10 @@ fn fast_bcpack_tables() -> Result<&'static bcpack::fast::Tables, HRESULT> {
     static TABLES: OnceLock<Result<bcpack::fast::Tables, String>> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
     match TABLES.get_or_init(|| {
+        tracing::info!(
+            avx2 = bcpack::fast::vector_lanes(),
+            "dstorage: fast BCPack tables loaded (XIAOHU_BCPACK_SCALAR=1 / VICTORY_BCPACK_SCALAR=1 forces scalar)"
+        );
         bcpack::fast::Tables::builtin().map_err(|e| format!("the built-in fast BCPack tables: {e}"))
     }) {
         Ok(tables) => Ok(tables),
@@ -2081,5 +2172,219 @@ mod queue_tests {
             staging_bytes(&Request { options: MEMORY_SOURCE | ZLIB | (7u64 << 1), ..base }),
             6144
         );
+    }
+
+    struct StatusArrayGuard(Array);
+
+    impl StatusArrayGuard {
+        fn new(capacity: u32) -> Self {
+            let mut raw = std::ptr::null_mut();
+            assert_eq!(
+                create_status_array(
+                    std::ptr::null(),
+                    capacity,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut raw,
+                ),
+                S_OK
+            );
+            Self(raw.cast())
+        }
+    }
+
+    impl Drop for StatusArrayGuard {
+        fn drop(&mut self) {
+            release(self.0);
+        }
+    }
+
+    fn test_lanes(lpt: bool) -> Lanes {
+        Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 0,
+            staging: STAGING,
+            starved: false,
+            finished_waiters: 0,
+            idle_workers: 0,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+            lpt,
+        }
+    }
+
+    fn test_request(tag: u64, options: u64, source_size: u32, destination_size: u32) -> Request {
+        Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn push_status(lane: &mut Lane, array: Array, index: u32) {
+        // SAFETY: `array` is a valid test `StatusArray` with `index < capacity`.
+        unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
+        add_ref_instance(array);
+        lane.unsubmitted.push(Command::Status(Status {
+            array,
+            index,
+            submitted: Stamp::now(),
+        }));
+    }
+
+    #[test]
+    fn lpt_sorts_costliest_first_within_segment_and_respects_status_boundaries() {
+        let statuses = StatusArrayGuard::new(3);
+        let mut lanes = test_lanes(true);
+        let mut lane = Lane::new(0, 64);
+
+        // Segment 1 (before status 0): mixed costs; BC7 should run first, plain 4 KiB last.
+        lane.unsubmitted.push(Command::Read(test_request(1, 0, 4096, 4096), None));
+        lane.unsubmitted.push(Command::Read(test_request(2, ZLIB, 32_768, 65_536), None));
+        lane.unsubmitted.push(Command::Read(test_request(3, 7u64 << 1, 262_144, 524_288), None));
+        lane.unsubmitted.push(Command::Read(test_request(4, 1u64 << 1, 65_536, 131_072), None));
+        push_status(&mut lane, statuses.0, 0);
+
+        // Segment 2 (between status 0 and status 1): contains a huge BC7+zlib read (tag 6)
+        // that is costlier than every read in Segment 1, yet MUST NOT cross status 0.
+        lane.unsubmitted.push(Command::Read(test_request(5, MEMORY_SOURCE, 1024, 1024), None));
+        lane.unsubmitted.push(Command::Read(
+            test_request(6, ZLIB | (7u64 << 1), 524_288, 2_097_152),
+            None,
+        ));
+        lane.unsubmitted.push(Command::Read(test_request(7, 5u64 << 1, 65_536, 131_072), None));
+        push_status(&mut lane, statuses.0, 1);
+
+        // Segment 3 (trailing reads after status 1): sorted independently after status 1.
+        lane.unsubmitted.push(Command::Read(test_request(8, 0, 4096, 4096), None));
+        lane.unsubmitted.push(Command::Read(test_request(9, 7u64 << 1, 131_072, 262_144), None));
+
+        lanes.lanes.insert(1, lane);
+        let added = lanes.submit(1);
+        assert_eq!(added, 9);
+
+        let queued_tags: Vec<u64> = lanes.lanes[&1]
+            .reads
+            .iter()
+            .map(|(_, req, _, _)| req.tag)
+            .collect();
+        assert_eq!(queued_tags, vec![3, 4, 2, 1, 6, 7, 5, 9, 8]);
+
+        // Status 0 must remain pending until all 4 reads of Segment 1 complete.
+        for expected_tag in [3u64, 4, 2] {
+            let job = lanes.start().expect("segment 1 read");
+            assert_eq!(job.request.tag, expected_tag);
+            lanes.finish(&job, Ok(()));
+            assert_eq!(status_result(statuses.0, 0), E_PENDING);
+            assert_eq!(status_result(statuses.0, 1), E_PENDING);
+        }
+        let last_seg1 = lanes.start().expect("final segment 1 read");
+        assert_eq!(last_seg1.request.tag, 1);
+        lanes.finish(&last_seg1, Ok(()));
+        assert_eq!(status_result(statuses.0, 0), S_OK);
+        assert_eq!(status_result(statuses.0, 1), E_PENDING);
+
+        // Status 1 completes once all 3 reads of Segment 2 finish, before Segment 3 runs.
+        for expected_tag in [6u64, 7] {
+            let job = lanes.start().expect("segment 2 read");
+            assert_eq!(job.request.tag, expected_tag);
+            lanes.finish(&job, Ok(()));
+            assert_eq!(status_result(statuses.0, 1), E_PENDING);
+        }
+        let last_seg2 = lanes.start().expect("final segment 2 read");
+        assert_eq!(last_seg2.request.tag, 5);
+        lanes.finish(&last_seg2, Ok(()));
+        assert_eq!(status_result(statuses.0, 1), S_OK);
+
+        // Segment 3 starts in LPT order: BC7 (tag 9) before plain (tag 8).
+        let seg3_first = lanes.start().expect("segment 3 first");
+        let seg3_second = lanes.start().expect("segment 3 second");
+        assert_eq!([seg3_first.request.tag, seg3_second.request.tag], [9, 8]);
+        lanes.finish(&seg3_first, Ok(()));
+        lanes.finish(&seg3_second, Ok(()));
+    }
+
+    #[test]
+    fn lpt_preserves_first_enqueue_error_order_within_segment() {
+        let statuses = StatusArrayGuard::new(1);
+        let mut lanes = test_lanes(true);
+        let mut lane = Lane::new(0, 16);
+
+        // Enqueue small read (tag 10) first, large BC7 read (tag 20) second, then status 0.
+        lane.unsubmitted.push(Command::Read(test_request(10, 0, 4096, 4096), None));
+        lane.unsubmitted.push(Command::Read(test_request(20, 7u64 << 1, 262_144, 524_288), None));
+        push_status(&mut lane, statuses.0, 0);
+
+        lanes.lanes.insert(1, lane);
+        assert_eq!(lanes.submit(1), 2);
+
+        // LPT starts the larger BC7 read first, then the smaller read.
+        let big = lanes.start().expect("big BC7 read");
+        let small = lanes.start().expect("small plain read");
+        assert_eq!(big.request.tag, 20);
+        assert_eq!(small.request.tag, 10);
+
+        // Even though `big` fails first, status 0 must stay pending until `small` finishes,
+        // and then report `small`'s error (first failure in original enqueue order).
+        lanes.finish(&big, Err(INVALID_DATA));
+        assert_eq!(status_result(statuses.0, 0), E_PENDING);
+        lanes.finish(&small, Err(END_OF_FILE));
+        assert_eq!(status_result(statuses.0, 0), END_OF_FILE);
+    }
+
+    #[test]
+    fn lpt_disabled_keeps_fifo_and_status_only_submit_returns_zero() {
+        let statuses = StatusArrayGuard::new(2);
+        let mut lanes = test_lanes(false);
+        let mut lane = Lane::new(0, 16);
+
+        lane.unsubmitted.push(Command::Read(test_request(1, 0, 4096, 4096), None));
+        lane.unsubmitted.push(Command::Read(test_request(2, 7u64 << 1, 262_144, 524_288), None));
+        push_status(&mut lane, statuses.0, 0);
+
+        lanes.lanes.insert(1, lane);
+        assert_eq!(lanes.submit(1), 2);
+        let tags: Vec<u64> = lanes.lanes[&1].reads.iter().map(|(_, r, _, _)| r.tag).collect();
+        assert_eq!(tags, vec![1, 2]);
+
+        for _ in 0..2 {
+            let job = lanes.start().unwrap();
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(status_result(statuses.0, 0), S_OK);
+
+        // Status-only submission adds 0 reads (so selective wakeup wakes 0 workers)
+        // and flushes immediately.
+        push_status(lanes.lanes.get_mut(&1).unwrap(), statuses.0, 1);
+        assert_eq!(lanes.submit(1), 0);
+        assert_eq!(status_result(statuses.0, 1), S_OK);
+
+        // Monotonic cost hierarchy across decompression modes at equal payload sizes.
+        let mem_small = read_cost(&test_request(0, MEMORY_SOURCE, 4096, 4096));
+        let mem_large = read_cost(&test_request(0, MEMORY_SOURCE, 65_536, 65_536));
+        let file_plain = read_cost(&test_request(0, 0, 65_536, 65_536));
+        let file_zlib = read_cost(&test_request(0, ZLIB, 65_536, 65_536));
+        let file_bc1 = read_cost(&test_request(0, 1u64 << 1, 65_536, 65_536));
+        let file_bc5 = read_cost(&test_request(0, 5u64 << 1, 65_536, 65_536));
+        let file_bc7 = read_cost(&test_request(0, 7u64 << 1, 65_536, 65_536));
+        let file_bc7_zlib = read_cost(&test_request(0, ZLIB | (7u64 << 1), 65_536, 65_536));
+        assert!(mem_small < mem_large);
+        assert!(mem_large < file_plain);
+        assert!(file_plain < file_zlib);
+        assert!(file_zlib < file_bc1);
+        assert!(file_bc1 < file_bc5);
+        assert!(file_bc5 < file_bc7);
+        assert!(file_bc7 < file_bc7_zlib);
     }
 }

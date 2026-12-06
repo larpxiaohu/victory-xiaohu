@@ -205,8 +205,16 @@ fn mirror(handle: u64, by: host::By) {
 /// a freed slot back to the title's pool
 /// (`crate::texevents::slot_returning`: its record names no view, and the
 /// slot is made null).
+///
+/// Always remakes unconditionally (`remake_now`): with placed view padding
+/// normalized (`shape_of`), a newly placed streamed texture written via
+/// [`event_record`] (or a due flip) can carry the exact same record key as a
+/// released texture still lingering in the slot, so `mirror` would treat it as
+/// unchanged and let `unmake_shown` null the slot to black once the linger
+/// expires.
 pub(crate) fn mirror_now(handle: u64) {
-    mirror(handle, host::By::Drain);
+    let _ = crate::texevents::take_filled_remake(handle);
+    remake_now(handle, host::By::Drain);
 }
 
 /// The title is about to give the view slot at `handle` back to its pool
@@ -252,7 +260,8 @@ pub(crate) fn view_slot_returning(handle: u64) {
         && let Some(Some(host)) = heap.host.get()
         && host.keeps(index)
     {
-        mirror_now(handle);
+        let _ = crate::texevents::take_filled_remake(handle);
+        mirror(handle, host::By::Drain);
     }
 }
 
@@ -261,11 +270,32 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// since; a submission's drain: a slot that shows a loaded handle whose
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
+    if matches!(by, host::By::Drain) && crate::texevents::take_mip_creation_mirror(handle) {
+        mirror(handle, host::By::Drain);
+        return;
+    }
+    remake_now(handle, by);
+}
+
+fn remake_now(handle: u64, by: host::By) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
-    if let Some(Some(host)) = heap.host.get() {
-        host.remake(index, handle, by);
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.remake(index, handle, by);
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => pending.push(index),
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                host.remake(index, handle, by);
+            }
+        }
     }
 }
 
@@ -535,9 +565,11 @@ const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
 /// A view of placed memory without its address: whether it is unordered
-/// access, the resource description, and the view's words but the two that
-/// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+/// access, the normalized resource description (`resource[1]` and
+/// `resource[13]` padding zeroed), and the normalized 10-word D3D12 view
+/// description (padding, unused union tail words, and console trailing
+/// `desc[12..16]` zeroed).
+type Shape = (bool, [u32; 14], [u32; 10]);
 
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
@@ -696,13 +728,72 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// A placed view's shape and its address.
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    };
+    assert!(std::mem::size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>() == 40);
+    assert!(std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Shader4ComponentMapping) == 8);
+    assert!(std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous) == 16);
+    assert!(std::mem::size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == 40);
+    assert!(std::mem::offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, ViewDimension) == 4);
+    assert!(std::mem::offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous) == 8);
+};
+
+/// Normalizes the 10-word D3D12 SRV/UAV description of a placed view by
+/// zeroing unread struct alignment padding (SRV `desc[3]`) and unused union
+/// tail words for each `ViewDimension` (`desc[1]`), preserving every live
+/// field.
+fn normalize_placed_view_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 10] {
+    let mut w = [0u32; 10];
+    w.copy_from_slice(&desc[..10]);
+    if !unordered {
+        // D3D12_SHADER_RESOURCE_VIEW_DESC:
+        //   w[0]: Format, w[1]: ViewDimension, w[2]: Shader4ComponentMapping,
+        //   w[3]: 4-byte alignment gap before 8-byte-aligned Anonymous union,
+        //   w[4..10]: union payload.
+        w[3] = 0;
+        let tail_from = match w[1] {
+            1 => 9,  // BUFFER: FirstElement(4,5), NumElements(6), StructureByteStride(7), Flags(8); pad(9)
+            2 => 7,  // TEXTURE1D: MostDetailedMip(4), MipLevels(5), ResourceMinLODClamp(6)
+            3 => 9,  // TEXTURE1DARRAY: MostDetailedMip(4), MipLevels(5), FirstArraySlice(6), ArraySize(7), ResourceMinLODClamp(8)
+            4 => 8,  // TEXTURE2D: MostDetailedMip(4), MipLevels(5), PlaneSlice(6), ResourceMinLODClamp(7)
+            5 => 10, // TEXTURE2DARRAY: MostDetailedMip(4), MipLevels(5), FirstArraySlice(6), ArraySize(7), PlaneSlice(8), ResourceMinLODClamp(9)
+            6 => 4,  // TEXTURE2DMS: UnusedField_NothingToDefine(4)
+            7 => 6,  // TEXTURE2DMSARRAY: FirstArraySlice(4), ArraySize(5)
+            8 => 7,  // TEXTURE3D: MostDetailedMip(4), MipLevels(5), ResourceMinLODClamp(6)
+            9 => 7,  // TEXTURECUBE: MostDetailedMip(4), MipLevels(5), ResourceMinLODClamp(6)
+            10 => 9, // TEXTURECUBEARRAY: MostDetailedMip(4), MipLevels(5), First2DArrayFace(6), NumCubes(7), ResourceMinLODClamp(8)
+            11 => 6, // RAYTRACING_ACCELERATION_STRUCTURE: Location(4,5)
+            _ => 10, // Unknown dimension: preserve union words
+        };
+        w[tail_from..].fill(0);
+    } else {
+        // D3D12_UNORDERED_ACCESS_VIEW_DESC:
+        //   w[0]: Format, w[1]: ViewDimension,
+        //   w[2..10]: Anonymous union (starts at offset 8, no gap).
+        let tail_from = match w[1] {
+            1 => 9,  // BUFFER: FirstElement(2,3), NumElements(4), StructureByteStride(5), CounterOffsetInBytes(6,7), Flags(8); pad(9)
+            2 => 3,  // TEXTURE1D: MipSlice(2)
+            3 => 5,  // TEXTURE1DARRAY: MipSlice(2), FirstArraySlice(3), ArraySize(4)
+            4 => 4,  // TEXTURE2D: MipSlice(2), PlaneSlice(3)
+            5 => 6,  // TEXTURE2DARRAY: MipSlice(2), FirstArraySlice(3), ArraySize(4), PlaneSlice(5)
+            6 => 2,  // TEXTURE2DMS: UnusedField_NothingToDefine(2)
+            7 => 4,  // TEXTURE2DMSARRAY: FirstArraySlice(2), ArraySize(3)
+            8 => 5,  // TEXTURE3D: MipSlice(2), FirstWSlice(3), WSize(4)
+            _ => 10, // Unknown dimension: preserve union words
+        };
+        w[tail_from..].fill(0);
+    }
+    w
+}
+
+/// A placed view's normalized shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
-    rest[10..].copy_from_slice(&desc[12..]);
+    let key = crate::resource::placed_desc_key(resource);
+    let words = normalize_placed_view_desc(unordered, desc);
     (
-        (unordered, *resource, rest),
+        (unordered, key, words),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -719,11 +810,10 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
-    let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
+    let &(unordered, resource, words) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
-    desc[..10].copy_from_slice(&rest[..10]);
+    desc[..10].copy_from_slice(&words);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    desc[12..].copy_from_slice(&rest[10..]);
     Some(View::Placed(unordered, resource, desc))
 }
 
@@ -807,6 +897,13 @@ fn words_for(view: View) -> [u32; 2] {
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return placed_words(shape, address);
             }
+            let mut normalized = [0u32; 16];
+            normalized[..10].copy_from_slice(&shape.2);
+            (normalized[10], normalized[11]) = (address as u32, (address >> 32) as u32);
+            return VIEWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(View::Placed(shape.0, shape.1, normalized));
         }
         _ => {}
     }
@@ -1468,6 +1565,9 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
@@ -1477,6 +1577,10 @@ fn event_record(handle: u64, view: View) {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
     });
+    // Queued to drain via `mirror_now` -> `remake_now`, which forces an
+    // unconditional remake after the texture's copies run so a newly placed
+    // streamed texture sharing a normalized record key with a lingering
+    // released texture is never skipped (matching `placed_record`).
     crate::texevents::slot_written(handle);
 }
 
@@ -1530,7 +1634,13 @@ fn placed_record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
-    mirror(handle, host::By::Write);
+    // With placed view padding normalized (`shape_of`), a view of a texture
+    // placed where one of the same shape was gets the record that view had,
+    // so the slot would be taken for unchanged and keep the old texture's
+    // copy, which the old texture's release then makes null (black textures
+    // until something remakes the slot). Always remake the shader-visible
+    // host slot on create (or queue in `pending` before the host heap exists).
+    remake_now(handle, host::By::Write);
 }
 
 /// Device method.
@@ -1721,3 +1831,141 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_of_normalizes_srv_padding_union_tails_and_console_trailer() {
+        let mut resource = [0u32; 14];
+        for (i, w) in resource.iter_mut().enumerate() {
+            *w = 0x200 + i as u32;
+        }
+        let mut resource_dirty = resource;
+        resource_dirty[1] = 0xAAAA_BBBB;
+        resource_dirty[13] = 0xCCCC_DDDD;
+
+        // Test every SRV dimension: verify live words preserved and padding/tails zeroed.
+        let srv_cases: &[(u32, usize)] = &[
+            (1, 9),   // BUFFER
+            (2, 7),   // TEXTURE1D
+            (3, 9),   // TEXTURE1DARRAY
+            (4, 8),   // TEXTURE2D
+            (5, 10),  // TEXTURE2DARRAY
+            (6, 4),   // TEXTURE2DMS
+            (7, 6),   // TEXTURE2DMSARRAY
+            (8, 7),   // TEXTURE3D
+            (9, 7),   // TEXTURECUBE
+            (10, 9),  // TEXTURECUBEARRAY
+            (11, 6),  // RTAS
+        ];
+        for &(dim, live_end) in srv_cases {
+            let mut d1 = [0u32; 16];
+            for (i, w) in d1.iter_mut().enumerate() {
+                *w = 0x300 + i as u32;
+            }
+            d1[1] = dim;
+            d1[10] = 0x1234_5678;
+            d1[11] = 0x0000_0001;
+
+            let mut d2 = d1;
+            d2[3] = 0xDEAD_BEEF; // SRV alignment gap
+            for w in &mut d2[live_end..10] {
+                *w = 0xBAAD_F00D; // unused union tail
+            }
+            d2[12..16].fill(0xFEFE_FEFE); // console trailer
+
+            let (s1, a1) = shape_of(false, &resource, &d1);
+            let (s2, a2) = shape_of(false, &resource_dirty, &d2);
+            assert_eq!(s1, s2, "SRV dim {dim} shapes must match across garbage padding");
+            assert_eq!(a1, 0x0000_0001_1234_5678);
+            assert_eq!(a1, a2);
+            assert_eq!(s1.1[1], 0);
+            assert_eq!(s1.1[13], 0);
+            assert_eq!(s1.2[0], d1[0]);
+            assert_eq!(s1.2[1], dim);
+            assert_eq!(s1.2[2], d1[2]);
+            assert_eq!(s1.2[3], 0, "SRV dim {dim} word 3 padding must be 0");
+            for i in 4..live_end {
+                assert_eq!(s1.2[i], d1[i], "SRV dim {dim} live word {i} must be preserved");
+            }
+            for i in live_end..10 {
+                assert_eq!(s1.2[i], 0, "SRV dim {dim} tail word {i} must be 0");
+            }
+        }
+    }
+
+    #[test]
+    fn shape_of_normalizes_uav_union_tails_without_touching_word3() {
+        let resource = [1u32; 14];
+        let uav_cases: &[(u32, usize)] = &[
+            (1, 9), // BUFFER (FirstElement is words 2 & 3!)
+            (2, 3), // TEXTURE1D
+            (3, 5), // TEXTURE1DARRAY
+            (4, 4), // TEXTURE2D
+            (5, 6), // TEXTURE2DARRAY
+            (6, 2), // TEXTURE2DMS
+            (7, 4), // TEXTURE2DMSARRAY
+            (8, 5), // TEXTURE3D
+        ];
+        for &(dim, live_end) in uav_cases {
+            let mut d1 = [0u32; 16];
+            for (i, w) in d1.iter_mut().enumerate() {
+                *w = 0x400 + i as u32;
+            }
+            d1[1] = dim;
+            d1[10] = 0x8000_0000;
+            d1[11] = 0;
+
+            let mut d2 = d1;
+            for w in &mut d2[live_end..10] {
+                *w = 0xCAFE_1234;
+            }
+            d2[12..16].fill(0x7777_7777);
+
+            let (s1, a1) = shape_of(true, &resource, &d1);
+            let (s2, a2) = shape_of(true, &resource, &d2);
+            assert_eq!(s1, s2, "UAV dim {dim} shapes must match across garbage tails");
+            assert_eq!(a1, 0x8000_0000);
+            assert_eq!(a1, a2);
+            assert_eq!(s1.2[0], d1[0]);
+            assert_eq!(s1.2[1], dim);
+            for i in 2..live_end {
+                assert_eq!(s1.2[i], d1[i], "UAV dim {dim} live word {i} must be preserved");
+            }
+            for i in live_end..10 {
+                assert_eq!(s1.2[i], 0, "UAV dim {dim} tail word {i} must be 0");
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_placed_srvs_share_record_key_requiring_remake() {
+        let mut resource = [0u32; 14];
+        resource[0] = 3; // TEXTURE2D
+        resource[4] = 512;
+        resource[6] = 512;
+        resource[8] = 71; // BC1_UNORM
+        let mut d1 = [0u32; 16];
+        d1[0] = 71;
+        d1[1] = 4; // SRV TEXTURE2D
+        d1[2] = 0x1688;
+        d1[4] = 0;
+        d1[5] = 10;
+        d1[10] = 0x2000_0000;
+        d1[11] = 0x0000_0001;
+
+        let mut d2 = d1;
+        d2[3] = 0xDEAD_BEEF;
+        d2[8] = 0x1234_5678;
+        d2[12..16].fill(0xCAFE_BABE);
+
+        let w1 = words_for(View::Placed(false, resource, d1));
+        let w2 = words_for(View::Placed(false, resource, d2));
+        assert_eq!(
+            w1, w2,
+            "normalized placed SRVs at the same address produce identical record keys"
+        );
+    }
+}

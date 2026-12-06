@@ -7,6 +7,7 @@
 //! 2. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 3. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! 4. Whether Windows has less than 2 GiB of available commit headroom (RAM + pagefile).
 //!
 //! Set `XIAOHU_NO_ADVISOR=1` (or `VICTORY_NO_ADVISOR=1`) to silence advisor warnings.
 
@@ -19,6 +20,11 @@ pub const VRAM_8GB_BELOW_MB: u64 = 8_704;
 /// Upper bound (inclusive) for 10 GB VRAM cards (e.g. RTX 3080 10 GB), leaving
 /// 12 GB+ cards (e.g. RTX 4070 12,010 MB) completely untouched.
 pub const VRAM_10GB_MAX_MB: u64 = 10_500;
+
+/// Warn at startup when Windows has less than 2 GiB of available commit headroom
+/// (RAM + pagefile left, `MEMORYSTATUSEX::ullAvailPageFile`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const COMMIT_HEADROOM_WARN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Hardware snapshot detected at startup.
 #[derive(Debug, Default, Clone)]
@@ -67,6 +73,22 @@ pub fn vram_tier(force_8gb: bool, force_off: bool, vram_mb: Option<u64>) -> Vram
     }
 }
 
+/// Returns an actionable startup warning when Windows has less than 2 GiB of available
+/// commit headroom (`ullAvailPageFile`), or `None` when headroom is sufficient (or unknown).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn commit_headroom_warning(avail_commit_bytes: Option<u64>) -> Option<String> {
+    let bytes = avail_commit_bytes?;
+    if bytes >= COMMIT_HEADROOM_WARN_BYTES {
+        return None;
+    }
+    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    Some(format!(
+        "Low Windows commit headroom: only {gib:.1} GiB of RAM + pagefile commit left (under 2.0 GiB). \
+         Allocations may fail (0x8007000E) during loading. Close heavy background apps (browsers, overlays) \
+         and ensure Windows uses a system-managed pagefile on a drive with at least ~30 GB of free disk space."
+    ))
+}
+
 /// Detects physical RAM and primary hardware GPU VRAM (read-only, sub-millisecond).
 #[cfg(windows)]
 pub fn detect_hardware() -> HardwareInfo {
@@ -97,6 +119,19 @@ fn query_total_ram_mb() -> Option<u64> {
         return None;
     }
     Some(status.ullTotalPhys >> 20)
+}
+
+#[cfg(windows)]
+fn query_avail_commit_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: properly sized MEMORYSTATUSEX output struct.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPageFile == 0 {
+        return None;
+    }
+    Some(status.ullAvailPageFile)
 }
 
 #[cfg(windows)]
@@ -246,6 +281,12 @@ pub fn check() {
             xiaohu_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated])
         );
     }
+
+    // 3. Windows available commit / pagefile headroom check (< 2 GiB)
+    if let Some(warning) = commit_headroom_warning(query_avail_commit_bytes()) {
+        tracing::warn!("{warning}");
+        eprintln!("[Xiaohu advisor] {warning}");
+    }
 }
 
 #[cfg(not(windows))]
@@ -345,5 +386,27 @@ mod tests {
         assert_eq!(vram_tier(false, false, None), VramTier::Standard);
         assert_eq!(vram_tier(true, false, Some(24_576)), VramTier::Card8Gb);
         assert_eq!(vram_tier(true, true, Some(8_151)), VramTier::Standard);
+    }
+
+    #[test]
+    fn commit_headroom_warns_strictly_below_2_gib() {
+        assert_eq!(commit_headroom_warning(None), None);
+        assert_eq!(commit_headroom_warning(Some(COMMIT_HEADROOM_WARN_BYTES)), None);
+        assert_eq!(
+            commit_headroom_warning(Some(12 * 1024 * 1024 * 1024)),
+            None
+        );
+
+        let low = commit_headroom_warning(Some(300 << 20))
+            .expect("expected warning below 2 GiB commit headroom");
+        assert!(low.contains("0.3 GiB"), "{low}");
+        assert!(low.contains("system-managed pagefile"), "{low}");
+        assert!(low.contains("~30 GB"), "{low}");
+
+        let boundary = commit_headroom_warning(Some(COMMIT_HEADROOM_WARN_BYTES - 1));
+        assert!(boundary.is_some());
+
+        let zero = commit_headroom_warning(Some(0));
+        assert!(zero.is_some());
     }
 }

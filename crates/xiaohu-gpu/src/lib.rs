@@ -20,6 +20,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod ambient;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -89,6 +90,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod reflect_fast;
 pub mod reflex;
 pub mod regions;
 pub mod resource;

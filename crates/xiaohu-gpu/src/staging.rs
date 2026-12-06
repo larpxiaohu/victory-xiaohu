@@ -32,6 +32,10 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// Idle duration before surplus upload arenas are released (15 s).
+const ARENA_IDLE_US: u64 = 15_000_000;
+/// Minimum hot upload arenas retained even when idle.
+const MIN_HOT_ARENAS: usize = 2;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -56,11 +60,14 @@ struct Arena {
     /// The highest submission that took a piece of it: it is used again
     /// once that one has finished and nothing waits in it.
     sent_in: u64,
+    /// Last time this arena was used (`crate::host::now_us()`).
+    last_used_us: u64,
 }
 
 /// A user's arenas.
 pub(crate) struct Staging {
-    arenas: Vec<Arena>,
+    /// Indexed by stable arena slot; `None`: evicted idle arena slot ready for reuse.
+    arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -81,6 +88,33 @@ impl Staging {
         Staging { arenas: Vec::new(), current: None, name, made }
     }
 
+    /// Evicts completed, idle surplus arenas older than [`ARENA_IDLE_US`]
+    /// while keeping at least [`MIN_HOT_ARENAS`] hot arenas alive. Dropped via
+    /// `xiaohu-drop` so COM release never blocks under the caller's lock.
+    fn evict_idle(&mut self, finished: u64) {
+        let mut live = self.arenas.iter().filter(|slot| slot.is_some()).count();
+        if live <= MIN_HOT_ARENAS {
+            return;
+        }
+        let now = crate::host::now_us();
+        let current = self.current;
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if live <= MIN_HOT_ARENAS {
+                break;
+            }
+            let can_evict = slot.as_ref().is_some_and(|a| {
+                Some(i) != current
+                    && a.waiting == 0
+                    && a.sent_in <= finished
+                    && now.saturating_sub(a.last_used_us) >= ARENA_IDLE_US
+            });
+            if can_evict && let Some(evicted) = slot.take() {
+                live -= 1;
+                crate::host::drop_later(evicted.buffer);
+            }
+        }
+    }
+
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
     /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
     /// memory not yet made, what is wanted, which the caller makes with its
@@ -91,19 +125,33 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
+        let finished = crate::host::finished();
+        self.evict_idle(finished);
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
-            let finished = crate::host::finished();
+        let need_new = self
+            .current
+            .is_none_or(|i| self.arenas.get(i).and_then(Option::as_ref).is_none_or(|a| a.used + piece > ARENA));
+        if need_new {
             let current = self.current;
+            // Prefer the most recently used free arena so burst spares stay
+            // untouched and age out cleanly after [`ARENA_IDLE_US`].
             let free = self
                 .arenas
                 .iter()
                 .enumerate()
-                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+                .filter_map(|(i, slot)| {
+                    let a = slot.as_ref()?;
+                    (Some(i) != current && a.waiting == 0 && a.sent_in <= finished)
+                        .then_some((a.last_used_us, i))
+                })
+                .max_by_key(|&(last_used, _)| last_used)
+                .map(|(_, i)| i);
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].used = 0;
+            if let Some(a) = self.arenas[i].as_mut() {
+                a.used = 0;
+            }
             self.current = Some(i);
         }
         Ok(self.cut_current(piece))
@@ -127,10 +175,30 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
+        let arena = Arena {
+            buffer: made.buffer,
+            data: made.data,
+            used: 0,
+            waiting: 0,
+            sent_in: 0,
+            last_used_us: crate::host::now_us(),
+        };
+        let idx = match self.arenas.iter().position(Option::is_none) {
+            Some(i) => {
+                self.arenas[i] = Some(arena);
+                i
+            }
+            None => {
+                self.arenas.push(Some(arena));
+                self.arenas.len() - 1
+            }
+        };
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
-            self.current = Some(self.arenas.len() - 1);
+        let need_new = self
+            .current
+            .is_none_or(|i| self.arenas.get(i).and_then(Option::as_ref).is_none_or(|a| a.used + piece > ARENA));
+        if need_new {
+            self.current = Some(idx);
         }
         Ok(self.cut_current(piece))
     }
@@ -153,10 +221,11 @@ impl Staging {
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
-        let a = &mut self.arenas[i];
+        let a = self.arenas[i].as_mut().expect("current arena is live");
         let at = a.used;
         a.used += piece;
         a.waiting += 1;
+        a.last_used_us = crate::host::now_us();
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
@@ -165,10 +234,15 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(i) = arena {
-            let a = &mut self.arenas[i];
+        if let Some(i) = arena
+            && let Some(Some(a)) = self.arenas.get_mut(i)
+        {
             a.waiting = a.waiting.saturating_sub(1);
             a.sent_in = a.sent_in.max(number);
+            a.last_used_us = crate::host::now_us();
+        }
+        if self.arenas.len() > MIN_HOT_ARENAS {
+            self.evict_idle(crate::host::finished());
         }
     }
 }

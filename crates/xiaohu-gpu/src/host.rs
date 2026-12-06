@@ -830,36 +830,75 @@ enum DropWork {
 
 struct DropGrave {
     tx: Mutex<std::sync::mpsc::Sender<DropWork>>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl DropGrave {
     fn spawn() -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<DropWork>();
+        let pending_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_pending = std::sync::Arc::clone(&pending_count);
         let spawned = std::thread::Builder::new().name("xiaohu-drop".into()).spawn(move || {
             xiaohu_tracy::thread_name("xiaohu-drop");
-            #[cfg(windows)]
-            {
-                use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                };
-                // SAFETY: current thread handle with a standard Win32 priority constant.
-                unsafe {
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-            }
+            xiaohu_core::threads::hint_background();
+            const BOOST_HIGH: usize = 64;
+            const BOOST_LOW: usize = 32;
             const PACE_CHUNK: usize = 16;
+
+            fn set_drop_priority(boosted: bool) {
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        THREAD_PRIORITY_NORMAL,
+                    };
+                    let prio = if boosted {
+                        THREAD_PRIORITY_NORMAL
+                    } else {
+                        THREAD_PRIORITY_BELOW_NORMAL
+                    };
+                    // SAFETY: current thread handle with a standard Win32 priority constant.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), prio);
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = boosted;
+            }
+
+            let mut boosted = false;
+            set_drop_priority(false);
+            let mut update_boost = |backlog: usize| -> bool {
+                if !boosted && backlog > BOOST_HIGH {
+                    boosted = true;
+                    set_drop_priority(true);
+                } else if boosted && backlog < BOOST_LOW {
+                    boosted = false;
+                    set_drop_priority(false);
+                }
+                boosted
+            };
+
             let mut dropped_in_chunk = 0usize;
             while let Ok(first) = rx.recv() {
                 let mut pending = Some(first);
                 while let Some(work) = pending.take() {
+                    let _ = update_boost(worker_pending.load(Ordering::Acquire));
                     match work {
                         DropWork::One(item) => {
                             let _zone = xiaohu_tracy::zone!("drop: paced bury", "1");
                             drop(item);
-                            dropped_in_chunk += 1;
-                            if dropped_in_chunk >= PACE_CHUNK {
+                            let left = worker_pending
+                                .fetch_sub(1, Ordering::AcqRel)
+                                .saturating_sub(1);
+                            if update_boost(left) {
                                 dropped_in_chunk = 0;
-                                std::thread::yield_now();
+                            } else {
+                                dropped_in_chunk += 1;
+                                if dropped_in_chunk >= PACE_CHUNK {
+                                    dropped_in_chunk = 0;
+                                    std::thread::yield_now();
+                                }
                             }
                         }
                         DropWork::Batch(batch) => {
@@ -867,11 +906,18 @@ impl DropGrave {
                             let mut iter = batch.into_iter();
                             while let Some(item) = iter.next() {
                                 drop(item);
-                                dropped_in_chunk += 1;
-                                if dropped_in_chunk >= PACE_CHUNK {
+                                let left = worker_pending
+                                    .fetch_sub(1, Ordering::AcqRel)
+                                    .saturating_sub(1);
+                                if update_boost(left) {
                                     dropped_in_chunk = 0;
-                                    if iter.len() > 0 {
-                                        std::thread::yield_now();
+                                } else {
+                                    dropped_in_chunk += 1;
+                                    if dropped_in_chunk >= PACE_CHUNK {
+                                        dropped_in_chunk = 0;
+                                        if iter.len() > 0 {
+                                            std::thread::yield_now();
+                                        }
                                     }
                                 }
                             }
@@ -879,11 +925,12 @@ impl DropGrave {
                     }
                     pending = rx.try_recv().ok();
                 }
+                let _ = update_boost(worker_pending.load(Ordering::Acquire));
                 dropped_in_chunk = 0;
             }
         });
         match spawned {
-            Ok(_) => Some(Self { tx: Mutex::new(tx) }),
+            Ok(_) => Some(Self { tx: Mutex::new(tx), pending: pending_count }),
             Err(e) => {
                 tracing::warn!(error = %e, "retired drops: could not start xiaohu-drop thread; dropping inline");
                 None
@@ -896,7 +943,13 @@ fn send_to_grave(work: DropWork) {
     static GRAVE: OnceLock<Option<DropGrave>> = OnceLock::new();
     let grave = GRAVE.get_or_init(DropGrave::spawn);
     if let Some(grave) = grave {
+        let count = match &work {
+            DropWork::One(_) => 1,
+            DropWork::Batch(batch) => batch.len(),
+        };
+        grave.pending.fetch_add(count, Ordering::Release);
         if let Err(err) = grave.tx.lock().unwrap_or_else(|e| e.into_inner()).send(work) {
+            grave.pending.fetch_sub(count, Ordering::AcqRel);
             drop(err.0);
         }
     } else {
@@ -2588,7 +2641,9 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    if crate::cardmem::may_place(size)
+        && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
+    {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -6324,11 +6379,17 @@ impl Host {
         WATCH.call_once(|| {
             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let name = format!("xiaohu-card-clock-{}", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
+                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || {
+                    xiaohu_core::threads::hint_background();
+                    card_clock_watch(clock, queue);
+                }) {
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
                 }
                 let name = format!("xiaohu-card-clock-{}-held", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
+                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || {
+                    xiaohu_core::threads::hint_background();
+                    card_clock_held(clock, queue);
+                }) {
                     tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
                 }
             }
@@ -9837,6 +9898,12 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                fail(format_args!(
+                    "a host command list did not close ({e}): system RAM or Windows pagefile commit is exhausted \
+                     (lower Texture Quality in the F1 menu, close other applications, or increase the Windows pagefile size)"
+                ));
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -12184,25 +12251,27 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// Effective DXGI swap chain back-buffer count (`2..=4`): defaults to 3
-/// (triple buffering) to prevent DWM flip-queue stalls on `Present`, while
-/// honouring `VICTORY_SWAP_BUFFERS` / `XIAOHU_SWAP_BUFFERS` via
-/// [`crate::frame::pacing::swap_buffers`].
+/// Effective DXGI swap chain back-buffer count (`2..=4`): defaults to 4 when
+/// frame generation is requested (`crate::dlssfg::asked() > 0`) to avoid DXGI
+/// flip-queue starvation across 2x+ FG `Present()` bursts, or 3 (triple
+/// buffering) when FG is off, while honouring `VICTORY_SWAP_BUFFERS` /
+/// `XIAOHU_SWAP_BUFFERS` via [`crate::frame::pacing::swap_buffers`].
 fn swap_buffer_count() -> u32 {
-    static COUNT: OnceLock<u32> = OnceLock::new();
-    *COUNT.get_or_init(|| {
-        let env_set = std::env::var_os("VICTORY_SWAP_BUFFERS").is_some()
-            || std::env::var_os("XIAOHU_SWAP_BUFFERS").is_some();
-        let configured = crate::frame::pacing::swap_buffers();
-        if env_set {
-            configured
-        } else {
-            configured.max(3).clamp(
-                crate::frame::pacing::MIN_SWAP_BUFFERS,
-                crate::frame::pacing::MAX_SWAP_BUFFERS,
-            )
-        }
-    })
+    static ENV_SET: OnceLock<bool> = OnceLock::new();
+    let env_set = *ENV_SET.get_or_init(|| {
+        std::env::var_os("VICTORY_SWAP_BUFFERS").is_some()
+            || std::env::var_os("XIAOHU_SWAP_BUFFERS").is_some()
+    });
+    let configured = crate::frame::pacing::swap_buffers();
+    if env_set {
+        configured
+    } else {
+        let default_count = if crate::dlssfg::asked() > 0 { 4 } else { 3 };
+        configured.max(default_count).clamp(
+            crate::frame::pacing::MIN_SWAP_BUFFERS,
+            crate::frame::pacing::MAX_SWAP_BUFFERS,
+        )
+    }
 }
 
 /// Whether periodic 1 s / 5 s [`Meter::frame`] telemetry and logging runs on
@@ -12770,6 +12839,7 @@ impl Meter {
                 let _ = std::thread::Builder::new()
                     .name("xiaohu-caption".into())
                     .spawn(|| {
+                        xiaohu_core::threads::hint_background();
                         loop {
                             let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                             match next {

@@ -56,6 +56,45 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+/// Pure parser for [`movrel_waterfalls`]: default ON unless `0`/`off`/`false`
+/// (case-insensitive), checking `XIAOHU_MOVREL_WATERFALL` before
+/// `VICTORY_MOVREL_WATERFALL`.
+fn parse_movrel_waterfalls(
+    xiaohu: Option<&std::ffi::OsStr>,
+    victory: Option<&std::ffi::OsStr>,
+) -> bool {
+    let Some(raw) = xiaohu.or(victory).and_then(|s| s.to_str()) else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false"
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MOVREL_WATERFALL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether waterfall loops over an M0 register index are proven and collapsed
+/// to one pass per lane (`XIAOHU_MOVREL_WATERFALL` / `VICTORY_MOVREL_WATERFALL`,
+/// default ON; `0`/`off`/`false` disables).
+fn movrel_waterfalls() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MOVREL_WATERFALL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_movrel_waterfalls(
+            std::env::var_os("XIAOHU_MOVREL_WATERFALL").as_deref(),
+            std::env::var_os("VICTORY_MOVREL_WATERFALL").as_deref(),
+        )
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -362,6 +401,54 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        }
+    }
+    // Waterfall loops over an M0 register index: the compiler loops
+    // `v_readfirstlane_b32 sX, vI; v_cmp_eq vcc, sX, vI; s_and_saveexec;
+    // s_mov m0, sX; v_movrel*; exec ^= saved; s_cbranch_execnz` until every
+    // lane has performed its own indexed register move. Lowered per lane, M0
+    // can be each lane's own index: proven by `waterfall`, one pass serves
+    // every lane instead of looping once per distinct index across the whole
+    // register range. Unproven loops fall back unchanged.
+    if movrel_waterfalls() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none()
+                    || t.defs[x.0 as usize].is_none_or(|at| at.0 != b)
+                {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
+            reads.sort_unstable();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                for cmp in proof.compares {
+                    if !out.waterfall.compares.contains(&cmp) {
+                        out.waterfall.compares.push(cmp);
+                    }
+                }
+                for r in proof.reads {
+                    if !out.waterfall.reads.contains(&r) {
+                        out.waterfall.reads.push(r);
+                    }
+                }
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();
@@ -2450,5 +2537,162 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         247 => float(-4.0),
         248 => Some(0x3E22_F983),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    const VCC_LO: u32 = 106;
+    const M0_REG: u32 = 124;
+    const EXEC_LO: u32 = 126;
+
+    fn vgpr(n: u32) -> u32 {
+        256 + n
+    }
+    fn sop1(op: u32, sdst: u32, src0: u32) -> u32 {
+        0xBE80_0000 | (sdst << 16) | (op << 8) | src0
+    }
+    fn sop2(op: u32, sdst: u32, src0: u32, src1: u32) -> u32 {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (src1 << 8) | src0
+    }
+    fn sopp(op: u32, imm16: i16) -> u32 {
+        0xBF80_0000 | (op << 16) | u32::from(imm16 as u16)
+    }
+    fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+    }
+    fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        0x7C00_0000 | (op << 17) | (vsrc1 << 9) | src0
+    }
+
+    struct MovrelGuard(Option<bool>);
+
+    impl MovrelGuard {
+        fn set(on: bool) -> Self {
+            Self(TEST_MOVREL_WATERFALL.replace(Some(on)))
+        }
+    }
+
+    impl Drop for MovrelGuard {
+        fn drop(&mut self) {
+            TEST_MOVREL_WATERFALL.set(self.0);
+        }
+    }
+
+    fn track_words(words: &[u32]) -> (Program, Resources) {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 16).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let res = track(&p, &[], HwStage::Cs, Some(&st)).expect("resource::track");
+        (p, res)
+    }
+
+    /// Standard wave32 M0 waterfall loop around a single `v_movrel*` instruction.
+    fn movrel_loop_words(cmp_inst: u32, m0_src: u32, movrel_inst: u32, retry_inst: u32) -> Vec<u32> {
+        let mut w = vec![
+            sop1(0x03, 20, EXEC_LO), // s_mov_b32 s20, exec_lo
+        ];
+        let loop_start = w.len();
+        w.push(vop1(0x02, 16, vgpr(0))); // v_readfirstlane_b32 s16, v0
+        w.push(cmp_inst); // v_cmp_eq_u32 vcc_lo, s16, v0
+        w.push(sop1(0x3C, 18, VCC_LO)); // s_and_saveexec_b32 s18, vcc_lo
+        w.push(sop1(0x03, M0_REG, m0_src)); // s_mov_b32 m0, sX
+        w.push(movrel_inst); // v_movreld_b32 / v_movrels_b32
+        w.push(retry_inst); // s_xor_b32 exec_lo, exec_lo, s18
+        let br = w.len();
+        let rel = (loop_start as isize - (br as isize + 1)) as i16;
+        w.push(sopp(0x09, rel)); // s_cbranch_execnz loop_start
+        w.push(sop1(0x03, EXEC_LO, 20)); // s_mov_b32 exec_lo, s20
+        w.push(sopp(0x01, 0)); // s_endpgm
+        w
+    }
+
+    #[test]
+    fn parse_movrel_waterfalls_handles_aliases_and_disable_tokens() {
+        let os = OsStr::new;
+        assert!(parse_movrel_waterfalls(None, None));
+        for off in ["0", "off", "OFF", "false", "False", " 0 ", " false "] {
+            assert!(!parse_movrel_waterfalls(Some(os(off)), None), "xiaohu={off:?}");
+            assert!(!parse_movrel_waterfalls(None, Some(os(off))), "victory={off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "True", " 1 "] {
+            assert!(parse_movrel_waterfalls(Some(os(on)), None), "xiaohu={on:?}");
+            assert!(parse_movrel_waterfalls(None, Some(os(on))), "victory={on:?}");
+        }
+        // XIAOHU_MOVREL_WATERFALL overrides VICTORY_MOVREL_WATERFALL.
+        assert!(!parse_movrel_waterfalls(Some(os("0")), Some(os("1"))));
+        assert!(parse_movrel_waterfalls(Some(os("1")), Some(os("0"))));
+    }
+
+    #[test]
+    fn movrel_waterfall_proves_m0_readfirstlane_loops_and_respects_toggle() {
+        let _on = MovrelGuard::set(true);
+        let cmp_ok = vopc(0xC2, 16, 0); // v_cmp_eq_u32 vcc_lo, s16, v0
+        let retry_ok = sop2(0x12, EXEC_LO, EXEC_LO, 18); // s_xor_b32 exec_lo, exec_lo, s18
+
+        // Both v_movreld_b32 (indexed destination) and v_movrels_b32 (indexed source) prove.
+        for movrel_inst in [
+            vop1(0x42, 4, vgpr(1)), // v_movreld_b32 v4, v1
+            vop1(0x43, 3, vgpr(4)), // v_movrels_b32 v3, v4
+        ] {
+            let words = movrel_loop_words(cmp_ok, 16, movrel_inst, retry_ok);
+            let (p, res) = track_words(&words);
+            let rfl_val = p.blocks[1].insts[0]
+                .write(Reg::S(16))
+                .expect("v_readfirstlane_b32 writes s16");
+            assert_eq!(
+                res.waterfall.compares,
+                vec![(1, 1)],
+                "proven v_movrel* M0 waterfall must record compare site"
+            );
+            assert_eq!(
+                res.waterfall.reads,
+                vec![rfl_val],
+                "proven v_movrel* M0 waterfall must record v_readfirstlane_b32 result"
+            );
+        }
+
+        // Disabling via XIAOHU_MOVREL_WATERFALL=0 leaves the loop uncollapsed.
+        let _off = MovrelGuard::set(false);
+        let words = movrel_loop_words(cmp_ok, 16, vop1(0x42, 4, vgpr(1)), retry_ok);
+        let (_, res) = track_words(&words);
+        assert!(res.waterfall.compares.is_empty());
+        assert!(res.waterfall.reads.is_empty());
+    }
+
+    #[test]
+    fn movrel_waterfall_leaves_unproven_loops_uncollapsed() {
+        let _on = MovrelGuard::set(true);
+        let cmp_ok = vopc(0xC2, 16, 0); // v_cmp_eq_u32 vcc_lo, s16, v0
+        let retry_ok = sop2(0x12, EXEC_LO, EXEC_LO, 18); // s_xor_b32 exec_lo, exec_lo, s18
+        let movreld = vop1(0x42, 4, vgpr(1)); // v_movreld_b32 v4, v1
+
+        // 1. Compare checks a different VGPR (v1 instead of v0).
+        let wrong_vgpr = movrel_loop_words(vopc(0xC2, 16, 1), 16, movreld, retry_ok);
+        let (_, res) = track_words(&wrong_vgpr);
+        assert!(res.waterfall.compares.is_empty());
+        assert!(res.waterfall.reads.is_empty());
+
+        // 2. Compare uses `<` (`v_cmp_lt_u32`) instead of `==`.
+        let wrong_pred = movrel_loop_words(vopc(0xC1, 16, 0), 16, movreld, retry_ok);
+        let (_, res) = track_words(&wrong_pred);
+        assert!(res.waterfall.compares.is_empty());
+        assert!(res.waterfall.reads.is_empty());
+
+        // 3. M0 comes from an input SGPR (s0) rather than `v_readfirstlane_b32`.
+        let non_rfl_m0 = movrel_loop_words(cmp_ok, 0, movreld, retry_ok);
+        let (_, res) = track_words(&non_rfl_m0);
+        assert!(res.waterfall.compares.is_empty());
+        assert!(res.waterfall.reads.is_empty());
+
+        // 4. Retry mask fails to clear already-serviced lanes (`exec_lo = s18`).
+        let bad_retry = movrel_loop_words(cmp_ok, 16, movreld, sop1(0x03, EXEC_LO, 18));
+        let (_, res) = track_words(&bad_retry);
+        assert!(res.waterfall.compares.is_empty());
+        assert!(res.waterfall.reads.is_empty());
     }
 }

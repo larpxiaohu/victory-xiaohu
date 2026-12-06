@@ -32,6 +32,84 @@ thread_local! {
     /// A test's choice for [`bvh_miss`] when [`crate::emit::hw_rt`] is off.
     pub(in crate::emit) static TEST_MISS: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// A test's choice for [`bvh_miss_shade`] when [`crate::emit::hw_rt`] is off.
+    pub(in crate::emit) static TEST_SHADE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// Whether the program being translated traces shadow rays and its unlifted
+    /// node tests answer as occluding geometry ([`occlusion_program`]); scoped
+    /// per container by [`with_program`].
+    pub(in crate::emit) static OCCLUSION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The pointer a box of a shadow program gives as its one child under
+/// [`OCCLUSION`]: a triangle (kind 0) one node past the structure's start,
+/// non-zero so the title's walk treats it as a valid child.
+pub(in crate::emit) const OCCLUDER: u32 = 8;
+
+/// Where along the ray the stand-in triangle is hit: just short of the ray's
+/// end, past its start and never at infinity.
+pub(in crate::emit) const OCCLUDER_AT: f32 = 0.996;
+
+/// Pure decision for [`bvh_miss_shade`], for unit testing.
+pub(in crate::emit) fn bvh_miss_shade_for(
+    hw_rt: bool,
+    xiaohu: Option<&std::ffi::OsStr>,
+    victory: Option<&std::ffi::OsStr>,
+) -> bool {
+    if hw_rt {
+        return false;
+    }
+    let val = xiaohu.or(victory);
+    val.and_then(|s| s.to_str()).is_some_and(|s| s.trim() == "1")
+}
+
+/// Whether shadow ray programs (`CS_RaytraceShadows*`) answer unlifted BVH node
+/// tests as occluding geometry while [`bvh_miss`] is active and [`crate::emit::hw_rt`]
+/// is off (`XIAOHU_BVH_MISS_SHADE` / `VICTORY_BVH_MISS_SHADE`: strictly opt-in via
+/// `"1"` when `!hw_rt()`, default OFF; always OFF when `hw_rt()` is enabled).
+pub(in crate::emit) fn bvh_miss_shade() -> bool {
+    if crate::emit::hw_rt() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bvh_miss_shade_for(
+            false,
+            std::env::var_os("XIAOHU_BVH_MISS_SHADE").as_deref(),
+            std::env::var_os("VICTORY_BVH_MISS_SHADE").as_deref(),
+        )
+    })
+}
+
+/// Whether a container holds a shadow ray-tracing program (`CS_RaytraceShadows*`)
+/// whose rays mark occlusion only on triangle hits (returning unoccluded white
+/// dot grids indoors when all BVH tests miss).
+pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RaytraceShadows";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// RAII guard restoring [`OCCLUSION`] after translating a container.
+pub(in crate::emit) struct OcclusionGuard(bool);
+
+impl Drop for OcclusionGuard {
+    fn drop(&mut self) {
+        OCCLUSION.set(self.0);
+    }
+}
+
+/// Scopes [`OCCLUSION`] for translating `container`.
+pub(in crate::emit) fn with_program(container: &[u8]) -> OcclusionGuard {
+    let on = bvh_miss_shade() && occlusion_program(container);
+    OcclusionGuard(OCCLUSION.replace(on))
 }
 
 /// Whether an unlifted `image_bvh*_intersect_ray` short-circuits to a miss
@@ -150,6 +228,37 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if !crate::emit::hw_rt() && OCCLUSION.get() && bvh_miss() {
+            // Shadow rays while HW RT is off (`XIAOHU_BVH_MISS_SHADE` /
+            // `VICTORY_BVH_MISS_SHADE`): answer as occluding geometry so shadow
+            // rays in shade do not read as lit and create white-dot grids indoors.
+            // A box enters one child (`OCCLUDER`), a triangle hits just short of
+            // the ray's end (`OCCLUDER_AT`), and other node kinds miss. Nothing is
+            // read from title memory.
+            let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+            let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+            let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+            let far = self.s.m.f32(1e38f32.to_bits());
+            let near = self.s.m.cmp(c, pred::OLT, t, far);
+            let t = self.s.m.select(c, near, t, far);
+            let t = self.as_int(t);
+            let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+            let child = self.s.m.i32(OCCLUDER);
+            let boxes = [child, none, none, none];
+            let triangle = [t, hit[0], hit[1], hit[2]];
+            for k in 0..4 {
+                let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+                let r = self.s.m.select(c, is_box, boxes[k], leaf);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         if bvh_miss() {
             // Unlifted node test: a box enters no child (`bvh::NONE`), anything
             // else is a triangle miss (`bvh::MISS`). Nothing is read, and

@@ -434,10 +434,18 @@ float box_d2(Box bx, float3 p)
     return d2;
 }
 
-// The quad's u, v in a uniform loop: at quad lanes 0, 1, 2 (each lane projected at its
-// own position, matching c4183d3cbee28e8e, so failed-box neighbors do not inject huge
-// world-space coordinates into SampleGrad derivatives).
-struct QuadUV { float2 l0, l1, l2; };
+// The quad's lanes 0, 1, 2 in a uniform loop, for one decal: whether each is in the loop, and its u, v
+// there (a lane in the loop, inside the decal's box or not, gives the coordinate at its own position;
+// one outside the target gives the reading thread's own coordinate).
+struct QuadUV { bool i0, i1, i2; float2 l0, l1, l2; };
+
+bool quad_live(uint j) { return (lane_flags[j] & LIVE) != 0u; }
+float2 quad_uv(Projection m, uint j, float2 own) { return quad_live(j) ? project(m, lane_pos[j]) : own; }
+
+float2 quad_coord(bool live, float2 uv, float2 own, float2 off, float2 scale)
+{
+    return live ? coord(uv, off, scale) : own;
+}
 
 // A sample of a decal texture (descriptor word `w`, the console's heap byte w << 5) at the coordinate the
 // lane computed from (u, v): with the quad's coarse derivatives in a uniform loop, at level 0 in another.
@@ -446,9 +454,9 @@ float4 decal_sample(uint w, float2 uv, float2 off, float2 scale, bool uniform_lo
     Texture2D<float4> t = tex(heap_slot(w << 5u));
     precise float2 c = coord(uv, off, scale);
     [branch] if (uniform_loop) {
-        precise float2 c0 = coord(q.l0, off, scale);
-        precise float2 gx = coord(q.l1, off, scale) - c0;
-        precise float2 gy = coord(q.l2, off, scale) - c0;
+        precise float2 c0 = quad_coord(q.i0, q.l0, c, off, scale);
+        precise float2 gx = quad_coord(q.i1, q.l1, c, off, scale) - c0;
+        precise float2 gy = quad_coord(q.i2, q.l2, c, off, scale) - c0;
         return t.SampleGrad(decal_sampler, c, gx, gy);
     }
     return t.SampleLevel(decal_sampler, c, 0.0f);
@@ -526,11 +534,10 @@ void apply_decal(Common g, Pixel p, uint d, inout Blend acc)
     precise float dvy = mad(-R.w, dby, -uv.y);   // v51
 
     QuadUV q;
-    q.l0 = uv; q.l1 = uv; q.l2 = uv;
+    q.i0 = false; q.i1 = false; q.i2 = false; q.l0 = uv; q.l1 = uv; q.l2 = uv;
     [branch] if (g.all_in) {
-        q.l0 = project(pr, quad_pos(p.quad, p.pos));
-        q.l1 = project(pr, quad_pos(p.quad + 1u, p.pos));
-        q.l2 = project(pr, quad_pos(p.quad + 2u, p.pos));
+        q.i0 = quad_live(p.quad); q.i1 = quad_live(p.quad + 1u); q.i2 = quad_live(p.quad + 2u);
+        q.l0 = quad_uv(pr, p.quad, uv); q.l1 = quad_uv(pr, p.quad + 1u, uv); q.l2 = quad_uv(pr, p.quad + 2u, uv);
     }
 
     // 0x2048-0x2148, 0x2190-0x21a8: the colour.
@@ -1089,26 +1096,26 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     precise float u9 = mul_legacy(rv, s4p);
     precise float u22 = mad(-cb_, acc.a20, w22);
     ol = mad(ox2, ox2, ol);
-    u12 = sqrt(u12);
+    u12 = sqrt(max(u12, 0.0f));
     u9 = min(asfloat(0x3e3851ecu), u9);
     ol = mad(oz_, oz_, ol);
-    u2 = sqrt(u2);
+    u2 = sqrt(max(u2, 0.0f));
     precise float f8 = blend_ok ? pv8 : 0.0f;
-    precise float u13 = sqrt(u22);
+    precise float u13 = sqrt(max(u22, 0.0f));
     precise float u21 = 1.0f - u12;
-    precise float u14 = sqrt(u9);
+    precise float u14 = sqrt(max(u9, 0.0f));
     u2 = 1.0f - u2;
     precise float orr = rsqrt(ol);
     precise float u9b = 1.0f - u13;
-    precise float o12 = sqrt(u2);
+    precise float o12 = sqrt(max(u2, 0.0f));
     precise float u2b = u14 + acc.a11;
     precise float h14 = 0.5f * oz_;
     precise float h18 = 0.5f * orr;
-    precise float o9 = sqrt(u9b);
+    precise float o9 = sqrt(max(u9b, 0.0f));
     precise float o11 = saturate(1.0f - u2b);
     precise float enc_z = mad(h14, orr, 0.5f);   // v2
     precise float enc_y = mad(h18, oy2, 0.5f);   // v3
-    precise float o13 = sqrt(u21);
+    precise float o13 = sqrt(max(u21, 0.0f));
     precise float enc_x = mad(h18, ox2, 0.5f);   // v4
 
     // 0x31b0-0x3344: the six targets, read and written in place.

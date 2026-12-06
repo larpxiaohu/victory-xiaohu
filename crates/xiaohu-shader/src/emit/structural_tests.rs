@@ -2,7 +2,7 @@
 //! - `v_mul_legacy_f32` and `v_cube*_f32` denormal-as-zero lowering
 //! - Double back-edge `LaneExit::Branch` loop counter guarding
 //! - Structural POPS / ROV support (`SPI_SHADER_PGM_RSRC2_PS` bit 25 + `DB_SHADER_CONTROL` bit 16)
-//! - Colour-MRT float exports pass through directly (avoiding black-core HDR clamping artifacts)
+//! - Strictly finite-only colour-MRT export scrub (`NaN -> +0.0`, `±Inf -> ±65504.0`, toggleable)
 //! - 32 KiB D3D12 LDS Wave32 budget enforcement (`OWN_BARRIERS`, `local_waves`, `batch_slots`)
 //! - Structural negated `ds_add[_rtn]_u32` CAS-loop lowering (`lds_exchanged_add`)
 //! - Guarded `ds_read`, `ds_swizzle_b32`, and `first_thread_init`
@@ -450,13 +450,43 @@ fn pops_rov_pixel_shader_lowers_with_ordered_views_and_rejects_without_flag() {
     );
 }
 
+struct NanScrub(Option<bool>);
+impl NanScrub {
+    fn set(on: bool) -> Self {
+        Self(super::TEST_NAN_SCRUB.replace(Some(on)))
+    }
+}
+impl Drop for NanScrub {
+    fn drop(&mut self) {
+        super::TEST_NAN_SCRUB.set(self.0);
+    }
+}
+
+struct HostMinWave(Option<u32>);
+impl HostMinWave {
+    fn set(w: u32) -> Self {
+        Self(lower::TEST_HOST_MIN_WAVE.replace(Some(w)))
+    }
+}
+impl Drop for HostMinWave {
+    fn drop(&mut self) {
+        lower::TEST_HOST_MIN_WAVE.set(self.0);
+    }
+}
+
 #[test]
-fn color_mrt_exports_pass_through_cleanly() {
+fn color_mrt_scrub_is_finite_only_and_toggleable() {
+    use std::ffi::OsStr;
     let _hw = HostWave::set(32);
 
-    // 1. 4-channel float SV_Target0 vs 4-channel uint SV_Target0 (identical GFX10 code):
-    //    both emit compact direct `storeOutput` without synthetic NaN/Inf clamping that
-    //    can punch black cores into bright HDR lights.
+    // Env toggle precedence: default ON, `"0"` disables, `XIAOHU_NAN_SCRUB` precedes `VICTORY_NAN_SCRUB`.
+    assert!(super::nan_scrub_for(None, None));
+    assert!(super::nan_scrub_for(Some(OsStr::new("1")), None));
+    assert!(!super::nan_scrub_for(Some(OsStr::new("0")), None));
+    assert!(!super::nan_scrub_for(None, Some(OsStr::new("0"))));
+    assert!(super::nan_scrub_for(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+    assert!(!super::nan_scrub_for(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+
     let mut w4 = vec![
         vop1(0x01, 0, 0),
         vop1(0x01, 1, 1),
@@ -465,26 +495,71 @@ fn color_mrt_exports_pass_through_cleanly() {
     ];
     w4.extend(exp_inst(0, 0xF, true, true, [0, 1, 2, 3]));
     w4.push(sopp(0x01, 0));
-    let mut l4_f = lower_native(&ps_native(&w4, 4 << 1, 0), vec![sv_target(4, 9)])
-        .expect("4-ch float MRT lowers");
-    let mut l4_u = lower_native(&ps_native(&w4, 4 << 1, 0), vec![sv_target(4, 1)])
-        .expect("4-ch uint MRT lowers");
-    assert!(
-        l4_f.dxil.len().abs_diff(l4_u.dxil.len()) < 64,
-        "4-ch float colour MRT should pass through directly (len {} vs uint {})",
-        l4_f.dxil.len(),
-        l4_u.dxil.len()
-    );
-    validate_dxil(&mut l4_f.dxil);
-    validate_dxil(&mut l4_u.dxil);
 
-    // 2. Depth export (`exp mrtd`, target = 8) lowers cleanly and validates:
-    let mut wd = vec![vop1(0x01, 0, 0)];
-    wd.extend(exp_inst(8, 0x1, true, true, [0, 0, 0, 0]));
-    wd.push(sopp(0x01, 0));
-    let mut ld = lower_native(&ps_native(&wd, 4 << 1, 1), vec![sv_depth()])
-        .expect("depth export lowers");
-    validate_dxil(&mut ld.dxil);
+    // 1. Default ON: 4-channel float SV_Target0 emits bitwise finite-only NaN/Inf scrub;
+    //    4-channel uint SV_Target0 does not.
+    {
+        let _scrub = NanScrub::set(true);
+        let mut l4_f = lower_native(&ps_native(&w4, 4 << 1, 0), vec![sv_target(4, 9)])
+            .expect("4-ch float MRT lowers");
+        let mut l4_u = lower_native(&ps_native(&w4, 4 << 1, 0), vec![sv_target(4, 1)])
+            .expect("4-ch uint MRT lowers");
+        assert!(
+            l4_f.dxil.len() > l4_u.dxil.len() + 100,
+            "4-ch float colour MRT must emit finite-only scrub (len {} vs uint {})",
+            l4_f.dxil.len(),
+            l4_u.dxil.len()
+        );
+        validate_dxil(&mut l4_f.dxil);
+        validate_dxil(&mut l4_u.dxil);
+
+        // 1-channel float mask MRT must NOT be scrubbed:
+        let mut w1 = vec![vop1(0x01, 0, 0)];
+        w1.extend(exp_inst(0, 0x1, true, true, [0, 0, 0, 0]));
+        w1.push(sopp(0x01, 0));
+        let mut l1_f = lower_native(&ps_native(&w1, 4 << 1, 0), vec![sv_target(1, 9)])
+            .expect("1-ch float MRT lowers");
+        let mut l1_u = lower_native(&ps_native(&w1, 4 << 1, 0), vec![sv_target(1, 1)])
+            .expect("1-ch uint MRT lowers");
+        assert!(
+            l1_f.dxil.len().abs_diff(l1_u.dxil.len()) < 40,
+            "1-ch float mask MRT must NOT be scrubbed (len {} vs uint {})",
+            l1_f.dxil.len(),
+            l1_u.dxil.len()
+        );
+        validate_dxil(&mut l1_f.dxil);
+        validate_dxil(&mut l1_u.dxil);
+
+        // Depth export (`exp mrtd`, target = 8) must NOT be scrubbed:
+        let mut wd = vec![vop1(0x01, 0, 0)];
+        wd.extend(exp_inst(8, 0x1, true, true, [0, 0, 0, 0]));
+        wd.push(sopp(0x01, 0));
+        let mut ld = lower_native(&ps_native(&wd, 4 << 1, 1), vec![sv_depth()])
+            .expect("depth export lowers");
+        assert!(
+            ld.dxil.len().abs_diff(l1_u.dxil.len()) < 64,
+            "depth export must NOT be scrubbed (len {} vs 1-ch uint {})",
+            ld.dxil.len(),
+            l1_u.dxil.len()
+        );
+        validate_dxil(&mut ld.dxil);
+    }
+
+    // 2. Toggle OFF (`XIAOHU_NAN_SCRUB=0` / `VICTORY_NAN_SCRUB=0`): passes through directly.
+    {
+        let _scrub = NanScrub::set(false);
+        let mut l4_f = lower_native(&ps_native(&w4, 4 << 1, 0), vec![sv_target(4, 9)])
+            .expect("4-ch float MRT lowers without scrub");
+        let l4_u = lower_native(&ps_native(&w4, 4 << 1, 0), vec![sv_target(4, 1)])
+            .expect("4-ch uint MRT lowers");
+        assert!(
+            l4_f.dxil.len().abs_diff(l4_u.dxil.len()) < 64,
+            "disabled scrub should pass through directly (len {} vs uint {})",
+            l4_f.dxil.len(),
+            l4_u.dxil.len()
+        );
+        validate_dxil(&mut l4_f.dxil);
+    }
 }
 
 #[test]
@@ -557,6 +632,96 @@ fn lds_32k_wave64_on_wave32_stays_within_8192_dwords_with_own_barriers() {
         "must not exceed D3D12's 8192-dword (32 KiB) LDS limit"
     );
     validate_dxil(&mut lowered.dxil);
+
+    // Full `emit` must preserve `split_lds` barriers instead of dropping them via `OWN_BARRIERS`.
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let c = empty_container();
+    let mut emitted = super::emit(&c, &native, &p, &st, &io, &res)
+        .expect("emit lowers 32 KiB shader with split_lds barriers intact");
+    assert!(
+        emitted.lds_meetings[0] > 0,
+        "emit must preserve split_lds barriers rather than dropping them"
+    );
+    validate_dxil(&mut emitted.dxil);
+
+    // Multi-wave `[128, 1, 1]` 32 KiB LDS shader whose non-strippable divergent branch holds
+    // both an atomic (`offset:0`) and a disjoint read (`offset:64`): `lds_meetings` fails
+    // (`lds_ok == false`), while `lds_barrier_phases_safe` and `with_own_barriers(|| wave_local)`
+    // both pass. `emit` MUST NEVER invoke `OWN_BARRIERS` to drop `split_lds` barriers and force
+    // `WaveSize(32)`.
+    let mut w2 = load_srv_uav();
+    w2.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
+    w2.extend(buffer_load_dword(1, 10, 8)); // v1 = srv[tid]
+    w2.push(sop1(0x10, 16, EXEC_LO)); // s_bcnt1_i32_b64 s16, exec
+    w2.push(sop1(0x14, 17, EXEC_LO)); // s_ff1_i32_b64 s17, exec
+    w2.extend(vop3(0x365, 2, EXEC_LO, CONST_0, 0));
+    w2.extend(vop3(0x366, 2, EXEC_HI, vgpr(2), 0));
+    w2.extend(vop3(0x365, 3, CONST_NEG1, CONST_0, 0));
+    w2.extend(vop3(0x366, 3, CONST_NEG1, vgpr(3), 0));
+    w2.push(sop1(0x04, 18, EXEC_LO));
+    w2.push(vopc(0xD2, 17, 3)); // v_cmpx_eq_u32 exec, s17, v3
+    w2.push(vop1(0x01, 4, 16));
+    w2.push(vop1(0x01, 5, CONST_0));
+    w2.extend(ds_inst(0x20, 6, 5, 4, 0, 0, 0)); // ds_add_rtn_u32 v6, v5, v4
+    w2.push(sop1(0x04, EXEC_LO, 18));
+    w2.push(vop1(0x02, 20, vgpr(6))); // v_readfirstlane_b32 s20, v6
+    w2.push(vop2(0x25, 7, 20, 2)); // v7 = s20 + v2
+    w2.push(sopp(0x0A, 0)); // s_barrier
+    w2.push(vop1(0x01, 9, CONST_0)); // v9 = 0 (const LDS base)
+    w2.push(vop1(0x01, 11, CONST_0 + 1)); // v11 = 1
+    w2.push(vop1(0x01, 8, CONST_0)); // v8 = 0
+    w2.push(sop1(0x03, 21, CONST_0)); // s21 = 0
+    w2.push(sop1(0x04, 22, EXEC_LO));
+    w2.push(vopc(0xD5, CONST_0, 1)); // v_cmpx_ne_u32 exec, 0, v1
+    let br_skip2 = w2.len();
+    w2.push(0); // s_cbranch_execz L_after2
+    w2.extend(ds_inst(0x20, 12, 9, 11, 0, 0, 0)); // ds_add_rtn_u32 v12, v9, v11 (offset 0)
+    w2.extend(ds_inst(0x36, 8, 9, 0, 0, 64, 0)); // ds_read_b32 v8, v9 offset:64
+    w2.push(vop2(0x25, 8, vgpr(12), 8)); // v8 += v12
+    w2.push(sop1(0x03, 21, CONST_0 + 1)); // s21 = 1 (escapes join -> blocks without_skips)
+    let l_after2 = w2.len();
+    w2[br_skip2] = sopp(0x08, (l_after2 as isize - (br_skip2 as isize + 1)) as i16);
+    w2.push(sop1(0x04, EXEC_LO, 22));
+    w2.push(sopp(0x0A, 0)); // s_barrier
+    w2.push(vop2(0x25, 8, 21, 8)); // v8 += s21
+    w2.push(vop2(0x25, 8, vgpr(7), 8)); // v8 += v7
+    w2.extend(buffer_store_dword(8, 10, 12));
+    w2.push(sopp(0x01, 0)); // s_endpgm
+
+    let native2 = cs_native(&w2, true, [128, 1, 1], 32768);
+    let p2 = ir::build(&native2.code, native2.wave64, native2.vgprs).expect("ir::build");
+    let st2 = structure::structure(&p2).expect("structure");
+    let io2 = io::raise(&p2, &native2).expect("io::raise");
+    let res2 = resource::track(&p2, &native2.layout, native2.stage, Some(&st2)).expect("resources");
+    assert!(lower::wave_local(&p2, &st2).is_err());
+    assert!(lower::with_own_barriers(|| lower::wave_local(&p2, &st2)).is_ok());
+    assert!(lower::lds_barrier_phases_safe(&p2, &st2, [128, 1, 1]));
+
+    let no_own = lower::with_local_waves(|| lower_native(&native2, Vec::new()))
+        .expect("normal local_waves lowers as Wave64 without dropping split_lds");
+    assert_eq!(
+        no_own.wave_size,
+        Some(64),
+        "without OWN_BARRIERS, unsynchronizable branched LDS must not drop split_lds"
+    );
+    let mut with_own = lower::with_own_barriers(|| {
+        lower::with_local_waves(|| lower_native(&native2, Vec::new()))
+    })
+    .expect("explicit with_own_barriers helper lowers to Wave32");
+    assert_eq!(with_own.wave_size, Some(32));
+    assert_eq!(with_own.lds_dwords, lower::MAX_LDS_DWORDS);
+    assert_eq!(with_own.lds_meetings, [0, 0]);
+    validate_dxil(&mut with_own.dxil);
+
+    let host2 = super::emit(&c, &native2, &p2, &st2, &io2, &res2)
+        .expect("emit succeeds without invoking OWN_BARRIERS");
+    let (min_w2, max_w2, _) = psv0_info(&host2.dxil);
+    assert_eq!(
+        (min_w2, max_w2),
+        (64, 64),
+        "emit must NEVER invoke OWN_BARRIERS to drop split_lds barriers and force WaveSize(32)"
+    );
 }
 
 #[test]
@@ -885,4 +1050,705 @@ fn prefer_local_waves_uses_zero_extra_lds_for_allocation_idiom() {
         "local_waves must not allocate exchange or halves scratch dwords"
     );
     validate_dxil(&mut lowered.dxil);
+}
+
+fn psv0_info(dxil: &[u8]) -> (u32, u32, [u32; 3]) {
+    let c = Container::parse(dxil).expect("parse emitted DXIL");
+    let psv = c
+        .part(FourCC(*b"PSV0"))
+        .expect("emitted DXIL has PSV0 part")
+        .data;
+    assert!(psv.len() >= 52, "PSV0 too short: {}", psv.len());
+    let u32_at = |off: usize| u32::from_le_bytes(psv[off..off + 4].try_into().unwrap());
+    (
+        u32_at(20),
+        u32_at(24),
+        [u32_at(40), u32_at(44), u32_at(48)],
+    )
+}
+
+fn vop3_mod(
+    op: u32,
+    vdst: u32,
+    src0: u32,
+    src1: u32,
+    src2: u32,
+    abs: u32,
+    neg: u32,
+    opsel: u32,
+) -> [u32; 2] {
+    [
+        0xD400_0000 | (op << 16) | ((opsel & 0xF) << 11) | ((abs & 7) << 8) | vdst,
+        ((neg & 7) << 29) | (src2 << 18) | (src1 << 9) | src0,
+    ]
+}
+
+fn mimg_inst(
+    op: u32,
+    dmask: u32,
+    dim: u32,
+    vdata: u32,
+    vaddr: u32,
+    srsrc: u32,
+    ssamp: u32,
+) -> [u32; 2] {
+    [
+        0xF000_0000 | ((op & 0x7F) << 18) | ((dmask & 0xF) << 8) | ((dim & 7) << 3) | ((op >> 7) & 1),
+        ((ssamp >> 2) << 21) | ((srsrc >> 2) << 16) | (vdata << 8) | vaddr,
+    ]
+}
+
+fn mtbuf_load(op: u32, format: u32, vdata: u32, vaddr: u32, srsrc: u32) -> [u32; 2] {
+    [
+        0xE800_1000 | ((format & 0x7F) << 19) | ((op & 7) << 16), // offen offset:0
+        (CONST_0 << 24) | (((op >> 3) & 1) << 21) | ((srsrc >> 2) << 16) | (vdata << 8) | vaddr,
+    ]
+}
+
+#[test]
+fn alike_tracks_rmw_accumulators_and_16bit_partial_writes() {
+    let _hw = HostWave::set(32);
+
+    // 1. RMW (`v_fmac_f32`) and 16-bit partial write (`v_cvt_f16_f32`) on a divergent VGPR
+    //    must NOT be marked wave-uniform (`holds`), even when their explicit sources are uniform.
+    let mut w = load_srv_uav();
+    w.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
+    w.push(vop1(0x01, 1, vgpr(0))); // v1 = tid (divergent)
+    w.push(vop1(0x01, 2, CONST_0 + 1)); // v2 = 1 (uniform)
+    w.push(vop2(0x2B, 1, CONST_0 + 2, 2)); // v_fmac_f32 v1, 2, v2 (explicit srcs uniform, implicit dst v1 divergent!)
+    w.push(vop1(0x01, 3, vgpr(0))); // v3 = tid (divergent upper 16 bits)
+    w.push(vop1(0x0A, 3, CONST_0 + 1)); // v_cvt_f16_f32 v3, 1 (preserves divergent upper 16 bits of v3!)
+    w.extend(buffer_store_dword(1, 10, 12));
+    w.extend(buffer_store_dword(3, 10, 12));
+    w.push(sopp(0x01, 0));
+
+    let native = cs_native(&w, true, [64, 1, 1], 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let al = super::alike::find(&p, &st, &[]).expect("alike::find");
+
+    let find_val = |name: &str| {
+        p.blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.insts
+                    .iter()
+                    .find(|inst| inst.machine.name() == Some(name))
+                    .and_then(|inst| inst.writes.first().map(|(_, v)| (*v, bi)))
+            })
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let (fmac_v, fmac_b) = find_val("v_fmac_f32");
+    let (cvt_v, cvt_b) = find_val("v_cvt_f16_f32");
+    let (uniform_v, uniform_b) = p
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(bi, b)| {
+            b.insts
+                .iter()
+                .find(|inst| {
+                    inst.machine.name() == Some("v_mov_b32")
+                        && inst.writes.iter().any(|(r, _)| *r == ir::Reg::V(2))
+                })
+                .map(|inst| (inst.writes[0].1, bi))
+        })
+        .expect("v2 uniform mov");
+    assert!(al.holds(uniform_v, uniform_b), "v2 = 1 must be wave-uniform");
+    assert!(
+        !al.holds(fmac_v, fmac_b),
+        "v_fmac_f32 reading divergent accumulator v1 must NOT be wave-uniform"
+    );
+    assert!(
+        !al.holds(cvt_v, cvt_b),
+        "v_cvt_f16_f32 preserving divergent upper 16 bits of v3 must NOT be wave-uniform"
+    );
+
+    // 2. Join-edge filtering: an inner per-lane branch that reconverges before an outer
+    //    wave-uniform scalar diamond join must NOT poison the outer join's scalar phi or the
+    //    subsequent scalar branch!
+    let mut wb = load_srv_uav();
+    wb.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
+    wb.push(sopc(0x06, 0, CONST_0)); // s_cmp_eq_u32 s0, 0 (wave-uniform!)
+    let br_else = wb.len();
+    wb.push(0); // s_cbranch_scc0 L_else
+    // Then arm: inner per-lane branch that reconverges BEFORE jumping to L_join
+    wb.push(sop1(0x04, 18, EXEC_LO));
+    wb.push(vopc(0xD5, CONST_0, 0)); // v_cmpx_ne_u32 exec, 0, v0 (divergent!)
+    let br_inner = wb.len();
+    wb.push(0); // s_cbranch_execz L_inner_join
+    wb.push(vop2(0x25, 1, CONST_0 + 1, 0));
+    let l_inner_join = wb.len();
+    wb[br_inner] = sopp(0x08, (l_inner_join as isize - (br_inner as isize + 1)) as i16);
+    wb.push(sop1(0x04, EXEC_LO, 18));
+    wb.push(sop1(0x03, 16, CONST_0 + 1)); // s16 = 1 (written after inner reconvergence!)
+    let br_join = wb.len();
+    wb.push(0); // s_branch L_join
+    // Else arm:
+    let l_else = wb.len();
+    wb[br_else] = sopp(0x04, (l_else as isize - (br_else as isize + 1)) as i16);
+    wb.push(sop1(0x03, 16, CONST_0 + 2)); // s16 = 2
+    // Outer join:
+    let l_join = wb.len();
+    wb[br_join] = sopp(0x02, (l_join as isize - (br_join as isize + 1)) as i16);
+    wb.push(sopc(0x06, 16, CONST_0 + 1)); // s_cmp_eq_u32 s16, 1 (must stay wave-uniform!)
+    let br_post = wb.len();
+    wb.push(0); // s_cbranch_scc0 L_end
+    wb.push(vop1(0x01, 2, CONST_0 + 7));
+    wb.extend(buffer_store_dword(2, 10, 12));
+    let l_end = wb.len();
+    wb[br_post] = sopp(0x04, (l_end as isize - (br_post as isize + 1)) as i16);
+    wb.push(sopp(0x01, 0));
+
+    let native_b = cs_native(&wb, true, [64, 1, 1], 0);
+    let pb = ir::build(&native_b.code, native_b.wave64, native_b.vgprs).expect("ir::build");
+    let stb = structure::structure(&pb).expect("structure");
+    let alb = super::alike::find(&pb, &stb, &[]).expect("alike::find");
+    let post_br_block = pb
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, b)| {
+            b.insts.iter().any(|inst| {
+                inst.machine.name() == Some("s_cmp_eq_u32")
+                    && inst.reads.iter().any(|(r, _)| *r == ir::Reg::S(16))
+            })
+        })
+        .map(|(idx, _)| idx)
+        .expect("post-join scalar compare block");
+    assert!(
+        alb.together[post_br_block],
+        "outer scalar branch after reconverged inner divergent branch must stay wave-uniform"
+    );
+}
+
+#[test]
+fn alike_branches_around_returns_none_for_divergent_scalar_branch() {
+    let _hw = HostWave::set(32);
+    // Divergent `s_cbranch_execz` writes `s16 = 1` on its then-arm; the post-join
+    // `s_cmp_eq_u32 s16, 1; s_cbranch_scc0 L_end` is therefore a divergent scalar
+    // branch (`!al.together[b]`, `st.wave_any[b].is_none()`) enclosing a cross-lane
+    // `v_readlane_b32` block. `Alike::branches_around` MUST return `None` instead of
+    // silently leaving the divergent scalar branch unwidened.
+    let mut w = load_srv_uav();
+    w.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
+    w.extend(buffer_load_dword(1, 10, 8)); // v1 = srv[tid] (divergent)
+    w.push(sop1(0x03, 16, CONST_0)); // s16 = 0
+    w.push(sop1(0x04, 18, EXEC_LO)); // save exec
+    w.push(vopc(0xD5, CONST_0, 1)); // v_cmpx_ne_u32 exec, 0, v1
+    let br_join = w.len();
+    w.push(0); // s_cbranch_execz L_join
+    w.push(sop1(0x03, 16, CONST_0 + 1)); // s16 = 1 (inside divergent branch!)
+    let l_join = w.len();
+    w[br_join] = sopp(0x08, (l_join as isize - (br_join as isize + 1)) as i16);
+    w.push(sop1(0x04, EXEC_LO, 18)); // restore exec
+    w.push(sopc(0x06, 16, CONST_0 + 1)); // s_cmp_eq_u32 s16, 1 (divergent SCC!)
+    let br_end = w.len();
+    w.push(0); // s_cbranch_scc0 L_end (non-wave_any divergent scalar branch!)
+    w.extend(vop3(0x360, 20, vgpr(1), CONST_0 + 40, 0)); // v_readlane_b32 s20, v1, 40
+    w.push(vop1(0x01, 2, 20)); // v2 = s20
+    w.extend(buffer_store_dword(2, 10, 12));
+    let l_end = w.len();
+    w[br_end] = sopp(0x04, (l_end as isize - (br_end as isize + 1)) as i16);
+    w.push(sopp(0x01, 0)); // s_endpgm
+
+    let native = cs_native(&w, true, [64, 1, 1], 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let al = super::alike::find(&p, &st, &[]).expect("alike::find");
+
+    let exec_br_block = p
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .map(|(idx, _)| idx)
+        .expect("execz branch block");
+    let then_block = match st.exits[exec_br_block] {
+        structure::LaneExit::Branch { not_taken, .. } => not_taken,
+        _ => panic!("expected branch exit on exec_br_block"),
+    };
+    let scalar_br_block = p
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, b)| {
+            b.insts.iter().any(|i| {
+                i.name() == "s_cmp_eq_u32" && i.reads.iter().any(|(r, _)| *r == ir::Reg::S(16))
+            })
+        })
+        .map(|(idx, _)| idx)
+        .expect("divergent scalar branch block");
+    let need_block = p
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.insts.iter().any(|i| i.name() == "v_readlane_b32"))
+        .map(|(idx, _)| idx)
+        .expect("v_readlane_b32 need block");
+
+    assert!(!al.together[exec_br_block], "execz branch on v1 must be divergent");
+    assert!(st.wave_any[exec_br_block].is_some(), "s_cbranch_execz is a wave_any branch");
+    assert_eq!(
+        al.branches_around(&st, &[then_block]),
+        Some(vec![exec_br_block]),
+        "divergent wave_any branch enclosing needs must still be returned"
+    );
+
+    assert!(!al.together[scalar_br_block], "scalar branch on joined s16 must be divergent");
+    assert!(
+        st.wave_any[scalar_br_block].is_none(),
+        "s_cbranch_scc0 on s_cmp_eq_u32 is NOT a wave_any branch"
+    );
+    assert_eq!(
+        al.branches_around(&st, &[need_block]),
+        None,
+        "divergent non-wave_any scalar branch enclosing needs MUST return None"
+    );
+}
+
+#[test]
+fn single_wave_exact_widen_runs_before_approximate_local_waves_and_prefers_with_gone_false() {
+    let _hw = HostWave::set(32);
+    // 1. Single-wave `[8, 8, 1]` (64 threads) Wave64 CS with LDS (`512` bytes -> 128 dwords)
+    //    and a forward per-lane if/else containing `s_bcnt1_i32_b64` + `v_readlane_b32` lane 40:
+    //    - `original` fails (`needs_every_lane` inside the divergent branch);
+    //    - `wave_local` rejects it (`s_bcnt1` used as tile data);
+    //    - `with_local_waves_any` WOULD accept it as approximate 8x4 half-wave;
+    //    - `emit_forms` under `with_gone(false)` MUST pick exact 64-lane lowering BEFORE
+    //      approximate half-wave fallback!
+    let mut w = load_srv_uav();
+    w.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
+    w.extend(buffer_load_dword(1, 10, 8)); // v1 = srv[tid]
+    w.push(vop1(0x01, 2, CONST_0));
+    w.push(sop1(0x04, 18, EXEC_LO));
+    w.push(vopc(0xD5, CONST_0, 1)); // v_cmpx_ne_u32 exec, 0, v1
+    let br_else = w.len();
+    w.push(0); // s_cbranch_execz L_else
+    w.push(sop1(0x10, 20, EXEC_LO)); // s_bcnt1_i32_b64 s20, exec (used as data -> not wave_local!)
+    w.extend(vop3(0x360, 21, vgpr(1), CONST_0 + 40, 0)); // v_readlane_b32 s21, v1, 40
+    w.push(sop2(0x00, 20, 20, 21)); // s20 += s21
+    w.push(vop1(0x01, 2, 20));
+    let l_else = w.len();
+    w[br_else] = sopp(0x08, (l_else as isize - (br_else as isize + 1)) as i16);
+    w.push(sop2(0x15, EXEC_LO, 18, EXEC_LO)); // flip exec to else arm
+    let br_end = w.len();
+    w.push(0);
+    w.push(vop2(0x25, 2, CONST_0 + 3, 1));
+    let l_end = w.len();
+    w[br_end] = sopp(0x08, (l_end as isize - (br_end as isize + 1)) as i16);
+    w.push(sop1(0x04, EXEC_LO, 18));
+    w.extend(ds_inst(0x0D, 0, 10, 2, 0, 0, 0)); // ds_write_b32 v10, v2
+    w.push(sopp(0x0A, 0)); // s_barrier
+    w.extend(ds_inst(0x36, 3, 10, 0, 0, 0, 0)); // ds_read_b32 v3, v10
+    w.extend(buffer_store_dword(3, 10, 12));
+    w.push(sopp(0x01, 0));
+
+    let native = cs_native(&w, true, [8, 8, 1], 512);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let c = empty_container();
+
+    // Confirm `original` fails exact lowering and `wave_local` rejects it:
+    assert!(
+        lower_native(&native, Vec::new()).is_err(),
+        "original per-lane lowering must fail on divergent v_readlane_b32"
+    );
+    assert!(
+        lower::wave_local(&p, &st).is_err(),
+        "s_bcnt1 used as tile data must NOT pass exact wave_local"
+    );
+
+    // Confirm approximate `local_waves_any` WOULD accept it (as approximate 8x4 half-wave):
+    let approx = lower::with_local_waves_any(|| lower_native(&native, Vec::new()))
+        .expect("local_waves_any accepts divergent s_bcnt1 + v_readlane_b32");
+
+    // Full `emit_forms` under `with_gone(false)` must pick exact Wave64 lowering BEFORE
+    // approximate `local_waves_any`:
+    let (mut host, wave) =
+        ir::with_gone(false, || super::emit_forms(&c, &native, &p, &st, &io, &res))
+            .expect("emit_forms succeeds");
+    assert_eq!(wave, Some(32));
+    assert_ne!(
+        host.dxil, approx.dxil,
+        "exact Wave64 lowering must emit cross-half exchange rather than approximate 8x4 half-wave"
+    );
+    validate_dxil(&mut host.dxil);
+
+    // 2. Verify `emit` runs `with_gone(false)` BEFORE `with_gone(true)` (restoring 6cc22cb59):
+    //    An early-out `s_cbranch_execz L_end` before `v_readlane_b32` succeeds under both,
+    //    with `with_gone(true)` allocating extra `gone` LDS while `with_gone(false)` does not.
+    let mut w_eo = load_srv_uav();
+    w_eo.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
+    w_eo.extend(buffer_load_dword(1, 10, 8)); // v1 = srv[tid]
+    w_eo.push(vopc(0xD5, CONST_0, 1)); // v_cmpx_ne_u32 exec, 0, v1
+    let br_eo = w_eo.len();
+    w_eo.push(0); // s_cbranch_execz L_eo_end
+    w_eo.extend(vop3(0x360, 20, vgpr(1), CONST_0 + 40, 0)); // v_readlane_b32 s20, v1, 40
+    w_eo.push(vop1(0x01, 2, 20)); // v2 = s20
+    w_eo.extend(buffer_store_dword(2, 10, 12));
+    let l_eo_end = w_eo.len();
+    w_eo[br_eo] = sopp(0x08, (l_eo_end as isize - (br_eo as isize + 1)) as i16);
+    w_eo.push(sopp(0x01, 0)); // s_endpgm
+
+    let native_eo = cs_native(&w_eo, true, [64, 1, 1], 0);
+    let p_eo = ir::build(&native_eo.code, native_eo.wave64, native_eo.vgprs).expect("ir::build");
+    let st_eo = structure::structure(&p_eo).expect("structure");
+    let io_eo = io::raise(&p_eo, &native_eo).expect("io::raise");
+    let res_eo =
+        resource::track(&p_eo, &native_eo.layout, native_eo.stage, Some(&st_eo)).expect("resources");
+    let (gone_false, wf) =
+        ir::with_gone(false, || super::emit_forms(&c, &native_eo, &p_eo, &st_eo, &io_eo, &res_eo))
+            .expect("with_gone(false) succeeds");
+    let (gone_true, wt) =
+        ir::with_gone(true, || super::emit_forms(&c, &native_eo, &p_eo, &st_eo, &io_eo, &res_eo))
+            .expect("with_gone(true) succeeds");
+    assert_eq!(wf, Some(32));
+    assert_eq!(wt, Some(32));
+    assert_ne!(
+        gone_false.dxil, gone_true.dxil,
+        "with_gone(true) emits extra gone slot/checks whereas with_gone(false) does not"
+    );
+    let mut emitted_eo =
+        super::emit(&c, &native_eo, &p_eo, &st_eo, &io_eo, &res_eo).expect("emit succeeds");
+    assert_eq!(
+        emitted_eo.dxil, gone_false.dxil,
+        "emit must try with_gone(false) BEFORE with_gone(true)"
+    );
+    validate_dxil(&mut emitted_eo.dxil);
+}
+
+#[test]
+fn zero_lds_counted_loop_shadow_shader_uses_exact_lane_pairs() {
+    let _hw = HostWave::set(32);
+    // Zero-LDS Wave64 CS (`threads = [8, 16, 1]`, 128 threads = 2 console waves) matching the
+    // `CS_ShadowRenderTiled*` pattern: an `s_cbranch_execz` skip before a counted scalar loop
+    // whose body reads a lane via `v_readlane_b32`.
+    // - Under default `stall_guard`, `without_skips` refuses to open the skip;
+    // - Restoring v2.5.1's clean Wave64 ladder (no `with_gone(true) + stall_guard_off` override
+    //   ahead of `lane_pairs`), `emit_forms` lowers via exact `lane_pairs` (64 host threads =
+    //   2 console lanes per host thread, zero body barriers).
+    let mut w = load_srv_uav();
+    w.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
+    w.extend(buffer_load_dword(1, 10, 8)); // v1 = srv[tid]
+    w.push(vop1(0x01, 2, CONST_0)); // v2 = 0
+    w.push(sop1(0x04, 18, EXEC_LO)); // save exec
+    w.push(vopc(0xD5, CONST_0, 1)); // v_cmpx_ne_u32 exec, 0, v1
+    let br_skip = w.len();
+    w.push(0); // s_cbranch_execz L_done
+    // Counted scalar loop (`s16 = 0 .. s0`) containing `v_readlane_b32` of lane 40:
+    w.push(sop1(0x03, 16, CONST_0)); // s16 = 0
+    let l_loop = w.len();
+    w.extend(vop3(0x360, 20, vgpr(1), CONST_0 + 40, 0)); // v_readlane_b32 s20, v1, 40
+    w.push(vop2(0x25, 2, 20, 2)); // v2 += s20
+    w.push(sop2(0x00, 16, 16, CONST_0 + 1)); // s16 += 1
+    w.push(sopc(0x0A, 16, 0)); // s_cmp_lt_u32 s16, s0
+    let br_back = w.len();
+    w.push(sopp(0x05, (l_loop as isize - (br_back as isize + 1)) as i16)); // s_cbranch_scc1 L_loop
+    let l_done = w.len();
+    w[br_skip] = sopp(0x08, (l_done as isize - (br_skip as isize + 1)) as i16);
+    w.push(sop1(0x04, EXEC_LO, 18)); // restore exec
+    w.extend(buffer_store_dword(2, 10, 12));
+    w.push(sopp(0x01, 0));
+
+    let native = cs_native(&w, true, [8, 16, 1], 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let c = empty_container();
+
+    // Confirm default `without_skips` refuses it until `stall_guard_off`:
+    assert!(
+        ir::without_skips(&p, true).is_none(),
+        "default stall guard keeps counted-loop lane-read skip closed"
+    );
+
+    let mut host = super::emit(&c, &native, &p, &st, &io, &res).expect("emit succeeds");
+    let (_, _, threads) = psv0_info(&host.dxil);
+    let total_threads: u32 = threads.iter().product();
+    assert_eq!(
+        total_threads, 64,
+        "zero-LDS counted-loop Wave64 shader must use exact 64-thread lane_pairs (threads={threads:?})"
+    );
+    validate_dxil(&mut host.dxil);
+}
+
+#[test]
+fn pr638_cube_array_cmp_gather_tbuffer_d16_and_pixel_loop_limit_validate() {
+    let _hw = HostWave::set(32);
+
+    // 1. Compute shader exercising PR #638 lowering additions:
+    //    - `image_sample` with `dim = 3` (`TextureCubeArray`, `cube_direction` returning `(dir, slice)`)
+    //    - `image_sample_c` with `dim = 1` and non-zero `dmask = 0x2` (`channels = vec![0]`)
+    //    - `image_gather4_l` with `dim = 5` (`Texture2DArray`)
+    //    - `tbuffer_load_format_d16_xyzw` (format 69 = 16_16_16_16_UINT, format 71 = 16_16_16_16_FLOAT)
+    //    - `v_cvt_u16_f16` / `v_cvt_i16_f16` (`is_nan_f32` guard)
+    let make_tex_cs = |words: &[u32]| -> NativeProgram {
+        let tbl = |kind, at, dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords,
+            user_data: 4,
+            slot: 1,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 32,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 5,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                tbl(ResourceType::Srv, 0, 8),  // cube array @0 (s[8:15])
+                tbl(ResourceType::Srv, 8, 8),  // 2D shadow @8 (s[16:23])
+                tbl(ResourceType::Srv, 16, 8), // 2D array @16 (s[24:31])
+                tbl(ResourceType::Srv, 24, 4), // buffer SRV @24 (s[32:35])
+                tbl(ResourceType::Uav, 32, 4), // output UAV @32 (s[36:39])
+                UsedResource {
+                    kind: ResourceType::Sampler,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 5,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 6 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    };
+
+    // SMEM s_load_dwordx8 / s_load_dwordx4 encoding:
+    // w0 = 0xF400_0000 | (op << 18) | (sdst << 6) | (sbase >> 1)
+    // w1 = 0xFA00_0000 | (byte_offset & 0x1FFFFF)
+    // op: 0x02 = s_load_dwordx4, 0x03 = s_load_dwordx8
+    let sload = |op: u32, sdst: u32, sbase: u32, off: u32| -> [u32; 2] {
+        [
+            0xF400_0000 | (op << 18) | (sdst << 6) | (sbase >> 1),
+            0xFA00_0000 | (off & 0x1F_FFFF),
+        ]
+    };
+
+    let mut w = Vec::new();
+    // Prepare 64-bit table pointers in s[6:7] (resources) and s[40:41] (sampler):
+    w.push(sop1(0x03, 6, 4));
+    w.push(sop1(0x03, 7, CONST_0));
+    w.push(sop1(0x03, 40, 5));
+    w.push(sop1(0x03, 41, CONST_0));
+    w.extend(sload(0x03, 8, 6, 0x00));  // s[8:15]  = cube array SRV
+    w.extend(sload(0x03, 16, 6, 0x20)); // s[16:23] = 2D shadow SRV
+    w.extend(sload(0x03, 24, 6, 0x40)); // s[24:31] = 2D array SRV
+    w.extend(sload(0x02, 32, 6, 0x60)); // s[32:35] = buffer SRV
+    w.extend(sload(0x02, 36, 6, 0x80)); // s[36:39] = output UAV
+    w.extend(sload(0x02, 44, 40, 0x00)); // s[44:47] = sampler
+
+    // Coordinates in v[1..4]:
+    w.push(vop1(0x01, 1, CONST_0 + 1)); // s / u
+    w.push(vop1(0x01, 2, CONST_0 + 1)); // t / v
+    w.push(vop1(0x01, 3, CONST_0 + 2)); // face / slice
+    w.push(vop1(0x01, 4, CONST_0));     // lod / cmp
+    w.push(vop2(0x1A, 10, CONST_0 + 4, 0)); // v10 = tid * 16
+
+    // a) TextureCubeArray (`dim = 3`, `image_sample_lz` op = 0x27, dmask = 0xF):
+    w.extend(mimg_inst(0x27, 0xF, 3, 12, 1, 8, 44));
+    // b) `image_sample_c_lz` (`op = 0x2F`, `dim = 1`, `dmask = 0x2`, addr = [cmp, u, v] in v[1..3]):
+    w.extend(mimg_inst(0x2F, 0x2, 1, 16, 1, 16, 44));
+    // c) `image_gather4_l` on `Texture2DArray` (`op = 0x44`, `dim = 5`, `dmask = 0x1`, addr = [u, v, slice, lod] in v[1..4]):
+    w.extend(mimg_inst(0x44, 0x1, 5, 20, 1, 24, 44));
+    // d) `tbuffer_load_format_d16_xyzw` (`op = 0x0B`), format 71 (16_16_16_16_FLOAT) & format 69 (16_16_16_16_UINT):
+    w.extend(mtbuf_load(0x0B, 71, 24, 10, 32));
+    w.extend(mtbuf_load(0x0B, 69, 26, 10, 32));
+    // e) `v_cvt_u16_f16` (0x52) & `v_cvt_i16_f16` (0x53):
+    w.push(vop1(0x52, 28, vgpr(24)));
+    w.push(vop1(0x53, 29, vgpr(25)));
+    // Combine and store:
+    w.push(vop2(0x25, 12, vgpr(16), 12));
+    w.push(vop2(0x25, 13, vgpr(20), 13));
+    w.push(vop2(0x25, 14, vgpr(28), 14));
+    w.push(vop2(0x25, 15, vgpr(29), 15));
+    w.push(vop2(0x25, 15, vgpr(26), 15));
+    w.extend(buffer_store_dwordx4(12, 10, 36));
+    w.push(sopp(0x01, 0));
+
+    let native = make_tex_cs(&w);
+    let mut lowered = lower_native(&native, Vec::new()).expect("PR #638 compute ops lower");
+    validate_dxil(&mut lowered.dxil);
+
+    // 2. Pixel shader with an active scalar loop (tests raised LOOP_LIMIT = 512 compiles & validates):
+    let mut wp = Vec::new();
+    wp.push(sop1(0x03, 16, CONST_0));
+    wp.push(vop1(0x01, 0, CONST_0));
+    let l_hdr = wp.len();
+    wp.push(vop2(0x25, 0, CONST_0 + 1, 0));
+    wp.push(sop2(0x00, 16, 16, CONST_0 + 1));
+    wp.push(sopc(0x0A, 16, 0)); // s_cmp_lt_u32 s16, s0
+    let br_back = wp.len();
+    wp.push(sopp(0x05, (l_hdr as isize - (br_back as isize + 1)) as i16));
+    wp.extend(exp_inst(0, 0x1, true, true, [0, 0, 0, 0]));
+    wp.push(sopp(0x01, 0));
+    let mut ps_low = lower_native(&ps_native(&wp, 4 << 1, 0), vec![sv_target(1, 9)])
+        .expect("pixel shader loop lowers");
+    validate_dxil(&mut ps_low.dxil);
+}
+
+#[test]
+fn pr757_fmac_accumulator_abs_and_neg_modifiers_lower_and_validate() {
+    let _hw = HostWave::set(32);
+
+    let build = |op: u32, abs: u32, neg: u32, opsel: u32| -> lower::Lowered {
+        let mut w = load_srv_uav();
+        w.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
+        w.extend(buffer_load_dword(1, 10, 8)); // v1 = a
+        w.extend(buffer_load_dword(2, 10, 8)); // v2 = b
+        w.extend(buffer_load_dword(3, 10, 8)); // v3 = acc
+        w.extend(vop3_mod(op, 3, vgpr(1), vgpr(2), 0, abs, neg, opsel));
+        w.extend(buffer_store_dword(3, 10, 12));
+        w.push(sopp(0x01, 0));
+        lower_native(&cs_native(&w, false, [32, 1, 1], 0), Vec::new())
+            .expect("v_fmac/v_mac lowers")
+    };
+
+    for (name, op, opsel) in [
+        ("v_fmac_f32", 0x12B, 0),
+        ("v_mac_f32", 0x11F, 0),
+        ("v_mac_legacy_f32", 0x106, 0),
+        ("v_fmac_f16_lo", 0x136, 0),
+        ("v_fmac_f16_hi", 0x136, 0b1000),
+    ] {
+        let mut plain = build(op, 0, 0, opsel);
+        let mut abs_acc = build(op, 0b100, 0, opsel);
+        let mut neg_acc = build(op, 0, 0b100, opsel);
+        let mut abs_neg_acc = build(op, 0b100, 0b100, opsel);
+        assert_ne!(
+            plain.dxil, abs_acc.dxil,
+            "{name}: VOP3 abs bit 2 must apply fabs to implicit accumulator"
+        );
+        assert_ne!(
+            plain.dxil, neg_acc.dxil,
+            "{name}: VOP3 neg bit 2 must apply fneg to implicit accumulator"
+        );
+        assert_ne!(
+            abs_acc.dxil, abs_neg_acc.dxil,
+            "{name}: VOP3 abs+neg bit 2 must apply both to implicit accumulator"
+        );
+        validate_dxil(&mut plain.dxil);
+        validate_dxil(&mut abs_acc.dxil);
+        validate_dxil(&mut neg_acc.dxil);
+        validate_dxil(&mut abs_neg_acc.dxil);
+    }
+}
+
+#[test]
+fn intel_wave_lane_count_min_emits_wave_size_32_for_lds_and_wave_ops() {
+    let _hw = HostWave::set(32);
+    assert_eq!(super::wave_lane_count_min(), 32);
+
+    // 1. Wave32 compute shader WITH LDS (`[8, 8, 1]` and `[16, 1, 1]`):
+    let mut w_lds = load_srv_uav();
+    w_lds.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
+    w_lds.extend(buffer_load_dword(1, 10, 8));
+    w_lds.extend(ds_inst(0x0D, 0, 10, 1, 0, 0, 0)); // ds_write_b32 v10, v1
+    w_lds.push(sopp(0x0A, 0)); // s_barrier
+    w_lds.extend(ds_inst(0x36, 2, 10, 0, 0, 0, 0)); // ds_read_b32 v2, v10
+    w_lds.extend(buffer_store_dword(2, 10, 12));
+    w_lds.push(sopp(0x01, 0));
+
+    // On a Wave32-min host (NVIDIA), no `[WaveSize(32)]` is needed:
+    {
+        let _min = HostMinWave::set(32);
+        let mut l = lower_native(&cs_native(&w_lds, false, [8, 8, 1], 512), Vec::new())
+            .expect("LDS CS lowers on min=32");
+        assert_eq!(l.wave_size, None);
+        let (min_w, max_w, threads) = psv0_info(&l.dxil);
+        assert_eq!((min_w, max_w, threads), (0, u32::MAX, [8, 8, 1]));
+        validate_dxil(&mut l.dxil);
+    }
+
+    // On a SIMD16-min host (Intel Arc/Xe, `WaveLaneCountMin = 16`), LDS CS MUST emit `[WaveSize(32)]`:
+    {
+        let _min = HostMinWave::set(16);
+        assert_eq!(super::wave_lane_count_min(), 16);
+        for (dims, expected_threads) in [([8, 8, 1], [64, 1, 1]), ([16, 1, 1], [16, 1, 1])] {
+            let mut l = lower_native(&cs_native(&w_lds, false, dims, 512), Vec::new())
+                .expect("LDS CS lowers on min=16");
+            assert_eq!(l.wave_size, Some(32), "dims={dims:?}");
+            let (min_w, max_w, threads) = psv0_info(&l.dxil);
+            assert_eq!(
+                (min_w, max_w, threads),
+                (32, 32, expected_threads),
+                "PSV0 must pin WaveSize(32) on SIMD16 host for dims={dims:?}"
+            );
+            validate_dxil(&mut l.dxil);
+        }
+    }
+
+    // 2. Wave32 CS WITHOUT LDS that uses `v_readfirstlane_b32`: pins `[WaveSize(32)]` on min=16.
+    let mut w_wave = load_srv_uav();
+    w_wave.push(vop2(0x1A, 10, CONST_0 + 2, 0));
+    w_wave.extend(buffer_load_dword(1, 10, 8));
+    w_wave.push(vop1(0x02, 16, vgpr(1))); // v_readfirstlane_b32 s16, v1
+    w_wave.push(vop1(0x01, 2, 16));
+    w_wave.extend(buffer_store_dword(2, 10, 12));
+    w_wave.push(sopp(0x01, 0));
+    {
+        let _min = HostMinWave::set(16);
+        let mut l = lower_native(&cs_native(&w_wave, false, [32, 1, 1], 0), Vec::new())
+            .expect("wave-op CS lowers on min=16");
+        assert_eq!(l.wave_size, Some(32));
+        let (min_w, max_w, _) = psv0_info(&l.dxil);
+        assert_eq!((min_w, max_w), (32, 32));
+        validate_dxil(&mut l.dxil);
+    }
+
+    // 3. Pure-ALU Wave32 CS (no LDS, no wave ops): stays unpinned even on min=16.
+    let mut w_alu = load_srv_uav();
+    w_alu.push(vop2(0x1A, 10, CONST_0 + 2, 0));
+    w_alu.extend(buffer_load_dword(1, 10, 8));
+    w_alu.push(vop2(0x25, 2, CONST_0 + 1, 1));
+    w_alu.extend(buffer_store_dword(2, 10, 12));
+    w_alu.push(sopp(0x01, 0));
+    {
+        let _min = HostMinWave::set(16);
+        let mut l = lower_native(&cs_native(&w_alu, false, [32, 1, 1], 0), Vec::new())
+            .expect("pure-ALU CS lowers on min=16");
+        assert_eq!(l.wave_size, None);
+        let (min_w, max_w, _) = psv0_info(&l.dxil);
+        assert_eq!((min_w, max_w), (0, u32::MAX));
+        validate_dxil(&mut l.dxil);
+    }
 }

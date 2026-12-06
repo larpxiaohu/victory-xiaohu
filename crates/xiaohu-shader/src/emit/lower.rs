@@ -85,6 +85,9 @@ pub(crate) struct Lowered {
     /// Total thread-group shared memory declared in dwords.
     #[cfg(test)]
     pub lds_dwords: u32,
+    /// Number of per-operand exponent-bitmask zero guards emitted by [`Lower::legacy_mul`].
+    #[cfg(test)]
+    pub legacy_mul_guard_checks: u32,
     /// Summary of hardware ray-query lifting (`rayquery::Plan::counts`).
     #[allow(dead_code)]
     pub ray_queries: super::RayQueries,
@@ -788,6 +791,9 @@ struct Lower<'a> {
     rq_handles: FxMap<usize, V>,
     /// Selector join per merged query ([`rayquery::MergedQuery`]).
     rq_merge_phis: HashMap<usize, V>,
+    /// Number of per-operand exponent-bitmask zero guards emitted by [`Self::legacy_mul`].
+    #[cfg(test)]
+    legacy_mul_guard_checks: u32,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1249,17 +1255,15 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
     Some(out)
 }
 
-/// [`branches_around`] for the program being emitted: uses [`super::alike`] to
-/// identify branches at which lanes of the console wave may part.
+/// [`branches_around`] for the program being emitted.
 pub(super) fn branches_around_of(
     p: &Program,
     st: &Structured,
     res: &crate::resource::Resources,
     needs: &[usize],
 ) -> Option<Vec<usize>> {
-    // Keep `alike` disabled by default: its `operand_reads` check omits RMW
-    // destinations (`v_fmac_f32` / 16-bit partial writes) and its scalar-branch
-    // conservatism silently splits `v_readfirstlane_b32` into half-waves.
+    // Keep `alike` disabled by default: use conservative `branches_around` so
+    // divergent branches are never omitted around cross-lane / `split_lds` barriers.
     let _ = (p, res);
     branches_around(st, needs)
 }
@@ -1321,9 +1325,24 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> FxSet<
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
-                        && !name.contains("lane") =>
+                        && !name.contains("lane")
+                        && !name.starts_with("v_movrel")
+                        && !name.starts_with("v_swap")
+                        && !name.starts_with("v_interp")
+                        && !v.src.iter().any(|o| {
+                            matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)
+                                || *o == Operand::Const(252)
+                        }) =>
                 {
-                    v.src.clone()
+                    let mut ops = v.src.clone();
+                    let rmw = name.contains("mac_")
+                        || (name.starts_with("v_dot") && name.contains("c_"))
+                        || super::made::partial(name)
+                        || v.opsel >> 3 & 1 != 0;
+                    if rmw && let Some(dst) = v.dst {
+                        ops.push(dst);
+                    }
+                    ops
                 }
                 _ => continue,
             };
@@ -2389,6 +2408,32 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The narrowest wave the host GPU runs (default `32`; `< 32` on Intel Arc/Xe
+/// GPUs whose native SIMD width is 16); see [`set_wave_lane_count_min`].
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`wave_lane_count_min`], for its thread only.
+    pub(super) static TEST_HOST_MIN_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the host GPU's `WaveLaneCountMin` (default `32`). When `< 32` (Intel
+/// Arc/Xe SIMD16), compute shaders using LDS or Wave32-lowered wave operations
+/// emit SM 6.6 `[WaveSize(32)]` metadata so the driver executes them in Wave32.
+pub fn set_wave_lane_count_min(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's `WaveLaneCountMin` (default `32`).
+pub fn wave_lane_count_min() -> u32 {
+    #[cfg(test)]
+    if let Some(lanes) = TEST_HOST_MIN_WAVE.get() {
+        return lanes;
+    }
+    HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2416,6 +2461,984 @@ pub(super) fn with_own_barriers<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     OWN_BARRIERS.set(was);
     r
+}
+
+/// Whether every barrier-free phase of `p` has no cross-wave LDS race when each
+/// host wave runs on its own under the program's own `s_barrier`s (no synthetic
+/// `split_lds` barriers).
+///
+/// Requires at least one `s_barrier` in `p`. Each barrier-free phase (starting
+/// at `(0, 0)` and after every `s_barrier`, stopping at any `s_barrier`) is
+/// safe iff any of the following hold:
+/// - the phase contains at most one kind of LDS operation (none, only reads,
+///   only writes, or only atomics);
+/// - every LDS operation in the phase executes under a single-thread (`tid == 0`)
+///   guard;
+/// - the phase has no writes, and every atomic uses a known constant byte range
+///   strictly disjoint from every read's address range (constant ranges that do
+///   not overlap, or dynamic `addr + offset` whose minimum byte offset lies
+///   strictly past the atomic's end).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn lds_barrier_phases_safe(p: &Program, st: &Structured, threads: [u32; 3]) -> bool {
+    let n = p.blocks.len();
+    if n == 0 || threads.contains(&0) {
+        return false;
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut reachable = vec![false; n];
+    for &b in &order {
+        reachable[b] = true;
+    }
+
+    let mut phase_starts: Vec<(usize, usize)> = Vec::new();
+    let mut has_barrier = false;
+    for &b in &order {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if inst.name() == "s_barrier" {
+                has_barrier = true;
+                phase_starts.push((b, i + 1));
+            }
+        }
+    }
+    if !has_barrier {
+        return false;
+    }
+    phase_starts.push((0, 0));
+
+    let plain_valu = |v: &crate::gfx10::Valu| {
+        v.abs == 0
+            && v.neg == 0
+            && v.opsel == 0
+            && !v.clamp
+            && v.omod == 0
+            && v.sdwa.is_none()
+            && v.dpp.is_none()
+    };
+    let imm_of = |op: &Operand| -> Option<u32> {
+        match *op {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    };
+
+    let mut const_vals: FxMap<Value, u32> = FxMap::default();
+    let mut guarded_consts: FxMap<Value, (usize, Bool, u32)> = FxMap::default();
+    let mut max_small: FxMap<Value, u32> = FxMap::default();
+    let mut min_base: FxMap<Value, u32> = FxMap::default();
+    let mut guarded_min_base: FxMap<Value, (usize, Bool, u32)> = FxMap::default();
+
+    // Thread-id input VGPRs (v0..=v2), strictly keyed on active workgroup dimensions
+    // so scratch writes to unused v1/v2 on 1D groups cannot falsely expand required_tid_mask.
+    let mut required_tid_mask: u8 = 0;
+    for (c, &dim) in threads.iter().enumerate() {
+        if dim > 1 {
+            required_tid_mask |= 1 << c;
+        }
+    }
+    let mut zero_iff: FxMap<Value, u8> = FxMap::default();
+    for &(reg, val) in &p.inputs {
+        if let Reg::V(c @ 0..=2) = reg {
+            let dim = threads[usize::from(c)];
+            if dim > 1 {
+                zero_iff.insert(val, 1 << c);
+                max_small.insert(val, (dim - 1).min(1023));
+            }
+        }
+    }
+
+    let op_const_at = |inst: &Inst,
+                       op: &Operand,
+                       b: usize,
+                       guard: Option<Bool>,
+                       const_vals: &FxMap<Value, u32>,
+                       guarded_consts: &FxMap<Value, (usize, Bool, u32)>|
+     -> Option<u32> {
+        if let Some(k) = imm_of(op) {
+            return Some(k);
+        }
+        let rv = match *op {
+            Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code))?,
+            Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg))?,
+            _ => return None,
+        };
+        if let Some(&k) = const_vals.get(&rv) {
+            return Some(k);
+        }
+        if let Some(g) = guard
+            && let Some(&(gb, gg, k)) = guarded_consts.get(&rv)
+            && gb == b
+            && gg == g
+        {
+            return Some(k);
+        }
+        None
+    };
+
+    let op_read_val = |inst: &Inst, op: &Operand| -> Option<Value> {
+        match *op {
+            Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)),
+            Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)),
+            _ => None,
+        }
+    };
+
+    for _ in 0..4 {
+        let before = (
+            const_vals.len(),
+            guarded_consts.len(),
+            max_small.len(),
+            min_base.len(),
+            guarded_min_base.len(),
+            zero_iff.len(),
+        );
+        for &b in &order {
+            let blk = &p.blocks[b];
+            for phi in &blk.phis {
+                let mut same: Option<u32> = None;
+                let mut ok = false;
+                for &a in &phi.args {
+                    if a == phi.value {
+                        continue;
+                    }
+                    if let Some(&k) = const_vals.get(&a) {
+                        match same {
+                            None => {
+                                same = Some(k);
+                                ok = true;
+                            }
+                            Some(prev) if prev == k => {}
+                            Some(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && let Some(k) = same {
+                    const_vals.insert(phi.value, k);
+                    if k < 0x10000 {
+                        max_small.insert(phi.value, k);
+                    }
+                }
+            }
+            for (i, inst) in blk.insts.iter().enumerate() {
+                let guard = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten();
+                let name = inst.name();
+                match (name, &inst.fields) {
+                    (
+                        "s_mov_b32",
+                        Fields::Sop {
+                            dst: Some(Operand::Scalar { code: dc, .. }),
+                            src,
+                            ..
+                        },
+                    ) if *dc != NULL => {
+                        if let Some(op) = src.first()
+                            && let Some(w) = inst.write(Reg::S(*dc))
+                            && let Some(k) =
+                                op_const_at(inst, op, b, None, &const_vals, &guarded_consts)
+                        {
+                            const_vals.insert(w, k);
+                            if k < 0x10000 {
+                                max_small.insert(w, k);
+                            }
+                        }
+                    }
+                    (
+                        "s_movk_i32",
+                        Fields::Sop {
+                            dst: Some(Operand::Scalar { code: dc, .. }),
+                            imm: Some(im),
+                            ..
+                        },
+                    ) if *dc != NULL => {
+                        if let Some(w) = inst.write(Reg::S(*dc)) {
+                            let k = i32::from(*im as i16) as u32;
+                            const_vals.insert(w, k);
+                            if k < 0x10000 {
+                                max_small.insert(w, k);
+                            }
+                        }
+                    }
+                    (
+                        "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32" | "s_or_b32"
+                        | "s_lshl_b32",
+                        Fields::Sop {
+                            dst: Some(Operand::Scalar { code: dc, .. }),
+                            src,
+                            ..
+                        },
+                    ) if *dc != NULL && src.len() >= 2 => {
+                        if let Some(w) = inst.write(Reg::S(*dc))
+                            && let Some(a) =
+                                op_const_at(inst, &src[0], b, None, &const_vals, &guarded_consts)
+                            && let Some(c) =
+                                op_const_at(inst, &src[1], b, None, &const_vals, &guarded_consts)
+                        {
+                            let k = match name {
+                                "s_add_u32" | "s_add_i32" => a.wrapping_add(c),
+                                "s_sub_u32" | "s_sub_i32" => a.wrapping_sub(c),
+                                "s_or_b32" => a | c,
+                                "s_lshl_b32" => a.wrapping_shl(c & 31),
+                                _ => unreachable!(),
+                            };
+                            const_vals.insert(w, k);
+                            if k < 0x10000 {
+                                max_small.insert(w, k);
+                            }
+                        }
+                    }
+                    ("v_mov_b32", Fields::Valu(v)) if plain_valu(v) => {
+                        if let (Some(Operand::Vector { reg: dr, dwords: 1 }), Some(op)) =
+                            (v.dst, v.src.first())
+                            && let Some(w) = inst.write(Reg::V(dr))
+                        {
+                            if let Some(k) =
+                                op_const_at(inst, op, b, guard, &const_vals, &guarded_consts)
+                            {
+                                let same_old = inst
+                                    .read(Reg::V(dr))
+                                    .and_then(|o| const_vals.get(&o).copied())
+                                    == Some(k);
+                                if guard.is_none() || same_old {
+                                    const_vals.insert(w, k);
+                                    if k < 0x10000 {
+                                        max_small.insert(w, k);
+                                    }
+                                } else if let Some(g) = guard {
+                                    guarded_consts.insert(w, (b, g, k));
+                                }
+                            } else if guard.is_none()
+                                && let Some(rv) = op_read_val(inst, op)
+                            {
+                                if let Some(&m) = max_small.get(&rv) {
+                                    max_small.insert(w, m);
+                                }
+                                if let Some(&mb) = min_base.get(&rv) {
+                                    min_base.insert(w, mb);
+                                }
+                                if let Some(&zm) = zero_iff.get(&rv) {
+                                    zero_iff.insert(w, zm);
+                                }
+                            }
+                        }
+                    }
+                    ("v_or_b32", Fields::Valu(v)) if plain_valu(v) && v.src.len() >= 2 => {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                        {
+                            if let (Some(a), Some(c)) = (
+                                op_const_at(inst, &v.src[0], b, guard, &const_vals, &guarded_consts),
+                                op_const_at(inst, &v.src[1], b, guard, &const_vals, &guarded_consts),
+                            ) {
+                                let k = a | c;
+                                if guard.is_none() {
+                                    const_vals.insert(w, k);
+                                    if k < 0x10000 {
+                                        max_small.insert(w, k);
+                                    }
+                                } else if let Some(g) = guard {
+                                    guarded_consts.insert(w, (b, g, k));
+                                }
+                            } else if guard.is_none()
+                                && let (Some(ra), Some(rb)) =
+                                    (op_read_val(inst, &v.src[0]), op_read_val(inst, &v.src[1]))
+                            {
+                                if let (Some(&za), Some(&zb)) =
+                                    (zero_iff.get(&ra), zero_iff.get(&rb))
+                                {
+                                    zero_iff.insert(w, za | zb);
+                                }
+                                if let (Some(&ma), Some(&mb)) =
+                                    (max_small.get(&ra), max_small.get(&rb))
+                                {
+                                    let m = ma | mb;
+                                    if m < 0x10000 {
+                                        max_small.insert(w, m);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ("v_or3_b32", Fields::Valu(v))
+                        if plain_valu(v) && v.src.len() >= 3 && guard.is_none() =>
+                    {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                            && let (Some(r0), Some(r1), Some(r2)) = (
+                                op_read_val(inst, &v.src[0]),
+                                op_read_val(inst, &v.src[1]),
+                                op_read_val(inst, &v.src[2]),
+                            )
+                            && let (Some(&z0), Some(&z1), Some(&z2)) =
+                                (zero_iff.get(&r0), zero_iff.get(&r1), zero_iff.get(&r2))
+                        {
+                            zero_iff.insert(w, z0 | z1 | z2);
+                        }
+                    }
+                    ("v_lshl_or_b32", Fields::Valu(v))
+                        if plain_valu(v) && v.src.len() >= 3 && guard.is_none() =>
+                    {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                            && let Some(r0) = op_read_val(inst, &v.src[0])
+                            && let Some(sh) = op_const_at(
+                                inst,
+                                &v.src[1],
+                                b,
+                                None,
+                                &const_vals,
+                                &guarded_consts,
+                            )
+                            && let Some(r2) = op_read_val(inst, &v.src[2])
+                            && sh <= 10
+                            && let (Some(&z0), Some(&z2)) = (zero_iff.get(&r0), zero_iff.get(&r2))
+                        {
+                            zero_iff.insert(w, z0 | z2);
+                        }
+                    }
+                    ("v_and_b32", Fields::Valu(v))
+                        if plain_valu(v) && v.src.len() >= 2 && guard.is_none() =>
+                    {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                        {
+                            let a =
+                                op_const_at(inst, &v.src[0], b, None, &const_vals, &guarded_consts);
+                            let c =
+                                op_const_at(inst, &v.src[1], b, None, &const_vals, &guarded_consts);
+                            if let (Some(a), Some(c)) = (a, c) {
+                                let k = a & c;
+                                const_vals.insert(w, k);
+                                if k < 0x10000 {
+                                    max_small.insert(w, k);
+                                }
+                            } else if let Some(m) = a.or(c)
+                                && m < 0x10000
+                            {
+                                max_small.insert(w, m);
+                            }
+                        }
+                    }
+                    ("v_bfe_u32", Fields::Valu(v))
+                        if plain_valu(v) && v.src.len() >= 3 && guard.is_none() =>
+                    {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                            && let Some(width) = op_const_at(
+                                inst,
+                                &v.src[2],
+                                b,
+                                None,
+                                &const_vals,
+                                &guarded_consts,
+                            )
+                            && width <= 15
+                        {
+                            let bound = if width == 0 { 0 } else { (1u32 << width) - 1 };
+                            max_small.insert(w, bound);
+                        }
+                    }
+                    ("v_lshlrev_b32", Fields::Valu(v)) if plain_valu(v) && v.src.len() >= 2 => {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                            && let Some(sh) = op_const_at(
+                                inst,
+                                &v.src[0],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            )
+                        {
+                            if let Some(val) = op_const_at(
+                                inst,
+                                &v.src[1],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            ) {
+                                let k = val.wrapping_shl(sh & 31);
+                                if guard.is_none() {
+                                    const_vals.insert(w, k);
+                                    if k < 0x10000 {
+                                        max_small.insert(w, k);
+                                    }
+                                } else if let Some(g) = guard {
+                                    guarded_consts.insert(w, (b, g, k));
+                                }
+                            } else if guard.is_none()
+                                && sh <= 4
+                                && let Some(rv) = op_read_val(inst, &v.src[1])
+                                && let Some(&m) = max_small.get(&rv)
+                                && let Some(scaled) = m.checked_shl(sh)
+                                && scaled < 0x10000
+                            {
+                                max_small.insert(w, scaled);
+                            }
+                        }
+                    }
+                    ("v_mul_lo_u32" | "v_mul_u32_u24", Fields::Valu(v))
+                        if plain_valu(v) && v.src.len() >= 2 && guard.is_none() =>
+                    {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                        {
+                            let a =
+                                op_const_at(inst, &v.src[0], b, None, &const_vals, &guarded_consts);
+                            let c =
+                                op_const_at(inst, &v.src[1], b, None, &const_vals, &guarded_consts);
+                            match (a, c) {
+                                (Some(a), Some(c)) => {
+                                    let k = a.wrapping_mul(c);
+                                    const_vals.insert(w, k);
+                                    if k < 0x10000 {
+                                        max_small.insert(w, k);
+                                    }
+                                }
+                                (Some(k), None) | (None, Some(k)) => {
+                                    let other = if a.is_some() { &v.src[1] } else { &v.src[0] };
+                                    if let Some(rv) = op_read_val(inst, other)
+                                        && let Some(&m) = max_small.get(&rv)
+                                        && let Some(prod) = m.checked_mul(k)
+                                        && prod < 0x10000
+                                    {
+                                        max_small.insert(w, prod);
+                                    }
+                                }
+                                (None, None) => {}
+                            }
+                        }
+                    }
+                    ("v_add_nc_u32" | "v_add_co_u32", Fields::Valu(v))
+                        if plain_valu(v) && v.src.len() >= 2 =>
+                    {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                        {
+                            let a = op_const_at(
+                                inst,
+                                &v.src[0],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            );
+                            let c = op_const_at(
+                                inst,
+                                &v.src[1],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            );
+                            match (a, c) {
+                                (Some(a), Some(c)) => {
+                                    let k = a.wrapping_add(c);
+                                    if guard.is_none() {
+                                        const_vals.insert(w, k);
+                                        if k < 0x10000 {
+                                            max_small.insert(w, k);
+                                        }
+                                    } else if let Some(g) = guard {
+                                        guarded_consts.insert(w, (b, g, k));
+                                    }
+                                }
+                                (Some(k), None) | (None, Some(k)) if k < 0x10000 => {
+                                    let other = if a.is_some() { &v.src[1] } else { &v.src[0] };
+                                    if let Some(rv) = op_read_val(inst, other)
+                                        && let Some(&m) = max_small.get(&rv)
+                                    {
+                                        let prev = min_base.get(&rv).copied().unwrap_or(0);
+                                        let base = k.saturating_add(prev);
+                                        if guard.is_none() {
+                                            min_base.insert(w, base);
+                                            if let Some(sum) = m.checked_add(k)
+                                                && sum < 0x10000
+                                            {
+                                                max_small.insert(w, sum);
+                                            }
+                                        } else if let Some(g) = guard {
+                                            guarded_min_base.insert(w, (b, g, base));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    ("v_lshl_add_u32", Fields::Valu(v)) if plain_valu(v) && v.src.len() >= 3 => {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                            && let Some(sh) = op_const_at(
+                                inst,
+                                &v.src[1],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            )
+                            && let Some(k) = op_const_at(
+                                inst,
+                                &v.src[2],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            )
+                        {
+                            if let Some(a) = op_const_at(
+                                inst,
+                                &v.src[0],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            ) {
+                                let res = a.wrapping_shl(sh & 31).wrapping_add(k);
+                                if guard.is_none() {
+                                    const_vals.insert(w, res);
+                                    if res < 0x10000 {
+                                        max_small.insert(w, res);
+                                    }
+                                } else if let Some(g) = guard {
+                                    guarded_consts.insert(w, (b, g, res));
+                                }
+                            } else if k < 0x10000
+                                && sh <= 4
+                                && let Some(rv) = op_read_val(inst, &v.src[0])
+                                && let Some(&m) = max_small.get(&rv)
+                                && let Some(scaled) = m.checked_shl(sh)
+                                && scaled < 0x10000
+                            {
+                                if guard.is_none() {
+                                    min_base.insert(w, k);
+                                    if let Some(sum) = scaled.checked_add(k)
+                                        && sum < 0x10000
+                                    {
+                                        max_small.insert(w, sum);
+                                    }
+                                } else if let Some(g) = guard {
+                                    guarded_min_base.insert(w, (b, g, k));
+                                }
+                            }
+                        }
+                    }
+                    ("v_mad_u32_u24", Fields::Valu(v)) if plain_valu(v) && v.src.len() >= 3 => {
+                        if let Some(Operand::Vector { reg: dr, dwords: 1 }) = v.dst
+                            && let Some(w) = inst.write(Reg::V(dr))
+                            && let Some(k) = op_const_at(
+                                inst,
+                                &v.src[2],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            )
+                        {
+                            let a = op_const_at(
+                                inst,
+                                &v.src[0],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            );
+                            let c = op_const_at(
+                                inst,
+                                &v.src[1],
+                                b,
+                                guard,
+                                &const_vals,
+                                &guarded_consts,
+                            );
+                            match (a, c) {
+                                (Some(a), Some(c)) => {
+                                    let res = (a & 0xFF_FFFF)
+                                        .wrapping_mul(c & 0xFF_FFFF)
+                                        .wrapping_add(k);
+                                    if guard.is_none() {
+                                        const_vals.insert(w, res);
+                                        if res < 0x10000 {
+                                            max_small.insert(w, res);
+                                        }
+                                    } else if let Some(g) = guard {
+                                        guarded_consts.insert(w, (b, g, res));
+                                    }
+                                }
+                                (Some(scale), None) | (None, Some(scale)) if k < 0x10000 => {
+                                    let other = if a.is_some() { &v.src[1] } else { &v.src[0] };
+                                    if let Some(rv) = op_read_val(inst, other)
+                                        && let Some(&m) = max_small.get(&rv)
+                                        && let Some(prod) = m.checked_mul(scale & 0xFF_FFFF)
+                                        && prod < 0x10000
+                                    {
+                                        if guard.is_none() {
+                                            min_base.insert(w, k);
+                                            if let Some(sum) = prod.checked_add(k)
+                                                && sum < 0x10000
+                                            {
+                                                max_small.insert(w, sum);
+                                            }
+                                        } else if let Some(g) = guard {
+                                            guarded_min_base.insert(w, (b, g, k));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if (
+            const_vals.len(),
+            guarded_consts.len(),
+            max_small.len(),
+            min_base.len(),
+            guarded_min_base.len(),
+            zero_iff.len(),
+        ) == before
+        {
+            break;
+        }
+    }
+
+    // Collect `Atom::Lane` compares that prove `tid == 0`: `(atom, want_true, tid_mask)`.
+    let mut tid_zero_atoms: Vec<(Atom, bool, u8)> = Vec::new();
+    if required_tid_mask != 0 {
+        for &b in &order {
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                let Fields::Valu(v) = &inst.fields else { continue };
+                if !plain_valu(v) || v.src.len() < 2 {
+                    continue;
+                }
+                let name = inst.name();
+                let Some(rest) = name
+                    .strip_prefix("v_cmpx_")
+                    .or_else(|| name.strip_prefix("v_cmp_"))
+                else {
+                    continue;
+                };
+                let (test, unsigned) = if let Some(t) = rest.strip_suffix("_u32") {
+                    (t, true)
+                } else if let Some(t) = rest.strip_suffix("_i32") {
+                    (t, false)
+                } else {
+                    continue;
+                };
+                let guard = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten();
+                let z0 = op_read_val(inst, &v.src[0]).and_then(|rv| zero_iff.get(&rv).copied());
+                let z1 = op_read_val(inst, &v.src[1]).and_then(|rv| zero_iff.get(&rv).copied());
+                let k0 = op_const_at(inst, &v.src[0], b, guard, &const_vals, &guarded_consts);
+                let k1 = op_const_at(inst, &v.src[1], b, guard, &const_vals, &guarded_consts);
+                let (mask, test, k) = match (z0, k1, k0, z1) {
+                    (Some(m), Some(k), _, _) => (m, test, k),
+                    (_, _, Some(k), Some(m)) => {
+                        let flipped = match test {
+                            "eq" => "eq",
+                            "ne" => "ne",
+                            "lt" => "gt",
+                            "le" => "ge",
+                            "gt" => "lt",
+                            "ge" => "le",
+                            _ => continue,
+                        };
+                        (m, flipped, k)
+                    }
+                    _ => continue,
+                };
+                let want = match (test, unsigned, k) {
+                    ("eq", _, 0) => true,
+                    ("ne", _, 0) => false,
+                    ("le", true, 0) | ("lt", true, 1) => true,
+                    ("gt", true, 0) | ("ge", true, 1) => false,
+                    _ => continue,
+                };
+                let atom_val = if name.starts_with("v_cmpx") {
+                    inst.write(Reg::S(EXEC))
+                } else if let Some(Operand::Scalar { code, .. }) = v.dst
+                    && code != NULL
+                {
+                    inst.write(Reg::S(code))
+                } else {
+                    None
+                };
+                if let Some(av) = atom_val {
+                    tid_zero_atoms.push((Atom::Lane(av), want, mask));
+                }
+            }
+        }
+    }
+
+    fn holds_only_when(
+        st: &Structured,
+        b: Bool,
+        a: Atom,
+        want: bool,
+        memo: &mut FxMap<(Bool, Atom, bool), bool>,
+    ) -> bool {
+        if b == Bool::FALSE {
+            return true;
+        }
+        if let Some(&r) = memo.get(&(b, a, want)) {
+            return r;
+        }
+        let r = match st.bools.node(b) {
+            None => false,
+            Some((x, lo, hi)) if x == a => (if want { lo } else { hi }) == Bool::FALSE,
+            Some((_, lo, hi)) => {
+                holds_only_when(st, lo, a, want, memo) && holds_only_when(st, hi, a, want, memo)
+            }
+        };
+        memo.insert((b, a, want), r);
+        r
+    }
+
+    let mut memo: FxMap<(Bool, Atom, bool), bool> = FxMap::default();
+    let mut is_tid0 = |b: usize, i: usize| -> bool {
+        if required_tid_mask == 0 || tid_zero_atoms.is_empty() {
+            return false;
+        }
+        let reach = st.reach.get(b).copied().unwrap_or(Bool::TRUE);
+        let guard = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten();
+        let mut proven: u8 = 0;
+        for &(atom, want, mask) in &tid_zero_atoms {
+            if (proven & mask) == mask {
+                continue;
+            }
+            if holds_only_when(st, reach, atom, want, &mut memo)
+                || guard.is_some_and(|g| holds_only_when(st, g, atom, want, &mut memo))
+            {
+                proven |= mask;
+                if (proven & required_tid_mask) == required_tid_mask {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DsKind {
+        Read,
+        Write,
+        Atomic,
+    }
+    #[derive(Clone, Copy)]
+    enum DsAddr {
+        Const { off: u32, end: u32 },
+        Dynamic { min_off: u32 },
+    }
+    struct DsOp {
+        kind: DsKind,
+        addr: DsAddr,
+        tid0: bool,
+    }
+
+    let ds_width_bytes = |name: &str| -> u32 {
+        let base = name.trim_end_matches("_hi").trim_end_matches("_d16");
+        match base.rsplit('_').next() {
+            Some("b8" | "u8" | "i8") => 1,
+            Some("b16" | "u16" | "i16") => 2,
+            Some("b64" | "u64" | "i64" | "f64") => 8,
+            Some("b96") => 12,
+            Some("b128") => 16,
+            _ => 4,
+        }
+    };
+
+    let mut scan_block = |cb: usize, from: usize, ops: &mut Vec<DsOp>| -> Result<bool, ()> {
+        for (i, inst) in p.blocks[cb].insts.iter().enumerate().skip(from) {
+            let name = inst.name();
+            if name == "s_barrier" {
+                return Ok(true);
+            }
+            match &inst.fields {
+                Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => {
+                    return Err(());
+                }
+                Fields::Ds {
+                    addr,
+                    offset0,
+                    offset1,
+                    gds,
+                    ..
+                } => {
+                    if name.starts_with("ds_swizzle")
+                        || name.contains("permute")
+                        || name == "ds_nop"
+                    {
+                        continue;
+                    }
+                    if *gds
+                        || name.starts_with("ds_gws")
+                        || matches!(name, "ds_append" | "ds_consume" | "ds_ordered_count")
+                    {
+                        return Err(());
+                    }
+                    let kind = if name.starts_with("ds_read") {
+                        DsKind::Read
+                    } else if name.starts_with("ds_write") {
+                        DsKind::Write
+                    } else {
+                        DsKind::Atomic
+                    };
+                    let tid0 = is_tid0(cb, i);
+                    let guard = st.guards.get(cb).and_then(|g| g.get(i)).copied().flatten();
+                    let base_const = addr.as_ref().and_then(|a| {
+                        op_const_at(inst, a, cb, guard, &const_vals, &guarded_consts)
+                    });
+                    let base_min = if base_const.is_some() {
+                        0
+                    } else {
+                        addr.as_ref()
+                            .and_then(|a| op_read_val(inst, a))
+                            .and_then(|rv| {
+                                min_base.get(&rv).copied().or_else(|| {
+                                    guard.and_then(|g| {
+                                        guarded_min_base
+                                            .get(&rv)
+                                            .filter(|&&(gb, gg, _)| gb == cb && gg == g)
+                                            .map(|&(_, _, mb)| mb)
+                                    })
+                                })
+                            })
+                            .unwrap_or(0)
+                    };
+                    let w = ds_width_bytes(name);
+                    let is_pair = name.starts_with("ds_read2")
+                        || name.starts_with("ds_write2")
+                        || name.starts_with("ds_wrxchg2");
+                    let elem_offsets: [Option<u32>; 2] = if is_pair {
+                        let scale = w * if name.contains("st64") { 64 } else { 1 };
+                        [
+                            Some(u32::from(*offset0) * scale),
+                            Some(u32::from(*offset1) * scale),
+                        ]
+                    } else {
+                        [Some(u32::from(*offset0) | (u32::from(*offset1) << 8)), None]
+                    };
+                    for imm_off in elem_offsets.into_iter().flatten() {
+                        let ds_addr = match base_const {
+                            Some(c) => {
+                                let Some(raw_off) = c.checked_add(imm_off) else {
+                                    return Err(());
+                                };
+                                let aligned_off = raw_off & !3;
+                                let raw_end = raw_off.saturating_add(w);
+                                let aligned_end = raw_end.saturating_add(3) & !3;
+                                DsAddr::Const {
+                                    off: aligned_off,
+                                    end: aligned_end,
+                                }
+                            }
+                            None => {
+                                let raw_min = base_min.saturating_add(imm_off);
+                                DsAddr::Dynamic {
+                                    min_off: raw_min & !3,
+                                }
+                            }
+                        };
+                        ops.push(DsOp {
+                            kind,
+                            addr: ds_addr,
+                            tid0,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    };
+
+    let mut visited_blocks = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    let mut ops: Vec<DsOp> = Vec::new();
+
+    for &(start_b, start_i) in &phase_starts {
+        if !reachable[start_b] {
+            continue;
+        }
+        visited_blocks.fill(false);
+        queue.clear();
+        ops.clear();
+
+        if start_i == 0 {
+            visited_blocks[start_b] = true;
+        }
+        let Ok(hit_barrier) = scan_block(start_b, start_i, &mut ops) else {
+            return false;
+        };
+        if !hit_barrier {
+            for succ in p.blocks[start_b].exit.successors() {
+                if succ < n && !visited_blocks[succ] {
+                    visited_blocks[succ] = true;
+                    queue.push_back(succ);
+                }
+            }
+        }
+        while let Some(cb) = queue.pop_front() {
+            let Ok(hit_barrier) = scan_block(cb, 0, &mut ops) else {
+                return false;
+            };
+            if !hit_barrier {
+                for succ in p.blocks[cb].exit.successors() {
+                    if succ < n && !visited_blocks[succ] {
+                        visited_blocks[succ] = true;
+                        queue.push_back(succ);
+                    }
+                }
+            }
+        }
+
+        let has_read = ops.iter().any(|o| o.kind == DsKind::Read);
+        let has_write = ops.iter().any(|o| o.kind == DsKind::Write);
+        let has_atomic = ops.iter().any(|o| o.kind == DsKind::Atomic);
+        let kind_count =
+            usize::from(has_read) + usize::from(has_write) + usize::from(has_atomic);
+        if kind_count <= 1 {
+            continue;
+        }
+        if ops.iter().all(|o| o.tid0) {
+            continue;
+        }
+        if !has_write {
+            let disjoint = ops
+                .iter()
+                .filter(|o| o.kind == DsKind::Atomic)
+                .all(|a| match a.addr {
+                    DsAddr::Const {
+                        off: a_off,
+                        end: a_end,
+                    } => ops
+                        .iter()
+                        .filter(|o| o.kind == DsKind::Read)
+                        .all(|r| match r.addr {
+                            DsAddr::Const {
+                                off: r_off,
+                                end: r_end,
+                            } => r_end <= a_off || a_end <= r_off,
+                            DsAddr::Dynamic { min_off } => min_off >= a_end,
+                        }),
+                    DsAddr::Dynamic { .. } => false,
+                });
+            if disjoint {
+                continue;
+            }
+        }
+        return false;
+    }
+
+    true
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -2954,7 +3977,9 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    // Disabled by default (see `branches_around_of`).
+                    // Disabled by default (see `branches_around_of`): keep conservative
+                    // `all_lane_blocks(x.st)` for `split_lds` barrier placement, `exchange`,
+                    // and `v_readfirstlane_b32`.
                     alike = None;
                     let _ = &x.res.waterfall.reads;
                     let every = match &alike {
@@ -3098,7 +4123,18 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += extra;
                 }
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // On adapters whose `WaveLaneCountMin < 32` (Intel Arc/Xe native SIMD16),
+            // require SM 6.6 `[WaveSize(32)]` on compute shaders using LDS or
+            // Wave32-lowered wave operations so the driver never runs them in SIMD16.
+            let needs_wave32_on_narrow_host = wave == 32
+                && wave_lane_count_min() < 32
+                && (s.lds_dwords > 0
+                    || split_wave
+                    || exchange.is_some()
+                    || halves.is_some()
+                    || gone_slot.is_some()
+                    || insts().any(|i| i.name() == "v_readfirstlane_b32"));
+            if console_lanes || one_wave && s.lds_dwords > 0 || needs_wave32_on_narrow_host {
                 s.wave_size = Some(wave);
             }
         }
@@ -3309,6 +4345,8 @@ impl<'a> Lower<'a> {
             rq,
             rq_handles: FxMap::default(),
             rq_merge_phis: HashMap::new(),
+            #[cfg(test)]
+            legacy_mul_guard_checks: 0,
         }
     }
 
@@ -4025,6 +5063,8 @@ impl<'a> Lower<'a> {
             rovs,
             #[cfg(test)]
             lds_dwords,
+            #[cfg(test)]
+            legacy_mul_guard_checks: self.legacy_mul_guard_checks,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -5571,17 +6611,39 @@ impl<'a> Lower<'a> {
     /// as zero, so the test is on the exponent bits rather than a float compare
     /// (whose result would depend on the host's denormal mode).
     ///
-    /// A source multiplied by itself is the plain product, which gives the same bits for
-    /// every value: the legacy rule gives +0 where `x == 0` holds (±0, and a denormal),
-    /// and there `x × x` is +0 too (a denormal's square is below half the least denormal,
-    /// so +0 to nearest whether the host flushes or not); everywhere else the legacy
-    /// product is the plain one.
+    /// Exact guard elisions (never alters IEEE/GCN legacy-mul semantics):
+    /// - A source multiplied by itself (`same_fsrc` or `a == b`) is the plain
+    ///   product: ±0 and denormals square to +0, and everywhere else the legacy
+    ///   product equals the plain product.
+    /// - A constant zero or denormal (exponent bits == 0) always yields +0.0,
+    ///   even against Inf or NaN.
+    /// - When both factors are provably finite ([`super::bitcode::Module::bounded`]),
+    ///   neither can be Inf or NaN, so `0 × Inf` / `0 × NaN` cannot occur.
+    /// - When either factor is a finite normal constant (`f32::is_normal`), it is
+    ///   neither zero/denormal nor Inf/NaN, so plain `fmul` matches legacy semantics.
+    /// - When exactly one factor is provably finite, only that factor can be zero
+    ///   against a non-finite partner, so a single exponent-bitmask guard suffices.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
-        if self.same_fsrc(inst, 0, 1) {
+        if self.same_fsrc(inst, 0, 1) || a == b {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
+        let is_zero_const = |m: &super::bitcode::Module, x: V| {
+            m.float_k(x)
+                .is_some_and(|k| k.to_bits() & 0x7F80_0000 == 0)
+        };
+        if is_zero_const(&self.s.m, a) || is_zero_const(&self.s.m, b) {
+            return self.s.m.f32(0);
+        }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let fa = self.s.m.bounded(a, 12).is_some();
+        let fb = self.s.m.bounded(b, 12).is_some();
+        let non_zero_finite = |m: &super::bitcode::Module, x: V| {
+            m.float_k(x).is_some_and(f32::is_normal)
+        };
+        if (fa && fb) || non_zero_finite(&self.s.m, a) || non_zero_finite(&self.s.m, b) {
+            return m;
+        }
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
         let is_zero = |l: &mut Self, v: V| {
@@ -5589,9 +6651,31 @@ impl<'a> Lower<'a> {
             let e = l.s.m.bin(c, Bin::And, bits, exp);
             l.s.m.cmp(c, pred::EQ, e, izero)
         };
-        let az = is_zero(self, a);
-        let bz = is_zero(self, b);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let z = match (fa, fb) {
+            (true, false) => {
+                #[cfg(test)]
+                {
+                    self.legacy_mul_guard_checks += 1;
+                }
+                is_zero(self, a)
+            }
+            (false, true) => {
+                #[cfg(test)]
+                {
+                    self.legacy_mul_guard_checks += 1;
+                }
+                is_zero(self, b)
+            }
+            _ => {
+                #[cfg(test)]
+                {
+                    self.legacy_mul_guard_checks += 2;
+                }
+                let az = is_zero(self, a);
+                let bz = is_zero(self, b);
+                self.s.m.bin(c, Bin::Or, az, bz)
+            }
+        };
         let zero = self.s.m.f32(0);
         self.s.m.select(c, z, zero, m)
     }
@@ -10806,13 +11890,22 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc) {
+                let mut acc = match self.floats.get(&acc) {
                     Some(&x) => x,
                     None => {
                         let x = self.i32_of(acc)?;
                         self.as_float(x)
                     }
                 };
+                // Upstream PR #757 (GPL-3.0-or-later): VOP3 bit 2 of `abs`/`neg`
+                // applies to the implicit destination accumulator.
+                if v.abs >> 2 & 1 != 0 {
+                    acc = self.unary(6, acc);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    let z = self.s.m.f32(0x8000_0000);
+                    acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                }
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
@@ -11771,8 +12864,19 @@ impl<'a> Lower<'a> {
                 };
                 let m = self.s.m.i32(0xFFFF);
                 let x = self.s.m.bin(c, Bin::And, x, m);
-                self.s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                let mut acc = self
+                    .s
+                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                // Upstream PR #757 (GPL-3.0-or-later): VOP3 bit 2 of `abs`/`neg`
+                // applies to the implicit destination accumulator.
+                if v.abs >> 2 & 1 != 0 {
+                    acc = self.unary(6, acc);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    let z = self.s.m.f32(0x8000_0000);
+                    acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                }
+                acc
             } else {
                 self.half_fsrc(inst, 2)?
             };
@@ -11855,7 +12959,7 @@ impl<'a> Lower<'a> {
             let t = self.binary(35, a, lo);
             let t = self.binary(36, t, hi);
             let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
+            let nan = self.is_nan_f32(a);
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
             return self.write_half(inst, r, guard);
@@ -13019,13 +14123,14 @@ impl<'a> Lower<'a> {
             0 => (1, 1),
             1 => (2, 2),
             2 => (4, 3),
-            // Sampled (face coordinates and face, see `cube_direction`) or
-            // sized only.
+            // Sampled or sized (`dim = 3` covers both cubes and cube arrays;
+            // lowered uniformly as DXIL `TextureCubeArray`, see `cube_direction`;
+            // upstream PR #638, GPL-3.0-or-later).
             3 if name.starts_with("image_sample")
                 || name.starts_with("image_gather")
                 || name == "image_get_resinfo" =>
             {
-                (5, 3)
+                (9, 3)
             }
             4 => (6, 2),
             5 => (7, 3),
@@ -13315,7 +14420,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if kind == 9 { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -13335,7 +14440,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if kind == 9 && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -13353,9 +14458,10 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if kind == 9 {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2]);
                     cs[..3].copy_from_slice(&dir);
+                    cs[3] = slice;
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -13405,7 +14511,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if kind == 9 {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -13493,7 +14599,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if kind == 9 { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -13532,7 +14638,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if kind == 9 => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -13614,7 +14720,7 @@ impl<'a> Lower<'a> {
                         return Err("a gather of several channels");
                     }
                     if matches!(name, "image_gather4_l" | "image_gather4_l_o")
-                        && coords == 2
+                        && matches!(coords, 2 | 3)
                         && spatial == 2
                     {
                         // The host's gather has no level: it read level 0
@@ -13665,6 +14771,17 @@ impl<'a> Lower<'a> {
                                 *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
                             }
                         }
+                        let slice = if coords == 3 {
+                            let n = self.s.m.extract(c, d, 2);
+                            let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                            let last = self.s.m.bin(c, Bin::Sub, n, one);
+                            let z = self.unary(26, cs[2]); // round to nearest
+                            let z = self.binary(35, z, zero); // maximum
+                            let z = self.binary(36, z, last); // minimum
+                            self.s.m.cast(c, Cast::FpToSi, z, i32t)
+                        } else {
+                            iu
+                        };
                         let ch = dmask.trailing_zeros();
                         let mut g = [fu; 4];
                         let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
@@ -13675,7 +14792,7 @@ impl<'a> Lower<'a> {
                                 Attr::ReadOnly,
                                 self.s.t.res_ret,
                                 66,
-                                &[h, mip, x, y, iu, iu, iu, iu],
+                                &[h, mip, x, y, slice, iu, iu, iu],
                             );
                             *slot = self.s.m.extract(c, r, ch);
                         }
@@ -13730,6 +14847,8 @@ impl<'a> Lower<'a> {
         };
         let channels: Vec<u32> = if op == 73 {
             vec![0, 1, 2, 3]
+        } else if matches!(op, 64 | 65) {
+            vec![0]
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
@@ -13780,13 +14899,12 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The direction a cube sample's face coordinates stand for: the
-    /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
-    /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
-    /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// The direction and array slice a cube sample's face coordinates stand
+    /// for: the console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
+    /// `|v_cubema|`, plus 1.5) and the face id (`8 * slice + face_id`, with
+    /// `face_id` from `v_cubeid`), which the host's cube-array sampling turns
+    /// back into the same texel (upstream PR #638, GPL-3.0-or-later).
+    fn cube_direction(&mut self, s: V, t: V, face: V) -> ([V; 3], V) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -13801,21 +14919,27 @@ impl<'a> Lower<'a> {
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
         let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let seven = self.s.m.i32(7);
+        let three_bits = self.s.m.i32(3);
+        let face_id = self.s.m.bin(c, Bin::And, f, seven);
+        let slice = self.s.m.bin(c, Bin::LShr, f, three_bits);
+        let slice = self.s.m.cast(c, Cast::UiToFp, slice, self.s.t.f32);
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
-                let is = self.s.m.cmp(c, pred::EQ, f, kn);
+                let is = self.s.m.cmp(c, pred::EQ, face_id, kn);
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -13874,7 +14998,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // d16: two 16-bit channels per VGPR, low half first.
-        let d16 = name.starts_with("buffer_") && name.contains("_format_d16_");
+        let d16 = (name.starts_with("buffer_") || name.starts_with("tbuffer_")) && name.contains("_format_d16_");
         let plain = name.replace("_format_d16_", "_format_");
         let (typed, count) = match plain
             .strip_prefix("buffer_load_")
@@ -14234,8 +15358,35 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            let vals = self.format_load(h, off, f, count)?;
+            if d16 {
+                let (_, numeric) = buffer_format(f).ok_or("a buffer format")?;
+                let integer = matches!(numeric, Numeric::Uint | Numeric::Sint);
+                let low = self.s.m.i32(0xffff);
+                let k16 = self.s.m.i32(16);
+                for k in 0..count.div_ceil(2) {
+                    let mut packed = None;
+                    for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                        let v = vals[ch as usize];
+                        let h = if integer {
+                            self.s.m.bin(c, Bin::And, v, low)
+                        } else {
+                            self.f16_bits(v, false)
+                        };
+                        packed = Some(match packed {
+                            Some(hi) => {
+                                let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                                self.s.m.bin(c, Bin::Or, h, hi)
+                            }
+                            None => h,
+                        });
+                    }
+                    self.write(inst, Reg::V(reg + k as u8), packed.expect("a channel"), guard);
+                }
+            } else {
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
             }
             return Ok(());
         }
@@ -14321,6 +15472,29 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Non-foldable strictly finite-only bitwise NaN/Inf scrub for 3/4-channel
+    /// float colour MRT exports: leaves every finite HDR value completely
+    /// untouched, mapping ONLY `NaN -> +0.0` and `±Inf -> ±65504.0` (max finite
+    /// fp16) using integer bit classification so host fast-math cannot fold away
+    /// the check or clamp finite bright lights to black.
+    fn scrub_color_export(&mut self, f: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let magnitude_mask = self.s.m.i32(0x7FFF_FFFF);
+        let magnitude = self.s.m.bin(c, Bin::And, bits, magnitude_mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let nan = self.s.m.cmp(c, pred::IUGT, magnitude, inf);
+        let infinite = self.s.m.cmp(c, pred::EQ, magnitude, inf);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let max_half = self.s.m.i32(65504.0f32.to_bits());
+        let signed_max = self.s.m.bin(c, Bin::Or, sign, max_half);
+        let signed_max = self.as_float(signed_max);
+        let finite = self.s.m.select(c, infinite, signed_max, f);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, nan, zero, finite)
     }
 
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
@@ -14533,16 +15707,28 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
-            let el = &mut elements(self, primitive)[id];
-            el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
+            let (el_kind, el_comp, el_cols) = {
+                let el = &mut elements(self, primitive)[id];
+                el.usage |= 1 << col;
+                (el.kind, el.comp, el.cols)
+            };
+            let scrub_color = super::nan_scrub()
+                && self.s.pixel
+                && matches!(e.target, Target::Color(_))
+                && el_kind == 16
+                && el_comp == 9
+                && el_cols >= 3;
+            let (suffix, x) = match el_comp {
+                9 if half.is_some() => {
+                    let f = self.as_float(x);
+                    (".f32", if scrub_color { self.scrub_color_export(f) } else { f })
+                }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", f)
+                    (".f32", if scrub_color { self.scrub_color_export(f) } else { f })
                 }
                 _ => (".i32", x),
             };
@@ -14862,8 +16048,10 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        // Upstream PR #638 (GPL-3.0-or-later): raise pixel shader loop limit from
+        // 128 to 512 so dense nighttime local-light loops do not abort early.
         let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.pixel => 1 << 9,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
@@ -15602,4 +16790,428 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXEC_LO: u32 = 126;
+    const CONST_0: u32 = 128;
+
+    fn vgpr(n: u32) -> u32 {
+        256 + n
+    }
+    fn sop1(op: u32, sdst: u32, src0: u32) -> u32 {
+        0xBE80_0000 | (sdst << 16) | (op << 8) | src0
+    }
+    fn sopc(op: u32, src0: u32, src1: u32) -> u32 {
+        0xBF00_0000 | (op << 16) | (src1 << 8) | src0
+    }
+    fn sopp(op: u32, imm16: i16) -> u32 {
+        0xBF80_0000 | (op << 16) | u32::from(imm16 as u16)
+    }
+    fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+    }
+    fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+    }
+    fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        0x7C00_0000 | (op << 17) | (vsrc1 << 9) | src0
+    }
+    fn ds_inst(
+        op: u32,
+        vdst: u32,
+        vaddr: u32,
+        vdata0: u32,
+        vdata1: u32,
+        off0: u8,
+        off1: u8,
+    ) -> [u32; 2] {
+        [
+            0xD800_0000 | (op << 18) | (u32::from(off1) << 8) | u32::from(off0),
+            (vdst << 24) | (vdata1 << 16) | (vdata0 << 8) | vaddr,
+        ]
+    }
+
+    fn build_structured(words: &[u32]) -> (Program, Structured) {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 16).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        (p, st)
+    }
+
+    #[test]
+    fn lds_barrier_phases_safe_requires_barrier_and_accepts_separated_phases() {
+        // No s_barrier at all -> must reject.
+        let mut w_no_bar = vec![vop1(0x01, 2, CONST_0), vop1(0x01, 3, CONST_0 + 1)];
+        w_no_bar.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0)); // ds_write_b32
+        w_no_bar.push(sopp(0x01, 0)); // s_endpgm
+        let (p, st) = build_structured(&w_no_bar);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Write-only phase | s_barrier | Read-only phase -> safe.
+        let mut w_sep = vec![vop1(0x01, 2, CONST_0), vop1(0x01, 3, CONST_0 + 1)];
+        w_sep.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0)); // ds_write_b32
+        w_sep.push(sopp(0x0A, 0)); // s_barrier
+        w_sep.extend(ds_inst(0x36, 4, 2, 0, 0, 0, 0)); // ds_read_b32
+        w_sep.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_sep);
+        assert!(lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Write + Read in the same barrier-free phase -> unsafe.
+        let mut w_raw = vec![vop1(0x01, 2, CONST_0), vop1(0x01, 3, CONST_0 + 1)];
+        w_raw.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0)); // ds_write_b32
+        w_raw.extend(ds_inst(0x36, 4, 2, 0, 0, 0, 0)); // ds_read_b32
+        w_raw.push(sopp(0x0A, 0)); // s_barrier
+        w_raw.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_raw);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Write + Atomic in the same barrier-free phase -> unsafe.
+        let mut w_wa = vec![vop1(0x01, 2, CONST_0), vop1(0x01, 3, CONST_0 + 1)];
+        w_wa.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0)); // ds_write_b32 offset:0
+        w_wa.extend(ds_inst(0x00, 0, 2, 3, 0, 4, 0)); // ds_add_u32 offset:4
+        w_wa.push(sopp(0x0A, 0)); // s_barrier
+        w_wa.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_wa);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+    }
+
+    #[test]
+    fn lds_barrier_phases_safe_tid0_guards() {
+        // Branched `tid == 0` guard (`v_cmpx_eq_u32 exec, 0, v0; s_cbranch_execz`):
+        // write + read inside tid == 0 block before s_barrier -> safe.
+        let mut w_br = vec![
+            vop1(0x01, 2, CONST_0),     // v2 = 0
+            vop1(0x01, 3, CONST_0 + 1), // v3 = 1
+            sop1(0x04, 16, EXEC_LO),    // s[16:17] = exec
+            vopc(0xD2, CONST_0, 0),     // v_cmpx_eq_u32 exec, 0, v0
+        ];
+        let br_skip = w_br.len();
+        w_br.push(0); // s_cbranch_execz L_after
+        w_br.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0)); // ds_write_b32
+        w_br.extend(ds_inst(0x36, 4, 2, 0, 0, 0, 0)); // ds_read_b32
+        let l_after = w_br.len();
+        w_br[br_skip] = sopp(0x08, (l_after as isize - (br_skip as isize + 1)) as i16);
+        w_br.push(sop1(0x04, EXEC_LO, 16));
+        w_br.push(sopp(0x0A, 0)); // s_barrier
+        w_br.extend(ds_inst(0x36, 5, 2, 0, 0, 0, 0)); // ds_read_b32
+        w_br.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_br);
+        assert!(lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Predicated (branchless) `tid == 0` guard -> safe.
+        let mut w_pred = vec![
+            vop1(0x01, 2, CONST_0),
+            vop1(0x01, 3, CONST_0 + 1),
+            sop1(0x04, 16, EXEC_LO),
+            vopc(0xD2, CONST_0, 0), // v_cmpx_eq_u32 exec, 0, v0
+        ];
+        w_pred.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0));
+        w_pred.extend(ds_inst(0x36, 4, 2, 0, 0, 0, 0));
+        w_pred.push(sop1(0x04, EXEC_LO, 16));
+        w_pred.push(sopp(0x0A, 0)); // s_barrier
+        w_pred.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_pred);
+        assert!(lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Mixed: write under `tid == 0`, unguarded read in same phase -> unsafe.
+        let mut w_mix = vec![
+            vop1(0x01, 2, CONST_0),
+            vop1(0x01, 3, CONST_0 + 1),
+            sop1(0x04, 16, EXEC_LO),
+            vopc(0xD2, CONST_0, 0),
+        ];
+        w_mix.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0));
+        w_mix.push(sop1(0x04, EXEC_LO, 16));
+        w_mix.extend(ds_inst(0x36, 4, 2, 0, 0, 0, 0));
+        w_mix.push(sopp(0x0A, 0));
+        w_mix.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_mix);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // 2D thread group (reads both v0 and v1): checking only v0 == 0 is NOT single-thread.
+        let mut w_2d_bad = vec![
+            vop1(0x01, 2, CONST_0),
+            vop1(0x01, 3, vgpr(1)), // reads input v1 (tid.y)
+            sop1(0x04, 16, EXEC_LO),
+            vopc(0xD2, CONST_0, 0), // only v0 == 0
+        ];
+        w_2d_bad.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0));
+        w_2d_bad.extend(ds_inst(0x36, 4, 2, 0, 0, 0, 0));
+        w_2d_bad.push(sop1(0x04, EXEC_LO, 16));
+        w_2d_bad.push(sopp(0x0A, 0));
+        w_2d_bad.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_2d_bad);
+        assert!(!lds_barrier_phases_safe(&p, &st, [8, 8, 1]));
+
+        // 2D thread group checking `(v0 | v1) == 0` IS single-thread -> safe.
+        let mut w_2d_ok = vec![
+            vop1(0x01, 2, CONST_0),
+            vop1(0x01, 3, CONST_0 + 1),
+            vop2(0x1C, 6, vgpr(0), 1), // v_or_b32 v6, v0, v1
+            sop1(0x04, 16, EXEC_LO),
+            vopc(0xD2, CONST_0, 6), // v_cmpx_eq_u32 exec, 0, v6
+        ];
+        w_2d_ok.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0));
+        w_2d_ok.extend(ds_inst(0x36, 4, 2, 0, 0, 0, 0));
+        w_2d_ok.push(sop1(0x04, EXEC_LO, 16));
+        w_2d_ok.push(sopp(0x0A, 0));
+        w_2d_ok.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_2d_ok);
+        assert!(lds_barrier_phases_safe(&p, &st, [8, 8, 1]));
+    }
+
+    #[test]
+    fn lds_barrier_phases_safe_disjoint_atomic_and_reads() {
+        let make = |const_read_off: u8, wide_const_read: bool, dyn_read_off: u8, dyn_atomic: bool| {
+            let mut w = vec![vop1(0x01, 2, CONST_0), vop1(0x01, 3, CONST_0 + 1)];
+            // Phase 0: write-only init
+            w.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0));
+            w.push(sopp(0x0A, 0)); // s_barrier
+            // Phase 1: reads + atomic
+            w.push(vop2(0x1A, 5, CONST_0 + 2, 0)); // v5 = tid * 4 (dynamic)
+            if wide_const_read {
+                w.extend(ds_inst(0x76, 6, 2, 0, 0, const_read_off, 0)); // ds_read_b64
+            } else {
+                w.extend(ds_inst(0x36, 6, 2, 0, 0, const_read_off, 0)); // ds_read_b32
+            }
+            w.extend(ds_inst(0x36, 8, 2, 0, 0, 12, 0)); // ds_read_b32 LDS[12]
+            w.extend(ds_inst(0x36, 9, 5, 0, 0, dyn_read_off, 0)); // ds_read_b32 LDS[dyn + off]
+            w.push(sop1(0x04, 16, EXEC_LO));
+            w.push(vopc(0xD2, CONST_0, 0));
+            w.push(vop1(0x01, 10, CONST_0)); // guarded constant 0
+            let atomic_addr = if dyn_atomic { 5 } else { 10 };
+            w.extend(ds_inst(0x20, 11, atomic_addr, 3, 0, 4, 0)); // ds_add_rtn_u32 offset:4
+            w.push(sop1(0x04, EXEC_LO, 16));
+            w.push(sopp(0x01, 0));
+            build_structured(&w)
+        };
+
+        // Atomic at LDS[4] vs const LDS[0], const LDS[12], dynamic LDS[16 + dyn] -> safe.
+        let (p, st) = make(0, false, 16, false);
+        assert!(lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Dynamic read with offset 4 (<= atomic_off 4) -> potentially overlapping -> unsafe.
+        let (p, st) = make(0, false, 4, false);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Dynamic read with offset 0 (<= atomic_off 4) -> potentially overlapping -> unsafe.
+        let (p, st) = make(0, false, 0, false);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Constant read at LDS[4] (same dword as atomic) -> unsafe.
+        let (p, st) = make(4, false, 16, false);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Wide ds_read_b64 at LDS[0..8) overlaps atomic at LDS[4..8) -> unsafe.
+        let (p, st) = make(0, true, 16, false);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Dynamic atomic address alongside reads -> unsafe.
+        let (p, st) = make(0, false, 16, true);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+    }
+
+    #[test]
+    fn lds_barrier_phases_safe_swizzle_branch_and_loop_wraparound() {
+        // ds_swizzle_b32 is not an LDS memory access and must be ignored.
+        let mut w_swz = vec![vop1(0x01, 2, CONST_0), vop1(0x01, 3, CONST_0 + 1)];
+        w_swz.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0)); // ds_write_b32
+        w_swz.extend(ds_inst(0x35, 4, 3, 0, 0, 0x1B, 0x80)); // ds_swizzle_b32
+        w_swz.push(sopp(0x0A, 0)); // s_barrier
+        w_swz.extend(ds_inst(0x36, 5, 2, 0, 0, 0, 0)); // ds_read_b32
+        w_swz.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_swz);
+        assert!(lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+
+        // Loop with read -> s_barrier -> write -> back-edge (missing latch barrier) -> unsafe.
+        let mut w_loop = vec![vop1(0x01, 2, CONST_0), vop1(0x01, 3, CONST_0 + 1)];
+        let l_loop = w_loop.len();
+        w_loop.extend(ds_inst(0x36, 4, 2, 0, 0, 0, 0)); // ds_read_b32
+        w_loop.push(sopp(0x0A, 0)); // s_barrier
+        w_loop.extend(ds_inst(0x0D, 0, 2, 3, 0, 0, 0)); // ds_write_b32
+        w_loop.push(sopc(0x06, 0, CONST_0)); // s_cmp_eq_u32 s0, 0
+        let br = w_loop.len();
+        w_loop.push(sopp(0x04, (l_loop as isize - (br as isize + 1)) as i16)); // s_cbranch_scc0
+        w_loop.push(sopp(0x01, 0));
+        let (p, st) = build_structured(&w_loop);
+        assert!(!lds_barrier_phases_safe(&p, &st, [64, 1, 1]));
+    }
+
+    #[test]
+    fn legacy_mul_exact_guard_elision_and_dxil_validation() {
+        use crate::native::{ComputeIo, RootParam};
+
+        struct HostWaveGuard(Option<u32>);
+        impl HostWaveGuard {
+            fn set(w: u32) -> Self {
+                Self(TEST_HOST_WAVE.replace(Some(w)))
+            }
+        }
+        impl Drop for HostWaveGuard {
+            fn drop(&mut self) {
+                TEST_HOST_WAVE.set(self.0);
+            }
+        }
+        let _hw = HostWaveGuard::set(32);
+
+        let buffer_load_dword = |vdst: u32, vaddr: u32, srsrc: u32| -> [u32; 2] {
+            [
+                0xE030_1000,
+                (CONST_0 << 24) | ((srsrc >> 2) << 16) | (vdst << 8) | vaddr,
+            ]
+        };
+        let buffer_store_dword = |vdata: u32, vaddr: u32, srsrc: u32| -> [u32; 2] {
+            [
+                0xE070_1000,
+                (CONST_0 << 24) | ((srsrc >> 2) << 16) | (vdata << 8) | vaddr,
+            ]
+        };
+
+        let run_case = |mul_words: &[u32]| -> Lowered {
+            let mut w = vec![
+                sop1(0x03, 5, CONST_0), // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+                0xF408_0302,
+                0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+                vop2(0x1A, 10, CONST_0 + 2, 0), // v_lshlrev_b32 v10, 2, v0
+            ];
+            w.extend(buffer_load_dword(1, 10, 8)); // v1 = srv[tid] (unbounded dynamic)
+            w.push(vop2(0x1A, 11, CONST_0 + 3, 0)); // v_lshlrev_b32 v11, 3, v0
+            w.extend(buffer_load_dword(2, 11, 8)); // v2 = srv[2*tid] (unbounded dynamic)
+            w.push(vop1(0x06, 4, vgpr(0))); // v4 = (f32)v0 (provably bounded)
+            w.push(vop2(0x1A, 12, CONST_0 + 1, 0)); // v12 = v0 << 1
+            w.push(vop1(0x06, 5, vgpr(12))); // v5 = (f32)v12 (distinct provably bounded)
+            w.extend_from_slice(mul_words);
+            w.extend(buffer_store_dword(3, 10, 12));
+            w.push(sopp(0x01, 0)); // s_endpgm
+
+            let table = |kind, at| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: at,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 24,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = crate::structure::structure(&p).expect("structure");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = crate::io::raise(&p, &native).expect("io::raise");
+            let mut l = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower succeeds");
+            if let Ok(mut v) =
+                super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref())
+            {
+                v.validate(&mut l.dxil)
+                    .expect("dxil.dll accepts legacy_mul shader");
+            }
+            l
+        };
+
+        // 1. Finite non-zero normal constant (2.0 / -2.0) * unbounded dynamic -> 0 guards.
+        assert_eq!(
+            run_case(&[vop2(0x07, 3, 244, 1)]).legacy_mul_guard_checks,
+            0,
+            "2.0 * dynamic skips bitmask guard"
+        );
+        assert_eq!(
+            run_case(&[vop2(0x07, 3, 245, 1)]).legacy_mul_guard_checks,
+            0,
+            "-2.0 * dynamic skips bitmask guard"
+        );
+
+        // 2. Two distinct provably bounded values (UiToFp * UiToFp) -> 0 guards.
+        assert_eq!(
+            run_case(&[vop2(0x07, 3, vgpr(4), 5)]).legacy_mul_guard_checks,
+            0,
+            "bounded * bounded skips bitmask guard"
+        );
+
+        // 3. One provably bounded value * one unbounded dynamic -> 1 guard check.
+        assert_eq!(
+            run_case(&[vop2(0x07, 3, vgpr(4), 1)]).legacy_mul_guard_checks,
+            1,
+            "bounded * dynamic checks only the bounded operand"
+        );
+
+        // 4. Two unbounded dynamic inputs -> full 2 guard checks preserved.
+        assert_eq!(
+            run_case(&[vop2(0x07, 3, vgpr(1), 2)]).legacy_mul_guard_checks,
+            2,
+            "dynamic * dynamic must keep both bitmask guards"
+        );
+
+        // 5. Constant 0.0 or denormal * dynamic folds to +0.0 (0 guards, never plain fmul).
+        assert_eq!(
+            run_case(&[vop2(0x07, 3, CONST_0, 1)]).legacy_mul_guard_checks,
+            0,
+            "0.0 * dynamic folds directly to +0.0"
+        );
+        assert_eq!(
+            run_case(&[vop2(0x07, 3, 255, 1), 0x0000_0001]).legacy_mul_guard_checks,
+            0,
+            "denormal constant * dynamic folds directly to +0.0"
+        );
+
+        // 6. Constant +Inf * dynamic keeps full guard (0 * Inf = 0 must hold!).
+        assert_eq!(
+            run_case(&[vop2(0x07, 3, 255, 1), 0x7F80_0000]).legacy_mul_guard_checks,
+            2,
+            "+Inf * dynamic must keep guard"
+        );
+
+        // 7. Constant +Inf * provably bounded checks only the bounded operand (0 * Inf = 0!).
+        assert_eq!(
+            run_case(&[vop2(0x07, 3, 255, 4), 0x7F80_0000]).legacy_mul_guard_checks,
+            1,
+            "+Inf * bounded must check bounded operand for zero"
+        );
+    }
 }

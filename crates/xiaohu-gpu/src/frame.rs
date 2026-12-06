@@ -862,12 +862,14 @@ pub mod fg_telemetry {
         let skipped_total = SKIPPED_GEN_TOTAL.fetch_add(count, Relaxed) + count;
         if let Some(burst) = SHORTFALL_LIMIT.note(now_ms()) {
             tracing::warn!(
+                target: "xiaohu_gpu::streamline::untagged",
                 frame,
                 reason,
                 dropped = count,
                 events = burst,
+                skipped_total,
                 skipped_gen = skipped_total,
-                "DLSS Frame Generation: generated frames skipped/dropped (skipped_gen={skipped_total}, reason={reason})"
+                "DLSS Frame Generation: showed fewer generated frames than requested (skipped_total={skipped_total}, skipped_gen={skipped_total}, reason={reason})"
             );
         }
     }

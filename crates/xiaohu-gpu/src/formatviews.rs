@@ -21,10 +21,40 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Device10;
 /// from that texture by a copy on the host") names it.
 const CASTS: [(u32, u32); 1] = [(42, 67)];
 
-/// The host device to make castable textures with: if the host has
+fn parse_enabled(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+/// Whether castable format views are enabled (`XIAOHU_FORMAT_VIEWS` /
+/// `VICTORY_FORMAT_VIEWS`, default ON; `0`/`off`/`false` disables castable
+/// format views and falls back cleanly to alias copies).
+pub(crate) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_FORMAT_VIEWS")
+            .or_else(|_| std::env::var("VICTORY_FORMAT_VIEWS"))
+            .ok();
+        let on = parse_enabled(raw.as_deref());
+        if !on {
+            tracing::info!(
+                "format views: disabled by environment (XIAOHU_FORMAT_VIEWS=0 / VICTORY_FORMAT_VIEWS=0); \
+                 falling back to alias copies"
+            );
+        }
+        on
+    })
+}
+
+/// The host device to make castable textures with: if enabled and the host has
 /// `ID3D12Device10` and reports relaxed format casting. Asked once
 /// (`Host::format_casting`), and said.
 pub(crate) fn casting() -> Option<&'static ID3D12Device10> {
+    if !enabled() {
+        return None;
+    }
     static SAID: std::sync::Once = std::sync::Once::new();
     let host = crate::host::host()?;
     let (device, relaxed, device10) = host.format_casting();
@@ -40,18 +70,19 @@ pub(crate) fn casting() -> Option<&'static ID3D12Device10> {
     device
 }
 
-/// Whether the pair table casts textures written as `written` to `read`.
-pub(crate) fn pair(written: u32, read: u32) -> bool {
-    CASTS.contains(&(written, read))
+fn pair_with(on: bool, written: u32, read: u32) -> bool {
+    on && CASTS.contains(&(written, read))
 }
 
-/// The formats outside its family a host texture of `format` (the host's),
-/// with resource `flags` and `samples`, is made castable to: those the pair
-/// table pairs with its format, for a texture shaders write (unordered
-/// access) that is no depth texture and has one sample; and the title's own
-/// castable list `title` (`crate::resource::create_committed3`), in the
-/// host's formats.
-pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) -> Vec<u32> {
+/// Whether the pair table casts textures written as `written` to `read`.
+pub(crate) fn pair(written: u32, read: u32) -> bool {
+    pair_with(enabled(), written, read)
+}
+
+fn casts_for_with(on: bool, format: u32, flags: u32, samples: u32, title: &[u32]) -> Vec<u32> {
+    if !on {
+        return Vec::new();
+    }
     const DEPTH: u32 = 0x2;
     const UNORDERED: u32 = 0x4;
     let mut casts: Vec<u32> = if flags & UNORDERED != 0 && flags & DEPTH == 0 && samples <= 1 {
@@ -65,6 +96,16 @@ pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) ->
         }
     }
     casts
+}
+
+/// The formats outside its family a host texture of `format` (the host's),
+/// with resource `flags` and `samples`, is made castable to: those the pair
+/// table pairs with its format, for a texture shaders write (unordered
+/// access) that is no depth texture and has one sample; and the title's own
+/// castable list `title` (`crate::resource::create_committed3`), in the
+/// host's formats.
+pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) -> Vec<u32> {
+    casts_for_with(enabled(), format, flags, samples, title)
 }
 
 /// Counts: since the start unless said.
@@ -191,4 +232,36 @@ pub(crate) fn report(frames: f64) {
         at(N::SameFamilyOther),
         at(N::TitleLists),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_views_env_defaults_on_and_disables_cleanly() {
+        assert!(parse_enabled(None));
+        assert!(parse_enabled(Some("")));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some("on")));
+        assert!(parse_enabled(Some("true")));
+        assert!(!parse_enabled(Some("0")));
+        assert!(!parse_enabled(Some(" 0 ")));
+        assert!(!parse_enabled(Some("off")));
+        assert!(!parse_enabled(Some("OFF")));
+        assert!(!parse_enabled(Some("false")));
+        assert!(!parse_enabled(Some(" False ")));
+
+        // Enabled returns R32_UINT -> R9G9B9E5 cast pair; disabled falls back to empty/false.
+        assert!(pair_with(true, 42, 67));
+        assert!(!pair_with(false, 42, 67));
+        assert!(!pair_with(true, 28, 28));
+
+        const UNORDERED: u32 = 0x4;
+        const DEPTH: u32 = 0x2;
+        assert_eq!(casts_for_with(true, 42, UNORDERED, 1, &[]), vec![67]);
+        assert!(casts_for_with(false, 42, UNORDERED, 1, &[28]).is_empty());
+        assert!(casts_for_with(true, 42, UNORDERED | DEPTH, 1, &[]).is_empty());
+        assert!(casts_for_with(true, 42, UNORDERED, 4, &[]).is_empty());
+    }
 }

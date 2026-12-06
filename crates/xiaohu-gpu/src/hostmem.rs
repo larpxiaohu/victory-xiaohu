@@ -368,25 +368,50 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
     Some([88, 48, 128].map(|at| unsafe { ((allocator + at) as *const u64).read_volatile() }))
 }
 
-/// How often the line is written.
+/// How often the detailed debug line is written.
 const EVERY: Duration = Duration::from_secs(30);
+/// Minimum interval between VRAM budget breach warnings while remaining over budget.
+const WARN_EVERY: Duration = Duration::from_secs(5);
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static WARNED: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// Once a second (the frame line's): always checks for VRAM budget overflow
+/// (logging rate-limited `WARN` lines), and writes the detailed debug account
+/// line every [`EVERY`] (and at once when the card's use first passes its
+/// budget) when `DEBUG` logging is enabled.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
-    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+    let over = groups.is_some_and(|[own, _]| own[0] > 0 && own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
+    if over {
+        let last_warn = WARNED.load(Ordering::Relaxed);
+        if passed || last_warn == 0 || now.saturating_sub(last_warn) >= WARN_EVERY.as_millis() as u64 {
+            WARNED.store(now.max(1), Ordering::Relaxed);
+            if let Some([own, shared]) = groups {
+                let mb = |b: u64| b >> 20;
+                tracing::warn!(
+                    "video memory: the card's own memory in use {} of a budget of {} MB ({} MB past its budget; \
+                     shared in use {} of {} MB)",
+                    mb(own[1]),
+                    mb(own[0]),
+                    mb(own[1].saturating_sub(own[0])),
+                    mb(shared[1]),
+                    mb(shared[0]),
+                );
+            }
+        }
+    }
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }

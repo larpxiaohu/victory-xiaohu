@@ -466,7 +466,10 @@ impl ConvolutionState {
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
+        // Treat subnormals and decaying tails below -300 dBFS as silent so
+        // quiet reverb tails hit the fast silent-bypass instead of running
+        // 2048-point CPU FFT convolution on denormal noise.
+        let silent = input.iter().all(|&v| v.abs() < 1e-15 || !v.is_finite());
         self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
         let head = self.ring_head;
         let head_offset = head * HALF_BINS;
@@ -938,5 +941,40 @@ mod tests {
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn subnormal_input_hits_silent_bypass() {
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[2 * 4] = 1.0;
+
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut conv = ConvolutionState::from_desc(&desc).expect("mono 1024 convolution");
+
+        let mut subnormal = vec![f32::from_bits(1); BLOCK_SIZE];
+        subnormal[17] = -1e-20;
+        subnormal[33] = 1e-40;
+        subnormal[64] = f32::NAN;
+        let mut output = vec![1.0f32; BLOCK_SIZE];
+
+        conv.process(&subnormal, &mut output, [1.0, 1.0]);
+        assert!(output.iter().all(|&s| s == 0.0));
+        assert!(!conv.x_nonzero[0], "subnormal block must bypass FFT ring");
+        assert!(conv.quiet >= conv.num_partitions);
+
+        // Audible signal above the silence floor still runs convolution normally.
+        let mut quiet_audible = vec![0.0f32; BLOCK_SIZE];
+        quiet_audible[0] = 1e-12;
+        conv.process(&quiet_audible, &mut output, [1.0, 1.0]);
+        assert_eq!(conv.quiet, 0);
+        assert!(conv.x_nonzero[0]);
+
+        // Once the input decays back into subnormals, the ring slot clears and
+        // silent bypass engages immediately after `num_partitions` quiet blocks.
+        output.fill(1.0);
+        conv.process(&subnormal, &mut output, [1.0, 1.0]);
+        assert!(output.iter().all(|&s| s == 0.0));
+        assert!(!conv.x_nonzero[0]);
+        assert_eq!(conv.quiet, 1);
     }
 }

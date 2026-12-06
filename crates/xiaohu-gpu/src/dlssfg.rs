@@ -104,22 +104,36 @@ const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 /// The most frames generated to one of the title's (up to 6x MFG on RTX 50 Blackwell).
 const MOST_GENERATED: u32 = 5;
 
+/// Dedicated VRAM threshold at or below which FSR 3 frame generation uses the
+/// tighter `160 MiB` VRAM headroom guard (`<= 6.5 GiB` = `6,656 MiB`, covering
+/// 6 GB GPUs such as RTX 2060 6 GB without affecting 8 GB cards).
+const VRAM_6GB_MAX_MB: u64 = 6_656;
+
 /// Dedicated VRAM threshold below which Multi-Frame Generation is automatically
 /// capped to 2x (1 generated frame per rendered frame): `< 8.5 GiB` (`8,704 MiB`)
 /// covers 6 GB and 8 GB GPUs (e.g. RTX 5050 / RTX 5060 / RTX 5070 Laptop 8 GB)
 /// while leaving 10+ / 12+ / 16+ / 24+ / 32+ GB GPUs uncapped.
 const VRAM_8GB_BELOW_MB: u64 = 8_704;
 
-/// Default minimum free local VRAM headroom in MiB (`0` = disabled by default
+/// Default minimum free local VRAM headroom in MiB on `>= 8.5 GiB` GPUs (`0` = disabled
 /// so transient DXGI budget fluctuations do not toggle FG off/on during play;
 /// set `VICTORY_FG_VRAM_HEADROOM_MB` or `XIAOHU_FG_VRAM_HEADROOM_MB` explicitly
-/// to opt in).
+/// to override).
 const DEFAULT_FG_VRAM_HEADROOM_MB: u64 = 0;
+
+/// Default minimum free local VRAM headroom in MiB on `< 8.5 GiB` GPUs (8 GB
+/// cards and DLSS-G) so FG steps aside cleanly before spilling into shared RAM or OOM.
+const DEFAULT_FG_VRAM_HEADROOM_8GB_MB: u64 = 384;
+
+/// Default minimum free local VRAM headroom in MiB for FSR 3 frame generation
+/// on `<= 6.5 GiB` (6 GB) cards so FSR 3 can allocate/resume cleanly within
+/// tighter 6 GB budgets while still guarding against OOM.
+const DEFAULT_FG_VRAM_HEADROOM_6GB_FSR_MB: u64 = 160;
 
 /// Critical free local VRAM floor (64 MiB) used when the opt-in VRAM guard is
 /// enabled: steady-state FG pauses only after [`VRAM_LOW_STREAK_TO_PAUSE`]
 /// consecutive samples below this floor (or over budget), and resumes once free
-/// VRAM recovers above `fg_vram_headroom_bytes()`.
+/// VRAM recovers above `fg_vram_headroom_bytes(generator)`.
 const CRITICAL_FG_VRAM_FREE_MB: u64 = 64;
 
 /// Consecutive critically-low VRAM samples required before pausing steady-state FG.
@@ -176,19 +190,65 @@ fn cap_dlssg_count(hardware_max: u32, dedicated_vram_mb: Option<u64>, allow_over
     (clamped, false)
 }
 
-/// Configured FG VRAM headroom guard in bytes (default `0` = disabled; set
-/// `VICTORY_FG_VRAM_HEADROOM_MB` or `XIAOHU_FG_VRAM_HEADROOM_MB` to opt in).
-fn fg_vram_headroom_bytes() -> u64 {
-    static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        parse_headroom_mb(env_var("VICTORY_FG_VRAM_HEADROOM_MB", "XIAOHU_FG_VRAM_HEADROOM_MB").as_deref()) << 20
+/// Configured FG VRAM headroom guard in bytes for `generator`: defaults to
+/// `160 MiB` for FSR 3 FG on `<= 6.5 GiB` dedicated-VRAM GPUs, `384 MiB` on
+/// other `< 8.5 GiB` GPUs (including DLSS-G and 8 GB cards), and `0` on
+/// `>= 8.5 GiB` GPUs, respecting explicit `VICTORY_FG_VRAM_HEADROOM_MB` /
+/// `XIAOHU_FG_VRAM_HEADROOM_MB` overrides (including `0`).
+fn fg_vram_headroom_bytes(generator: Generator) -> u64 {
+    static BYTES: [OnceLock<u64>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    *BYTES[generator.index()].get_or_init(|| {
+        let env = env_var("VICTORY_FG_VRAM_HEADROOM_MB", "XIAOHU_FG_VRAM_HEADROOM_MB");
+        let dedicated_mb = crate::host::host().and_then(dedicated_vram_mb);
+        let budget_mb = crate::cardmem::figures()
+            .map(|f| f.budget >> 20)
+            .filter(|&mb| mb > 0)
+            .or_else(|| {
+                crate::host::host().and_then(|h| {
+                    h.video_memory()
+                        .map(|[budget, ..]| budget >> 20)
+                        .filter(|&mb| mb > 0)
+                })
+            })
+            .or(dedicated_mb);
+        let mb = parse_headroom_mb(env.as_deref(), budget_mb, dedicated_mb, generator);
+        if mb > 0 {
+            tracing::info!(
+                generator = generator.name(),
+                headroom_mb = mb,
+                vram_budget_mb = budget_mb.unwrap_or(0),
+                dedicated_vram_mb = dedicated_mb.unwrap_or(0),
+                override_env = env.is_some(),
+                "frame generation: local VRAM headroom guard active (VICTORY_FG_VRAM_HEADROOM_MB / XIAOHU_FG_VRAM_HEADROOM_MB)"
+            );
+        }
+        mb << 20
     })
 }
 
-fn parse_headroom_mb(raw: Option<&str>) -> u64 {
+fn parse_headroom_mb(
+    raw: Option<&str>,
+    vram_budget_mb: Option<u64>,
+    dedicated_mb: Option<u64>,
+    generator: Generator,
+) -> u64 {
     match raw.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
         Some(mb) => mb.min(8_192),
-        None => DEFAULT_FG_VRAM_HEADROOM_MB,
+        None => {
+            let effective_dedicated = dedicated_mb.filter(|&mb| mb > 0).or(vram_budget_mb);
+            if generator == Generator::Fsr
+                && effective_dedicated.is_some_and(|mb| mb > 0 && mb <= VRAM_6GB_MAX_MB)
+            {
+                DEFAULT_FG_VRAM_HEADROOM_6GB_FSR_MB
+            } else if vram_budget_mb
+                .or(dedicated_mb)
+                .is_some_and(|mb| mb > 0 && mb < VRAM_8GB_BELOW_MB)
+            {
+                DEFAULT_FG_VRAM_HEADROOM_8GB_MB
+            } else {
+                DEFAULT_FG_VRAM_HEADROOM_MB
+            }
+        }
     }
 }
 
@@ -372,7 +432,18 @@ const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport recor
 
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
-    GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
+    can_most(generator).is_some()
+}
+
+/// The most frames `generator` can generate right now, or `None` if unavailable / given up.
+fn can_most(generator: Generator) -> Option<u32> {
+    if GAVE_UP[generator.index()].get().is_some() {
+        return None;
+    }
+    match OFFERED[generator.index()].get() {
+        Some(Ok(most)) => Some(*most),
+        _ => None,
+    }
 }
 
 /// The most frames `generator` can generate to one of the title's, or why
@@ -384,20 +455,84 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
 }
 
-/// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
-fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
-        1 => Generator::Dlss,
-        2 => Generator::Fsr,
-        3 => Generator::Mvfg,
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
-        _ => Generator::Dlss,
+/// Pure generator selection logic used by [`chosen`]:
+/// - Explicit `asked_generator` (`1` = DLSS, `2` = FSR, `3` = MVFG) always wins.
+/// - In `auto` mode (`0`), prefers DLSS, then FSR, then MVFG.
+/// - When `asked_count > 1` (>2x requested) in `auto` mode and the primary backend
+///   only offers `<= 1` (2x max, e.g. RTX 40 DLSS-G or FSR 3/4) while MVFG offers
+///   `> 1` (up to 4x), auto-selects MVFG so >2x works out of the box while RTX 50
+///   stays on native DLSS MFG (`most >= 2`).
+/// Returns `(selected_generator, auto_selected_mvfg_for_gt_2x)`.
+fn choose_generator(
+    asked_generator: u32,
+    asked_count: u32,
+    dlss_most: Option<u32>,
+    fsr_most: Option<u32>,
+    mvfg_most: Option<u32>,
+) -> (Generator, bool) {
+    match asked_generator {
+        1 => (Generator::Dlss, false),
+        2 => (Generator::Fsr, false),
+        3 => (Generator::Mvfg, false),
+        _ => {
+            let (primary, primary_most) = if let Some(m) = dlss_most {
+                (Generator::Dlss, Some(m))
+            } else if let Some(m) = fsr_most {
+                (Generator::Fsr, Some(m))
+            } else if let Some(m) = mvfg_most {
+                (Generator::Mvfg, Some(m))
+            } else {
+                (Generator::Dlss, None)
+            };
+            if asked_count > 1
+                && primary != Generator::Mvfg
+                && primary_most.is_some_and(|m| m <= 1)
+                && mvfg_most.is_some_and(|m| m > 1)
+            {
+                (Generator::Mvfg, true)
+            } else {
+                (primary, false)
+            }
+        }
     }
 }
 
+/// The generator [`ask_generator`] named; unless it named one, DLSS where it
+/// can generate, else FSR where it can, else MVFG where it can — and in `auto`
+/// mode when `> 2x` is asked, upgrades to MVFG when the primary backend only
+/// supports `2x`.
+fn chosen() -> Generator {
+    let asked_gen = ASKED_GENERATOR.load(Relaxed);
+    let asked_count = asked();
+    let dlss_most = can_most(Generator::Dlss);
+    let fsr_most = can_most(Generator::Fsr);
+    let mvfg_most = can_most(Generator::Mvfg);
+    let (generator, upgraded) =
+        choose_generator(asked_gen, asked_count, dlss_most, fsr_most, mvfg_most);
+    static LOGGED_MVFG_UPGRADE: AtomicU32 = AtomicU32::new(0);
+    if upgraded {
+        let prev = LOGGED_MVFG_UPGRADE.swap(asked_count, Relaxed);
+        if prev != asked_count {
+            let primary_name = if dlss_most.is_some() { "DLSS" } else { "FSR" };
+            let primary_max_x = dlss_most.or(fsr_most).unwrap_or(1) + 1;
+            let mvfg_max_x = mvfg_most.unwrap_or(1) + 1;
+            tracing::info!(
+                requested_x = asked_count + 1,
+                primary = primary_name,
+                primary_max_x,
+                mvfg_max_x,
+                "frame generation: auto-selecting MVFG for {}x ({primary_name} max is {primary_max_x}x, MVFG supports up to {mvfg_max_x}x)",
+                asked_count + 1
+            );
+        }
+    } else {
+        LOGGED_MVFG_UPGRADE.store(0, Relaxed);
+    }
+    generator
+}
+
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 5, FSR 1, MVFG 1 to 3); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, an old driver, no AMD runtime, given up after
 /// failures, ...).
@@ -406,7 +541,8 @@ pub fn offered() -> Result<(Generator, u32), String> {
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
             let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
-            format!("DLSS: {why}; FSR: {fsr}")
+            let mvfg = offered_by(Generator::Mvfg).err().unwrap_or_default();
+            format!("DLSS: {why}; FSR: {fsr}; MVFG: {mvfg}")
         } else {
             format!("{}: {why}", generator.name())
         }
@@ -477,7 +613,7 @@ fn fsr_version() -> String {
 }
 
 /// What was asked for.
-fn asked() -> u32 {
+pub(crate) fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
@@ -583,6 +719,9 @@ pub fn prepare() -> Vec<String> {
 /// The most frames NGX's feature generates to one of the title's, or why
 /// it is not there.
 fn available_dlss() -> Result<u32, String> {
+    if !crate::device::is_discrete_nvidia() {
+        return Err("host adapter is not a discrete NVIDIA GPU".to_owned());
+    }
     let ngx = crate::dlss::ngx().ok_or("NGX is not ready (DLSS's line says why)")?;
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
@@ -615,6 +754,15 @@ fn available_dlss() -> Result<u32, String> {
     let vram_mb = crate::host::host().and_then(dedicated_vram_mb);
     let no_8gb_cap = env_var("VICTORY_FG_NO_8GB_CAP", "XIAOHU_FG_NO_8GB_CAP").is_some_and(|v| v.trim() == "1");
     let (effective, capped) = cap_dlssg_count(raw_most, vram_mb, no_8gb_cap);
+    tracing::info!(
+        raw_multi_frame_count_max = ?most,
+        effective_max_generated = effective,
+        effective_max_x = effective + 1,
+        vram_mb = vram_mb.unwrap_or(0),
+        capped_by_8gb = capped,
+        no_8gb_cap,
+        "DLSS frame generation capabilities"
+    );
     if capped {
         let mb = vram_mb.unwrap_or(0);
         let note = format!(
@@ -624,7 +772,7 @@ fn available_dlss() -> Result<u32, String> {
         tracing::info!(
             vram_mb = mb,
             hardware_max_x = raw_most.clamp(1, MOST_GENERATED) + 1,
-            headroom_mb = fg_vram_headroom_bytes() >> 20,
+            headroom_mb = fg_vram_headroom_bytes(Generator::Dlss) >> 20,
             "DLSS frame generation: {note} (set VICTORY_FG_NO_8GB_CAP=1 to override)"
         );
         let _ = CAPPED_8GB_NOTE.set(note);
@@ -1061,19 +1209,48 @@ enum Shown {
 
 /// GPU fence completion anchor for the current frame's queued pictures: once
 /// `fence_value` (signalled behind `Shown::Generated(0)`) completes on the GPU,
-/// the remaining queued deadlines shift forward by `min(made_at - base, interval / 4)`
-/// so alternating short/long frame times caused by GPU eval latency smooth out.
+/// the remaining queued deadlines shift forward by up to
+/// [`anchor_wait_cap`]`(interval, each)` so alternating short/long frame times
+/// caused by GPU eval latency smooth out without pushing `Shown::Kept` into
+/// the next title frame across 2x..=6x.
 #[derive(Clone, Copy)]
 struct PaceAnchor {
     fence_value: u64,
     base: Instant,
     interval: Duration,
+    each: u32,
+}
+
+/// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
+///
+/// `present()` queues `Shown::Kept` at `interval * each / (each + 1)` after the
+/// title's present, and `pacer()` adds the anchor shift to every waiting entry.
+/// Capping the shift at `interval / (each + 1)` minus a small margin keeps
+/// `Kept` strictly ahead of the next title present across 2x..=6x.
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
 }
 
 /// Computes the bounded pacing shift from CPU queue time (`base`) to GPU fence
-/// completion (`made_at`), capped at `interval / 4`.
-fn anchor_shift(base: Instant, made_at: Instant, interval: Duration) -> Duration {
-    made_at.saturating_duration_since(base).min(interval / 4)
+/// completion (`made_at`), capped at [`anchor_wait_cap`]`(interval, each)`.
+fn anchor_shift(base: Instant, made_at: Instant, interval: Duration, each: u32) -> Duration {
+    made_at
+        .saturating_duration_since(base)
+        .min(anchor_wait_cap(interval, each))
+}
+
+/// Whole-millisecond timeout for the event-driven pacer anchor wait, capped at
+/// 250 ms. Returns `None` for sub-millisecond remainders (`< 1 ms`) so we never
+/// force a `>= 1 ms` blocking kernel wait that overshoots the anchor deadline.
+fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
+    let ms = remaining.as_millis();
+    if ms == 0 {
+        None
+    } else {
+        Some(ms.min(250) as u32)
+    }
 }
 
 /// Shifts all queued deadlines in `waiting` forward by `shift`.
@@ -1109,43 +1286,39 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> (Option<S
     (chosen, skipped)
 }
 
-/// 5-sample median filter for the title's frame interval: rejects isolated
-/// hitches so one long frame does not stretch `interval` and cause cascading
-/// late/dropped generated frames on subsequent frames.
+/// Hitch-clamped EWMA filter for the title's frame interval: once warmed up,
+/// clamps each incoming sample to `[0.5 * est, 1.5 * est]` and blends
+/// `0.25 * clamped + 0.75 * est` so isolated hitches and bimodal `[short, long]`
+/// alternating steps cannot snap back and forth in a limit cycle.
 struct IntervalFilter {
-    samples: [Duration; 5],
-    len: usize,
-    next: usize,
+    est_us: u64,
+    warmed: bool,
 }
 
 impl IntervalFilter {
-    const MIN: Duration = Duration::from_millis(4);
-    const MAX: Duration = Duration::from_millis(100);
+    const MIN_US: u64 = 4_000;
+    const MAX_US: u64 = 160_000;
 
     fn new() -> Self {
         Self {
-            samples: [Duration::from_micros(33_333); 5],
-            len: 0,
-            next: 0,
+            est_us: 33_333,
+            warmed: false,
         }
     }
 
     fn push(&mut self, raw_step: Duration) -> Duration {
-        let step = raw_step.clamp(Self::MIN, Self::MAX);
-        self.samples[self.next] = step;
-        self.next = (self.next + 1) % self.samples.len();
-        if self.len < self.samples.len() {
-            self.len += 1;
+        let step_us = (raw_step.as_micros().min(u128::from(u64::MAX)) as u64)
+            .clamp(Self::MIN_US, Self::MAX_US);
+        if !self.warmed {
+            self.est_us = step_us;
+            self.warmed = true;
+            return Duration::from_micros(self.est_us);
         }
-        let mut sorted = [Duration::ZERO; 5];
-        let slice = &mut sorted[..self.len];
-        slice.copy_from_slice(&self.samples[..self.len]);
-        slice.sort_unstable();
-        if self.len % 2 == 1 {
-            slice[self.len / 2]
-        } else {
-            (slice[self.len / 2 - 1] + slice[self.len / 2]) / 2
-        }
+        let lo = (self.est_us / 2).max(Self::MIN_US);
+        let hi = self.est_us.saturating_add(self.est_us / 2).min(Self::MAX_US);
+        let clamped = step_us.clamp(lo, hi);
+        self.est_us = ((clamped + 3 * self.est_us + 2) / 4).clamp(Self::MIN_US, Self::MAX_US);
+        Duration::from_micros(self.est_us)
     }
 }
 
@@ -1410,9 +1583,11 @@ impl Presenting {
     fn drop_pending_generated(&mut self) -> bool {
         self.anchor = None;
         let mut has_kept = false;
+        let mut dropped = 0u64;
         self.waiting.retain(|(_, shown)| match shown {
             Shown::Generated(_) => {
                 DROPPED.fetch_add(1, Relaxed);
+                dropped += 1;
                 false
             }
             Shown::Kept => {
@@ -1420,6 +1595,13 @@ impl Presenting {
                 true
             }
         });
+        if dropped > 0 {
+            crate::frame::fg_telemetry::record_dropped_gen(
+                crate::frame::current(),
+                dropped,
+                "drop_pending_generated",
+            );
+        }
         has_kept
     }
 
@@ -1430,16 +1612,25 @@ impl Presenting {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         let mut to_present = None;
+        let mut dropped = 0u64;
         for (_, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
+                    dropped += 1;
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     to_present = self.record_show(host, Shown::Kept);
                 }
             }
+        }
+        if dropped > 0 {
+            crate::frame::fg_telemetry::record_dropped_gen(
+                crate::frame::current(),
+                dropped,
+                "catch_up",
+            );
         }
         to_present
     }
@@ -1828,6 +2019,8 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    #[cfg(not(feature = "diagnostics"))]
+    maybe_log_periodic_summary();
     let _zone = xiaohu_tracy::zone!("frame generation: present");
     if target.1 == 0 {
         let _swap = held(&SWAP_PRESENT);
@@ -1887,8 +2080,8 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // 5-sample median rejects isolated hitches so one long frame never
-        // stretches `p.interval` and causes cascading late/dropped frames.
+        // Hitch-clamped EWMA keeps `p.interval` smooth across isolated hitches
+        // and bimodal alternating frames without snapping in a limit cycle.
         p.interval = p.interval_filter.push(p.step);
     }
     let inputs = held(&SUBMITTED).take();
@@ -1942,10 +2135,10 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return step_aside(presenting, failed);
     }
-    // Opt-in FG VRAM headroom guard (`VICTORY_FG_VRAM_HEADROOM_MB` > 0):
+    // Opt-in / <8.5 GiB FG VRAM headroom guard (`VICTORY_FG_VRAM_HEADROOM_MB` > 0):
     // checks DXGI local VRAM before allocating new FG textures / features, and
     // debounces steady-state pressure (3 consecutive samples < 64 MiB free).
-    let headroom_bytes = fg_vram_headroom_bytes();
+    let headroom_bytes = fg_vram_headroom_bytes(generator);
     if headroom_bytes > 0 {
         let needs_feature = p.feature.as_ref().is_none_or(|f| f.made_for != wanted);
         let over_key: Vec<_> = over.iter().map(|plane| describe(&plane.0.texture).1).collect();
@@ -2205,6 +2398,7 @@ pub(crate) fn present(
                         fence_value: p.sent,
                         base,
                         interval,
+                        each,
                     })
                 } else {
                     None
@@ -2231,6 +2425,11 @@ pub(crate) fn before_resize() {
     let _swap = held(&SWAP_PRESENT);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    let dropped_gen = p
+        .waiting
+        .iter()
+        .filter(|(_, shown)| matches!(shown, Shown::Generated(_)))
+        .count() as u64;
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
@@ -2239,6 +2438,13 @@ pub(crate) fn before_resize() {
     p.wait();
     drop(presenting);
     drop(_swap);
+    if dropped_gen > 0 {
+        crate::frame::fg_telemetry::record_dropped_gen(
+            crate::frame::current(),
+            dropped_gen,
+            "resize",
+        );
+    }
     notify_pacer();
 }
 
@@ -2304,9 +2510,9 @@ impl Drop for FenceEvent {
 /// Windows high-resolution waitable timer + short spin-tail, and releasing
 /// [`PRESENTING`] before calling `swap_chain.Present()`.
 fn pacer() {
-    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
-        INFINITE, ResetEvent, SetWaitableTimerEx, WaitForMultipleObjects,
+        INFINITE, ResetEvent, SetWaitableTimerEx, WaitForMultipleObjects, WaitForSingleObject,
     };
 
     enum Action {
@@ -2333,7 +2539,8 @@ fn pacer() {
                         // SAFETY: our live D3D12 fence.
                         let done = unsafe { p.fence.GetCompletedValue() } >= anchor.fence_value;
                         if done {
-                            let shift = anchor_shift(anchor.base, Instant::now(), anchor.interval);
+                            let shift =
+                                anchor_shift(anchor.base, Instant::now(), anchor.interval, anchor.each);
                             shift_waiting(&mut p.waiting, shift);
                             p.anchor = None;
                         } else if !fence_ev.0.is_null() && !ev.is_null() {
@@ -2376,10 +2583,10 @@ fn pacer() {
 
         match action {
             Action::Anchor(fence, anchor) => {
-                // Wait up to `interval / 4` (from `anchor.base`) for the first
-                // generated frame to finish on the GPU, waking immediately if a
-                // new frame or resize signals `ev`.
-                let cap_deadline = anchor.base + anchor.interval / 4;
+                // Wait up to `anchor_wait_cap(interval, each)` (from `anchor.base`)
+                // for the first generated frame to finish on the GPU, waking
+                // immediately if a new frame or resize signals `ev`.
+                let cap_deadline = anchor.base + anchor_wait_cap(anchor.interval, anchor.each);
                 let remaining = cap_deadline.saturating_duration_since(Instant::now());
                 let mut woken_by_ev = false;
                 if !remaining.is_zero() {
@@ -2395,14 +2602,59 @@ fn pacer() {
                     };
                     if armed {
                         let handles = [fence_ev.0, ev];
-                        let timeout_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
-                        // SAFETY: two valid Win32 synchronization handles.
-                        let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
-                        woken_by_ev = res == WAIT_OBJECT_0 + 1;
+                        loop {
+                            // SAFETY: our live fence.
+                            if unsafe { fence.GetCompletedValue() } >= anchor.fence_value {
+                                break;
+                            }
+                            let rem = cap_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            if let Some(timeout_ms) = pacer_wait_ms(rem) {
+                                // SAFETY: two valid Win32 synchronization handles.
+                                let res = unsafe {
+                                    WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms)
+                                };
+                                if res == WAIT_OBJECT_0 + 1 {
+                                    woken_by_ev = true;
+                                    break;
+                                }
+                                if res == WAIT_OBJECT_0 {
+                                    // Guard against a stale completion signal from an earlier
+                                    // `SetEventOnCompletion` on the shared `fence_ev` handle.
+                                    // SAFETY: our live fence.
+                                    if unsafe { fence.GetCompletedValue() } >= anchor.fence_value {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if res == WAIT_TIMEOUT {
+                                    continue;
+                                }
+                                break;
+                            }
+                            // Sub-millisecond remainder (< 1 ms): avoid forcing a >= 1 ms
+                            // blocking kernel wait past `cap_deadline`; poll with a
+                            // zero-timeout wake check + bounded cooperative yield.
+                            while Instant::now() < cap_deadline {
+                                // SAFETY: our live fence and process-lifetime wake event (0 ms never blocks).
+                                if unsafe { fence.GetCompletedValue() } >= anchor.fence_value {
+                                    break;
+                                }
+                                if unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0 {
+                                    woken_by_ev = true;
+                                    break;
+                                }
+                                std::thread::yield_now();
+                            }
+                            break;
+                        }
                     }
                 }
                 if !woken_by_ev {
-                    let shift = anchor_shift(anchor.base, Instant::now(), anchor.interval);
+                    let shift =
+                        anchor_shift(anchor.base, Instant::now(), anchor.interval, anchor.each);
                     let mut presenting = held(&PRESENTING);
                     if let Some(p) = presenting.as_mut()
                         && p.anchor.is_some_and(|a| a.fence_value == anchor.fence_value)
@@ -2447,12 +2699,14 @@ fn pacer() {
         // never skipping `Shown::Kept`), record the back-buffer copy under
         // `PRESENTING`, then release `PRESENTING` BEFORE DWM `Present()`.
         let _swap = held(&SWAP_PRESENT);
+        let mut skipped_gen = 0u64;
         let to_present = {
             let mut presenting = held(&PRESENTING);
             if let Some(p) = presenting.as_mut() {
                 let (chosen, skipped) = take_due(&mut p.waiting, Instant::now());
                 if skipped > 0 {
                     DROPPED.fetch_add(skipped, Relaxed);
+                    skipped_gen = skipped;
                 }
                 if let Some(shown) = chosen {
                     let _zone = xiaohu_tracy::zone!("frame generation: show a waiting picture");
@@ -2464,10 +2718,92 @@ fn pacer() {
                 None
             }
         };
+        if skipped_gen > 0 {
+            crate::frame::fg_telemetry::record_dropped_gen(
+                crate::frame::current(),
+                skipped_gen,
+                "take_due",
+            );
+        }
         if let Some(sc) = to_present {
             present_swap_chain(&sc);
         }
     }
+}
+
+/// Lightweight periodic 10-second `INFO` summary in release builds while frame
+/// generation is active (`generated_each() > 0`), formatted to match
+/// `scripts/report.ps1`'s `$xiaohuFgStatsRe` and surface real `skipped_gen=`
+/// drop counts.
+#[cfg(not(feature = "diagnostics"))]
+fn maybe_log_periodic_summary() {
+    const PERIOD_US: u64 = 10_000_000;
+    static LAST_US: AtomicU64 = AtomicU64::new(0);
+    if generated_each() == 0 {
+        return;
+    }
+    let now = crate::host::now_us();
+    let prev = LAST_US.load(Relaxed);
+    if prev == 0 {
+        let _ = LAST_US.compare_exchange(0, now.max(1), Relaxed, Relaxed);
+        return;
+    }
+    if now.saturating_sub(prev) < PERIOD_US {
+        return;
+    }
+    if LAST_US
+        .compare_exchange(prev, now.max(1), Relaxed, Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let seconds = now.saturating_sub(prev) as f64 / 1_000_000.0;
+    let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
+    let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
+    let [dlss, fsr, mvfg] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg].map(|g| g.index());
+    let (presented, title) = (take(&PRESENTED), take(&TITLE_FRAMES));
+    let frames = title.max(1.0);
+    let (dlss_gen, fsr_gen, mvfg_gen) = (
+        take(&GENERATED[dlss]),
+        take(&GENERATED[fsr]),
+        take(&GENERATED[mvfg]),
+    );
+    let mvfg_failed = take(&FAILED[mvfg]);
+    let _ = UNSUBMITTED.swap(0, Relaxed);
+    if mvfg_gen > 0.0 || running() == Some(Generator::Mvfg) {
+        tracing::info!(
+            "frame generation by MVFG: per second {:.1} frames generated; per frame of the title {:.2} failed; since \
+             the start {} contexts made",
+            per_second(mvfg_gen),
+            mvfg_failed / frames,
+            FEATURES[mvfg].load(Relaxed),
+        );
+    }
+    tracing::info!(
+        "frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by it, \
+         {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are for no \
+         submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and {:.2} with \
+         FSR; {:.2} VRAM-headroom guarded, {:.2} resets, {:.2} late, {:.2} dropped, skipped_gen={}",
+        match (running(), generated_each()) {
+            (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
+            _ => "off".to_owned(),
+        },
+        per_second(dlss_gen),
+        per_second(fsr_gen),
+        per_second(presented),
+        per_second(title),
+        take(&COPIED) / frames,
+        take(&NO_INPUTS) / frames,
+        take(&NO_CAMERA) / frames,
+        take(&STEPPED_ASIDE) / frames,
+        take(&FAILED[dlss]) / frames,
+        take(&FAILED[fsr]) / frames,
+        take(&VRAM_GUARDED) / frames,
+        take(&RESETS) / frames,
+        take(&LATE) / frames,
+        take(&DROPPED) / frames,
+        crate::frame::fg_telemetry::skipped_gen_total(),
+    );
 }
 
 /// The report's line (diagnostics builds): what was counted since the last;
@@ -2493,11 +2829,11 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
-         for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} VRAM-headroom guarded, \
-         {:.2} failed with DLSS and \
-         {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
-         next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
-         start {} DLSS features and {} FSR contexts made, {} input copy pairs",
+         for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
+         {:.2} with FSR (generation, feature or list), {:.2} VRAM-headroom guarded, {:.2} resets, {:.2} of its \
+         own pictures shown late (the next frame was there), {:.2} generated pictures let go (skipped_gen={}); \
+         {} inputs of lists never submitted; since the start {} DLSS features and {} FSR contexts made, {} input \
+         copy pairs",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
             _ => "off".to_owned(),
@@ -2510,12 +2846,13 @@ pub(crate) fn report(frames: f64) {
         take(&NO_INPUTS) / frames,
         take(&NO_CAMERA) / frames,
         take(&STEPPED_ASIDE) / frames,
-        take(&VRAM_GUARDED) / frames,
         take(&FAILED[dlss]) / frames,
         take(&FAILED[fsr]) / frames,
+        take(&VRAM_GUARDED) / frames,
         take(&RESETS) / frames,
         take(&LATE) / frames,
         take(&DROPPED) / frames,
+        crate::frame::fg_telemetry::skipped_gen_total(),
         UNSUBMITTED.swap(0, Relaxed),
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
@@ -2548,14 +2885,37 @@ mod tests {
     }
 
     #[test]
-    fn vram_headroom_guard_debounces_and_defaults_off() {
+    fn vram_headroom_guard_debounces_and_defaults_for_6gb_and_8gb() {
         let mb = 1u64 << 20;
         let headroom = 512 * mb;
         let budget = 7_500 * mb;
 
-        // Default headroom is 0 (off unless explicitly configured via env).
+        // Default headroom is 0 on >= 8.5 GiB GPUs, 384 MiB on 8 GB cards and DLSS-G,
+        // 160 MiB for FSR 3 FG on <= 6.5 GiB (6 GB) cards, and explicit env overrides
+        // (including "0") always win.
         assert_eq!(DEFAULT_FG_VRAM_HEADROOM_MB, 0);
-        assert_eq!(parse_headroom_mb(None), 0);
+        assert_eq!(DEFAULT_FG_VRAM_HEADROOM_8GB_MB, 384);
+        assert_eq!(DEFAULT_FG_VRAM_HEADROOM_6GB_FSR_MB, 160);
+        assert_eq!(parse_headroom_mb(None, None, None, Generator::Dlss), 0);
+        assert_eq!(parse_headroom_mb(None, Some(11_200), Some(12_288), Generator::Dlss), 0);
+        assert_eq!(parse_headroom_mb(None, Some(11_200), Some(12_288), Generator::Fsr), 0);
+        assert_eq!(parse_headroom_mb(None, Some(8_704), Some(10_240), Generator::Dlss), 0);
+        // 8 GB GPUs stay at 384 MiB for both DLSS-G and FSR 3 FG (even if budget dips temporarily).
+        assert_eq!(parse_headroom_mb(None, Some(7_500), Some(8_192), Generator::Dlss), 384);
+        assert_eq!(parse_headroom_mb(None, Some(7_500), Some(8_192), Generator::Fsr), 384);
+        assert_eq!(parse_headroom_mb(None, Some(6_400), Some(8_192), Generator::Fsr), 384);
+        assert_eq!(parse_headroom_mb(None, Some(8_192), None, Generator::Fsr), 384);
+        // 6 GB GPUs (<= 6.5 GiB = 6,656 MiB dedicated VRAM): FSR 3 uses 160 MiB, DLSS-G stays 384 MiB.
+        assert_eq!(parse_headroom_mb(None, Some(5_300), Some(5_980), Generator::Fsr), 160);
+        assert_eq!(parse_headroom_mb(None, Some(5_300), Some(6_144), Generator::Fsr), 160);
+        assert_eq!(parse_headroom_mb(None, Some(5_800), Some(6_656), Generator::Fsr), 160);
+        assert_eq!(parse_headroom_mb(None, Some(5_300), Some(6_144), Generator::Dlss), 384);
+        assert_eq!(parse_headroom_mb(None, Some(5_300), Some(6_144), Generator::Mvfg), 384);
+        // Explicit env overrides always take precedence.
+        assert_eq!(parse_headroom_mb(Some("0"), Some(7_500), Some(8_192), Generator::Dlss), 0);
+        assert_eq!(parse_headroom_mb(Some("0"), Some(5_300), Some(6_144), Generator::Fsr), 0);
+        assert_eq!(parse_headroom_mb(Some("256"), Some(5_300), Some(6_144), Generator::Fsr), 256);
+        assert_eq!(parse_headroom_mb(Some("512"), Some(16_384), Some(16_384), Generator::Dlss), 512);
 
         // Allocation guard requires >= headroom free when enabled.
         assert!(vram_allows_fg_alloc(budget, 6_900 * mb, headroom));
@@ -2587,26 +2947,49 @@ mod tests {
     }
 
     #[test]
-    fn interval_median_filter_rejects_isolated_hitches() {
+    fn interval_ewma_filter_clamps_hitches_and_bimodal_sawtooth() {
         let mut f = IntervalFilter::new();
         let ms = Duration::from_millis;
+        let us = Duration::from_micros;
         for _ in 0..4 {
             assert_eq!(f.push(ms(33)), ms(33));
         }
-        // Single 100 ms hitch must not stretch the pacing interval.
-        assert_eq!(f.push(ms(100)), ms(33));
-        // Even a second consecutive hitch keeps the 5-sample median at 33 ms.
-        assert_eq!(f.push(ms(100)), ms(33));
-        // Recovery to steady 33 ms stays locked at 33 ms.
-        assert_eq!(f.push(ms(33)), ms(33));
-        // Sustained framerate jump to 60 fps (16 ms) converges in 3 samples.
-        f.push(ms(16));
-        f.push(ms(16));
-        assert_eq!(f.push(ms(16)), ms(16));
-        // Clamps out-of-range steps into [4ms, 100ms].
+        // Single 100 ms hitch is clamped to 1.5 * est (49.5 ms) and blended 25% => 37.125 ms.
+        assert_eq!(f.push(ms(100)), us(37_125));
+        // Recovery to steady 33 ms decays smoothly back toward 33 ms.
+        let after_recover = f.push(ms(33));
+        assert!(after_recover < us(37_125) && after_recover > ms(33));
+        // Sustained framerate jump to 60 fps (16 ms) converges smoothly.
+        let mut cur = after_recover;
+        for _ in 0..16 {
+            cur = f.push(ms(16));
+        }
+        assert!(cur >= ms(16) && cur < ms(17));
+
+        // Bimodal alternating [7 ms, 50 ms] must NOT oscillate back and forth in a limit cycle.
+        let mut bimodal = IntervalFilter::new();
+        let mut prev = bimodal.push(ms(28));
+        for _ in 0..10 {
+            let hi = bimodal.push(ms(50));
+            assert!(hi.abs_diff(prev) <= ms(5), "unexpected jump on 50 ms: {prev:?} -> {hi:?}");
+            assert!(hi >= ms(10) && hi <= ms(35));
+            prev = hi;
+            let lo = bimodal.push(ms(7));
+            assert!(lo.abs_diff(prev) <= ms(5), "unexpected jump on 7 ms: {prev:?} -> {lo:?}");
+            assert!(lo >= ms(10) && lo <= ms(35));
+            prev = lo;
+        }
+
+        // Clamps out-of-range steps into [4 ms, 160 ms].
         let mut f2 = IntervalFilter::new();
-        assert_eq!(f2.push(Duration::from_micros(500)), ms(4));
-        assert_eq!(f2.push(ms(500)), ms(52)); // median of [4, 100]
+        assert_eq!(f2.push(us(500)), ms(4));
+        // Next 500 ms step clamps to 160 ms, then hitch-clamps to 1.5 * 4 ms = 6 ms, blended 25% => 4.5 ms.
+        assert_eq!(f2.push(ms(500)), us(4_500));
+        // Low-FPS 120 ms frame is preserved (not clipped at 100 ms), while 250 ms clamps to 160 ms.
+        let mut f3 = IntervalFilter::new();
+        assert_eq!(f3.push(ms(120)), ms(120));
+        let mut f4 = IntervalFilter::new();
+        assert_eq!(f4.push(ms(250)), ms(160));
     }
 
     #[test]
@@ -2630,29 +3013,74 @@ mod tests {
         assert_eq!(parse_pair(None), [1.0, 1.0]);
         assert_eq!(parse_pair(Some("-1, 1")), [-1.0, 1.0]);
         assert_eq!(parse_pair(Some("0, 1")), [1.0, 1.0]);
-        assert_eq!(parse_headroom_mb(None), DEFAULT_FG_VRAM_HEADROOM_MB);
-        assert_eq!(parse_headroom_mb(Some("0")), 0);
-        assert_eq!(parse_headroom_mb(Some("768")), 768);
+        assert_eq!(
+            parse_headroom_mb(None, None, None, Generator::Dlss),
+            DEFAULT_FG_VRAM_HEADROOM_MB
+        );
+        assert_eq!(
+            parse_headroom_mb(None, Some(7_500), Some(8_192), Generator::Dlss),
+            DEFAULT_FG_VRAM_HEADROOM_8GB_MB
+        );
+        assert_eq!(
+            parse_headroom_mb(None, Some(5_300), Some(6_144), Generator::Fsr),
+            DEFAULT_FG_VRAM_HEADROOM_6GB_FSR_MB
+        );
+        assert_eq!(parse_headroom_mb(Some("0"), Some(7_500), Some(8_192), Generator::Dlss), 0);
+        assert_eq!(parse_headroom_mb(Some("768"), Some(16_384), Some(16_384), Generator::Dlss), 768);
     }
 
     #[test]
-    fn pace_anchor_shift_caps_at_quarter_interval_and_shifts_queue() {
+    fn pace_anchor_cap_keeps_kept_before_next_present_and_avoids_sub_ms_overshoot() {
+        // Dynamic anchor cap `interval / (each + 1) - margin` keeps `Shown::Kept`
+        // strictly ahead of the next title present across 2x..=6x and 6..60+ FPS.
+        for interval in [
+            Duration::from_millis(4),
+            Duration::from_micros(16_667),
+            Duration::from_micros(33_333),
+            Duration::from_micros(66_667),
+            Duration::from_millis(160),
+        ] {
+            for each in 1..=MOST_GENERATED {
+                let step = interval / (each + 1);
+                let cap = anchor_wait_cap(interval, each);
+                let kept_at = step * each + cap;
+                assert!(
+                    kept_at < interval,
+                    "each={each} interval={interval:?}: kept_at={kept_at:?} must stay < interval"
+                );
+                assert!(cap > Duration::ZERO, "each={each} interval={interval:?}: cap must be positive");
+            }
+        }
+        // Concrete cap checks across 2x, 4x, and 6x.
+        assert_eq!(anchor_wait_cap(Duration::from_millis(66), 1), Duration::from_millis(32));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(60), 5), Duration::from_millis(9));
+
+        // `anchor_shift` bounds GPU completion latency by `anchor_wait_cap(interval, each)`.
         let base = Instant::now();
-        let interval = Duration::from_millis(32); // cap = 8 ms
-        assert_eq!(anchor_shift(base, base, interval), Duration::ZERO);
+        let interval = Duration::from_millis(32); // 2x cap = 15 ms; 4x cap = 7 ms
+        assert_eq!(anchor_shift(base, base, interval, 1), Duration::ZERO);
         assert_eq!(
-            anchor_shift(base, base + Duration::from_millis(3), interval),
-            Duration::from_millis(3)
+            anchor_shift(base, base + Duration::from_millis(10), interval, 1),
+            Duration::from_millis(10)
         );
         assert_eq!(
-            anchor_shift(base, base + Duration::from_millis(8), interval),
-            Duration::from_millis(8)
+            anchor_shift(base, base + Duration::from_millis(25), interval, 1),
+            Duration::from_millis(15)
         );
-        // Long GPU delay is capped at interval / 4 (8 ms).
         assert_eq!(
-            anchor_shift(base, base + Duration::from_millis(25), interval),
-            Duration::from_millis(8)
+            anchor_shift(base, base + Duration::from_millis(25), interval, 3),
+            Duration::from_millis(7)
         );
+
+        // Sub-ms remainders (< 1 ms) must return `None` so we never force a >= 1 ms wait overshoot.
+        assert_eq!(pacer_wait_ms(Duration::ZERO), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(1)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(999)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_millis(1)), Some(1));
+        assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
+        assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
 
         let mut waiting = VecDeque::from([
             (base + Duration::from_millis(8), Shown::Generated(1)),
@@ -2714,5 +3142,36 @@ mod tests {
         assert_eq!(take_due(&mut q4, t0 + ms(20)), (Some(Shown::Kept), 0));
         assert_eq!(q4.len(), 1);
         assert_eq!(q4[0].1, Shown::Generated(1));
+    }
+
+    #[test]
+    fn choose_generator_auto_upgrades_to_mvfg_for_gt_2x_and_preserves_rtx50_dlss_mfg() {
+        // Explicit generator selection always wins.
+        assert_eq!(choose_generator(1, 3, Some(1), Some(1), Some(3)), (Generator::Dlss, false));
+        assert_eq!(choose_generator(2, 3, Some(3), Some(1), Some(3)), (Generator::Fsr, false));
+        assert_eq!(choose_generator(3, 1, Some(3), Some(1), Some(3)), (Generator::Mvfg, false));
+
+        // RTX 50 native DLSS MFG (most = 3 for 4x, or 5 for 6x): stays on DLSS for 2x..6x.
+        assert_eq!(choose_generator(0, 1, Some(3), Some(1), Some(3)), (Generator::Dlss, false));
+        assert_eq!(choose_generator(0, 2, Some(3), Some(1), Some(3)), (Generator::Dlss, false));
+        assert_eq!(choose_generator(0, 3, Some(3), Some(1), Some(3)), (Generator::Dlss, false));
+        assert_eq!(choose_generator(0, 5, Some(5), Some(1), Some(3)), (Generator::Dlss, false));
+
+        // RTX 40 (DLSS most = 1 -> 2x max): 2x stays on DLSS; 3x/4x auto-selects MVFG.
+        assert_eq!(choose_generator(0, 1, Some(1), Some(1), Some(3)), (Generator::Dlss, false));
+        assert_eq!(choose_generator(0, 2, Some(1), Some(1), Some(3)), (Generator::Mvfg, true));
+        assert_eq!(choose_generator(0, 3, Some(1), Some(1), Some(3)), (Generator::Mvfg, true));
+
+        // RTX 20/30 or AMD (no DLSS, FSR most = 1 -> 2x max): 2x uses FSR; 3x/4x auto-selects MVFG.
+        assert_eq!(choose_generator(0, 1, None, Some(1), Some(3)), (Generator::Fsr, false));
+        assert_eq!(choose_generator(0, 2, None, Some(1), Some(3)), (Generator::Mvfg, true));
+        assert_eq!(choose_generator(0, 3, None, Some(1), Some(3)), (Generator::Mvfg, true));
+
+        // Neither DLSS nor FSR available (e.g. Intel or missing SDK DLLs): falls back to MVFG.
+        assert_eq!(choose_generator(0, 1, None, None, Some(3)), (Generator::Mvfg, false));
+        assert_eq!(choose_generator(0, 3, None, None, Some(3)), (Generator::Mvfg, false));
+
+        // Nothing available: falls back to DLSS so offered() reports all unavailable backends.
+        assert_eq!(choose_generator(0, 3, None, None, None), (Generator::Dlss, false));
     }
 }

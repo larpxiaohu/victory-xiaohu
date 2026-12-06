@@ -34,6 +34,10 @@
 //! - `VICTORY_X3D_CCD_PIN=1`: ensures dual-CCD Ryzen X3D placement selects
 //!   CCD0 (largest L3 cache, or first LLC group when VBS/HVCI reports uniform
 //!   L3 cache sizes).
+//! - `VICTORY_DENORMALS=keep` / `XIAOHU_DENORMALS=keep`: disables x86-64
+//!   MXCSR `FTZ|DAZ` (`0x8040`) denormal flushing on title and audio threads
+//!   (enabled by default to match console float behavior and avoid 10–100x
+//!   denormal stalls on decaying audio/reverb tails).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -536,6 +540,80 @@ pub fn x3d_ccd_pin_enabled() -> bool {
     })
 }
 
+/// Minimum number of compute-tile E-core logical processors required before
+/// background worker and D3D compile offloading is enabled (prevents starving
+/// shader compilation and decompression on tiny E-clusters; SoC LP-E cores are
+/// always excluded from `e_core_sets`).
+const MIN_OFFLOAD_E_CORES: usize = 4;
+
+fn parse_e_core_offload_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Whether background worker and D3D shader-compile offloading onto
+/// compute-tile E-cores (or CCD1 on dual-CCD X3D) is enabled: ON by default,
+/// disabled with `XIAOHU_E_CORE_OFFLOAD=0` or `VICTORY_E_CORE_OFFLOAD=0`.
+pub fn e_core_offload_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_E_CORE_OFFLOAD")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("XIAOHU_E_CORE_OFFLOAD")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        parse_e_core_offload_enabled(raw.as_deref())
+    })
+}
+
+/// Pure selector returning the CPU set IDs used for background worker and
+/// runtime compile thread offloading:
+/// - Returns `None` when `offload_enabled` is false or `mode == Mode::Free`.
+/// - On hybrid CPUs: returns `&topo.e_core_sets` (strictly excluding SoC LP-E
+///   cores) ONLY when `topo.e_core_sets.len() >= MIN_OFFLOAD_E_CORES` (4).
+/// - On dual-CCD CPUs: returns `&ccd.ccd1_sets` when dual-CCD offload is active
+///   (`ccd.asymmetric_l3 || x3d_ccd_pin`).
+fn select_background_offload_sets<'a>(
+    topo: &'a CpuTopology,
+    ccd: &'a CcdTopology,
+    mode: Mode,
+    x3d_ccd_pin: bool,
+    offload_enabled: bool,
+) -> Option<&'a [u32]> {
+    if !offload_enabled || mode == Mode::Free {
+        return None;
+    }
+    if topo.is_hybrid && topo.e_core_sets.len() >= MIN_OFFLOAD_E_CORES {
+        return Some(topo.e_core_sets.as_slice());
+    }
+    if ccd.is_dual_ccd && !ccd.ccd1_sets.is_empty() && (x3d_ccd_pin || ccd.asymmetric_l3) {
+        return Some(ccd.ccd1_sets.as_slice());
+    }
+    None
+}
+
+fn background_offload_sets() -> Option<&'static [u32]> {
+    select_background_offload_sets(
+        topology(),
+        ccd_topology(),
+        mode(),
+        x3d_ccd_pin_enabled(),
+        e_core_offload_enabled(),
+    )
+}
+
 /// Parses `VICTORY_HYBRID_TITLE_AFFINITY` (`remap` default, `free`, `keep`).
 fn parse_title_affinity_mode(raw: Option<&str>) -> TitleAffinityMode {
     match raw.map(str::trim) {
@@ -597,20 +675,393 @@ pub fn prefer_submit_p_cores() -> bool {
 }
 
 /// Softly hints background / shader-compile / sweep / I/O threads onto
-/// compute-tile E-cores (strictly excluding LP-E cores) on hybrid CPUs, or
-/// CCD1 on dual-CCD X3D CPUs when `VICTORY_X3D_CCD_PIN=1` is active.
+/// compute-tile E-cores (strictly excluding SoC LP-E cores, and gated on
+/// `e_core_sets.len() >= 4`) on hybrid CPUs, or CCD1 on dual-CCD X3D CPUs,
+/// unless opted out via `XIAOHU_E_CORE_OFFLOAD=0` / `VICTORY_E_CORE_OFFLOAD=0`.
 pub fn hint_e_cores() -> bool {
-    let topo = topology();
-    if mode() == Mode::Hybrid && topo.is_hybrid && topo.e_core_sets.len() >= 2 {
-        return apply_selected_cpu_sets(current_thread(), &topo.e_core_sets);
+    let Some(sets) = background_offload_sets() else {
+        return false;
+    };
+    apply_selected_cpu_sets(current_thread(), sets)
+}
+
+/// Process-wide background worker placement callback registered with
+/// `xiaohu_core::threads::set_background_hint`.
+fn hint_background_worker() {
+    let _ = hint_e_cores();
+}
+
+/// Thread IDs of registered title and frame threads that the runtime compile
+/// watcher must never steer onto background offload cores.
+static PROTECTED_TIDS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+fn register_protected_tid(tid: u32) {
+    if tid != 0 {
+        PROTECTED_TIDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tid);
     }
-    if x3d_ccd_pin_enabled() {
-        let ccd = ccd_topology();
-        if ccd.is_dual_ccd && !ccd.ccd1_sets.is_empty() {
-            return apply_selected_cpu_sets(current_thread(), &ccd.ccd1_sets);
+}
+
+fn is_protected_tid(tid: u32) -> bool {
+    PROTECTED_TIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&tid)
+}
+
+fn current_thread_id() -> u32 {
+    host!("kernel32.dll", "GetCurrentThreadId": extern "system" fn() -> u32)()
+}
+
+fn thread_id_of(thread: *mut c_void) -> u32 {
+    if thread.is_null() {
+        return 0;
+    }
+    host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread)
+}
+
+/// Windows SDK `THREADENTRY32` layout (`tlhelp32.h`, 28 bytes).
+#[repr(C)]
+#[derive(Default)]
+struct RawThreadEntry32 {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_thread_id: u32,
+    th32_owner_process_id: u32,
+    tp_base_pri: i32,
+    tp_delta_pri: i32,
+    dw_flags: u32,
+}
+
+const _: () = assert!(size_of::<RawThreadEntry32>() == 28);
+
+type CreateToolhelp32SnapshotFn = extern "system" fn(u32, u32) -> *mut c_void;
+type Thread32WalkFn = extern "system" fn(*mut c_void, *mut RawThreadEntry32) -> i32;
+type OpenThreadFn = extern "system" fn(u32, i32, u32) -> *mut c_void;
+type CloseHandleFn = extern "system" fn(*mut c_void) -> i32;
+type GetThreadPriorityFn = extern "system" fn(*mut c_void) -> i32;
+type GetThreadDescriptionFn = extern "system" fn(*mut c_void, *mut *mut u16) -> i32;
+type LocalFreeFn = extern "system" fn(*mut c_void) -> *mut c_void;
+type NtQueryInformationThreadFn =
+    extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
+type GetModuleHandleExWFn = extern "system" fn(u32, *const c_void, *mut *mut c_void) -> i32;
+type GetModuleFileNameWFn = extern "system" fn(*mut c_void, *mut u16, u32) -> u32;
+
+fn resolve_opt_fn<T: Copy>(cache: &'static OnceLock<Option<usize>>, dll: &str, name: &str) -> Option<T> {
+    const { assert!(size_of::<T>() == size_of::<usize>()) };
+    let addr = (*cache.get_or_init(|| crate::host::function(dll, name)))?;
+    // SAFETY: size matches pointer width and caller matches the exact Windows ABI signature of `dll!name`.
+    Some(unsafe { std::mem::transmute_copy::<usize, T>(&addr) })
+}
+
+fn create_toolhelp32_snapshot_fn() -> Option<CreateToolhelp32SnapshotFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "CreateToolhelp32Snapshot")
+}
+
+fn thread32_first_fn() -> Option<Thread32WalkFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "Thread32First")
+}
+
+fn thread32_next_fn() -> Option<Thread32WalkFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "Thread32Next")
+}
+
+fn open_thread_fn() -> Option<OpenThreadFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "OpenThread")
+}
+
+fn close_handle_fn() -> Option<CloseHandleFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "CloseHandle")
+}
+
+fn get_thread_priority_fn() -> Option<GetThreadPriorityFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "GetThreadPriority")
+}
+
+fn get_thread_description_fn() -> Option<GetThreadDescriptionFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "GetThreadDescription")
+}
+
+fn local_free_fn() -> Option<LocalFreeFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "LocalFree")
+}
+
+fn nt_query_information_thread_fn() -> Option<NtQueryInformationThreadFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "ntdll.dll", "NtQueryInformationThread")
+}
+
+fn get_module_handle_ex_w_fn() -> Option<GetModuleHandleExWFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "GetModuleHandleExW")
+}
+
+fn get_module_file_name_w_fn() -> Option<GetModuleFileNameWFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    resolve_opt_fn(&FN, "kernel32.dll", "GetModuleFileNameW")
+}
+
+/// D3D12 runtime and GPU driver DLLs whose normal/low-priority background
+/// shader-compile threads can be softly steered to compute-tile E-cores.
+const RUNTIME_COMPILE_MODULES: [&str; 4] = [
+    "d3d12core.dll",
+    "nvwgf2umx.dll",
+    "atidxx64.dll",
+    "igd12umd64.dll",
+];
+
+fn is_protected_thread_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("xiaohu-")
+        || lower.contains("audio")
+        || lower.contains("wasapi")
+        || lower.contains("present")
+        || lower.contains("render")
+        || lower.contains("submit")
+        || lower.contains("flip")
+}
+
+fn is_d3d_background_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("d3d") && lower.contains("background")
+}
+
+fn is_runtime_compile_module(module_basename: &str) -> bool {
+    RUNTIME_COMPILE_MODULES
+        .iter()
+        .any(|m| module_basename.eq_ignore_ascii_case(m))
+}
+
+/// Pure classifier deciding whether a non-title process thread should be
+/// softly steered onto background offload CPU sets (compute-tile E-cores or
+/// CCD1). Elevated-priority threads (`> 0`, including audio `TIME_CRITICAL`
+/// and present/flip threads) and named audio/present/render/layer threads are
+/// always left untouched.
+fn should_offload_runtime_thread(
+    description: Option<&str>,
+    start_module: Option<&str>,
+    priority: i32,
+) -> bool {
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+    if priority == THREAD_PRIORITY_ERROR_RETURN || priority > 0 {
+        return false;
+    }
+    if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_d3d_background_name(desc) {
+            return true;
+        }
+        if is_protected_thread_name(desc) {
+            return false;
         }
     }
-    false
+    start_module.is_some_and(is_runtime_compile_module)
+}
+
+fn thread_description(thread: *mut c_void) -> Option<String> {
+    let get = get_thread_description_fn()?;
+    let free = local_free_fn()?;
+    let mut wide: *mut u16 = std::ptr::null_mut();
+    let hr = get(thread, &mut wide);
+    if hr < 0 || wide.is_null() {
+        return None;
+    }
+    // SAFETY: `GetThreadDescription` returns a NUL-terminated UTF-16 string
+    // allocated via `LocalAlloc` when `SUCCEEDED(hr)` and non-null.
+    let text = unsafe {
+        let mut len = 0usize;
+        while *wide.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(wide, len))
+    };
+    free(wide.cast());
+    Some(text)
+}
+
+fn thread_start_module_basename(thread: *mut c_void) -> Option<String> {
+    const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+    let query = nt_query_information_thread_fn()?;
+    let get_mod = get_module_handle_ex_w_fn()?;
+    let get_name = get_module_file_name_w_fn()?;
+
+    let mut start_addr: usize = 0;
+    let status = query(
+        thread,
+        THREAD_QUERY_SET_WIN32_START_ADDRESS,
+        (&raw mut start_addr).cast(),
+        size_of::<usize>() as u32,
+        std::ptr::null_mut(),
+    );
+    if status < 0 || start_addr == 0 {
+        return None;
+    }
+    let mut module: *mut c_void = std::ptr::null_mut();
+    if get_mod(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        start_addr as *const c_void,
+        &mut module,
+    ) == 0
+        || module.is_null()
+    {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let len = get_name(module, buf.as_mut_ptr(), buf.len() as u32) as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len]);
+    full.rsplit(['\\', '/']).next().map(str::to_owned)
+}
+
+/// Scans the current process's threads via `CreateToolhelp32Snapshot` and
+/// softly steers newly created D3D/driver background shader-compile threads
+/// onto `sets` via `SetThreadSelectedCpuSets` (never hard affinity).
+fn sweep_runtime_compile_threads(
+    steered: &mut BTreeSet<u32>,
+    ignored: &mut BTreeSet<u32>,
+    pending: &mut BTreeSet<u32>,
+    self_tid: u32,
+    sets: &[u32],
+) -> usize {
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+    const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
+
+    let (Some(snap_fn), Some(first_fn), Some(next_fn), Some(open_fn), Some(close_fn), Some(prio_fn)) = (
+        create_toolhelp32_snapshot_fn(),
+        thread32_first_fn(),
+        thread32_next_fn(),
+        open_thread_fn(),
+        close_handle_fn(),
+        get_thread_priority_fn(),
+    ) else {
+        return 0;
+    };
+
+    let own_pid = host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)();
+    let snapshot = snap_fn(TH32CS_SNAPTHREAD, 0);
+    let invalid = (-1isize) as *mut c_void;
+    if snapshot.is_null() || snapshot == invalid {
+        return 0;
+    }
+
+    let mut entry = RawThreadEntry32 {
+        dw_size: size_of::<RawThreadEntry32>() as u32,
+        ..Default::default()
+    };
+    let mut live_tids = BTreeSet::new();
+    let mut newly_steered = 0usize;
+
+    let mut more = first_fn(snapshot, &mut entry) != 0;
+    while more {
+        if entry.th32_owner_process_id == own_pid {
+            let tid = entry.th32_thread_id;
+            live_tids.insert(tid);
+            if tid != self_tid
+                && !steered.contains(&tid)
+                && !ignored.contains(&tid)
+                && !is_protected_tid(tid)
+            {
+                let mut thread =
+                    open_fn(THREAD_QUERY_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, tid);
+                if thread.is_null() {
+                    thread = open_fn(
+                        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
+                        0,
+                        tid,
+                    );
+                }
+                if !thread.is_null() {
+                    let prio = prio_fn(thread);
+                    let desc = thread_description(thread);
+                    let module = thread_start_module_basename(thread);
+                    if should_offload_runtime_thread(desc.as_deref(), module.as_deref(), prio) {
+                        if apply_selected_cpu_sets(thread, sets) {
+                            steered.insert(tid);
+                            pending.remove(&tid);
+                            newly_steered += 1;
+                        }
+                    } else {
+                        let unnamed = desc.as_deref().is_none_or(|s| s.trim().is_empty());
+                        let system_pool = module.as_deref().is_some_and(|m| {
+                            m.eq_ignore_ascii_case("ntdll.dll")
+                                || m.eq_ignore_ascii_case("kernel32.dll")
+                        });
+                        // Give unnamed OS threadpool workers one extra 2s tick
+                        // in case D3D sets their thread description right after
+                        // creation, then stop inspecting them.
+                        if unnamed && system_pool && prio <= 0 && pending.insert(tid) {
+                            // Re-check once on the next tick.
+                        } else {
+                            pending.remove(&tid);
+                            ignored.insert(tid);
+                        }
+                    }
+                    close_fn(thread);
+                }
+            }
+        }
+        entry.dw_size = size_of::<RawThreadEntry32>() as u32;
+        more = next_fn(snapshot, &mut entry) != 0;
+    }
+    close_fn(snapshot);
+
+    // Prune exited threads so caches stay bounded and recycled TIDs are re-evaluated.
+    steered.retain(|tid| live_tids.contains(tid));
+    ignored.retain(|tid| live_tids.contains(tid));
+    pending.retain(|tid| live_tids.contains(tid));
+
+    newly_steered
+}
+
+/// Spawns the low-overhead 2-second `xiaohu-cores` daemon thread to softly
+/// steer D3D/driver background shader-compile threads onto `sets`.
+fn spawn_runtime_compile_watcher(sets: &'static [u32]) {
+    let spawned = std::thread::Builder::new()
+        .name("xiaohu-cores".to_owned())
+        .spawn(move || {
+            hint_background_worker();
+            let self_tid = current_thread_id();
+            let mut steered = BTreeSet::new();
+            let mut ignored = BTreeSet::new();
+            let mut pending = BTreeSet::new();
+            loop {
+                let newly = sweep_runtime_compile_threads(
+                    &mut steered,
+                    &mut ignored,
+                    &mut pending,
+                    self_tid,
+                    sets,
+                );
+                if newly > 0 {
+                    tracing::info!(
+                        newly_steered = newly,
+                        active_steered = steered.len(),
+                        offload_cores = sets.len(),
+                        "thread placement: softly steered D3D/driver background compile threads onto offload cores"
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "thread placement: failed to spawn xiaohu-cores watcher");
+    }
 }
 
 /// Pure Xbox title `SetThreadGroupAffinity` mask remapper for hybrid CPUs.
@@ -934,8 +1385,14 @@ pub fn start() {
     let m = mode();
     let topo = topology();
     let ccd = ccd_topology();
+    let offload_enabled = e_core_offload_enabled();
+    let offload_sets = background_offload_sets();
     static LOGGED: Once = Once::new();
     LOGGED.call_once(|| {
+        if topo.is_hybrid && topo.p_core_physical_count > 0 {
+            xiaohu_core::threads::set_hybrid_fast_cores(topo.p_core_physical_count);
+        }
+        xiaohu_core::threads::set_background_hint(hint_background_worker);
         tracing::info!(
             mode = ?m,
             hybrid = topo.is_hybrid,
@@ -946,8 +1403,13 @@ pub fn start() {
             asymmetric_l3 = ccd.asymmetric_l3,
             hybrid_pcore = hybrid_pcore_enabled(),
             x3d_ccd_pin = x3d_ccd_pin_enabled(),
+            e_core_offload = offload_enabled,
+            offload_sets = offload_sets.map_or(0, |s| s.len()),
             "Xiaohu thread placement initialized"
         );
+        if let Some(sets) = offload_sets {
+            spawn_runtime_compile_watcher(sets);
+        }
     });
     if m == Mode::Hybrid && topo.is_hybrid {
         tracing::info!(
@@ -1063,9 +1525,72 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// MXCSR's flush-to-zero (results, bit 15) and denormals-are-zero (inputs, bit 6) flags.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title and audio threads enable MXCSR `FTZ|DAZ`: on by default,
+/// disabled only when `VICTORY_DENORMALS=keep` or `XIAOHU_DENORMALS=keep`.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("VICTORY_DENORMALS")
+            .or_else(|_| std::env::var("XIAOHU_DENORMALS"))
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        tracing::info!(
+            flush = !keep,
+            "title threads: denormal floats flushed to zero as on the console \
+             (VICTORY_DENORMALS=keep / XIAOHU_DENORMALS=keep turns it off)"
+        );
+        !keep
+    })
+}
+
+/// Enables x86-64 MXCSR flush-to-zero (`FTZ`) and denormals-are-zero (`DAZ`)
+/// (`0x8040`) on the calling thread while preserving all other MXCSR bits.
+///
+/// The console runs title code with both bits set; Windows starts threads with
+/// both off, causing 10–100x microcode stalls when decaying audio/reverb tails
+/// enter the subnormal range.
+pub fn enable_ftz_daz() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // FTZ and DAZ bits (`0x8040`) are set, preserving all other bits.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// A title thread's start routine and parameter, passed through [`title_start`].
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// Trampoline for title threads created via [`CreateThread`]: enables MXCSR
+/// `FTZ|DAZ` on the new thread before invoking the title's own start routine.
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: created by `CreateThread` with `Box::into_raw` for this thread alone.
+    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    register_protected_tid(current_thread_id());
+    enable_ftz_daz();
+    start(parameter)
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run (the module's text) and enables console float mode
+/// ([`enable_ftz_daz`]). Called first by such a thread.
 pub fn title_thread() {
+    register_protected_tid(current_thread_id());
+    enable_ftz_daz();
     if mode() == Mode::Hybrid {
         let topo = topology();
         if topo.is_hybrid && apply_selected_cpu_sets(current_thread(), &topo.p_core_sets) {
@@ -1079,6 +1604,7 @@ pub fn title_thread() {
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`xiaohu_gpu::on_frame_thread`).
 fn frame_thread() {
+    register_protected_tid(current_thread_id());
     if mode() == Mode::Hybrid {
         let topo = topology();
         if topo.is_hybrid {
@@ -1131,15 +1657,53 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    // Run title threads through `title_start` so MXCSR FTZ|DAZ is enabled
+    // before any title code executes.
+    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+        // SAFETY: the title passes a thread start routine.
+        let routine = unsafe {
+            std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start)
+        };
+        let wrapped = Box::into_raw(Box::new(Start {
+            start: routine,
+            parameter,
+        }));
+        (
+            title_start as *const c_void,
+            wrapped.cast::<c_void>(),
+            Some(wrapped),
+        )
+    } else {
+        (start, parameter, None)
+    };
+    let free_if_not_made = |thread: *mut c_void| {
+        if thread.is_null()
+            && let Some(wrapped) = wrapped
+        {
+            // SAFETY: no thread was created to take ownership of `wrapped`.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
+        thread
+    };
     if mode() == Mode::Hybrid {
         let topo = topology();
         if !topo.is_hybrid || topo.compute_tile_sets.is_empty() {
-            return create(attributes, stack, start, parameter, flags, id);
+            let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+            register_protected_tid(thread_id_of(thread));
+            return thread;
         }
-        let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+        let thread = free_if_not_made(create(
+            attributes,
+            stack,
+            start,
+            parameter,
+            flags | CREATE_SUSPENDED,
+            id,
+        ));
         if thread.is_null() {
             return thread;
         }
+        register_protected_tid(thread_id_of(thread));
         // Softly keep title threads on the compute tile (P+E, excluding ultra-slow
         // SoC LP-E cores) without hard-caging so worker pools can unlock E-cores.
         if apply_selected_cpu_sets(thread, &topo.compute_tile_sets) {
@@ -1151,12 +1715,22 @@ pub extern "system" fn CreateThread(
         return thread;
     }
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        register_protected_tid(thread_id_of(thread));
+        return thread;
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let thread = free_if_not_made(create(
+        attributes,
+        stack,
+        start,
+        parameter,
+        flags | CREATE_SUSPENDED,
+        id,
+    ));
     if thread.is_null() {
         return thread;
     }
+    register_protected_tid(thread_id_of(thread));
     bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
@@ -1637,5 +2211,180 @@ mod tests {
         assert_eq!(topo.logical_count, entries.len());
         let after = process_affinity_mask().expect("process affinity mask");
         assert_eq!(before, after);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn read_mxcsr() -> u32 {
+        let mut csr = 0u32;
+        // SAFETY: reads this thread's SSE control word.
+        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
+        csr
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    extern "system" fn report_mxcsr(out: *mut c_void) -> u32 {
+        // A subnormal times one: kept with FTZ|DAZ off, flushed to zero with them on.
+        let tiny = std::hint::black_box(f32::from_bits(1));
+        let csr = read_mxcsr();
+        let prod = (tiny * std::hint::black_box(1.0f32)).to_bits();
+        // SAFETY: the test passes a `[u32; 2]` that outlives the thread.
+        unsafe { out.cast::<[u32; 2]>().write([csr, prod]) };
+        7
+    }
+
+    /// A title thread created via `CreateThread` starts with MXCSR `FTZ|DAZ`
+    /// enabled (preserving existing exception masks), receives its parameter,
+    /// and returns its exit code.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn title_threads_flush_denormals() {
+        let mut seen = [0u32; 2];
+        let thread = CreateThread(
+            std::ptr::null(),
+            0,
+            report_mxcsr as *const c_void,
+            (&raw mut seen).cast(),
+            0,
+            std::ptr::null_mut(),
+        );
+        assert!(!thread.is_null());
+        let wait =
+            host!("kernel32.dll", "WaitForSingleObject": extern "system" fn(*mut c_void, u32) -> u32);
+        let code =
+            host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
+        assert_eq!(wait(thread, 10_000), 0);
+        let mut exit = 0;
+        assert!(code(thread, &mut exit) != 0);
+        assert_eq!(exit, 7);
+        assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
+        assert_eq!(seen[0] & 0x1F80, 0x1F80, "exception masks preserved {:#x}", seen[0]);
+        assert_eq!(seen[1], 0, "the denormal was kept");
+        host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+    }
+
+    #[test]
+    fn e_core_offload_gating_and_runtime_thread_classifier() {
+        // Environment opt-out parsing: default ON, disabled by 0/off/false/no.
+        assert!(parse_e_core_offload_enabled(None));
+        assert!(parse_e_core_offload_enabled(Some("")));
+        assert!(parse_e_core_offload_enabled(Some("1")));
+        assert!(!parse_e_core_offload_enabled(Some("0")));
+        assert!(!parse_e_core_offload_enabled(Some("off")));
+        assert!(!parse_e_core_offload_enabled(Some("FALSE")));
+        assert!(!parse_e_core_offload_enabled(Some("no")));
+
+        let no_ccd = classify_ccd_topology(&[], &[]);
+
+        // Ultra 9 185H (6P + 8E + 2LP-E): selects 8 compute-tile E-cores, never LP-E.
+        let u185h = classify_topology(&synthetic_ultra_9_185h_3tier());
+        let selected = select_background_offload_sets(&u185h, &no_ccd, Mode::Fast, false, true);
+        assert_eq!(selected, Some(u185h.e_core_sets.as_slice()));
+        assert_eq!(selected.unwrap().len(), 8);
+        for lpe in &u185h.lpe_core_sets {
+            assert!(!selected.unwrap().contains(lpe), "LP-E set {lpe} must be excluded");
+        }
+        // Opt-out or Mode::Free disables offloading.
+        assert_eq!(select_background_offload_sets(&u185h, &no_ccd, Mode::Fast, false, false), None);
+        assert_eq!(select_background_offload_sets(&u185h, &no_ccd, Mode::Free, false, true), None);
+
+        // Tiny hybrid CPU with 3 compute-tile E-cores + 2 LP-E (< 4 E-cores): gated off!
+        let mut tiny_hybrid = Vec::new();
+        for lp in 0..8u8 {
+            tiny_hybrid.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: lp / 2,
+                last_level_cache: 0,
+                efficiency_class: 2,
+            });
+        }
+        for e in 0..3u8 {
+            tiny_hybrid.push(CpuSetEntry {
+                id: 264 + u32::from(e),
+                group: 0,
+                logical_processor: 8 + e,
+                core_index: 4 + e,
+                last_level_cache: 0,
+                efficiency_class: 1,
+            });
+        }
+        for lpe in 0..2u8 {
+            tiny_hybrid.push(CpuSetEntry {
+                id: 267 + u32::from(lpe),
+                group: 0,
+                logical_processor: 11 + lpe,
+                core_index: 7 + lpe,
+                last_level_cache: 1,
+                efficiency_class: 0,
+            });
+        }
+        let tiny_topo = classify_topology(&tiny_hybrid);
+        assert!(tiny_topo.is_hybrid);
+        assert_eq!(tiny_topo.e_core_sets.len(), 3);
+        assert_eq!(tiny_topo.lpe_core_sets.len(), 2);
+        assert_eq!(
+            select_background_offload_sets(&tiny_topo, &no_ccd, Mode::Fast, false, true),
+            None,
+            "fewer than 4 compute-tile E-cores must not enable E-core offload"
+        );
+
+        // Adding a 4th compute-tile E-core crosses the >= 4 threshold.
+        tiny_hybrid.push(CpuSetEntry {
+            id: 269,
+            group: 0,
+            logical_processor: 13,
+            core_index: 9,
+            last_level_cache: 0,
+            efficiency_class: 1,
+        });
+        let four_e_topo = classify_topology(&tiny_hybrid);
+        assert_eq!(four_e_topo.e_core_sets.len(), 4);
+        assert_eq!(
+            select_background_offload_sets(&four_e_topo, &no_ccd, Mode::Hybrid, false, true),
+            Some(four_e_topo.e_core_sets.as_slice())
+        );
+
+        // Dual-CCD X3D offload onto CCD1 when asymmetric L3 or x3d_ccd_pin is active.
+        let r9_entries = synthetic_ryzen_9955hx3d();
+        let r9_topo = classify_topology(&r9_entries);
+        let r9_asym = classify_ccd_topology(&r9_entries, &[(96 << 20, 0xFFFF), (32 << 20, 0xFFFF_0000)]);
+        assert_eq!(
+            select_background_offload_sets(&r9_topo, &r9_asym, Mode::Fast, false, true),
+            Some(r9_asym.ccd1_sets.as_slice())
+        );
+        assert_eq!(
+            select_background_offload_sets(&r9_topo, &r9_asym, Mode::Fast, false, false),
+            None
+        );
+        let r9_uniform = classify_ccd_topology(&r9_entries, &[(32 << 20, 0xFFFF), (32 << 20, 0xFFFF_0000)]);
+        assert_eq!(select_background_offload_sets(&r9_topo, &r9_uniform, Mode::Fast, false, true), None);
+        assert_eq!(
+            select_background_offload_sets(&r9_topo, &r9_uniform, Mode::Fast, true, true),
+            Some(r9_uniform.ccd1_sets.as_slice())
+        );
+
+        // Single-CCD Ryzen 9800X3D gets no offload sets.
+        let s9800 = synthetic_ryzen_9800x3d();
+        let t9800 = classify_topology(&s9800);
+        let c9800 = classify_ccd_topology(&s9800, &[(96 << 20, 0xFFFF)]);
+        assert_eq!(select_background_offload_sets(&t9800, &c9800, Mode::Fast, true, true), None);
+
+        // Runtime compile thread classifier checks.
+        assert!(should_offload_runtime_thread(Some("D3D Background Thread"), None, 0));
+        assert!(should_offload_runtime_thread(Some("D3D12 Background Compile"), Some("ntdll.dll"), -1));
+        assert!(should_offload_runtime_thread(None, Some("d3d12core.dll"), 0));
+        assert!(should_offload_runtime_thread(None, Some("NVWGF2UMX.DLL"), 0));
+        assert!(should_offload_runtime_thread(None, Some("atidxx64.dll"), -2));
+        assert!(should_offload_runtime_thread(None, Some("igd12umd64.dll"), 0));
+        // Protected names and elevated priorities must never be steered.
+        assert!(!should_offload_runtime_thread(Some("xiaohu-submit"), Some("d3d12core.dll"), 0));
+        assert!(!should_offload_runtime_thread(Some("Audio Render"), Some("nvwgf2umx.dll"), 0));
+        assert!(!should_offload_runtime_thread(Some("DXGI Present"), Some("d3d12core.dll"), 0));
+        assert!(!should_offload_runtime_thread(Some("D3D Background Thread"), Some("d3d12core.dll"), 2));
+        assert!(!should_offload_runtime_thread(None, Some("nvwgf2umx.dll"), 1));
+        assert!(!should_offload_runtime_thread(None, Some("nvwgf2umx.dll"), 15));
+        assert!(!should_offload_runtime_thread(None, Some("nvwgf2umx.dll"), i32::MAX));
+        assert!(!should_offload_runtime_thread(None, Some("kernel32.dll"), 0));
     }
 }

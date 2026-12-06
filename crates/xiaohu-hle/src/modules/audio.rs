@@ -469,6 +469,17 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let count = counts[4] as usize;
     xma.voices = (0..count).map(|_| Mutex::new(None)).collect();
     xma.active_mask = (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+    drop(xma);
+    // Pre-allocate voice sample and frame buffers up front rather than on the
+    // title's audio thread as SFX voices start and stop.
+    let mut spare = lock(&BUFFERS);
+    spare.reserve(count);
+    while spare.len() < count {
+        spare.push((
+            VecDeque::with_capacity(2 * VOICE_SAMPLES),
+            Vec::with_capacity(VOICE_FRAME_BYTES),
+        ));
+    }
     S_OK
 }
 
@@ -588,7 +599,10 @@ fn rate(context: Context) -> u32 {
 
 struct Voice {
     decoder: Option<xma::Decoder>,
+    /// Pooled PCM ring from [`BUFFERS`], returned when the voice is disabled.
     pcm: VecDeque<i16>,
+    /// Pooled encoded-frame scratch buffer reused across [`xma::read_frame_into`].
+    frame_buf: Vec<u8>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -653,6 +667,38 @@ impl Xma {
 /// Written only when the context arrays are allocated or released.
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
 
+/// Sample and frame buffers of disabled voices, reused by the next ones enabled
+/// so neither the title's audio thread nor the XMA decoder thread contends on
+/// the process heap lock during voice start/stop.
+static BUFFERS: Mutex<Vec<(VecDeque<i16>, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// Room for a frame and a block on their way out, per channel.
+const VOICE_SAMPLES: usize = 2 * (xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK);
+/// Initial encoded-frame byte capacity per pooled voice.
+const VOICE_FRAME_BYTES: usize = 512;
+
+fn take_buffers() -> (VecDeque<i16>, Vec<u8>) {
+    lock(&BUFFERS).pop().unwrap_or_else(|| {
+        (
+            VecDeque::with_capacity(2 * VOICE_SAMPLES),
+            Vec::with_capacity(VOICE_FRAME_BYTES),
+        )
+    })
+}
+
+fn give_buffers(mut pcm: VecDeque<i16>, mut frame_buf: Vec<u8>) {
+    pcm.clear();
+    frame_buf.clear();
+    let mut spare = lock(&BUFFERS);
+    // Room for every voice was reserved in `AcpHalAllocateShapeContexts`.
+    if spare.len() < spare.capacity() {
+        spare.push((pcm, frame_buf));
+    } else {
+        drop(spare);
+        drop((pcm, frame_buf));
+    }
+}
+
 fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -711,9 +757,19 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
+        // A voice re-enabled without being disabled keeps its own buffers.
+        let (pcm, frame_buf) = match slot.take() {
+            Some(mut old) => {
+                old.pcm.clear();
+                old.frame_buf.clear();
+                (old.pcm, old.frame_buf)
+            }
+            None => take_buffers(),
+        };
         *slot = Some(Voice {
             decoder,
-            pcm: VecDeque::new(),
+            pcm,
+            frame_buf,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -759,6 +815,7 @@ impl Xma {
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        give_buffers(voice.pcm, voice.frame_buf);
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -820,6 +877,54 @@ impl Xma {
     }
 }
 
+/// Copies up to [`SAMPLES_PER_BLOCK`] samples from the front of `pcm` into
+/// `out` (`BLOCK_BYTES` little-endian 16-bit PCM) using contiguous `as_slices`
+/// copies, zero-padding any short tail, and updates `peak`.
+fn drain_pcm_block(pcm: &mut VecDeque<i16>, out: &mut [u8], peak: &mut i16) {
+    debug_assert_eq!(out.len(), BLOCK_BYTES);
+    let avail = pcm.len().min(SAMPLES_PER_BLOCK);
+    let (front, back) = pcm.as_slices();
+    let n0 = front.len().min(avail);
+    let n1 = avail - n0;
+    let mut max_peak = *peak;
+    for &s in &front[..n0] {
+        max_peak = max_peak.max(s.saturating_abs());
+    }
+    for &s in &back[..n1] {
+        max_peak = max_peak.max(s.saturating_abs());
+    }
+    *peak = max_peak;
+    #[cfg(target_endian = "little")]
+    {
+        if n0 > 0 {
+            // SAFETY: `front[..n0]` holds `n0` initialized `i16` values (`n0 * 2` bytes)
+            // whose little-endian representation matches `i16::to_le_bytes`.
+            let bytes = unsafe { std::slice::from_raw_parts(front.as_ptr().cast::<u8>(), n0 * 2) };
+            out[..n0 * 2].copy_from_slice(bytes);
+        }
+        if n1 > 0 {
+            // SAFETY: `back[..n1]` holds `n1` initialized `i16` values (`n1 * 2` bytes)
+            // whose little-endian representation matches `i16::to_le_bytes`.
+            let bytes = unsafe { std::slice::from_raw_parts(back.as_ptr().cast::<u8>(), n1 * 2) };
+            out[n0 * 2..avail * 2].copy_from_slice(bytes);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let (chunks, _) = out.as_chunks_mut::<2>();
+        for (dst, &sample) in chunks[..n0].iter_mut().zip(&front[..n0]) {
+            *dst = sample.to_le_bytes();
+        }
+        for (dst, &sample) in chunks[n0..avail].iter_mut().zip(&back[..n1]) {
+            *dst = sample.to_le_bytes();
+        }
+    }
+    if avail < SAMPLES_PER_BLOCK {
+        out[avail * 2..].fill(0);
+    }
+    pcm.drain(..avail);
+}
+
 fn pump(context: Context, voice: &mut Voice, decode_buf: &mut Vec<i16>) {
     let size = context.field(0, 22, 5);
     if size == 0 || context.field(1, 31, 1) != 1 {
@@ -860,11 +965,7 @@ fn pump(context: Context, voice: &mut Voice, decode_buf: &mut Vec<i16>) {
             };
             out
         };
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-            pair.copy_from_slice(&sample.to_le_bytes());
-        }
+        drain_pcm_block(&mut voice.pcm, out, &mut voice.trace.peak);
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
@@ -906,9 +1007,9 @@ fn decode(context: Context, voice: &mut Voice, pcm: &mut Vec<i16>) -> bool {
             if let Some(decoder) = &mut voice.decoder
                 && !save_carry(context, decoder)
             {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                pcm.clear();
+                decoder.flush(pcm);
+                voice.pcm.extend(&*pcm);
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -932,7 +1033,7 @@ fn decode(context: Context, voice: &mut Voice, pcm: &mut Vec<i16>) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -940,17 +1041,15 @@ fn decode(context: Context, voice: &mut Voice, pcm: &mut Vec<i16>) -> bool {
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(context)));
     pcm.clear();
     let needed = xma::FRAME_SAMPLES * channels;
-    if pcm.capacity() < needed {
-        pcm.reserve(needed - pcm.capacity());
-    }
+    pcm.reserve(needed);
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, pcm) {
+    if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.frame_buf[..voice.frame_buf.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
@@ -1061,28 +1160,33 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// Parses `VICTORY_XMA_PRIORITY` / `XIAOHU_XMA_PRIORITY` (`-2..=2`),
+/// defaulting to `0` (`THREAD_PRIORITY_NORMAL`) so XMA decoding does not
+/// preempt normal-priority game/render/recording threads on 4–6 core CPUs.
+fn parse_xma_priority(raw: Option<&str>) -> i32 {
+    raw.and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(0, |p| p.clamp(-2, 2))
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `XIAOHU_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`XIAOHU_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
-/// threads starved the decoder: a voice's output ring ran dry under a
-/// submission's load and the audio lagged and stuttered (#1970). At the
-/// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0.
+/// `VICTORY_XMA_PRIORITY` / `XIAOHU_XMA_PRIORITY=<-2..2>` (default `0`,
+/// `NORMAL`, so it does not preempt normal-priority game/render/recording
+/// threads on 4–6 core CPUs; set `1` to raise it to `ABOVE_NORMAL`).
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
-            let priority = std::env::var("VICTORY_XMA_PRIORITY")
+            let raw = std::env::var("VICTORY_XMA_PRIORITY")
                 .or_else(|_| std::env::var("XIAOHU_XMA_PRIORITY"))
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
+                .ok();
+            let priority = parse_xma_priority(raw.as_deref());
             tracing::info!(priority, "XMA decoder: thread (VICTORY_XMA_PRIORITY/XIAOHU_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("xiaohu-xma-decoder".into())
                 .spawn(move || {
+                    // Fading voices decode to denormal floats without FTZ/DAZ.
+                    super::placement::enable_ftz_daz();
                     #[cfg(windows)]
                     if priority != 0 {
                         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1801,6 +1905,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -1871,6 +1976,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame_buf: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -1988,6 +2094,88 @@ mod tests {
         assert_eq!((m.disconnect)(acp), S_OK);
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn xma_priority_defaults_to_normal_and_honors_overrides() {
+        assert_eq!(parse_xma_priority(None), 0);
+        assert_eq!(parse_xma_priority(Some("")), 0);
+        assert_eq!(parse_xma_priority(Some("not-a-number")), 0);
+        assert_eq!(parse_xma_priority(Some("1")), 1);
+        assert_eq!(parse_xma_priority(Some(" -1 ")), -1);
+        assert_eq!(parse_xma_priority(Some("99")), 2);
+        assert_eq!(parse_xma_priority(Some("-99")), -2);
+    }
+
+    #[test]
+    fn drain_pcm_block_handles_wrapped_slices_and_short_tail() {
+        // Force a wrapped VecDeque layout where `front` and `back` are both non-empty:
+        // `push_front` writes below index 0 (wrapping to the end of the ring), while
+        // `extend`/`push_back` writes from index 0 forward without reallocating.
+        let mut pcm = VecDeque::with_capacity(SAMPLES_PER_BLOCK + 16);
+        let expected: Vec<i16> = (0..SAMPLES_PER_BLOCK as i16)
+            .map(|i| if i % 2 == 0 { i * 10 } else { -(i * 10) })
+            .collect();
+        for &s in expected[..40].iter().rev() {
+            pcm.push_front(s);
+        }
+        pcm.extend(&expected[40..]);
+        pcm.push_back(42);
+        let (front, back) = pcm.as_slices();
+        assert!(!front.is_empty() && !back.is_empty(), "expected wrapped ring");
+
+        let mut out = [0xAAu8; BLOCK_BYTES];
+        let mut peak = 0i16;
+        drain_pcm_block(&mut pcm, &mut out, &mut peak);
+        assert_eq!(pcm.len(), 1);
+        assert_eq!(pcm[0], 42);
+        assert_eq!(peak, 1270);
+        let got: Vec<i16> = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
+            .collect();
+        assert_eq!(got, expected);
+
+        // Short tail: 1 sample copied, remaining 127 samples zero-padded.
+        out.fill(0xFF);
+        drain_pcm_block(&mut pcm, &mut out, &mut peak);
+        assert!(pcm.is_empty());
+        assert_eq!(peak, 1270);
+        assert_eq!(i16::from_le_bytes([out[0], out[1]]), 42);
+        assert!(out[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn voice_buffers_are_pooled_across_enable_and_disable() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 4, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let before = lock(&BUFFERS).len();
+        assert!(before >= 4);
+
+        xma().enable(0);
+        assert_eq!(lock(&BUFFERS).len(), before - 1);
+        {
+            let guard = xma();
+            let slot = lock(&guard.voices[0]);
+            let voice = slot.as_ref().expect("voice enabled");
+            assert!(voice.pcm.capacity() >= 2 * VOICE_SAMPLES);
+            assert!(voice.frame_buf.capacity() >= VOICE_FRAME_BYTES);
+        }
+
+        // Re-enabling without disabling reuses the slot's own buffers.
+        xma().enable(0);
+        assert_eq!(lock(&BUFFERS).len(), before - 1);
+
+        xma().disable(0);
+        assert_eq!(lock(&BUFFERS).len(), before);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
 }

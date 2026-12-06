@@ -587,17 +587,31 @@ fn is_known_discrete_name(upper: &str) -> bool {
     {
         return true;
     }
-    // Discrete Intel Arc A-series / B-series (e.g. "Intel(R) Arc(TM) A770 Graphics", "Arc B580").
-    if let Some(at) = upper.find("ARC") {
-        let rest = upper[at + 3..]
-            .trim_start_matches("(TM)")
-            .trim_start();
-        let mut chars = rest.chars();
-        if matches!(chars.next(), Some('A' | 'B'))
-            && chars.take(3).filter(char::is_ascii_digit).count() == 3
-        {
-            return true;
+    // Discrete Intel Arc:
+    // - Arc Pro (e.g. "Intel(R) Arc(TM) Pro A40/A60M/B50/B60 Graphics")
+    // - Arc Mobile (e.g. "Intel(R) Arc(TM) Mobile Graphics")
+    // - Arc A-series / B-series desktop & mobile (e.g. "Arc(TM) A770", "Arc(TM) A770M",
+    //   "Arc(TM) A370M", "Arc(TM) B580", "Arc(TM) B50").
+    let mut search = upper;
+    while let Some(at) = search.find("ARC") {
+        let boundary_before = at == 0 || !search.as_bytes()[at - 1].is_ascii_alphanumeric();
+        let after_arc = &search[at + 3..];
+        let after_tm = after_arc.trim_start_matches("(TM)");
+        let boundary_after = after_tm.is_empty() || after_tm.starts_with(char::is_whitespace);
+        if boundary_before && boundary_after {
+            let rest = after_tm.trim_start();
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if matches!(token, "PRO" | "MOBILE") {
+                return true;
+            }
+            if let Some(digits) = token.strip_prefix(['A', 'B']) {
+                let digits = digits.strip_suffix('M').unwrap_or(digits);
+                if (2..=3).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+            }
         }
+        search = after_arc;
     }
     false
 }
@@ -638,7 +652,7 @@ pub fn is_integrated_gpu(name: &str) -> bool {
             return true;
         }
     }
-    // Intel integrated GPUs (UHD, Iris, HD, plain Intel Graphics, Core Ultra Arc Graphics / 130V / 140V / 140T).
+    // Intel integrated GPUs (UHD, Iris, HD, plain Intel Graphics, Core Ultra Arc Graphics / 130V / 140V / 130T / 140T).
     if u.contains("INTEL")
         && (u.contains("UHD GRAPHICS")
             || u.contains("IRIS")
@@ -649,6 +663,7 @@ pub fn is_integrated_gpu(name: &str) -> bool {
             || u.contains("ARC GRAPHICS")
             || u.contains("130V")
             || u.contains("140V")
+            || u.contains("130T")
             || u.contains("140T"))
     {
         return true;
@@ -673,6 +688,70 @@ pub fn adapter_override() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Pure, deterministic adapter ranking from an enumerated candidate list.
+///
+/// The first element matches [`select_adapter`]; subsequent elements provide
+/// fallback hardware adapters in priority order when the preferred adapter
+/// fails device creation or lacks required D3D12 features (e.g. Enhanced Barriers).
+pub(crate) fn rank_adapters<A>(
+    all: Vec<AdapterCandidate<A>>,
+    named: Option<&str>,
+) -> Vec<SelectedAdapter<A>> {
+    fn sort_pool<A>(mut pool: Vec<AdapterCandidate<A>>) -> Vec<AdapterCandidate<A>> {
+        // Multiple discrete GPUs (e.g. desktop RTX 5070 with monitor + RTX 5060 Ti without monitor):
+        // keep the first monitor-attached >= 2 GiB card first so frames are not copied across PCIe.
+        let monitor_winner = if pool.len() > 1 {
+            pool.iter()
+                .position(|c| c.has_monitor && c.dedicated_bytes >= CARD_MEMORY)
+        } else {
+            None
+        };
+        let mut ordered = Vec::with_capacity(pool.len());
+        if let Some(pos) = monitor_winner {
+            ordered.push(pool.remove(pos));
+        }
+        pool.sort_by(|a, b| {
+            b.dedicated_bytes
+                .cmp(&a.dedicated_bytes)
+                .then_with(|| a.high_perf_rank.cmp(&b.high_perf_rank))
+        });
+        ordered.extend(pool);
+        ordered
+    }
+
+    let to_selected = |c: AdapterCandidate<A>| SelectedAdapter {
+        adapter: c.adapter,
+        name: c.name,
+        dedicated_bytes: c.dedicated_bytes,
+        luid: c.luid,
+    };
+
+    let named = named
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_ascii_lowercase);
+    let mut all = all;
+    let mut out = Vec::with_capacity(all.len());
+    if let Some(ref needle) = named
+        && let Some(pos) = all
+            .iter()
+            .position(|c| c.name.to_ascii_lowercase().contains(needle.as_str()))
+    {
+        out.push(to_selected(all.remove(pos)));
+    }
+
+    let has_non_virtual = all.iter().any(|c| !is_virtual_gpu(&c.name));
+    let hw: Vec<AdapterCandidate<A>> = if has_non_virtual {
+        all.into_iter().filter(|c| !is_virtual_gpu(&c.name)).collect()
+    } else {
+        all
+    };
+    let (discrete, integrated): (Vec<_>, Vec<_>) = hw.into_iter().partition(is_discrete_candidate);
+    out.extend(sort_pool(discrete).into_iter().map(to_selected));
+    out.extend(sort_pool(integrated).into_iter().map(to_selected));
+    out
+}
+
 /// Pure, deterministic adapter selection from an enumerated candidate list.
 ///
 /// Selection rules:
@@ -689,71 +768,17 @@ pub fn select_adapter<A>(
     all: Vec<AdapterCandidate<A>>,
     named: Option<&str>,
 ) -> Option<SelectedAdapter<A>> {
-    let named = named.map(str::trim).filter(|n| !n.is_empty()).map(str::to_ascii_lowercase);
-    if let Some(ref needle) = named
-        && let Some(pos) = all.iter().position(|c| c.name.to_ascii_lowercase().contains(needle.as_str()))
-    {
-        let c = all.into_iter().nth(pos)?;
-        return Some(SelectedAdapter {
-            adapter: c.adapter,
-            name: c.name,
-            dedicated_bytes: c.dedicated_bytes,
-            luid: c.luid,
-        });
-    }
-
-    let has_non_virtual = all.iter().any(|c| !is_virtual_gpu(&c.name));
-    let hw: Vec<AdapterCandidate<A>> = if has_non_virtual {
-        all.into_iter().filter(|c| !is_virtual_gpu(&c.name)).collect()
-    } else {
-        all
-    };
-    if hw.is_empty() {
-        return None;
-    }
-
-    let has_discrete = hw.iter().any(is_discrete_candidate);
-    let pool: Vec<AdapterCandidate<A>> = if has_discrete {
-        hw.into_iter().filter(is_discrete_candidate).collect()
-    } else {
-        hw
-    };
-
-    // Multiple discrete GPUs (e.g. desktop RTX 5070 with monitor + RTX 5060 Ti without monitor):
-    // keep the monitor-attached card so frames are not copied across PCIe.
-    let winner_pos = if pool.len() > 1 {
-        pool.iter()
-            .position(|c| c.has_monitor && c.dedicated_bytes >= CARD_MEMORY)
-    } else {
-        None
-    };
-
-    let idx = winner_pos.unwrap_or_else(|| {
-        pool.iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| {
-                a.dedicated_bytes
-                    .cmp(&b.dedicated_bytes)
-                    .then_with(|| b.high_perf_rank.cmp(&a.high_perf_rank))
-            })
-            .map_or(0, |(i, _)| i)
-    });
-
-    let c = pool.into_iter().nth(idx)?;
-    Some(SelectedAdapter {
-        adapter: c.adapter,
-        name: c.name,
-        dedicated_bytes: c.dedicated_bytes,
-        luid: c.luid,
-    })
+    rank_adapters(all, named).into_iter().next()
 }
 
 /// Enumerates hardware DXGI adapters preferring `IDXGIFactory6::EnumAdapterByGpuPreference(HIGH_PERFORMANCE)`
-/// (falling back to `IDXGIFactory1::EnumAdapters1`) and selects the single adapter the game uses.
-pub fn hardware_adapter_with_luid() -> Option<(IDXGIAdapter1, String, u64, LUID)> {
+/// (falling back to `IDXGIFactory1::EnumAdapters1`) and returns them in selection priority order.
+pub(crate) fn ranked_hardware_adapters() -> Vec<SelectedAdapter<IDXGIAdapter1>> {
     // SAFETY: plain DXGI queries.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let Ok(factory): Result<IDXGIFactory1, _> = CreateDXGIFactory1() else {
+            return Vec::new();
+        };
         let mut all = Vec::new();
         let mut rank = 0usize;
 
@@ -805,9 +830,15 @@ pub fn hardware_adapter_with_luid() -> Option<(IDXGIAdapter1, String, u64, LUID)
             }
         }
 
-        let sel = select_adapter(all, adapter_override().as_deref())?;
-        Some((sel.adapter, sel.name, sel.dedicated_bytes, sel.luid))
+        rank_adapters(all, adapter_override().as_deref())
     }
+}
+
+/// Enumerates hardware DXGI adapters preferring `IDXGIFactory6::EnumAdapterByGpuPreference(HIGH_PERFORMANCE)`
+/// (falling back to `IDXGIFactory1::EnumAdapters1`) and selects the single adapter the game uses.
+pub fn hardware_adapter_with_luid() -> Option<(IDXGIAdapter1, String, u64, LUID)> {
+    let sel = ranked_hardware_adapters().into_iter().next()?;
+    Some((sel.adapter, sel.name, sel.dedicated_bytes, sel.luid))
 }
 
 /// Selected hardware adapter handle, name, and dedicated video memory in bytes.
@@ -1253,6 +1284,63 @@ mod tests {
         assert_eq!(
             select_adapter(intel_hybrid, None).unwrap().name,
             "NVIDIA GeForce RTX 4070 Laptop GPU"
+        );
+    }
+
+    #[test]
+    fn intel_arc_discrete_mobile_pro_and_integrated_classification() {
+        for discrete in [
+            "Intel(R) Arc(TM) A770 Graphics",
+            "Intel(R) Arc(TM) A770M Graphics",
+            "Intel(R) Arc(TM) A370M Graphics",
+            "Intel(R) Arc(TM) B580 Graphics",
+            "Intel(R) Arc(TM) B50 Graphics",
+            "Intel(R) Arc(TM) Pro A40 Graphics",
+            "Intel(R) Arc(TM) Pro A60M Graphics",
+            "Intel(R) Arc(TM) Pro B60 Graphics",
+            "Intel(R) Arc(TM) Mobile Graphics",
+        ] {
+            assert!(!is_integrated_gpu(discrete), "{discrete} must be discrete");
+            assert!(
+                is_known_discrete_name(&discrete.to_ascii_uppercase()),
+                "{discrete} must match known discrete"
+            );
+        }
+        for integrated in [
+            "Intel(R) Arc(TM) Graphics",
+            "Intel Arc Graphics",
+            "Intel(R) Arc(TM) 130V GPU",
+            "Intel(R) Arc(TM) 140V GPU",
+            "Intel(R) Arc(TM) 130T GPU",
+            "Intel(R) Arc(TM) 140T GPU",
+            "Intel(R) UHD Graphics 770",
+            "Intel(R) Iris(R) Xe Graphics",
+        ] {
+            assert!(is_integrated_gpu(integrated), "{integrated} must be integrated");
+        }
+
+        let arc_pro_laptop = vec![
+            cand("Intel(R) Iris(R) Xe Graphics", 2048, true, 0),
+            cand("Intel(R) Arc(TM) Pro A60M Graphics", 8192, false, 1),
+        ];
+        let ranked = rank_adapters(arc_pro_laptop, None);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].name, "Intel(R) Arc(TM) Pro A60M Graphics");
+        assert_eq!(ranked[1].name, "Intel(R) Iris(R) Xe Graphics");
+
+        let arc_mobile_laptop = vec![
+            cand("Intel(R) UHD Graphics", 128, true, 0),
+            cand("Intel(R) Arc(TM) Mobile Graphics", 4096, false, 1),
+        ];
+        assert_eq!(
+            select_adapter(arc_mobile_laptop, None).unwrap().name,
+            "Intel(R) Arc(TM) Mobile Graphics"
+        );
+
+        let core_ultra_only = vec![cand("Intel(R) Arc(TM) Graphics", 128, true, 0)];
+        assert_eq!(
+            select_adapter(core_ultra_only, None).unwrap().name,
+            "Intel(R) Arc(TM) Graphics"
         );
     }
 

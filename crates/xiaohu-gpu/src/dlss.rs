@@ -343,9 +343,10 @@ const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_*` constants (`nvsdk_ngx_defs.h`).
-/// Preset M (13, Transformer Gen 2) is the default; Preset K (11), CNN Presets
-/// E (5) / F (6), J (10), L (12), and Auto/Default (0) are selectable via
-/// `VICTORY_DLSS_PRESET=m|k|e|f|j|l|auto` (or `XIAOHU_DLSS_PRESET`).
+/// Preset M (13, Transformer Gen 2) is the default on RTX 30/40/50 while
+/// Turing RTX 20 GPUs auto-default to CNN Preset E (5); Preset K (11), CNN
+/// Presets E (5) / F (6), J (10), L (12), and Auto/Default (0) are selectable
+/// via `VICTORY_DLSS_PRESET=m|k|e|f|j|l|auto` (or `XIAOHU_DLSS_PRESET`).
 pub const PRESET_AUTO: u32 = 0;
 pub const PRESET_E: u32 = 5;
 pub const PRESET_F: u32 = 6;
@@ -354,8 +355,105 @@ pub const PRESET_K: u32 = 11;
 pub const PRESET_L: u32 = 12;
 pub const PRESET_M: u32 = 13;
 
-/// Default DLSS render preset when no env override is set (Preset M, Transformer Gen 2).
+/// Default DLSS render preset on non-Turing RTX GPUs when no env override is set (Preset M, Transformer Gen 2).
 const DEFAULT_PRESET: u32 = PRESET_M;
+
+/// PCI vendor ID for NVIDIA GPUs.
+const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
+
+/// Returns `true` for NVIDIA Turing GPUs (RTX 20 / Quadro RTX TU102/TU104/TU106
+/// and TU116/TU117 families) by PCI vendor and device ID.
+///
+/// Turing lacks FP8 Tensor Cores, so Transformer Gen 2 (`PRESET_M`) runs in
+/// emulated FP16 with a heavy frame-time cost compared to CNN (`PRESET_E`).
+fn is_turing_rtx20(vendor_id: u32, device_id: u32) -> bool {
+    vendor_id == PCI_VENDOR_NVIDIA
+        && matches!(device_id, 0x1E00..=0x1F9F | 0x2180..=0x21FF)
+}
+
+/// Belt-and-suspenders adapter name check for Turing GPUs (`"RTX 20"` / `"GTX 16"`),
+/// excluding workstation `"Ada"` cards (e.g. RTX 2000 Ada).
+fn is_turing_adapter_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    !upper.contains("ADA") && (upper.contains("RTX 20") || upper.contains("GTX 16"))
+}
+
+/// Identifies NVIDIA Ampere GeForce/RTX 30 GPUs (GA102/GA103/GA104/GA106/GA107
+/// desktop & laptop) by PCI vendor and device ID, excluding Hopper (`0x23xx`)
+/// and Ada/Blackwell (`0x26xx+`).
+///
+/// Ampere lacks native FP8 Tensor Cores (introduced in Ada RTX 40), so DLSS 4.5
+/// Transformer Gen 2 (`PRESET_M`) runs in FP16 fallback (~5x heavier than
+/// Transformer Gen 1 `PRESET_K` or CNN `PRESET_E`).
+fn is_ampere_rtx30(vendor_id: u32, device_id: u32) -> bool {
+    vendor_id == PCI_VENDOR_NVIDIA
+        && matches!(device_id, 0x2200..=0x223F | 0x2400..=0x25FF)
+}
+
+/// Belt-and-suspenders adapter name check for Ampere RTX 30 GPUs, excluding
+/// workstation `"Ada"` cards (e.g. RTX 3000 Ada).
+fn is_ampere_adapter_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    !upper.contains("ADA") && upper.contains("RTX 30")
+}
+
+/// Returns true for laptop/mobile or entry-level 6-8 GB Ampere SKUs (`Laptop`,
+/// `Mobile`, `Max-Q`, `RTX 3050`, `RTX 3060`) where CNN `PRESET_E` avoids
+/// both FP16 Transformer compute overhead and laptop power/VRAM pressure.
+fn is_ampere_cnn_preferred(device_id: u32, adapter_name: Option<&str>) -> bool {
+    if let Some(name) = adapter_name {
+        let upper = name.to_ascii_uppercase();
+        if upper.contains("LAPTOP")
+            || upper.contains("MOBILE")
+            || upper.contains("MAX-Q")
+            || upper.contains("RTX 3050")
+            || upper.contains("RTX 3060")
+        {
+            return true;
+        }
+    }
+    // GA106 (0x2500..=0x257F) and GA107 (0x2580..=0x25FF) + GA104 Mobile
+    // (0x249C..=0x24DF) cover RTX 3050/3060/3070/3080 Laptop & 3050/3060 desktop.
+    matches!(device_id, 0x249C..=0x24DF | 0x2500..=0x25FF)
+}
+
+/// Resolves the startup DLSS render preset and reason string given an optional
+/// env override and the active GPU's PCI IDs and adapter name.
+fn default_preset_for(
+    env_raw: Option<&str>,
+    vendor_id: u32,
+    device_id: u32,
+    adapter_name: Option<&str>,
+) -> (u32, &'static str) {
+    if let Some(p) = env_raw.and_then(parse_preset) {
+        return (p, "explicit env override (VICTORY_DLSS_PRESET / XIAOHU_DLSS_PRESET)");
+    }
+    let turing_by_id = is_turing_rtx20(vendor_id, device_id);
+    let turing_by_name = (vendor_id == 0 || vendor_id == PCI_VENDOR_NVIDIA)
+        && adapter_name.is_some_and(is_turing_adapter_name);
+    if turing_by_id || turing_by_name {
+        return (
+            PRESET_E,
+            "Turing RTX 20 auto-default CNN preset (avoids emulated-FP16 Transformer Gen 2 cost; set VICTORY_DLSS_PRESET=m to override)",
+        );
+    }
+    let ampere_by_id = is_ampere_rtx30(vendor_id, device_id);
+    let ampere_by_name = (vendor_id == 0 || vendor_id == PCI_VENDOR_NVIDIA)
+        && adapter_name.is_some_and(is_ampere_adapter_name);
+    if ampere_by_id || ampere_by_name {
+        if is_ampere_cnn_preferred(device_id, adapter_name) {
+            return (
+                PRESET_E,
+                "Ampere RTX 30 Laptop/entry auto-default CNN preset (avoids FP16 Transformer Gen 2 cost; set VICTORY_DLSS_PRESET=k or m to override)",
+            );
+        }
+        return (
+            PRESET_K,
+            "Ampere RTX 30 auto-default Transformer Gen 1 preset K (avoids FP16 Transformer Gen 2 cost; set VICTORY_DLSS_PRESET=m or e to override)",
+        );
+    }
+    (DEFAULT_PRESET, "default Transformer Gen 2 preset")
+}
 
 /// Runtime preset override set via [`ask_preset`]; `u32::MAX` falls back to
 /// the startup environment preset (`Ngx::preset`).
@@ -690,6 +788,9 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
 
 /// Loads NGX's core: from the registry's folders, else by name.
 fn load_core() -> Result<(usize, String), String> {
+    if !crate::device::is_discrete_nvidia() {
+        return Err("host adapter is not a discrete NVIDIA GPU; skipping NGX core load".to_owned());
+    }
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let mut tried = Vec::new();
     let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
@@ -813,13 +914,19 @@ fn parse_preset(raw: &str) -> Option<u32> {
 }
 
 /// The preset asked (`VICTORY_DLSS_PRESET` or `XIAOHU_DLSS_PRESET`: `m`, `k`,
-/// `e`, `f`, `j`, `l`, `auto`, letter `A..=O`, or `0..=15`), defaulting to
-/// Preset M (13, Transformer Gen 2).
+/// `e`, `f`, `j`, `l`, `auto`, letter `A..=O`, or `0..=15`), auto-defaulting to
+/// CNN Preset E (5) on Turing RTX 20 GPUs and Preset M (13, Transformer Gen 2)
+/// on RTX 30/40/50.
+fn preset_with_reason() -> (u32, &'static str) {
+    let env_raw = env_var("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET");
+    let vendor_id = crate::device::adapter_vendor_id();
+    let device_id = crate::device::adapter_device_id();
+    let adapter_name = crate::device::active_adapter().map(|a| a.name.as_str());
+    default_preset_for(env_raw.as_deref(), vendor_id, device_id, adapter_name)
+}
+
 fn preset() -> u32 {
-    env_var("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET")
-        .as_deref()
-        .and_then(parse_preset)
-        .unwrap_or(DEFAULT_PRESET)
+    preset_with_reason().0
 }
 
 fn preset_name(preset: u32) -> String {
@@ -920,6 +1027,20 @@ fn discover_model_paths() -> Vec<PathBuf> {
 pub fn prepare() -> Result<String, String> {
     let _zone = xiaohu_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
+    if !crate::device::is_discrete_nvidia() {
+        let vendor = crate::device::adapter_vendor_id();
+        let adapter = crate::device::active_adapter()
+            .map(|a| a.name.as_str())
+            .unwrap_or("non-NVIDIA adapter");
+        tracing::info!(
+            vendor_id = format_args!("{vendor:#06x}"),
+            adapter,
+            "DLSS: skipping NGX probe/init on non-NVIDIA adapter"
+        );
+        return Err(format!(
+            "host adapter is not a discrete NVIDIA GPU ({adapter}, vendor {vendor:#06x}); skipping NGX"
+        ));
+    }
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
@@ -1022,7 +1143,15 @@ pub fn prepare() -> Result<String, String> {
                 .unwrap_or("none: place DLLs in nvidia-sdk\\ or set VICTORY_STREAMLINE_DIR / XIAOHU_DLSS_PATH")
         ));
     }
-    let preset = preset();
+    let (preset, preset_reason) = preset_with_reason();
+    tracing::info!(
+        preset = preset_name(preset),
+        preset_id = preset,
+        vendor_id = format_args!("{:#06x}", crate::device::adapter_vendor_id()),
+        device_id = format_args!("{:#06x}", crate::device::adapter_device_id()),
+        reason = preset_reason,
+        "DLSS: render preset selected"
+    );
     let negate_jitter = env_var("VICTORY_DLSS_JITTER", "XIAOHU_DLSS_JITTER")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("negate"));
     let fast = fast_record();
@@ -1040,7 +1169,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folders {}, preset {}, parameter maps with {}{}{}{}{}",
+        "NGX core {core}, model folders {}, preset {} ({preset_reason}), parameter maps with {}{}{}{}{}",
         model_summary.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
@@ -2081,6 +2210,94 @@ mod tests {
 
         assert_eq!(ffx_legacy_state(crate::ffx::STATE_UNORDERED_ACCESS), 0x8);
         assert_eq!(ffx_legacy_state(crate::ffx::STATE_COMPUTE_READ), 0x40);
+    }
+
+    #[test]
+    fn default_preset_for_turing_rtx20_uses_cnn_preset_e_while_other_rtx_and_overrides_work() {
+        // PCI ID detection for Turing RTX 20 / Quadro RTX / GTX 16.
+        assert!(is_turing_rtx20(PCI_VENDOR_NVIDIA, 0x1F08)); // RTX 2060
+        assert!(is_turing_rtx20(PCI_VENDOR_NVIDIA, 0x1E07)); // RTX 2080 Ti
+        assert!(is_turing_rtx20(PCI_VENDOR_NVIDIA, 0x2184)); // GTX 1660
+        assert!(!is_turing_rtx20(0x1002, 0x1F08)); // non-NVIDIA vendor
+        assert!(!is_turing_rtx20(0x8086, 0x1F08)); // Intel vendor
+        assert!(!is_turing_rtx20(PCI_VENDOR_NVIDIA, 0x2484)); // RTX 3070 (Ampere)
+        assert!(!is_turing_rtx20(PCI_VENDOR_NVIDIA, 0x2786)); // RTX 4070 (Ada)
+        assert!(!is_turing_rtx20(PCI_VENDOR_NVIDIA, 0x2F04)); // RTX 5070 (Blackwell)
+
+        // RTX 2060 (0x1F08) defaults to CNN PRESET_E when env is unset.
+        let (p_2060, reason_2060) = default_preset_for(
+            None,
+            PCI_VENDOR_NVIDIA,
+            0x1F08,
+            Some("NVIDIA GeForce RTX 2060"),
+        );
+        assert_eq!(p_2060, PRESET_E);
+        assert!(reason_2060.contains("Turing"));
+
+        // PCI ID alone is sufficient even without adapter name.
+        assert_eq!(default_preset_for(None, PCI_VENDOR_NVIDIA, 0x1F08, None).0, PRESET_E);
+
+        // Adapter name fallback catches Turing even if device_id is 0, while excluding RTX 2000 Ada.
+        assert_eq!(
+            default_preset_for(None, PCI_VENDOR_NVIDIA, 0, Some("NVIDIA GeForce RTX 2070 SUPER")).0,
+            PRESET_E
+        );
+        assert_eq!(
+            default_preset_for(None, PCI_VENDOR_NVIDIA, 0x28B8, Some("NVIDIA RTX 2000 Ada Generation")).0,
+            PRESET_M
+        );
+
+        // Ampere RTX 30 lacks FP8 Tensor Cores: desktop defaults to Transformer Gen 1 (K),
+        // laptop/entry 3050/3060 defaults to CNN (E), while RTX 3000 Ada / RTX 40 / RTX 50 keep M.
+        assert!(is_ampere_rtx30(PCI_VENDOR_NVIDIA, 0x2484)); // RTX 3070
+        assert!(is_ampere_rtx30(PCI_VENDOR_NVIDIA, 0x249D)); // RTX 3070 Laptop
+        assert!(is_ampere_rtx30(PCI_VENDOR_NVIDIA, 0x2504)); // RTX 3060
+        assert!(!is_ampere_rtx30(PCI_VENDOR_NVIDIA, 0x2330)); // Hopper H100
+        assert!(!is_ampere_rtx30(PCI_VENDOR_NVIDIA, 0x2786)); // Ada RTX 4070
+        assert!(!is_ampere_rtx30(PCI_VENDOR_NVIDIA, 0x2F04)); // Blackwell RTX 5070
+
+        assert_eq!(
+            default_preset_for(None, PCI_VENDOR_NVIDIA, 0x2484, Some("NVIDIA GeForce RTX 3070")).0,
+            PRESET_K
+        );
+        assert_eq!(
+            default_preset_for(None, PCI_VENDOR_NVIDIA, 0x249D, Some("NVIDIA GeForce RTX 3070 Laptop GPU")).0,
+            PRESET_E
+        );
+        assert_eq!(
+            default_preset_for(None, PCI_VENDOR_NVIDIA, 0x2582, Some("NVIDIA GeForce RTX 3050")).0,
+            PRESET_E
+        );
+        assert_eq!(
+            default_preset_for(None, PCI_VENDOR_NVIDIA, 0x27B0, Some("NVIDIA RTX 3000 Ada Generation Laptop GPU")).0,
+            PRESET_M
+        );
+        assert_eq!(
+            default_preset_for(None, PCI_VENDOR_NVIDIA, 0x2786, Some("NVIDIA GeForce RTX 4070")).0,
+            PRESET_M
+        );
+        assert_eq!(
+            default_preset_for(None, PCI_VENDOR_NVIDIA, 0x2F04, Some("NVIDIA GeForce RTX 5070 Laptop GPU")).0,
+            PRESET_M
+        );
+
+        // Explicit env overrides always win on any GPU.
+        assert_eq!(
+            default_preset_for(Some("m"), PCI_VENDOR_NVIDIA, 0x1F08, Some("NVIDIA GeForce RTX 2060")).0,
+            PRESET_M
+        );
+        assert_eq!(
+            default_preset_for(Some("k"), PCI_VENDOR_NVIDIA, 0x1F08, Some("NVIDIA GeForce RTX 2060")).0,
+            PRESET_K
+        );
+        assert_eq!(
+            default_preset_for(Some("e"), PCI_VENDOR_NVIDIA, 0x2786, Some("NVIDIA GeForce RTX 4070")).0,
+            PRESET_E
+        );
+        assert_eq!(
+            default_preset_for(Some("auto"), PCI_VENDOR_NVIDIA, 0x2F04, Some("NVIDIA GeForce RTX 5070")).0,
+            PRESET_AUTO
+        );
     }
 
     #[test]

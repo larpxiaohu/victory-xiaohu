@@ -354,31 +354,57 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// Parses `VICTORY_TITLE_PRIORITY_MAX` / `XIAOHU_TITLE_PRIORITY_MAX` into a
-/// priority cap clamped to `-1..=2`.
+/// Default title thread priority ceiling (`THREAD_PRIORITY_NORMAL` = `0`):
+/// prevents spinning console worker threads asking for `HIGHEST` (`2`) from
+/// preempting frame-submit and helper threads while always preserving
+/// `TIME_CRITICAL` (`15`, audio).
+const DEFAULT_TITLE_PRIORITY_MAX: i32 = 0;
+
+/// Parses `VICTORY_TITLE_PRIORITY_MAX` / `XIAOHU_TITLE_PRIORITY_MAX`:
+/// - Unset / empty: `Some(0)` (`THREAD_PRIORITY_NORMAL`).
+/// - `"off"`, `"none"`, `"unlimited"` (case-insensitive): `None` (uncapped).
+/// - Numeric integer: `Some(n.clamp(-2, 2))`.
 fn parse_priority_max(value: Option<&str>) -> Option<i32> {
-    value
-        .and_then(|v| v.trim().parse::<i32>().ok())
-        .map(|n| n.clamp(-1, 2))
+    let Some(trimmed) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Some(DEFAULT_TITLE_PRIORITY_MAX);
+    };
+    if trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("unlimited")
+    {
+        return None;
+    }
+    match trimmed.parse::<i32>() {
+        Ok(n) => Some(n.clamp(-2, 2)),
+        Err(_) => Some(DEFAULT_TITLE_PRIORITY_MAX),
+    }
 }
 
-/// `VICTORY_TITLE_PRIORITY_MAX=n` / `XIAOHU_TITLE_PRIORITY_MAX=n` (`-1..=2`,
-/// unset = off): caps title thread priorities while preserving
-/// `TIME_CRITICAL` (`15`, audio), so spinning job threads requesting `HIGHEST`
-/// (`2`) cannot preempt frame-submit threads (ported from Darner contributors,
-/// GPL-3.0-or-later).
+/// `VICTORY_TITLE_PRIORITY_MAX` / `XIAOHU_TITLE_PRIORITY_MAX` (default `0`,
+/// numeric `-2..=2`, or `off`/`none`/`unlimited` to disable): caps title
+/// thread priorities while preserving `TIME_CRITICAL` (`15`, audio), so
+/// spinning job threads requesting `HIGHEST` (`2`) cannot preempt frame-submit
+/// threads.
 fn priority_max() -> Option<i32> {
     static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         let raw = std::env::var("VICTORY_TITLE_PRIORITY_MAX")
-            .or_else(|_| std::env::var("XIAOHU_TITLE_PRIORITY_MAX"))
-            .ok();
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("XIAOHU_TITLE_PRIORITY_MAX")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
         let max = parse_priority_max(raw.as_deref());
-        if let Some(n) = max {
-            tracing::info!(
+        match max {
+            Some(n) => tracing::info!(
                 n,
-                "title thread priorities capped (VICTORY_TITLE_PRIORITY_MAX), time-critical kept"
-            );
+                "title thread priorities capped (VICTORY_TITLE_PRIORITY_MAX / XIAOHU_TITLE_PRIORITY_MAX, default 0, off to disable), time-critical kept"
+            ),
+            None => tracing::info!(
+                "title thread priority cap disabled (VICTORY_TITLE_PRIORITY_MAX / XIAOHU_TITLE_PRIORITY_MAX=off)"
+            ),
         }
         max
     })
@@ -757,16 +783,28 @@ mod tests {
         assert_eq!(title_priority(2), 2);
         assert_eq!(title_priority(15), 15);
 
-        assert_eq!(parse_priority_max(None), None);
-        assert_eq!(parse_priority_max(Some("bad")), None);
-        assert_eq!(parse_priority_max(Some("-15")), Some(-1));
+        assert_eq!(parse_priority_max(None), Some(0));
+        assert_eq!(parse_priority_max(Some("")), Some(0));
+        assert_eq!(parse_priority_max(Some("bad")), Some(0));
+        assert_eq!(parse_priority_max(Some("off")), None);
+        assert_eq!(parse_priority_max(Some("NONE")), None);
+        assert_eq!(parse_priority_max(Some(" unlimited ")), None);
+        assert_eq!(parse_priority_max(Some("-15")), Some(-2));
+        assert_eq!(parse_priority_max(Some("-2")), Some(-2));
+        assert_eq!(parse_priority_max(Some("0")), Some(0));
         assert_eq!(parse_priority_max(Some("1")), Some(1));
+        assert_eq!(parse_priority_max(Some("2")), Some(2));
         assert_eq!(parse_priority_max(Some("99")), Some(2));
 
+        assert_eq!(held_at(2, Some(0)), 0, "default cap holds HIGHEST at NORMAL");
+        assert_eq!(held_at(1, Some(0)), 0, "default cap holds ABOVE_NORMAL at NORMAL");
+        assert_eq!(held_at(-1, Some(0)), -1, "BELOW_NORMAL stays below cap");
         assert_eq!(held_at(2, Some(1)), 1);
+        assert_eq!(held_at(2, Some(2)), 2);
         assert_eq!(held_at(0, Some(1)), 0);
         assert_eq!(held_at(15, Some(0)), 15, "TIME_CRITICAL audio is always kept");
-        assert_eq!(held_at(2, None), 2);
+        assert_eq!(held_at(15, Some(-2)), 15, "TIME_CRITICAL audio is kept even under lowest cap");
+        assert_eq!(held_at(2, None), 2, "off/none/unlimited leaves HIGHEST uncapped");
 
         assert_eq!(
             crate::registry::lookup("kernel32.dll", "SetThreadPriority"),

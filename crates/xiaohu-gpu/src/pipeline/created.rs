@@ -41,7 +41,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -142,17 +142,59 @@ impl Record {
     }
 }
 
-/// This run's creations: their keys and their shaders' hashes, and what
-/// of them is not looked up in the files yet (records by key, containers
-/// by hash); and the pipelines a draw asked a quad mask variant of.
+/// Parses a 32-hex pipeline key into 16 compact bytes.
+pub(super) fn parse_hex16(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let hex = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = (hex(b[2 * i])? << 4) | hex(b[2 * i + 1])?;
+    }
+    Some(out)
+}
+
+fn parse_shader_hash(s: &str) -> Option<u64> {
+    (s.len() == 16).then(|| u64::from_str_radix(s, 16).ok()).flatten()
+}
+
+fn merge_sets<T: Eq + std::hash::Hash>(target: &mut HashSet<T>, mut incoming: HashSet<T>) {
+    if incoming.len() > target.len() {
+        std::mem::swap(target, &mut incoming);
+    }
+    target.extend(incoming);
+}
+
+/// Consolidated deduplicated tracking table for this run's creations and on-disk
+/// keys (avoiding redundant duplicate `String` sets between `NOTED` and `DISK`).
+///
+/// Once `seeded_*` is true, `keys`/`shaders`/`quads` hold the exact union of
+/// on-disk entries and pending `fresh*` items (plus any in-flight `save()`
+/// batch), so `note()` skips already-recorded creations in O(1) without
+/// allocating record bodies or cloning shader containers.
 #[derive(Default)]
 struct Noted {
-    keys: HashSet<String>,
-    fresh: Vec<(String, Vec<u8>)>,
-    shaders: HashSet<String>,
-    fresh_shaders: Vec<(String, Vec<u8>)>,
-    quads: HashSet<String>,
+    keys: HashSet<[u8; 16]>,
+    fresh: Vec<([u8; 16], Vec<u8>)>,
+    seeded_pipelines: bool,
+    seeded_whole: u64,
+    seeded_pipeline_count: usize,
+
+    shaders: HashSet<u64>,
+    fresh_shaders: Vec<(u64, Vec<u8>)>,
+    seeded_shaders: bool,
+    seeded_shaders_whole: u64,
+
+    quads: HashSet<[u8; 16]>,
     fresh_quads: Vec<String>,
+    seeded_quads: bool,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -165,13 +207,18 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     if super::blobs::dir().is_none() {
         return;
     }
+    let Some(key16) = parse_hex16(key) else {
+        return;
+    };
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    if noted.keys.insert(key.to_owned()) {
-        noted.fresh.push((key.to_owned(), record.body()));
+    if noted.keys.insert(key16) {
+        noted.fresh.push((key16, record.body()));
         for s in shaders {
-            if noted.shaders.insert(s.hash.clone()) {
-                noted.fresh_shaders.push((s.hash.clone(), s.container.clone()));
+            if let Some(sh) = parse_shader_hash(&s.hash)
+                && noted.shaders.insert(sh)
+            {
+                noted.fresh_shaders.push((sh, s.container.clone()));
             }
         }
     }
@@ -182,9 +229,12 @@ pub(crate) fn note_quad(key: &str) {
     if super::blobs::dir().is_none() {
         return;
     }
+    let Some(key16) = parse_hex16(key) else {
+        return;
+    };
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    if noted.quads.insert(key.to_owned()) {
+    if noted.quads.insert(key16) {
         noted.fresh_quads.push(key.to_owned());
     }
 }
@@ -198,39 +248,73 @@ pub(crate) fn waiting() -> bool {
         .is_some_and(|n| !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty())
 }
 
-/// The files as the saves of this run know them: the keys of the list's
-/// records, the hashes of the stored containers, each file's length up to
-/// its last whole record, and the pipelines with a quad mask variant.
+/// File offsets and on-disk pipeline count for [`save`] (held across disk
+/// appends so only one save runs at a time). Key sets live solely in [`NOTED`].
 struct Disk {
-    keys: HashSet<String>,
     whole: u64,
-    shaders: HashSet<String>,
+    pipeline_count: usize,
     shaders_whole: u64,
-    quads: HashSet<String>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
-/// Cached `(shader_hashes, shaders_whole)` from the startup scan of
-/// `created-shaders.bin` (`ListedShaders::new_and_cache_disk`) so the first
-/// `save()` does not re-read and re-BLAKE3-hash the entire shader store.
-static SCANNED_SHADERS: Mutex<Option<(HashSet<String>, u64)>> = Mutex::new(None);
+fn seed_pipelines(disk_keys: HashSet<[u8; 16]>, whole: u64) {
+    let mut guard = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = guard.get_or_insert_with(Noted::default);
+    if noted.seeded_pipelines {
+        return;
+    }
+    let on_disk_count = disk_keys.len();
+    noted.fresh.retain(|(k, _)| !disk_keys.contains(k));
+    merge_sets(&mut noted.keys, disk_keys);
+    noted.seeded_pipelines = true;
+    noted.seeded_whole = whole;
+    noted.seeded_pipeline_count = on_disk_count;
+}
 
-/// Cached `(pipeline_keys, whole)` from the startup scan of
-/// `created-pipelines.bin` (`make::listed`) so the first `save()` does not
-/// re-read, re-parse, and re-hash 83,909 pipeline records at t=20 s.
-static SCANNED_PIPELINES: Mutex<Option<(HashSet<String>, u64)>> = Mutex::new(None);
+fn seed_shaders(disk_shaders: HashSet<u64>, shaders_whole: u64) {
+    let mut guard = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = guard.get_or_insert_with(Noted::default);
+    if noted.seeded_shaders {
+        return;
+    }
+    noted.fresh_shaders.retain(|(h, _)| !disk_shaders.contains(h));
+    merge_sets(&mut noted.shaders, disk_shaders);
+    noted.seeded_shaders = true;
+    noted.seeded_shaders_whole = shaders_whole;
+}
 
-/// Hands the pipeline keys and valid byte length scanned at startup to [`save`]
-/// so the first save never re-reads and re-parses `created-pipelines.bin`.
-#[allow(dead_code)]
-pub(crate) fn cache_scanned_pipeline_keys(keys: HashSet<String>, whole: u64) {
-    *SCANNED_PIPELINES.lock().unwrap_or_else(|e| e.into_inner()) = Some((keys, whole));
+/// Hands the pipeline keys and valid byte length scanned at startup directly
+/// into [`NOTED`] so `note()` skips already-stored creations immediately and
+/// the first `save()` never re-reads `created-pipelines.bin`.
+pub(crate) fn cache_scanned_pipeline_keys(keys: HashSet<[u8; 16]>, whole: u64) {
+    seed_pipelines(keys, whole);
+}
+
+/// Hands the quad-mask keys read at startup into [`NOTED`] so `save()` never
+/// keeps a duplicate quad-key set in [`DISK`].
+pub(crate) fn cache_scanned_quads(quad_keys: &HashSet<String>) {
+    let mut disk_quads: HashSet<[u8; 16]> = HashSet::with_capacity(quad_keys.len());
+    for k in quad_keys {
+        if let Some(k16) = parse_hex16(k) {
+            disk_quads.insert(k16);
+        }
+    }
+    let mut guard = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = guard.get_or_insert_with(Noted::default);
+    if noted.seeded_quads {
+        return;
+    }
+    noted
+        .fresh_quads
+        .retain(|k| parse_hex16(k).is_some_and(|k16| !disk_quads.contains(&k16)));
+    merge_sets(&mut noted.quads, disk_quads);
+    noted.seeded_quads = true;
 }
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
+fn append<K>(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(K, Vec<u8>)]) -> std::io::Result<u64> {
     let total = usize::from(whole == 0) * tag.len()
         + bodies.iter().map(|(_, b)| 4 + b.len()).sum::<usize>();
     let mut out = Vec::with_capacity(total);
@@ -256,68 +340,83 @@ fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) 
 /// again.
 pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
-    // Held over the writes: one save at a time.
-    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    let (fresh, fresh_shaders, fresh_quads) = {
-        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        let noted = noted.as_mut()?;
+    // Held over the writes: one save at a time. Lock order is always `DISK -> NOTED`.
+    let mut disk_guard = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    let (has_work, need_pipelines, need_shaders, need_quads) = {
+        let guard = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        let noted = guard.as_ref()?;
+        let has_work = !noted.fresh.is_empty()
+            || !noted.fresh_shaders.is_empty()
+            || !noted.fresh_quads.is_empty();
+        (
+            has_work,
+            !noted.seeded_pipelines,
+            !noted.seeded_shaders,
+            !noted.seeded_quads,
+        )
+    };
+    if !has_work {
+        return None;
+    }
+
+    if need_pipelines {
+        let raw: Arc<[u8]> = Arc::from(std::fs::read(dir.join(FILE)).unwrap_or_default());
+        let (records, whole) = parse(raw);
+        let mut disk_keys = HashSet::with_capacity(records.len());
+        for rec in &records {
+            if let Some(k16) = parse_hex16(&rec.key()) {
+                disk_keys.insert(k16);
+            }
+        }
+        seed_pipelines(disk_keys, whole);
+    }
+    if need_shaders {
+        let mut disk_shaders = HashSet::new();
+        let shaders_whole = visit_shaders(
+            &std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default(),
+            |hash, _| {
+                if let Some(sh) = parse_shader_hash(&hash.to_hex()[..16]) {
+                    disk_shaders.insert(sh);
+                }
+            },
+        );
+        seed_shaders(disk_shaders, shaders_whole);
+    }
+    if need_quads {
+        cache_scanned_quads(&quads());
+    }
+
+    let (new, new_shaders, new_quads, seeded_whole, seeded_count, seeded_shaders_whole) = {
+        let mut guard = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        let noted = guard.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
+            noted.seeded_whole,
+            noted.seeded_pipeline_count,
+            noted.seeded_shaders_whole,
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() {
+    let disk = disk_guard.get_or_insert_with(|| Disk {
+        whole: seeded_whole,
+        pipeline_count: seeded_count,
+        shaders_whole: seeded_shaders_whole,
+    });
+    if new.is_empty() && new_shaders.is_empty() && new_quads.is_empty() {
         return None;
     }
-    let disk = disk.get_or_insert_with(|| {
-        let (keys, whole) = SCANNED_PIPELINES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_else(|| {
-                let raw: Arc<[u8]> = Arc::from(std::fs::read(dir.join(FILE)).unwrap_or_default());
-                let (records, whole) = parse(raw);
-                (records.iter().map(Listed::key).collect(), whole)
-            });
-        let (shaders, shaders_whole) = SCANNED_SHADERS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_else(|| {
-                let mut shaders = HashSet::new();
-                let shaders_whole = visit_shaders(
-                    &std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default(),
-                    |hash, _| {
-                        shaders.insert(hash.to_hex()[..16].to_owned());
-                    },
-                );
-                (shaders, shaders_whole)
-            });
-        Disk {
-            keys,
-            whole,
-            shaders,
-            shaders_whole,
-            quads: quads(),
-        }
-    });
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
-    let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
-    let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let put_back = |new_shaders, new, new_quads: Vec<String>| {
+
+    let put_back = |new_shaders: Vec<(u64, Vec<u8>)>, new: Vec<([u8; 16], Vec<u8>)>, new_quads: Vec<String>| {
         if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
-            noted.fresh.extend::<Vec<_>>(new);
+            noted.fresh_shaders.extend(new_shaders);
+            noted.fresh.extend(new);
             noted.fresh_quads.extend(new_quads);
         }
     };
     if !new_shaders.is_empty() {
         match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
-            Ok(whole) => {
-                disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
-            }
+            Ok(whole) => disk.shaders_whole = whole,
             Err(e) => {
                 put_back(new_shaders, new, new_quads);
                 return Some(Err(e));
@@ -326,7 +425,10 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     }
     if !new.is_empty() {
         match append(&dir.join(FILE), disk.whole, TAG, &new) {
-            Ok(whole) => disk.whole = whole,
+            Ok(whole) => {
+                disk.whole = whole;
+                disk.pipeline_count += new.len();
+            }
             Err(e) => {
                 put_back(Vec::new(), new, new_quads);
                 return Some(Err(e));
@@ -334,62 +436,69 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     let count = new.len();
-    disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
         let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
             file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
         });
-        match written {
-            Ok(()) => disk.quads.extend(new_quads),
-            Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads);
-                return Some(Err(e));
-            }
+        if let Err(e) = written {
+            put_back(Vec::new(), Vec::new(), new_quads);
+            return Some(Err(e));
         }
     }
-    Some(Ok((count, disk.keys.len())))
+    Some(Ok((count, disk.pipeline_count)))
 }
 
-/// Fast linear scan collecting complete shader container slices and the valid
-/// byte length up to the last whole record.
-fn scan_shader_slices<'a>(bytes: &'a [u8]) -> (Vec<&'a [u8]>, u64) {
+/// Fast linear scan collecting complete shader container `(file_offset, slice)`
+/// pairs and the valid byte length up to the last whole record.
+fn scan_shader_entries<'a>(bytes: &'a [u8]) -> (Vec<(u64, &'a [u8])>, u64) {
     if !bytes.starts_with(SHADERS_TAG) {
         return (Vec::new(), 0);
     }
     let mut at = Reader::new(bytes, SHADERS_TAG.len());
     let mut whole = SHADERS_TAG.len();
-    let mut slices = Vec::new();
-    while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+    let mut entries = Vec::new();
+    while let Some((offset, container)) = at.u32().and_then(|len| {
+        let (start, end) = at.take_range(len as usize)?;
+        Some((start as u64, &bytes[start..end]))
+    }) {
         whole += 4 + container.len();
-        slices.push(container);
+        entries.push((offset, container));
     }
-    (slices, whole as u64)
+    (entries, whole as u64)
 }
 
-/// Hashes complete shader container slices in parallel across up to 16 threads,
-/// preserving record order.
-fn hash_shader_slices<'a>(slices: &[&'a [u8]]) -> Vec<(blake3::Hash, &'a [u8])> {
-    if slices.is_empty() {
+/// Hashes complete shader container entries in parallel across up to half the
+/// logical cores (max 8) at BELOW_NORMAL priority, preserving record order.
+fn hash_shader_entries<'a>(entries: &[(u64, &'a [u8])]) -> Vec<(blake3::Hash, u64, &'a [u8])> {
+    if entries.is_empty() {
         return Vec::new();
     }
-    let threads = std::thread::available_parallelism()
+    let logical = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(16);
-    if threads <= 1 || slices.len() < 32 {
-        return slices.iter().map(|&c| (blake3::hash(c), c)).collect();
+        .unwrap_or(1);
+    let threads = (logical / 2).clamp(1, 8);
+    if threads <= 1 || entries.len() < 32 {
+        return entries
+            .iter()
+            .map(|&(off, c)| (blake3::hash(c), off, c))
+            .collect();
     }
-    let workers = threads.min(slices.len());
-    let chunk_size = slices.len().div_ceil(workers);
-    let mut out = Vec::with_capacity(slices.len());
+    let workers = threads.min(entries.len());
+    let chunk_size = entries.len().div_ceil(workers);
+    let mut out = Vec::with_capacity(entries.len());
     std::thread::scope(|scope| {
-        let handles: Vec<_> = slices
+        let handles: Vec<_> = entries
             .chunks(chunk_size)
             .map(|chunk| {
                 scope.spawn(move || {
+                    // SAFETY: plain thread priority call on our own worker thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
                     chunk
                         .iter()
-                        .map(|&c| (blake3::hash(c), c))
+                        .map(|&(off, c)| (blake3::hash(c), off, c))
                         .collect::<Vec<_>>()
                 })
             })
@@ -406,8 +515,8 @@ fn hash_shader_slices<'a>(slices: &[&'a [u8]]) -> Vec<(blake3::Hash, &'a [u8])> 
 /// Visit only complete records, hashing each container once from its actual bytes
 /// in parallel across available CPU threads.
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
-    let (slices, whole) = scan_shader_slices(bytes);
-    for (hash, container) in hash_shader_slices(&slices) {
+    let (entries, whole) = scan_shader_entries(bytes);
+    for (hash, _, container) in hash_shader_entries(&entries) {
         visit(hash, container);
     }
     whole
@@ -417,40 +526,96 @@ pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
+/// Compact disk-offset index into `created-shaders.bin` (`short_hash ->
+/// (full_blake3, file_offset, byte_len)`) so background Tier-2 trickle can
+/// resolve uncached shaders lazily without keeping ~197 MB resident in RAM.
+pub(crate) struct ShaderDiskIndex {
+    entries: HashMap<u64, (blake3::Hash, u64, u32)>,
+}
+
+impl ShaderDiskIndex {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn resolve_lazy(
+        &self,
+        file: &mut Option<std::fs::File>,
+        stage: &'static str,
+        short: &str,
+    ) -> Option<Arc<Shader>> {
+        let key = parse_shader_hash(short)?;
+        let &(full, offset, len) = self.entries.get(&key)?;
+        if let Some(existing) = super::find_shader(full) {
+            return Some(existing);
+        }
+        if file.is_none() {
+            let path = super::blobs::dir()?.join(SHADERS_FILE);
+            *file = Some(std::fs::File::open(path).ok()?);
+        }
+        let f = file.as_mut()?;
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; len as usize];
+        f.read_exact(&mut buf).ok()?;
+        if blake3::hash(&buf) != full {
+            return None;
+        }
+        Some(super::shader_hashed(stage, &buf, full))
+    }
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>, u64)>);
 
 impl<'a> ListedShaders<'a> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        let (slices, _) = scan_shader_slices(bytes);
-        let hashed = hash_shader_slices(&slices);
+        let (raw_entries, _) = scan_shader_entries(bytes);
+        let hashed = hash_shader_entries(&raw_entries);
         let mut entries = HashMap::with_capacity(hashed.len());
-        for (full, container) in hashed {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+        for (full, offset, container) in hashed {
+            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None, offset));
         }
         Self(entries)
     }
 
     /// Scans `created-shaders.bin` once for startup prewarm (hashing containers
-    /// in parallel) and hands the resulting hash set + valid byte length to
-    /// [`save`] so the first save never re-reads and re-hashes the shader store.
+    /// in parallel) and seeds [`NOTED`] with the resulting hash set + valid
+    /// byte length so `note()` and `save()` never re-read or duplicate it.
     pub(crate) fn new_and_cache_disk(bytes: &'a [u8]) -> Self {
-        let (slices, whole) = scan_shader_slices(bytes);
-        let hashed = hash_shader_slices(&slices);
+        let (raw_entries, whole) = scan_shader_entries(bytes);
+        let hashed = hash_shader_entries(&raw_entries);
         let mut entries = HashMap::with_capacity(hashed.len());
-        for (full, container) in hashed {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+        let mut disk_shaders = HashSet::with_capacity(hashed.len());
+        for (full, offset, container) in hashed {
+            let short = full.to_hex()[..16].to_owned();
+            if let Some(sh) = parse_shader_hash(&short) {
+                disk_shaders.insert(sh);
+            }
+            entries.insert(short, (full, container, None, offset));
         }
-        let keys: HashSet<String> = entries.keys().cloned().collect();
-        *SCANNED_SHADERS.lock().unwrap_or_else(|e| e.into_inner()) = Some((keys, whole));
+        seed_shaders(disk_shaders, whole);
         Self(entries)
     }
 
+    pub(crate) fn contains(&self, short: &str) -> bool {
+        self.0.contains_key(short)
+    }
+
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
-        let (full, bytes, held) = self.0.get_mut(short)?;
+        let (full, bytes, held, _) = self.0.get_mut(short)?;
         Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+    }
+
+    pub(crate) fn into_disk_index(self) -> ShaderDiskIndex {
+        let mut entries = HashMap::with_capacity(self.0.len());
+        for (short, (full, slice, _, offset)) in self.0 {
+            if let (Some(sh), Ok(len)) = (parse_shader_hash(&short), u32::try_from(slice.len())) {
+                entries.insert(sh, (full, offset, len));
+            }
+        }
+        ShaderDiskIndex { entries }
     }
 }
 
@@ -472,6 +637,10 @@ pub(crate) struct Listed {
     /// A stream's subobjects as `(kind, start, end)` byte ranges into [`Self::raw`];
     /// `None` if it was no stream.
     state: Option<Vec<(u32, usize, usize)>>,
+    /// Byte offset and length of this record's body inside `created-pipelines.bin`
+    /// so background Tier-2 trickle can re-read individual records lazily on demand.
+    pub(crate) body_offset: u64,
+    pub(crate) body_len: u32,
 }
 
 impl Listed {
@@ -610,7 +779,29 @@ fn listed(raw: &Arc<[u8]>, body_start: usize, body_end: usize) -> Option<Listed>
         shaders,
         raw: Arc::clone(raw),
         state,
+        body_offset: body_start as u64,
+        body_len: u32::try_from(body_end - body_start).ok()?,
     })
+}
+
+/// Opens `created-pipelines.bin` for random-access lazy reads by the background
+/// Tier-2 trickle thread.
+pub(crate) fn open_pipelines_file() -> Option<std::fs::File> {
+    let dir = super::blobs::dir()?;
+    std::fs::File::open(dir.join(FILE)).ok()
+}
+
+/// Reads and parses a single pipeline record body from `created-pipelines.bin`
+/// at `(offset, len)` without holding the full file in RAM.
+pub(crate) fn read_listed_at(file: &mut std::fs::File, offset: u64, len: u32) -> Option<Listed> {
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    let raw: Arc<[u8]> = Arc::from(buf);
+    listed(&raw, 0, raw.len())
 }
 
 /// The records of a file's bytes, and the length up to the last whole one
@@ -722,12 +913,54 @@ mod tests {
         file.extend_from_slice(&64u32.to_le_bytes());
         file.extend_from_slice(&[1, 2, 3]);
 
-        let (records, parsed_whole) = parse(Arc::from(file));
+        let (records, parsed_whole) = parse(Arc::from(file.clone()));
         assert_eq!(parsed_whole, whole);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].shaders, vec![("vertex", shader.hash.clone())]);
         let g = records[0].graphics().expect("stream record has graphics state");
         assert!(g.describe_str().contains("305419896")); // 0x1234_5678 in decimal
+
+        // Verify lazy single-record read from `(body_offset, body_len)` roundtrips cleanly.
+        let tmp = std::env::temp_dir().join(format!(
+            "xiaohu-created-lazy-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &file).expect("write temp pipelines bin");
+        let mut f = std::fs::File::open(&tmp).expect("open temp pipelines bin");
+        let lazy = read_listed_at(&mut f, records[0].body_offset, records[0].body_len)
+            .expect("lazy read single record");
+        assert_eq!(lazy.shaders, records[0].shaders);
+        assert_eq!(lazy.key(), records[0].key());
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn shader_disk_index_resolves_lazy_without_holding_full_buffer() {
+        let payload = b"lazy tier2 shader container payload 0123456789";
+        let mut file = SHADERS_TAG.to_vec();
+        file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        file.extend_from_slice(payload);
+
+        let stored = ListedShaders::new(&file);
+        let expected_hash = blake3::hash(payload).to_hex()[..16].to_owned();
+        assert!(stored.contains(&expected_hash));
+        let index = stored.into_disk_index();
+        assert!(!index.is_empty());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "xiaohu-shaders-lazy-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &file).expect("write temp shaders bin");
+        let mut handle = Some(std::fs::File::open(&tmp).expect("open temp shaders bin"));
+        let resolved = index
+            .resolve_lazy(&mut handle, "pixel", &expected_hash)
+            .expect("lazy resolve shader");
+        assert_eq!(resolved.hash, expected_hash);
+        assert_eq!(resolved.container_len(), payload.len());
+        drop(handle);
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

@@ -2372,13 +2372,30 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
 }
 
-/// A buffer's host memory and size; `None` for textures.
+/// A buffer's host memory and size; `None` for textures or implausible pointers.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
     }
+    if !plausible_object(this as usize) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                resource = ?this,
+                "buffer_bytes: pointer is outside plausible user-mode resource address range; skipped"
+            );
+        });
+        return None;
+    }
     let r = resource(this);
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
+}
+
+/// Whether `at` can plausibly point to a live runtime resource object: above
+/// the unmapped low-memory guard (`0x10000`), canonical user-mode (below the
+/// 47-bit boundary), and pointer-aligned.
+fn plausible_object(at: usize) -> bool {
+    at >= 0x10000 && (at >> 47) == 0 && at.is_multiple_of(std::mem::align_of::<usize>())
 }
 
 impl Resource {
@@ -3024,12 +3041,14 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
+#[cfg(feature = "diagnostics")]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
 /// filler was left out of the key ([`texture_at`]).
+#[cfg(feature = "diagnostics")]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`PLACED_TWINS`]. Read by the memory line (`crate::copystat`).
@@ -3105,12 +3124,14 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
+    #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
@@ -3388,3 +3409,58 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placed_desc_key_zeroes_only_padding_words() {
+        let mut a = [0u32; 14];
+        for (i, w) in a.iter_mut().enumerate() {
+            *w = 0x100 + i as u32;
+        }
+        let mut b = a;
+        b[1] = 0xDEAD_BEEF;
+        b[13] = 0xCAFE_BABE;
+
+        let ka = placed_desc_key(&a);
+        let kb = placed_desc_key(&b);
+        assert_eq!(ka, kb);
+        assert_eq!(ka[1], 0);
+        assert_eq!(ka[13], 0);
+        // Every live ResourceDesc word must stay intact.
+        for i in [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+            assert_eq!(ka[i], 0x100 + i as u32, "word {i} must be preserved");
+        }
+        assert_eq!(std::mem::offset_of!(ResourceDesc, alignment), 8);
+        assert_eq!(std::mem::offset_of!(ResourceDesc, flags), 48);
+        assert_eq!(std::mem::size_of::<ResourceDesc>(), 56);
+    }
+
+    #[test]
+    fn plausible_object_rejects_null_low_tagged_and_unaligned_pointers() {
+        // Null and low unmapped guard region (< 0x10000).
+        assert!(!plausible_object(0));
+        assert!(!plausible_object(0x1000));
+        assert!(!plausible_object(0xFFF8));
+        // Tagged / non-canonical / kernel-range pointers.
+        assert!(!plausible_object(0xc000_0002_58a9_8ace));
+        assert!(!plausible_object(0x8000_0000_0001_0000));
+        assert!(!plausible_object(1usize << 47));
+        // Unaligned user-mode pointers.
+        assert!(!plausible_object(0x0000_0258_aae7_2b04));
+        assert!(!plausible_object(0x10001));
+        assert!(!plausible_object(0x10002));
+        // Plausible aligned user-mode addresses.
+        assert!(plausible_object(0x10000));
+        assert!(plausible_object(0x0000_0258_aae7_2b00));
+        assert!(plausible_object((1usize << 47) - std::mem::align_of::<usize>()));
+
+        // Guarded `buffer_bytes` returns `None` without dereferencing implausible pointers.
+        assert!(buffer_bytes(std::ptr::null_mut()).is_none());
+        assert!(buffer_bytes(0x1000 as This).is_none());
+        assert!(buffer_bytes(0xc000_0002_58a9_8ace as This).is_none());
+        assert!(buffer_bytes(0x0000_0258_aae7_2b04 as This).is_none());
+    }
+}

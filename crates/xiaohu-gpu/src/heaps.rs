@@ -49,19 +49,77 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
+/// A card heap's size, the smaller PC heap size on `< 20 GiB` RAM hosts, and
+/// the largest buffer cut from one (larger ones are committed, as before).
 const HEAP: u64 = 128 << 20;
+const PC_HEAP_SMALL_RAM: u64 = 64 << 20;
+const SMALL_RAM_THRESHOLD: u64 = 20 << 30;
+const LOW_AVAIL_RAM: u64 = 2 << 30;
+const SPARE_IDLE: Duration = Duration::from_secs(15);
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+
+/// Total host physical RAM in bytes (`0` if unavailable), cached once.
+fn total_physical_ram() -> u64 {
+    static TOTAL: OnceLock<u64> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain POD structure sized with `dwLength`.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: valid sized pointer.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            m.ullTotalPhys
+        } else {
+            0
+        }
+    })
+}
+
+/// Heap size for `kind`, ensuring at least `len` bytes fit even for oversized
+/// single allocations: `64 MiB` for PC heaps (`Upload`/`ReadBack`/`Shared`) on
+/// `< 20 GiB` RAM hosts, `128 MiB` otherwise (and always `128 MiB` for `Card`).
+fn heap_size_for(kind: Kind, len: u64) -> u64 {
+    let base = if kind != Kind::Card {
+        let total = total_physical_ram();
+        if total > 0 && total < SMALL_RAM_THRESHOLD {
+            PC_HEAP_SMALL_RAM
+        } else {
+            HEAP
+        }
+    } else {
+        HEAP
+    };
+    base.max(len)
+}
+
+/// Whether available host physical RAM is below [`LOW_AVAIL_RAM`] (2 GiB),
+/// sampled at most once per second.
+fn low_physical_ram() -> bool {
+    static LAST_US: AtomicU64 = AtomicU64::new(0);
+    static LOW: AtomicBool = AtomicBool::new(false);
+    let now = crate::host::now_us();
+    let prev = LAST_US.load(Ordering::Relaxed);
+    if (prev == 0 || now.saturating_sub(prev) >= 1_000_000)
+        && LAST_US
+            .compare_exchange(prev, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let low = crate::host::available_physical_ram().is_some_and(|avail| avail < LOW_AVAIL_RAM);
+        LOW.store(low, Ordering::Relaxed);
+        return low;
+    }
+    LOW.load(Ordering::Relaxed)
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,15 +145,19 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    /// Total bytes of this heap.
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When this heap became completely empty (`None` while any piece is taken).
+    empty_since: Option<Instant>,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -160,14 +222,16 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
             return None;
         }
     }
+    let heap_size = heap_size_for(kind, len);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,14 +258,20 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_size);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_size);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_size > len {
+        free.insert(len, heap_size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap {
+        heap: heap.clone(),
+        size: heap_size,
+        free,
+        free_bytes: heap_size - len,
+        empty_since: None,
+    };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -224,37 +294,87 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 }
 
 /// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// leaves empty is released unless it is its kind's spare, and even an empty
+/// spare is released once idle for [`SPARE_IDLE`] (15 s) or when available
+/// physical RAM drops below [`LOW_AVAIL_RAM`] (2 GiB).
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
-    let released = {
-        let mut pools = pools();
-        let pool = &mut pools[kind];
-        let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
-        } else {
-            None
-        }
+    let now = Instant::now();
+    let low_ram = low_physical_ram();
+    let do_sweep = {
+        static LAST_SWEEP_US: AtomicU64 = AtomicU64::new(0);
+        let now_us = crate::host::now_us();
+        let prev = LAST_SWEEP_US.load(Ordering::Relaxed);
+        (prev == 0 || now_us.saturating_sub(prev) >= 2_000_000)
+            && LAST_SWEEP_US
+                .compare_exchange(prev, now_us.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
     };
-    // Dropped outside the lock: the host's release of the heap.
-    if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+    let released: Vec<(usize, Heap)> = {
+        let mut pools = pools();
+        let mut out = Vec::new();
+        {
+            let pool = &mut pools[kind];
+            let became_empty = if let Some(Some(h)) = pool.heaps.get_mut(heap) {
+                h.free_bytes += len;
+                if let Some((&before, &n)) = h.free.range(..at).next_back()
+                    && before + n == at
+                {
+                    h.free.remove(&before);
+                    at = before;
+                    len += n;
+                }
+                if let Some(&n) = h.free.get(&(at + len)) {
+                    h.free.remove(&(at + len));
+                    len += n;
+                }
+                h.free.insert(at, len);
+                if h.empty() {
+                    h.empty_since = Some(now);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if became_empty {
+                let other_empty = pool
+                    .heaps
+                    .iter()
+                    .enumerate()
+                    .any(|(i, slot)| i != heap && slot.as_ref().is_some_and(Heap::empty));
+                let release_now = other_empty || (kind != Kind::Card as usize && low_ram);
+                if release_now && let Some(h) = pool.heaps[heap].take() {
+                    out.push((kind, h));
+                }
+            }
+        }
+        if do_sweep {
+            for (k, pool) in pools.iter_mut().enumerate() {
+                let pc_under_pressure = k != Kind::Card as usize && low_ram;
+                for slot in &mut pool.heaps {
+                    let should_release = slot.as_ref().is_some_and(|h| {
+                        h.empty()
+                            && (pc_under_pressure
+                                || h.empty_since
+                                    .is_some_and(|t| now.saturating_duration_since(t) >= SPARE_IDLE))
+                    });
+                    if should_release && let Some(h) = slot.take() {
+                        out.push((k, h));
+                    }
+                }
+            }
+        }
+        out
+    };
+    // Dropped outside the lock: the host's release of each heap.
+    for (k, h) in released {
+        let place = if k == Kind::Card as usize {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        };
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }

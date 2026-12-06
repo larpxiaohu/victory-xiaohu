@@ -87,15 +87,19 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
-/// The switches the translation of a shader reads (`XIAOHU_...`): part of
-/// what a kept translation was made with.
+/// The switches the translation of a shader reads (`XIAOHU_...` / `VICTORY_...`):
+/// part of what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "XIAOHU_BVH_MISS",
+    "XIAOHU_BVH_MISS_SHADE",
+    "VICTORY_BVH_MISS_SHADE",
     "XIAOHU_HW_RT",
     "XIAOHU_HW_RT_LIFT",
     "XIAOHU_HWRT_MIN_T",
     "XIAOHU_LOOP_REPORT",
     "XIAOHU_MESH_EDGE_FLAGS",
+    "XIAOHU_NAN_SCRUB",
+    "VICTORY_NAN_SCRUB",
     "XIAOHU_SHADER_LOOP_LIMIT",
     "XIAOHU_SHADER_OPT",
 ];

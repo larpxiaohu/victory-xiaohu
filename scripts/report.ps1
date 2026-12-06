@@ -133,8 +133,7 @@ function Protect-Text([string]$Text, $Ctx) {
         $t = [regex]::Replace($t, '[\w.+-]+@[\w-]+(?:\.[\w-]+)+', '<e-mail>')
         foreach ($n in $Ctx.Names) {
             $as = if ($n -eq $env:COMPUTERNAME -or $n -eq [Environment]::MachineName) { '<computer>' } else { '<user>' }
-            if ($n.Length -ge 3) { $t = [regex]::Replace($t, [regex]::Escape($n), $as, 'IgnoreCase') }
-            else { $t = [regex]::Replace($t, '(?<![A-Za-z0-9])' + [regex]::Escape($n) + '(?![A-Za-z0-9])', $as, 'IgnoreCase') }
+            $t = [regex]::Replace($t, '(?<![A-Za-z0-9])' + [regex]::Escape($n) + '(?![A-Za-z0-9])', $as, 'IgnoreCase')
         }
         return $t
     }
@@ -353,7 +352,7 @@ function Read-RunLog([string]$Path) {
         ReflexActive = $null; ReflexBoost = $false; PclActive = $null; ReflexCode = ''; FgDropsCount = 0; FgDropsTotal = 0; FgUntaggedTotal = 0
         FgSkippedGenTotal = 0; FgSilentDrops = 0; FgShortfallFrames = 0; FgPresentsOn = 0; FgFramesShown = 0
         FsrOn = 0; FsrOff = 0; FsrFailed = 0; FsrNote = ''; VfgNote = ''; VfgGenerated = $false
-        XiaohuFgMode = ''; XiaohuFgGenRate = 0.0; XiaohuFgPresRate = 0.0; XiaohuFgTitleRate = 0.0; XiaohuFgFailRate = 0.0; XiaohuFgNoCamRate = 0.0; XiaohuFgNoInputsRate = 0.0
+        XiaohuFgMode = ''; XiaohuFgGenRate = 0.0; XiaohuFgPresRate = 0.0; XiaohuFgTitleRate = 0.0; XiaohuFgFailRate = 0.0; XiaohuFgNoCamRate = 0.0; XiaohuFgNoInputsRate = 0.0; XiaohuFgVramGuardedRate = 0.0; FgVramGuardedWarnCount = 0
         MvfgContexts = 0; MvfgPasses = 0
         # Frame-wait & card-zone stats (XIAOHU_CARD_TIMES / framewaits.rs)
         CardGfxMs = (New-Object Collections.Generic.List[double]); CardCmpMs = (New-Object Collections.Generic.List[double])
@@ -900,6 +899,10 @@ function Read-RunLog([string]$Path) {
                 if ($r.FgFallback1x.Count -lt 2 -and -not $r.FgFallback1x.Contains($fb)) { $r.FgFallback1x.Add($fb) }
                 continue
             }
+            if ($msg -match '^frame generation VRAM headroom guard:') {
+                if ($r.World) { $r.FgVramGuardedWarnCount++ }
+                continue
+            }
             $lfgs = $xiaohuFgStatsRe.Match($msg)
             if ($lfgs.Success) {
                 $fgMode = $lfgs.Groups[1].Value.Trim()
@@ -914,14 +917,25 @@ function Read-RunLog([string]$Path) {
                 $r.XiaohuFgGenRate = [math]::Max($r.XiaohuFgGenRate, ($dlssGen + $fsrGen))
                 $r.XiaohuFgPresRate = $presRate
                 $r.XiaohuFgTitleRate = $titleRate
-                $r.XiaohuFgNoInputsRate = [math]::Max($r.XiaohuFgNoInputsRate, $noInRate)
-                $r.XiaohuFgNoCamRate = [math]::Max($r.XiaohuFgNoCamRate, $noCamRate)
                 $r.XiaohuFgFailRate = [math]::Max($r.XiaohuFgFailRate, $failRate)
+                if ($msg -match '\bskipped_gen=(\d+)') {
+                    $r.FgSkippedGenTotal = [math]::Max($r.FgSkippedGenTotal, [int]$Matches[1])
+                }
+                if ($r.World) {
+                    $r.XiaohuFgNoInputsRate = [math]::Max($r.XiaohuFgNoInputsRate, $noInRate)
+                    $r.XiaohuFgNoCamRate = [math]::Max($r.XiaohuFgNoCamRate, $noCamRate)
+                    if ($msg -match '([\d.]+)\s+VRAM-headroom guarded') {
+                        $vramGuardRate = [double]::Parse($Matches[1], $inv)
+                        $r.XiaohuFgVramGuardedRate = [math]::Max($r.XiaohuFgVramGuardedRate, $vramGuardRate)
+                    }
+                }
                 if ($fgMode -ne 'off') {
                     $r.FgOn = $true
-                    if ($r.World -and $presRate -gt 0) { $r.Shown.Add($presRate) }
-                    if ($titleRate -gt 1.0 -and $presRate -le ($titleRate * 1.05)) {
-                        $r.FgSilentDrops += [int][math]::Round($titleRate)
+                    if ($r.World) {
+                        if ($presRate -gt 0) { $r.Shown.Add($presRate) }
+                        if ($titleRate -gt 1.0 -and $presRate -le ($titleRate * 1.05)) {
+                            $r.FgSilentDrops += [int][math]::Round($titleRate)
+                        }
                     }
                 }
                 continue
@@ -998,11 +1012,13 @@ function Read-RunLog([string]$Path) {
                     $r.FgFramesShown += $shownCount
                     # When VRAM is exhausted, Streamline can return success while silently producing
                     # zero generated frames (shown <= on) or fewer than 2x (< 2 * on). Count those
-                    # lost generated frames even if drops_total logged 0.
-                    if ($shownCount -le $onCount) {
-                        $r.FgSilentDrops += $onCount
-                    } elseif ($shownCount -lt ($onCount * 2)) {
-                        $r.FgSilentDrops += (($onCount * 2) - $shownCount)
+                    # lost generated frames after world entry even if drops_total logged 0.
+                    if ($r.World) {
+                        if ($shownCount -le $onCount) {
+                            $r.FgSilentDrops += $onCount
+                        } elseif ($shownCount -lt ($onCount * 2)) {
+                            $r.FgSilentDrops += (($onCount * 2) - $shownCount)
+                        }
                     }
                 }
                 if ($r.World -and $el -gt 0 -and $onCount -gt 0) { $r.Shown.Add([double]$shownCount / $el) }
@@ -1467,7 +1483,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
             $cardDrv = [string]$selected.DriverVersion
         } else {
             $vc = @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 3 -ErrorAction SilentlyContinue)
-            $card = $vc | Where-Object { $_.Name -match 'NVIDIA|GeForce|Quadro|Radeon(?:\(TM\))?\s+(?:RX|PRO)|Arc(?:\(TM\))?\s+[AB]\d{3}' } | Select-Object -First 1
+            $card = $vc | Where-Object { $_.Name -match 'NVIDIA|GeForce|Quadro|Radeon(?:\(TM\))?\s+(?:RX|PRO)|\bArc(?:\(TM\))?\s+(?:Pro\b|Mobile\b|[AB]\d{2,3}M?\b)' } | Select-Object -First 1
             if (-not $card) { $card = $vc | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Arc' } | Select-Object -First 1 }
             if ($card) { $name = $card.Name; $cardDrv = "$($card.DriverVersion)" }
         }
@@ -1628,11 +1644,13 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
             if ($run.MvfgContexts -gt 0) { $mvParts += "$($run.MvfgContexts) ctx" }
             $fgParts += "MVFG ($($mvParts -join ', '))"
         }
-        if ($run.XiaohuFgFailRate -gt 0 -or $run.XiaohuFgNoCamRate -gt 0 -or $run.XiaohuFgNoInputsRate -gt 0) {
+        if ($run.XiaohuFgFailRate -gt 0 -or $run.XiaohuFgNoCamRate -gt 0 -or $run.XiaohuFgNoInputsRate -gt 0 -or $run.XiaohuFgVramGuardedRate -gt 0 -or $run.FgVramGuardedWarnCount -gt 0) {
             $diagParts = @()
             if ($run.XiaohuFgFailRate -gt 0) { $diagParts += "fail $($run.XiaohuFgFailRate.ToString('0.00', $inv))/f" }
             if ($run.XiaohuFgNoCamRate -gt 0) { $diagParts += "no-cam $($run.XiaohuFgNoCamRate.ToString('0.00', $inv))/f" }
             if ($run.XiaohuFgNoInputsRate -gt 0) { $diagParts += "no-in $($run.XiaohuFgNoInputsRate.ToString('0.00', $inv))/f" }
+            if ($run.XiaohuFgVramGuardedRate -gt 0) { $diagParts += "vram-guard $($run.XiaohuFgVramGuardedRate.ToString('0.00', $inv))/f" }
+            elseif ($run.FgVramGuardedWarnCount -gt 0) { $diagParts += "vram-guard $($run.FgVramGuardedWarnCount)x" }
             $fgParts += "diag: $($diagParts -join ', ')"
         }
         $effectiveFgDrops = [math]::Max($run.FgDropsTotal, $run.FgSilentDrops)
@@ -2129,6 +2147,28 @@ function Invoke-SelfTest {
             throw "silent VRAM FG drop reporting wrong: $silentRep"
         }
 
+        # Pre-world FG drop gating + skipped_gen/VRAM-headroom parsing + word-boundary redaction test.
+        $flexCtx = New-PrivacyContext @() @('flex')
+        $flexLine = Protect-Text 'FrameGen:  DLSS 2x; Reflex=on+boost; owner flex' $flexCtx
+        if ($flexLine -ne 'FrameGen:  DLSS 2x; Reflex=on+boost; owner <user>') {
+            throw "word-boundary username redaction failed: $flexLine"
+        }
+        $preWorldRows = @(
+            "# console=series-x build=release switches: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_X=2",
+            "$(& $st 5)  INFO xiaohu_gpu::dlssfg: frame generation DLSS 2x: per second 0.0 frames generated by DLSS and 0.0 by FSR, 30.0 presented by it, 30.0 of the title's frames; per frame of the title 0.00 input copies, 1.00 presented as they are for no submitted dispatch, 0.00 for no camera, 0.00 read back at once, 0.00 failed with DLSS and 0.00 with FSR; 0.00 VRAM-headroom guarded, 0.00 resets, 0.00 late, 0.00 dropped, skipped_gen=0",
+            "$(& $st 10)  INFO xiaohu_gpu::host: 55.0 fps, 18.2 ms/frame (3.0 ms preparing: copies 1.0 ms 1.0 MB; 5.0 ms on the GPU; 0.2 ms copying back 0.1 MB), 3200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions",
+            "$(& $st 15)  INFO xiaohu_gpu::dlssfg: frame generation DLSS 2x: per second 55.0 frames generated by DLSS and 0.0 by FSR, 110.0 presented by it, 55.0 of the title's frames; per frame of the title 1.00 input copies, 0.00 presented as they are for no submitted dispatch, 0.00 for no camera, 0.00 read back at once, 0.00 failed with DLSS and 0.00 with FSR; 0.15 VRAM-headroom guarded, 0.00 resets, 0.00 late, 0.00 dropped, skipped_gen=7"
+        )
+        [IO.File]::WriteAllLines($logPath, $preWorldRows, [Text.UTF8Encoding]::new($false))
+        $preRun = Read-RunLog $logPath
+        if ($preRun.FgSilentDrops -ne 0 -or $preRun.XiaohuFgNoInputsRate -ne 0.0 -or $preRun.FgSkippedGenTotal -ne 7 -or [math]::Abs($preRun.XiaohuFgVramGuardedRate - 0.15) -gt 0.001) {
+            throw "pre-world FG gating or skipped_gen/vram-guard parse wrong: drops=$($preRun.FgSilentDrops) noIn=$($preRun.XiaohuFgNoInputsRate) skip=$($preRun.FgSkippedGenTotal) vguard=$($preRun.XiaohuFgVramGuardedRate)"
+        }
+        $preRep = (@(Invoke-Report)) -join "`n"
+        if ($preRep.IndexOf('diag: vram-guard 0.15/f') -lt 0 -or $preRep.IndexOf('gen-frame drops=0 (skipped_gen=7)') -lt 0 -or $preRep.IndexOf('no-in') -ge 0) {
+            throw "pre-world FG report formatting wrong: $preRep"
+        }
+
         # Dual-GPU AMD iGPU + NVIDIA dGPU atomic selection test (Ryzen 9 9955HX3D + RTX 5090 Laptop 24 GB).
         $lcPath = Join-Path $PSScriptRoot 'launch-checks.ps1'
         if (Test-Path -LiteralPath $lcPath -PathType Leaf) {
@@ -2164,6 +2204,18 @@ function Invoke-SelfTest {
             # APU-only handheld/laptop still resolves its Radeon 780M cleanly.
             $apuOnly = @([pscustomobject]@{ Name = 'AMD Radeon(TM) 780M'; DedicatedMB = [int64]4096; DriverVersion = '32.0.21045.29003'; HasMonitor = $true })
             if ((Select-BestCard $apuOnly '' 0).Name -ne 'AMD Radeon(TM) 780M') { throw 'APU-only selection broke' }
+            # Intel Arc discrete (A-series/B-series/Mobile/Pro) vs integrated (Arc Graphics / Iris Xe / UHD).
+            foreach ($arcDisc in @('Intel(R) Arc(TM) A770 Graphics', 'Intel(R) Arc(TM) A770M Graphics', 'Intel(R) Arc(TM) B580 Graphics', 'Intel(R) Arc(TM) Pro A60M Graphics', 'Intel(R) Arc(TM) Pro B60 Graphics', 'Intel(R) Arc(TM) Mobile Graphics')) {
+                if (Test-IntegratedCard $arcDisc) { throw "discrete Intel Arc misclassified as integrated: $arcDisc" }
+            }
+            foreach ($arcInt in @('Intel(R) Arc(TM) Graphics', 'Intel(R) Arc(TM) 140V GPU', 'Intel(R) Iris(R) Xe Graphics', 'Intel(R) UHD Graphics 770')) {
+                if (-not (Test-IntegratedCard $arcInt)) { throw "integrated Intel GPU misclassified as discrete: $arcInt" }
+            }
+            $arcLaptop = @(
+                [pscustomobject]@{ Name = 'Intel(R) Iris(R) Xe Graphics'; DedicatedMB = [int64]2048; DriverVersion = '32.0.101.6078'; HasMonitor = $true },
+                [pscustomobject]@{ Name = 'Intel(R) Arc(TM) Pro A60M Graphics'; DedicatedMB = [int64]8192; DriverVersion = '32.0.101.6078'; HasMonitor = $false }
+            )
+            if ((Select-BestCard $arcLaptop '' 0).Name -ne 'Intel(R) Arc(TM) Pro A60M Graphics') { throw 'Intel Arc Pro dGPU selection broke' }
         } else {
             Write-Host 'note: launch-checks.ps1 absent in this tree; skipped dual-GPU Select-BestCard unit tests'
         }

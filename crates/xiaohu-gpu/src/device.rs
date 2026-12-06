@@ -420,55 +420,246 @@ static FUNCTIONS: Table<160> = {
 };
 
 // ============================================================================
-// Host-side D3D12 device creation (dual-GPU laptop dGPU selection & VRAM tier).
+// Host-side D3D12 device creation (dual-GPU laptop dGPU selection, enhanced
+// barriers multi-adapter retry, adapter metadata, and VRAM tier).
 // ============================================================================
 
 static ACTIVE_ADAPTER: std::sync::OnceLock<dxgi::SelectedAdapterInfo> = std::sync::OnceLock::new();
+static ADAPTER_VENDOR_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ADAPTER_DEVICE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ADAPTER_IS_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAVE_LANE_COUNT_MIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
 
-/// Creates the host D3D12 device on the discrete high-performance adapter
-/// selected by [`dxgi::hardware_adapter_with_luid`] (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`
-/// + discrete-over-iGPU partitioning + `VICTORY_ADAPTER` / `XIAOHU_ADAPTER` override),
-/// falling back to the default adapter only if creation on the selected adapter fails.
+/// PCI vendor ID of the active host GPU adapter (`0` before device creation).
+pub(crate) fn adapter_vendor_id() -> u32 {
+    ADAPTER_VENDOR_ID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// PCI device ID of the active host GPU adapter (`0` before device creation).
+pub(crate) fn adapter_device_id() -> u32 {
+    ADAPTER_DEVICE_ID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the active host GPU adapter is an Intel GPU (`VendorId == 0x8086`).
+pub(crate) fn is_intel_adapter() -> bool {
+    adapter_vendor_id() == 0x8086
+}
+
+/// Whether the active host GPU adapter is a discrete (non-software) NVIDIA GPU (`VendorId == 0x10DE`).
+pub(crate) fn is_discrete_nvidia() -> bool {
+    adapter_vendor_id() == 0x10DE
+        && !ADAPTER_IS_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Minimum wave lane count reported by `D3D12_FEATURE_DATA_D3D12_OPTIONS1` (default `32`).
+#[allow(dead_code)]
+pub(crate) fn wave_lane_count_min() -> u32 {
+    WAVE_LANE_COUNT_MIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Verifies that `device` supports D3D12 enhanced barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`,
+/// `ID3D12Device10`, and `ID3D12GraphicsCommandList7`), allowing multi-adapter startup to skip
+/// incompatible adapters (e.g. an older hybrid iGPU) and retry the next hardware GPU.
+fn check_enhanced_barriers(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+) -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12, ID3D12Device10,
+        ID3D12GraphicsCommandList7,
+    };
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
+    use windows::core::Interface;
+
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: writes `options` of the given size.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+            .is_ok()
+    };
+    if !ok || !options.EnhancedBarriersSupported.as_bool() {
+        return Err(windows::core::Error::new(
+            DXGI_ERROR_UNSUPPORTED,
+            "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported)",
+        ));
+    }
+    device.cast::<ID3D12Device10>()?;
+    crate::allocators::closed_list(crate::allocators::DIRECT, device)?
+        .cast::<ID3D12GraphicsCommandList7>()
+        .map(drop)
+}
+
+/// Records the chosen host adapter's vendor/device/software metadata and queries
+/// `D3D12_FEATURE_DATA_D3D12_OPTIONS1.WaveLaneCountMin`, forwarding the minimum
+/// lane count to `xiaohu_shader::emit::set_wave_lane_count_min`.
+fn record_adapter_metadata(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    adapter: Option<&windows::Win32::Graphics::Dxgi::IDXGIAdapter1>,
+) -> (u32, u32, u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+
+    let (mut vendor_id, mut device_id, mut is_software) = (0u32, 0u32, false);
+    if let Some(adapter) = adapter
+        // SAFETY: plain DXGI descriptor query on a live adapter.
+        && let Ok(desc) = unsafe { adapter.GetDesc1() }
+    {
+        vendor_id = desc.VendorId;
+        device_id = desc.DeviceId;
+        is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+    }
+    ADAPTER_VENDOR_ID.store(vendor_id, Relaxed);
+    ADAPTER_DEVICE_ID.store(device_id, Relaxed);
+    ADAPTER_IS_SOFTWARE.store(is_software, Relaxed);
+
+    let mut options1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: plain D3D12 feature query into `options1`.
+    let min_lanes = if unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut options1).cast(),
+                size_of_val(&options1) as u32,
+            )
+            .is_ok()
+    } && options1.WaveLaneCountMin > 0
+    {
+        options1.WaveLaneCountMin
+    } else {
+        32
+    };
+    WAVE_LANE_COUNT_MIN.store(min_lanes, Relaxed);
+    xiaohu_shader::emit::set_wave_lane_count_min(min_lanes);
+    (vendor_id, device_id, min_lanes)
+}
+
+/// Creates the host D3D12 device on the highest-priority hardware adapter from
+/// [`dxgi::ranked_hardware_adapters`] that supports D3D12 enhanced barriers
+/// (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` + discrete-over-iGPU partitioning +
+/// `VICTORY_ADAPTER` / `XIAOHU_ADAPTER` override). On hybrid/multi-GPU systems,
+/// adapters lacking `EnhancedBarriersSupported` are skipped so the next capable
+/// hardware adapter is tried instead of failing startup. Falls back to the
+/// default D3D12 adapter only if no enumerated hardware adapter succeeds.
 pub fn create_host_device() -> windows::core::Result<(
     windows::Win32::Graphics::Direct3D12::ID3D12Device,
     Option<dxgi::SelectedAdapterInfo>,
 )> {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1,
+        IDXGIFactory4,
+    };
 
     let mut device: Option<ID3D12Device> = None;
     let mut info: Option<dxgi::SelectedAdapterInfo> = None;
+    let mut last_err: Option<windows::core::Error> = None;
 
-    // SAFETY: D3D12CreateDevice with a valid DXGI adapter (or None for fallback).
+    // SAFETY: D3D12CreateDevice with valid DXGI adapters (or None for fallback).
     unsafe {
-        if let Some((adapter, name, own_bytes, luid)) = dxgi::hardware_adapter_with_luid() {
-            match D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
-                Ok(()) => {
-                    let selected = dxgi::SelectedAdapterInfo::from_parts(name, own_bytes, luid);
-                    let override_active = dxgi::adapter_override().is_some();
-                    tracing::info!(
-                        adapter = %selected.name,
-                        own_memory_mb = selected.dedicated_mb(),
-                        vram_tier = selected.tier.label(),
-                        recommended_fg_cap = selected.tier.recommended_fg_cap(),
-                        override_active,
-                        "Xiaohu host device: created on high-performance adapter (VICTORY_ADAPTER / XIAOHU_ADAPTER overrides)"
-                    );
-                    let _ = ACTIVE_ADAPTER.set(selected.clone());
-                    info = Some(selected);
-                }
+        for sel in dxgi::ranked_hardware_adapters() {
+            let desc = sel.adapter.GetDesc1().ok();
+            if let Some(ref d) = desc
+                && (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
+            {
+                continue;
+            }
+            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
+            let dev_id = desc.as_ref().map_or(0, |d| d.DeviceId);
+            let mut candidate: Option<ID3D12Device> = None;
+            let created = D3D12CreateDevice(&sel.adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate)
+                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
+            match created {
+                Ok(dev) => match check_enhanced_barriers(&dev) {
+                    Ok(()) => {
+                        let (_, _, min_lanes) = record_adapter_metadata(&dev, Some(&sel.adapter));
+                        let selected = dxgi::SelectedAdapterInfo::from_parts(
+                            sel.name,
+                            sel.dedicated_bytes,
+                            sel.luid,
+                        );
+                        let override_active = dxgi::adapter_override().is_some();
+                        tracing::info!(
+                            adapter = %selected.name,
+                            vendor = format_args!("{vendor:#06x}"),
+                            device = format_args!("{dev_id:#06x}"),
+                            own_memory_mb = selected.dedicated_mb(),
+                            vram_tier = selected.tier.label(),
+                            recommended_fg_cap = selected.tier.recommended_fg_cap(),
+                            wave_lane_count_min = min_lanes,
+                            override_active,
+                            "Xiaohu host device: created on high-performance adapter (VICTORY_ADAPTER / XIAOHU_ADAPTER overrides)"
+                        );
+                        let _ = ACTIVE_ADAPTER.set(selected.clone());
+                        info = Some(selected);
+                        device = Some(dev);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::info!(
+                            adapter = %sel.name,
+                            vendor = format_args!("{vendor:#06x}"),
+                            vram_mb = sel.dedicated_bytes >> 20,
+                            error = %e,
+                            "Xiaohu host device: skipping adapter without enhanced barriers"
+                        );
+                        last_err = Some(e);
+                    }
+                },
                 Err(e) => {
                     tracing::warn!(
-                        adapter = %name,
+                        adapter = %sel.name,
+                        vendor = format_args!("{vendor:#06x}"),
+                        vram_mb = sel.dedicated_bytes >> 20,
                         error = %e,
-                        "Xiaohu host device: D3D12CreateDevice on selected adapter failed; falling back to default"
+                        "Xiaohu host device: skipping adapter (D3D12CreateDevice failed)"
                     );
+                    last_err = Some(e);
                 }
             }
         }
         if device.is_none() {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            tracing::info!("Xiaohu host device: created on default D3D12 adapter");
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
+                .map_err(|e| last_err.clone().unwrap_or(e))?;
+            let dev = device
+                .as_ref()
+                .ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
+            check_enhanced_barriers(dev).map_err(|e| last_err.unwrap_or(e))?;
+            let fallback_adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(dev.GetAdapterLuid()))
+                .ok();
+            let (vendor, dev_id, min_lanes) =
+                record_adapter_metadata(dev, fallback_adapter.as_ref());
+            if let Some(ref adapter) = fallback_adapter
+                && let Ok(desc) = adapter.GetDesc1()
+            {
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..end]);
+                let selected = dxgi::SelectedAdapterInfo::from_parts(
+                    name,
+                    desc.DedicatedVideoMemory as u64,
+                    desc.AdapterLuid,
+                );
+                let _ = ACTIVE_ADAPTER.set(selected.clone());
+                info = Some(selected);
+            }
+            tracing::info!(
+                vendor = format_args!("{vendor:#06x}"),
+                device = format_args!("{dev_id:#06x}"),
+                wave_lane_count_min = min_lanes,
+                "Xiaohu host device: created on default D3D12 adapter"
+            );
         }
     }
 

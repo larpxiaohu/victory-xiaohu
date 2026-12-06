@@ -38,13 +38,25 @@ struct WriteJob {
     bytes: Vec<u8>,
 }
 
+/// Scales the per-shard translated shader writer channel bound by host
+/// physical RAM: `64` on `<20 GiB` hosts, `256` otherwise.
+fn resolve_shader_writer_channel_bound(total_phys: Option<u64>) -> usize {
+    match total_phys {
+        Some(total) if total > 0 && total < (20 << 30) => 64,
+        _ => 256,
+    }
+}
+
 fn shader_writers() -> &'static [Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRITER_SHARDS] {
     static WRITERS: OnceLock<[Option<Mutex<SyncSender<WriteJob>>>; SHADER_WRITER_SHARDS]> =
         OnceLock::new();
     WRITERS.get_or_init(|| {
+        let bound = resolve_shader_writer_channel_bound(
+            crate::pipeline::host_memory_status().map(|(total, _, _)| total),
+        );
         std::array::from_fn(|shard| {
             // Bounded queue prevents unbounded RAM buildup during cold preloads.
-            let (tx, rx) = sync_channel::<WriteJob>(256);
+            let (tx, rx) = sync_channel::<WriteJob>(bound);
             let spawned = std::thread::Builder::new()
                 .name(format!("xiaohu-shader-cache-{shard}"))
                 .spawn(move || {
@@ -533,4 +545,21 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_writer_channel_bound_scales_with_ram() {
+        let gib = 1u64 << 30;
+        assert_eq!(resolve_shader_writer_channel_bound(Some(16 * gib)), 64);
+        assert_eq!(resolve_shader_writer_channel_bound(Some(19 * gib)), 64);
+        assert_eq!(resolve_shader_writer_channel_bound(Some(20 * gib)), 256);
+        assert_eq!(resolve_shader_writer_channel_bound(Some(32 * gib)), 256);
+        assert_eq!(resolve_shader_writer_channel_bound(Some(64 * gib)), 256);
+        assert_eq!(resolve_shader_writer_channel_bound(None), 256);
+        assert_eq!(resolve_shader_writer_channel_bound(Some(0)), 256);
+    }
 }

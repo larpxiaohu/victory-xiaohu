@@ -822,6 +822,55 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Physical RAM threshold below which `XMemAllocatePhysicalPages` defaults to
+/// lazy `SEC_RESERVE` (committing pages on first map/write via `commit()`) so
+/// 16 GB hosts avoid 6+ GiB upfront commit charges and pagefile thrash.
+const LAZY_COMMIT_UNDER_RAM: u64 = 20 << 30;
+
+fn parse_lazy_commit(raw: Option<&str>, total_phys_bytes: u64) -> bool {
+    if let Some(v) = raw {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("0")
+            || t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("false")
+        {
+            return false;
+        }
+        if t.eq_ignore_ascii_case("1")
+            || t.eq_ignore_ascii_case("on")
+            || t.eq_ignore_ascii_case("true")
+        {
+            return true;
+        }
+    }
+    total_phys_bytes > 0 && total_phys_bytes < LAZY_COMMIT_UNDER_RAM
+}
+
+fn lazy_commit_on_low_ram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let env_raw = std::env::var("XIAOHU_LAZY_COMMIT")
+            .ok()
+            .or_else(|| std::env::var("VICTORY_LAZY_COMMIT").ok());
+        // SAFETY: zero-initialized PERFORMANCE_INFORMATION with cb set.
+        let mut perf: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+        perf.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+        let total_phys = if unsafe { K32GetPerformanceInfo(&mut perf, perf.cb) } != 0 {
+            (perf.PhysicalTotal as u64).saturating_mul(perf.PageSize as u64)
+        } else {
+            0
+        };
+        let on = parse_lazy_commit(env_raw.as_deref(), total_phys);
+        if on {
+            tracing::info!(
+                total_ram_mb = total_phys >> 20,
+                "xmem: lazy SEC_RESERVE enabled for physical page sections on <20 GiB RAM (XIAOHU_LAZY_COMMIT=0 disables)"
+            );
+        }
+        on
+    })
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -856,9 +905,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let lazy = pool || lazy_commit_on_low_ram();
+    let mut handle = if lazy { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !lazy && !handle.is_null();
+    if !whole && !lazy {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1558,8 +1608,61 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
+/// How [`XMemGetWorkingSetStatistics`] reports `title_used`
+/// (`VICTORY_TITLE_MEMORY` / `XIAOHU_TITLE_MEMORY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitleMemoryMode {
+    /// Default: process commit clamped to 85% of `title_limit` so host-side
+    /// copies, translated shaders, and driver allocations never trick the
+    /// title into OOM self-breakpoints or streaming starvation.
+    Capped,
+    /// `process`: report raw process-wide `PagefileUsage` commit.
+    Process,
+}
+
+fn parse_title_memory_mode(raw: Option<&str>) -> TitleMemoryMode {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("process") => TitleMemoryMode::Process,
+        _ => TitleMemoryMode::Capped,
+    }
+}
+
+fn title_memory_mode() -> TitleMemoryMode {
+    static MODE: OnceLock<TitleMemoryMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_TITLE_MEMORY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("XIAOHU_TITLE_MEMORY")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let mode = parse_title_memory_mode(raw.as_deref());
+        if mode == TitleMemoryMode::Process {
+            tracing::info!(
+                "title memory: reporting raw process commit (VICTORY_TITLE_MEMORY / XIAOHU_TITLE_MEMORY=process)"
+            );
+        }
+        mode
+    })
+}
+
+/// Computes `WorkingSet::title_used` from process-wide commit `raw_commit` and
+/// the title's `limit`: capped to 85% of `limit` by default, or `raw_commit`
+/// unchanged when `TitleMemoryMode::Process` is selected.
+fn clamped_title_used(raw_commit: usize, limit: usize, mode: TitleMemoryMode) -> usize {
+    match mode {
+        TitleMemoryMode::Process => raw_commit,
+        TitleMemoryMode::Capped => raw_commit.min(limit / 100 * 85),
+    }
+}
+
+/// The title's budget and reported commit usage. Process-wide commit includes
+/// host-side copies, translated shaders, and driver memory (25-70 GB in long
+/// runs), so `title_used` is clamped to 85% of `title_limit` unless
+/// `XIAOHU_TITLE_MEMORY=process` or `VICTORY_TITLE_MEMORY=process` is set.
+/// No tools memory: a retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -1574,20 +1677,17 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = xiaohu_gpu::console::current().title_memory();
+    let title_limit = (gpu_optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Relaxed));
+    let raw_commit = counters.PagefileUsage;
+    let title_used = clamped_title_used(raw_commit, title_limit, title_memory_mode());
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in one run's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // Logged on the first query and every 1,024th thereafter so runs show both
+    // the capped value returned to the title and the raw process-wide commit.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -1596,6 +1696,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            raw_commit_mb = raw_commit >> 20,
             "title memory: the title asked how much it uses"
         );
     }
@@ -1697,5 +1798,35 @@ mod tests {
         assert!(b as usize >= at + 8 * M2 || (b as usize) + 8 * M2 <= at, "{b:p} overlaps {a:p}");
         release(b);
         release(a);
+    }
+
+    #[test]
+    fn title_used_clamps_to_85_percent_unless_process_mode() {
+        let limit = 13_824usize << 20;
+        let cap = limit / 100 * 85;
+        let under = 6_000usize << 20;
+        let over = 32_000usize << 20;
+
+        // Default capped mode: values above 85% clamp to 85%; values below pass through.
+        assert_eq!(clamped_title_used(over, limit, TitleMemoryMode::Capped), cap);
+        assert_eq!(clamped_title_used(cap, limit, TitleMemoryMode::Capped), cap);
+        assert_eq!(clamped_title_used(under, limit, TitleMemoryMode::Capped), under);
+
+        // Explicit `process` mode always reports raw process commit.
+        assert_eq!(clamped_title_used(over, limit, TitleMemoryMode::Process), over);
+        assert_eq!(clamped_title_used(under, limit, TitleMemoryMode::Process), under);
+
+        // Environment parser defaults to Capped and honors `process` case-insensitively.
+        assert_eq!(parse_title_memory_mode(None), TitleMemoryMode::Capped);
+        assert_eq!(parse_title_memory_mode(Some("")), TitleMemoryMode::Capped);
+        assert_eq!(parse_title_memory_mode(Some("capped")), TitleMemoryMode::Capped);
+        assert_eq!(parse_title_memory_mode(Some("process")), TitleMemoryMode::Process);
+        assert_eq!(parse_title_memory_mode(Some(" PROCESS ")), TitleMemoryMode::Process);
+
+        // Lazy SEC_RESERVE activates automatically on <20 GiB hosts and honors opt-out/opt-in.
+        assert!(parse_lazy_commit(None, 16 << 30));
+        assert!(!parse_lazy_commit(None, 32 << 30));
+        assert!(!parse_lazy_commit(Some("0"), 16 << 30));
+        assert!(parse_lazy_commit(Some("1"), 32 << 30));
     }
 }

@@ -212,7 +212,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let parked = unspill(&mut list, &leaders, wave64, lanes, vgprs);
+    let parked = unspill(&mut list, &leaders, &flows, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -309,10 +309,15 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// A register pair parked in two neighbouring lanes (a lane mask, a 64-bit
 /// address) moves as a pair (`s_mov_b64`) when every save and every restore
 /// of the two lanes come together, so a parked lane mask comes back as the
-/// mask it is; otherwise its halves come back as two scalars.
+/// mask it is; otherwise its halves come back as two scalars. A lane that holds
+/// other scalars elsewhere (reused spill lanes) has such pairs all the same,
+/// one by one: a save of a pair into two lanes and the restores that read
+/// exactly that save, with no write to the lanes on the way ([`site_pairs`];
+/// upstream PR #432, GPL-3.0-or-later).
 fn unspill(
     list: &mut [gfx10::Instruction],
     leaders: &[usize],
+    flows: &[Flow],
     wave64: bool,
     lanes: u8,
     vgprs: u16,
@@ -348,7 +353,7 @@ fn unspill(
     let mut stores = [false; 256];
     let mut other = [false; 256];
     let mut used = [false; 128];
-    let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
+    let mut parks: Vec<Option<Park>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     for inst in list.iter() {
@@ -490,15 +495,40 @@ fn unspill(
         free[c] = !used[c];
     }
     free[past..255].fill(true);
+    let take_pair = |free: &mut [bool; 256]| {
+        let c = (108..123)
+            .chain((0..104).rev())
+            .chain(past..254)
+            .find(|&c| free[c] && free[c + 1])?;
+        (free[c], free[c + 1]) = (false, false);
+        Some(c as u8)
+    };
     let mut codes: Vec<((u8, u32), u8)> = Vec::new();
     for &(reg, lane) in &pairs {
-        let at = (108..123).chain((0..104).rev()).chain(past..254).find(|&c| free[c] && free[c + 1]);
         // Not enough spare codes: leave the program as it is.
-        let Some(c) = at else { return Vec::new() };
-        (free[c], free[c + 1]) = (false, false);
-        codes.push(((reg, lane), c as u8));
-        codes.push(((reg, lane + 1), c as u8 + 1));
+        let Some(c) = take_pair(&mut free) else {
+            return Vec::new();
+        };
+        codes.push(((reg, lane), c));
+        codes.push(((reg, lane + 1), c + 1));
     }
+    let graph = BlockGraph::new(list, leaders, flows);
+    let candidates: Vec<(u8, u32)> = slots
+        .iter()
+        .copied()
+        .filter(|&(reg, lane)| {
+            let near = [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
+            wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
+        })
+        .collect();
+    let mut webs = site_webs(&candidates, &parks, &partner, &graph);
+    for web in &mut webs {
+        let Some(c) = take_pair(&mut free) else {
+            return Vec::new();
+        };
+        web.code = c;
+    }
+    let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
     for &slot in &slots {
         if codes.iter().any(|c| c.0 == slot) {
             continue;
@@ -523,11 +553,15 @@ fn unspill(
     let field = |code: u8| if code < PARKED { u32::from(code) } else { 0 };
     let mov = |wide: bool, dst: u8, src: u8| 0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src);
     const NOP: u32 = 0xBF80_0000;
-    let mut edits: Vec<(usize, Option<(bool, u8, u8)>)> = Vec::new();
+    let mut edits: Vec<(usize, Option<(bool, u8, u8)>)> =
+        webs.iter().flat_map(|w| w.edits(&parks)).collect();
     for i in 0..list.len() {
         let Some((save, reg, code, lane)) = parks[i] else {
             continue;
         };
+        if in_web.contains(&i) {
+            continue;
+        }
         let Some(slot) = code_of(reg, lane) else { return Vec::new() };
         if pairs.contains(&(reg, lane)) {
             let Some(j) = partner(i) else { return Vec::new() };
@@ -556,6 +590,289 @@ fn unspill(
     }
     moves.sort_unstable();
     moves
+}
+
+/// `v_writelane_b32` / `v_readlane_b32` of a parked scalar, as [`unspill`] reads it:
+/// (save, VGPR, scalar code, lane).
+type Park = (bool, u8, u8, u32);
+
+/// A pair of scalars saved into two lanes at some sites and restored from them at others,
+/// and nothing else of those lanes' content touches (see [`site_pairs`]). Its sites, as
+/// instruction indices: each save or restore of the first lane with the one of the second.
+#[derive(Debug)]
+struct WebPair {
+    saves: Vec<(usize, usize)>,
+    restores: Vec<(usize, usize)>,
+    /// The scalar code the pair is parked in, with the one after it.
+    code: u8,
+}
+
+impl WebPair {
+    fn sites(&self) -> impl Iterator<Item = usize> + '_ {
+        self.saves
+            .iter()
+            .chain(&self.restores)
+            .flat_map(|&(a, b)| [a, b])
+    }
+
+    /// The pair moves that stand for its sites, and the no-ops that take the other halves'
+    /// places: a save moves the pair where its second half is saved, a restore where its
+    /// first half is restored.
+    fn edits(&self, parks: &[Option<Park>]) -> Vec<(usize, Option<(bool, u8, u8)>)> {
+        let code_of = |i: usize| parks[i].map_or(0, |p| p.2);
+        let mut edits = Vec::new();
+        for &(first, second) in &self.saves {
+            edits.push((second, Some((true, self.code, code_of(first)))));
+            edits.push((first, None));
+        }
+        for &(first, second) in &self.restores {
+            edits.push((first, Some((true, code_of(first), self.code))));
+            edits.push((second, None));
+        }
+        edits
+    }
+}
+
+/// The blocks of the decoded code, as `build` cuts it: each instruction's block (an index into
+/// the leaders) and each block's successors.
+struct BlockGraph {
+    block_of: Vec<usize>,
+    succ: Vec<Vec<usize>>,
+}
+
+impl BlockGraph {
+    fn new(list: &[gfx10::Instruction], leaders: &[usize], flows: &[Flow]) -> Self {
+        let block_of: Vec<usize> = list
+            .iter()
+            .map(|i| leaders.partition_point(|&l| l <= i.offset) - 1)
+            .collect();
+        let mut succ = vec![Vec::new(); leaders.len()];
+        let block_at = |offset: usize| leaders.binary_search(&offset).ok();
+        for (i, flow) in flows.iter().enumerate() {
+            let b = block_of[i];
+            let fall = block_of.get(i + 1).copied();
+            if fall == Some(b) {
+                continue;
+            }
+            match *flow {
+                Flow::Next => succ[b].extend(fall),
+                Flow::Jump(t) => succ[b].extend(block_at(t)),
+                Flow::Branch(t) => {
+                    succ[b].extend(block_at(t));
+                    succ[b].extend(fall);
+                }
+                Flow::Stop => {}
+            }
+        }
+        Self { block_of, succ }
+    }
+}
+
+/// The saves (bit k for the k-th, `entry` for none) that can reach the start of each block,
+/// when the block `b` leaves only `last_save[b]` if it saves at all.
+fn reach_blocks(graph: &BlockGraph, last_save: &[Option<u64>], entry: u64) -> Vec<u64> {
+    let mut reach = vec![0u64; graph.succ.len()];
+    reach[0] = entry;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, succ) in graph.succ.iter().enumerate() {
+            let out = last_save[b].unwrap_or(reach[b]);
+            for &s in succ {
+                let seen = reach[s];
+                reach[s] |= out;
+                changed |= reach[s] != seen;
+            }
+        }
+    }
+    reach
+}
+
+/// For each restore of the parked `slot` (VGPR, lane), the saves that can reach it: `None`
+/// for the program's entry, where the lane holds nothing. Gives up (`None`) on a lane saved
+/// too often for the sets to be bit masks.
+fn reaching_saves(
+    parks: &[Option<Park>],
+    graph: &BlockGraph,
+    slot: (u8, u32),
+) -> Option<Vec<(usize, Vec<Option<usize>>)>> {
+    let here = |i: usize| parks[i].filter(|p| (p.1, p.3) == slot);
+    let saves: Vec<usize> = (0..parks.len())
+        .filter(|&i| here(i).is_some_and(|p| p.0))
+        .collect();
+    if saves.len() >= 63 {
+        return None;
+    }
+    let mut last_save: Vec<Option<u64>> = vec![None; graph.succ.len()];
+    for (k, &i) in saves.iter().enumerate() {
+        last_save[graph.block_of[i]] = Some(1 << k);
+    }
+    let reach = reach_blocks(graph, &last_save, 1 << saves.len());
+    let restores = (0..parks.len()).filter(|&i| here(i).is_some_and(|p| !p.0));
+    Some(
+        restores
+            .map(|r| {
+                let b = graph.block_of[r];
+                let mut before = saves
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &i)| graph.block_of[i] == b && i < r);
+                let bits = before.next_back().map_or(reach[b], |(k, _)| 1 << k);
+                let defs = (0..=saves.len()).filter(|k| bits >> k & 1 != 0);
+                (r, defs.map(|k| saves.get(k).copied()).collect())
+            })
+            .collect(),
+    )
+}
+
+fn root_of(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+/// The pairs of every candidate lane pair (VGPR, lower lane), none sharing a site with an
+/// earlier one.
+fn site_webs(
+    candidates: &[(u8, u32)],
+    parks: &[Option<Park>],
+    partner: &dyn Fn(usize) -> Option<usize>,
+    graph: &BlockGraph,
+) -> Vec<WebPair> {
+    let mut webs: Vec<WebPair> = Vec::new();
+    for &candidate in candidates {
+        let claimed: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
+        let fresh = site_pairs(parks, partner, graph, candidate)
+            .into_iter()
+            .filter(|web| !web.sites().any(|i| claimed.contains(&i)));
+        webs.extend(fresh);
+    }
+    webs
+}
+
+/// Whether each restore pair (first, second) reads exactly the saves that go with the saves
+/// its first restore reads: `reaching` gives the saves each restore can see.
+fn restores_read_their_pair(
+    restores: &[(usize, usize)],
+    reaching: &[(usize, Vec<Option<usize>>)],
+    partner: &dyn Fn(usize) -> Option<usize>,
+) -> bool {
+    let reads = |i: usize| -> Vec<Option<usize>> {
+        let mut saves = reaching
+            .iter()
+            .find(|r| r.0 == i)
+            .map_or_else(Vec::new, |r| r.1.clone());
+        saves.sort_unstable();
+        saves
+    };
+    restores.iter().all(|&(first, second)| {
+        let mut want: Vec<Option<usize>> =
+            reads(first).iter().map(|d| d.and_then(partner)).collect();
+        want.sort_unstable();
+        want == reads(second)
+    })
+}
+
+/// The pairs (see [`WebPair`]) parked in the lanes `lane` and `lane + 1` of a VGPR that
+/// `unspill` can move as one 64-bit register though the lanes hold other scalars at other
+/// places (upstream PR #432, GPL-3.0-or-later).
+fn site_pairs(
+    parks: &[Option<Park>],
+    partner: &dyn Fn(usize) -> Option<usize>,
+    graph: &BlockGraph,
+    (reg, lane): (u8, u32),
+) -> Vec<WebPair> {
+    let in_lane = |i: usize, l: u32| parks[i].is_some_and(|p| p.1 == reg && p.3 == l);
+    let sites: Vec<usize> = (0..parks.len())
+        .filter(|&i| in_lane(i, lane) || in_lane(i, lane + 1))
+        .collect();
+    let at = |i: usize| sites.binary_search(&i).expect("a site of the lanes");
+    let is_save = |i: usize| parks[i].is_some_and(|p| p.0);
+    let mut parent: Vec<usize> = (0..sites.len()).collect();
+    let mut broken = vec![false; sites.len()];
+    let join = |parent: &mut [usize], a: usize, b: usize| {
+        let (a, b) = (root_of(parent, at(a)), root_of(parent, at(b)));
+        parent[a] = b;
+    };
+    let mut partners = Vec::new();
+    for &i in sites.iter().filter(|&&i| in_lane(i, lane)) {
+        match partner(i) {
+            Some(j) => {
+                join(&mut parent, i, j);
+                partners.push(j);
+            }
+            None => broken[at(i)] = true,
+        }
+    }
+    for &j in sites
+        .iter()
+        .filter(|&&j| in_lane(j, lane + 1) && !partners.contains(&j))
+    {
+        broken[at(j)] = true;
+    }
+    let mut reaching: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
+    for l in [lane, lane + 1] {
+        let Some(found) = reaching_saves(parks, graph, (reg, l)) else {
+            return Vec::new();
+        };
+        reaching.extend(found);
+    }
+    for (r, defs) in &reaching {
+        for def in defs {
+            match def {
+                Some(d) => join(&mut parent, *r, *d),
+                None => broken[at(*r)] = true,
+            }
+        }
+    }
+    let mut components: Vec<usize> = (0..sites.len()).map(|k| root_of(&mut parent, k)).collect();
+    components.sort_unstable();
+    components.dedup();
+    let mut webs = Vec::new();
+    for component in components {
+        let members: Vec<usize> = sites
+            .iter()
+            .copied()
+            .filter(|&i| root_of(&mut parent, at(i)) == component)
+            .collect();
+        if members.iter().any(|&i| broken[at(i)]) {
+            continue;
+        }
+        let (saves, restores): (Vec<usize>, Vec<usize>) = members
+            .iter()
+            .copied()
+            .filter(|&i| in_lane(i, lane))
+            .partition(|&i| is_save(i));
+        let (upper_saves, upper_restores): (Vec<usize>, Vec<usize>) = members
+            .iter()
+            .copied()
+            .filter(|&i| in_lane(i, lane + 1))
+            .partition(|&i| is_save(i));
+        if saves.is_empty()
+            || restores.is_empty()
+            || saves.len() != upper_saves.len()
+            || restores.len() != upper_restores.len()
+        {
+            continue;
+        }
+        let pairs = |sites: &[usize]| -> Vec<(usize, usize)> {
+            sites
+                .iter()
+                .filter_map(|&i| Some((i, partner(i)?)))
+                .collect()
+        };
+        let restores = pairs(&restores);
+        if restores_read_their_pair(&restores, &reaching, partner) {
+            webs.push(WebPair {
+                saves: pairs(&saves),
+                restores,
+                code: 0,
+            });
+        }
+    }
+    webs
 }
 
 /// Rename register reads and writes after changing edges in a reducible graph.
@@ -721,39 +1038,30 @@ pub(crate) fn thread_edges(
 /// wave has a lane left, and a wave that has none loads and stores nothing
 /// behind it and leaves every loop at its next test ([`ways`]). A branch
 /// whose region that cannot be done for is not left out ([`unfit`]).
+/// A program too long for the branch to reach its end has the other form of the same
+/// early-out: `s_cbranch_execnz` over a far jump to that end ([`early_out_continuation`];
+/// upstream PR #432, GPL-3.0-or-later). That one has no mark: the instruction goes.
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     let which = (0..p.blocks.len())
-        .filter(|&b| {
-            matches!(p.blocks[b].exit, Exit::Branch { taken, .. } if ends(taken))
-                && p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
-        })
+        .filter_map(|b| Some((b, early_out_continuation(p, b)?)))
         .collect();
     strip(p, which)
 }
 
-/// `p` with the branches closing the blocks of `which` (all `s_cbranch_execz`) left out:
-/// each block goes on to what followed the branch, and keeps the instruction as the mark
-/// of where a wave would have left ([`left`]). Branches that turn out [`unfit`] are put
-/// back, until none is. `None` if no branch is left out.
-fn strip(p: &Program, mut which: Vec<usize>) -> Option<Program> {
+/// `p` with the branches closing the blocks of `which` left out (each with the block it
+/// goes on to): an `s_cbranch_execz` keeps its instruction as the mark of where a wave would
+/// have left ([`left`]); the other branch (an `s_cbranch_execnz` over a far jump, see
+/// [`early_out_continuation`]) has no mark and goes. Branches that turn out [`unfit`] are
+/// put back, until none is. `None` if no branch is left out.
+fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
     loop {
         if which.is_empty() {
             return None;
         }
         let mut blocks = p.blocks.clone();
-        for &b in &which {
-            if let Exit::Branch { not_taken, .. } = blocks[b].exit {
-                blocks[b].exit = Exit::Jump(not_taken);
-                // (without the repair the instruction goes, as it always did)
-                if !gone_on() {
-                    blocks[b].insts.pop();
-                }
-            }
+        for &(b, next) in &which {
+            leave_out(p, &mut blocks, b, next);
         }
         for block in &mut blocks {
             block.phis.clear();
@@ -770,10 +1078,28 @@ fn strip(p: &Program, mut which: Vec<usize>) -> Option<Program> {
         }
         let mark = |b: usize| p.blocks[b].insts.last().map(|i| i.machine.offset);
         let before = which.len();
-        which.retain(|&b| mark(b).is_none_or(|m| !bad.contains(&m)));
+        which.retain(|&(b, _)| mark(b).is_none_or(|m| !bad.contains(&m)));
         if which.len() == before {
             return None;
         }
+    }
+}
+
+/// Leaves out the branch that closes block `b` of `p`: the block goes on to `next`. The
+/// instruction goes, unless it is a mark ([`is_mark`]) of a program that keeps them
+/// ([`gone_on`]). The far jump of an `s_cbranch_execnz` early-out that no one reaches now
+/// is emptied, for its values are the program's before.
+fn leave_out(p: &Program, blocks: &mut [Block], b: usize, next: usize) {
+    blocks[b].exit = Exit::Jump(next);
+    if !gone_on() || !is_mark(p, b) {
+        blocks[b].insts.pop();
+    }
+    if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
+        && next == taken
+        && p.blocks[not_taken].preds == [b]
+    {
+        blocks[not_taken].insts.clear();
+        blocks[not_taken].exit = Exit::End;
     }
 }
 
@@ -801,7 +1127,7 @@ pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
 
 /// Whether [`without_skips`] omits the cautious `reads_lanes && any_cycle` stall
 /// guard while keeping the strict `decided_cycle` guard intact ([`with_stall_guard_off`]).
-fn stall_guard_off() -> bool {
+pub(crate) fn stall_guard_off() -> bool {
     STALL_GUARD_OFF.get()
 }
 
@@ -1020,6 +1346,53 @@ fn unfit(p: &Program) -> Vec<usize> {
     bad
 }
 
+/// Whether block `b` ends in an `s_cbranch_execz`, which a stripped form that leaves it out
+/// keeps as the mark of where a wave would have left ([`left`]).
+fn is_mark(p: &Program, b: usize) -> bool {
+    p.blocks[b]
+        .insts
+        .last()
+        .is_some_and(|i| i.name() == "s_cbranch_execz")
+}
+
+/// Whether block `b` only ends the program.
+fn ends_program(p: &Program, b: usize) -> bool {
+    p.blocks[b].exit == Exit::End
+        && p.blocks[b]
+            .insts
+            .iter()
+            .all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+}
+
+/// Whether block `b` is the far jump of a console branch whose target is too far for the
+/// branch's 16-bit offset (`s_getpc_b64`, an address added to it, `s_setpc_b64`) to a block
+/// that only ends the program. Code that does any work on the way stays what it is.
+fn far_jump_to_end(p: &Program, b: usize) -> bool {
+    let block = &p.blocks[b];
+    matches!(block.exit, Exit::Jump(target) if ends_program(p, target))
+        && block.insts.iter().all(|i| {
+            matches!(
+                i.name(),
+                "s_getpc_b64" | "s_add_u32" | "s_addc_u32" | "s_setpc_b64"
+            )
+        })
+}
+
+/// Where the lanes that stay go when block `b` ends in an early-out: `s_cbranch_execz` to a
+/// block that only ends the program, or `s_cbranch_execnz` whose other way is a far jump to
+/// such a block (a program too long for the branch to reach its end). Upstream PR #432,
+/// GPL-3.0-or-later.
+fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
+    let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+        return None;
+    };
+    match p.blocks[b].insts.last()?.name() {
+        "s_cbranch_execz" if ends_program(p, taken) => Some(not_taken),
+        "s_cbranch_execnz" if far_jump_to_end(p, not_taken) => Some(taken),
+        _ => None,
+    }
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -1036,17 +1409,15 @@ fn unfit(p: &Program) -> Vec<usize> {
 ///
 /// `deep` looks closer at what the code after the branch can see. A scalar the region moves
 /// away and back (the compiler parks scalars in VGPR lanes around a branch and takes them
-/// back before the join, `unspill`) is the value it copies; a join nothing reads shows no
-/// one the difference (a restore of EXEC that the next one overwrites reads nothing); and
-/// the join may have other ways in (an inner branch that ends together with an outer one).
+/// back before the join, `unspill`) is the value it copies, and so is a scalar phi whose
+/// arguments all come to one value (a join of branches that left it alone); a join nothing
+/// reads shows no one the difference (a restore of EXEC that the next one overwrites reads
+/// nothing); and the join may have other ways in (an inner branch that ends together with an
+/// outer one).
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     let max_val = p
         .inputs
         .iter()
@@ -1115,12 +1486,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         }
     }
-    let root = |mut v: Value| {
-        while deep && let Some(&c) = copy.get(&v) {
-            v = c;
-        }
-        v
-    };
+    if deep {
+        copy_through_phis(p, &mut copy);
+    }
+    let root = |v: Value| if deep { follow(&copy, v) } else { v };
     // Port of Darner water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
     // keep `s_cbranch_execz` skips whose skipped region contains a loop that never ends
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
@@ -1353,15 +1722,60 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         Some(inside)
     };
     let which = (0..n)
-        .filter(|&b| {
+        .filter_map(|b| {
             let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
-                return false;
+                return None;
             };
-            p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
-                && (ends(taken) || skipped(b, taken, not_taken).is_some())
+            let skip = || is_mark(p, b) && skipped(b, taken, not_taken).is_some();
+            let next = early_out_continuation(p, b).or_else(|| skip().then_some(not_taken))?;
+            Some((b, next))
         })
         .collect();
     strip(p, which)
+}
+
+/// The value `v` is a copy of, followed to the end of `copy`'s chains.
+fn follow(copy: &FxMap<Value, Value>, mut v: Value) -> Value {
+    while let Some(&c) = copy.get(&v) {
+        v = c;
+    }
+    v
+}
+
+/// The one value every argument of the scalar `phi` comes to (the phi's own value left
+/// aside, as a loop's back edge brings it), if there is one.
+fn single_source(copy: &FxMap<Value, Value>, phi: &Phi) -> Option<Value> {
+    let mut one = None;
+    for x in phi
+        .args
+        .iter()
+        .map(|&a| follow(copy, a))
+        .filter(|&x| x != phi.value)
+    {
+        if *one.get_or_insert(x) != x {
+            return None;
+        }
+    }
+    one
+}
+
+/// Adds to `copy` the scalar phis that pass one value through (a join of branches none of
+/// which changed it): such a phi is a copy of that value. Repeats until fixed point
+/// (upstream PR #432, GPL-3.0-or-later).
+fn copy_through_phis(p: &Program, copy: &mut FxMap<Value, Value>) {
+    let mut added = true;
+    while added {
+        added = false;
+        for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+            if copy.contains_key(&phi.value) || !matches!(phi.reg, Reg::S(_) | Reg::Scc) {
+                continue;
+            }
+            if let Some(one) = single_source(copy, phi) {
+                copy.insert(phi.value, one);
+                added = true;
+            }
+        }
+    }
 }
 
 /// An `s_cbranch_execz` that [`without_early_outs`] or [`without_skips`] left out: the
@@ -2189,4 +2603,282 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
         Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for upstream PR #432 IR fixes (GPL-3.0-or-later):
+    //! - `s_cbranch_execnz` far-jump early-out handling
+    //! - `without_skips(deep)` single-value scalar phi follow
+    //! - `unspill` `site_webs` pairing on reused spill lanes
+
+    use super::*;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn built(words: &[u32]) -> Program {
+        built_on(words, true)
+    }
+
+    fn built_on(words: &[u32], wave64: bool) -> Program {
+        let mut words = words.to_vec();
+        words.push(S_ENDPGM);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build(&code, wave64, 16).expect("ir::build")
+    }
+
+    fn branches_named(p: &Program, name: &str) -> usize {
+        p.blocks
+            .iter()
+            .filter(|b| b.insts.last().is_some_and(|i| i.name() == name))
+            .count()
+    }
+
+    fn far_early_out(extra: &[u32], work_at_end: bool) -> Program {
+        let rest = [
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 1 << 8 | 2, // buffer_store_dword v1, v2, s[8:11], 0 offen
+        ];
+        let jump = [
+            0xBE8E_1F00, // s_getpc_b64 s[14:15]
+            0x800E_FF0E,
+            4 * (4 + rest.len() as u32), // s_add_u32 s14, s14, offset to end
+            0x820F_800F,                 // s_addc_u32 s15, s15, 0
+            0xBE80_200E,                 // s_setpc_b64 s[14:15]
+        ];
+        let mut words = vec![
+            0x7D88_0000,                                     // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A,                                     // s_and_saveexec_b64 s[12:13], vcc
+            0xBF89_0000 | (extra.len() + jump.len()) as u32, // s_cbranch_execnz over jump
+        ];
+        words.extend_from_slice(extra);
+        words.extend_from_slice(&jump);
+        words.extend_from_slice(&rest);
+        if work_at_end {
+            words.push(0x7E06_0281); // v_mov_b32 v3, 1
+        }
+        built(&words)
+    }
+
+    #[test]
+    fn a_far_early_out_is_left_out_by_both_stripped_forms() {
+        let p = far_early_out(&[], false);
+        assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1);
+        for gone in [false, true] {
+            let forms = with_gone(gone, || {
+                [
+                    ("early-outs", without_early_outs(&p)),
+                    ("skips", without_skips(&p, false)),
+                    ("deep", without_skips(&p, true)),
+                ]
+            });
+            for (name, form) in forms {
+                let form = form
+                    .unwrap_or_else(|| panic!("without {name}, gone {gone}: far early-out stayed"));
+                assert_eq!(
+                    branches_named(&form, "s_cbranch_execnz"),
+                    0,
+                    "without {name}, gone {gone}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_follows_a_left_out_far_early_out_is_the_code_every_lane_runs() {
+        let p = far_early_out(&[], false);
+        let form = without_early_outs(&p).expect("left out");
+        let b = form
+            .blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| i.name() == "buffer_store_dword"))
+            .expect("the store");
+        assert_eq!(form.blocks[b].preds.len(), 1, "reached by one way only");
+        let before = form.blocks[b].preds[0];
+        assert_eq!(form.blocks[before].exit, Exit::Jump(b));
+        assert!(left(&form).is_empty());
+    }
+
+    #[test]
+    fn a_far_jump_that_does_work_is_not_an_early_out() {
+        for (name, p) in [
+            ("work in the jump", far_early_out(&[0xBE94_0385], false)),
+            ("work at the target", far_early_out(&[], true)),
+        ] {
+            assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1, "{name}");
+            assert!(without_early_outs(&p).is_none(), "{name}");
+            assert!(without_skips(&p, false).is_none(), "{name}");
+            assert!(without_skips(&p, true).is_none(), "{name}");
+        }
+    }
+
+    fn parked_across_an_inner_branch(then: u32) -> Program {
+        let body = [
+            0xBE96_0414, // s_mov_b64 s[22:23], s[20:21]
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0xBF85_0002, // s_cbranch_scc1 to second arm
+            then,
+            0xBF82_0001, // s_branch to join
+            0xBE98_0382, // s_mov_b32 s24, 2
+            0xBE94_0416, // s_mov_b64 s[20:21], s[22:23]
+        ];
+        let mut words = vec![
+            0xBE94_0406,                     // s_mov_b64 s[20:21], s[6:7]
+            0x7D88_0000,                     // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A,                     // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0000 | body.len() as u32, // s_cbranch_execz past body
+        ];
+        words.extend_from_slice(&body);
+        words.extend_from_slice(&[
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0x7E02_0214, // v_mov_b32 v1, s20
+        ]);
+        built(&words)
+    }
+
+    #[test]
+    fn a_skip_whose_scalars_pass_an_inner_branch_unchanged_is_left_out() {
+        let p = parked_across_an_inner_branch(0xBE96_0314); // s_mov_b32 s22, s20
+        assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
+        assert!(without_skips(&p, false).is_none());
+        let deep = without_skips(&p, true).expect("left out");
+        assert_eq!(branches_named(&deep, "s_cbranch_execz"), 0);
+        let marked = with_gone(true, || without_skips(&p, true)).expect("left out as mark");
+        assert_eq!(left(&marked).len(), 1);
+    }
+
+    #[test]
+    fn a_skip_whose_scalar_an_inner_branch_changes_is_kept() {
+        let p = parked_across_an_inner_branch(0xBE96_0387); // s_mov_b32 s22, 7
+        assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
+        for gone in [false, true] {
+            assert!(with_gone(gone, || without_skips(&p, false)).is_none(), "gone {gone}");
+            assert!(with_gone(gone, || without_skips(&p, true)).is_none(), "gone {gone}");
+        }
+    }
+
+    #[test]
+    fn a_skip_before_a_counted_loop_that_reads_a_lane_opens_only_under_stall_guard_off() {
+        let words = [
+            0x7D88_0000,          // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A,          // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0000 | 5,      // s_cbranch_execz past body
+            0x7E28_0501,          // v_readfirstlane_b32 s20, v1
+            0xBE95_0380,          // s_mov_b32 s21, 0
+            0x8015_8115,          // s_add_u32 s21, s21, 1
+            0xBF0A_1415,          // s_cmp_lt_u32 s21, s20
+            0xBF85_0000 | 0xFFFD, // s_cbranch_scc1 back to add
+            0xBEFE_040C,          // s_mov_b64 exec, s[12:13]
+        ];
+        let p = built(&words);
+        assert!(without_skips(&p, true).is_none());
+        assert!(with_gone(true, || without_skips(&p, true)).is_none());
+        let open = with_gone(true, || with_stall_guard_off(|| without_skips(&p, true)))
+            .expect("opened under stall_guard_off with gone marks");
+        assert_eq!(left(&open).len(), 1);
+    }
+
+    fn writelane(n: u32, x: u32, lane: u32) -> Vec<u32> {
+        vec![0xD761_0000 | n, (128 + lane) << 9 | x]
+    }
+
+    fn readlane(x: u32, n: u32, lane: u32) -> Vec<u32> {
+        vec![0xD760_0000 | x, (128 + lane) << 9 | (256 + n)]
+    }
+
+    fn instructions<'a>(p: &'a Program, name: &str) -> Vec<&'a Inst> {
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.name() == name)
+            .collect()
+    }
+
+    fn regs<T>(of: &[(Reg, T)]) -> Vec<Reg> {
+        of.iter().map(|r| r.0).collect()
+    }
+
+    #[test]
+    fn a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair() {
+        let p = built(&[
+            writelane(10, 20, 4),
+            writelane(10, 21, 5),
+            vec![0x7E04_0281], // v_mov_b32 v2, 1
+            readlane(22, 10, 4),
+            readlane(23, 10, 5),
+            writelane(10, 30, 4),
+            readlane(31, 10, 4),
+        ].concat());
+        let wide = instructions(&p, "s_mov_b64");
+        let [save, restore] = wide[..] else {
+            panic!("expected 2 pair moves, got {}", wide.len());
+        };
+        assert_eq!(regs(&save.reads), [Reg::S(20), Reg::S(21)]);
+        assert_eq!(regs(&restore.writes), [Reg::S(22), Reg::S(23)]);
+        assert_eq!(regs(&restore.reads), regs(&save.writes));
+        let narrow = instructions(&p, "s_mov_b32");
+        let lone_save = narrow
+            .iter()
+            .find(|i| regs(&i.reads) == [Reg::S(30)])
+            .expect("the save of s30");
+        let lone_restore = narrow
+            .iter()
+            .find(|i| regs(&i.writes) == [Reg::S(31)])
+            .expect("the restore into s31");
+        assert_eq!(regs(&lone_restore.reads), regs(&lone_save.writes));
+        assert!(regs(&lone_save.writes).iter().all(|r| !regs(&save.writes).contains(r)));
+    }
+
+    #[test]
+    fn a_pair_parked_for_a_wave32_program_stays_two_scalars() {
+        let p = built_on(
+            &[
+                writelane(10, 20, 4),
+                writelane(10, 21, 5),
+                vec![0x7E04_0281],
+                readlane(22, 10, 4),
+                readlane(23, 10, 5),
+                writelane(10, 30, 4),
+                readlane(31, 10, 4),
+            ]
+            .concat(),
+            false,
+        );
+        assert!(instructions(&p, "s_mov_b64").is_empty());
+        assert_eq!(instructions(&p, "s_mov_b32").len(), 6);
+    }
+
+    #[test]
+    fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
+        let cases = [
+            (
+                "a lone restore of the lane",
+                vec![
+                    writelane(10, 20, 4),
+                    writelane(10, 21, 5),
+                    readlane(22, 10, 4),
+                    readlane(23, 10, 5),
+                    readlane(24, 10, 4),
+                ],
+            ),
+            (
+                "another save of the lane on one path to the restore",
+                vec![
+                    writelane(10, 20, 4),
+                    writelane(10, 21, 5),
+                    vec![0xBF06_8001, 0xBF85_0002],
+                    writelane(10, 30, 4),
+                    readlane(22, 10, 4),
+                    readlane(23, 10, 5),
+                ],
+            ),
+        ];
+        for (name, words) in cases {
+            let p = built(&words.concat());
+            assert!(instructions(&p, "s_mov_b64").is_empty(), "{name}");
+            assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
+        }
+    }
 }

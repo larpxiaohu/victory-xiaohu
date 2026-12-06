@@ -52,7 +52,7 @@
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
 //!   to the copy queue ahead of the next host submission, which runs behind
 //!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
-//!   ([`MOST`]): a making past the bound waits for a submission to take
+//!   ([`upload_bound`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
 //!   afterwards ([`upload`]).
@@ -138,8 +138,30 @@ const CHUNK: u64 = 4 << 20;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
-/// The most upload bytes that wait for a submission before a making waits.
-const MOST: u64 = 256 << 20;
+/// The most upload bytes that wait for a submission before a making waits:
+/// `256 MiB` on `>= 20 GiB` RAM systems, capped to `128 MiB` on `< 20 GiB` RAM.
+const MOST_DEFAULT: u64 = 256 << 20;
+const MOST_SMALL_RAM: u64 = 128 << 20;
+const SMALL_RAM_THRESHOLD: u64 = 20 << 30;
+
+fn upload_bound() -> u64 {
+    static BOUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BOUND.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain POD structure sized with `dwLength`.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: valid sized pointer.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0
+            && m.ullTotalPhys > 0
+            && m.ullTotalPhys < SMALL_RAM_THRESHOLD
+        {
+            MOST_SMALL_RAM
+        } else {
+            MOST_DEFAULT
+        }
+    })
+}
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
 
@@ -834,8 +856,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
+    let bound = upload_bound();
     let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > bound);
     if busy(&g) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);

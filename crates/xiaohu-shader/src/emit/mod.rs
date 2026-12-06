@@ -124,7 +124,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_uses_wave32, set_host_max_wave, set_wave_lane_count_min, wave_lane_count_min};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -236,6 +236,8 @@ thread_local! {
     pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`hw_rt_lift`], for its thread only.
     pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`nan_scrub`], for its thread only.
+    pub(crate) static TEST_NAN_SCRUB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -309,11 +311,46 @@ pub fn hwrt_min_t() -> bool {
     })
 }
 
+/// Pure decision for [`nan_scrub`], for unit testing.
+pub(crate) fn nan_scrub_for(
+    xiaohu: Option<&std::ffi::OsStr>,
+    victory: Option<&std::ffi::OsStr>,
+) -> bool {
+    let val = xiaohu.or(victory);
+    !val.and_then(|s| s.to_str()).is_some_and(|s| s.trim() == "0")
+}
+
+/// Whether 3/4-channel float pixel colour MRT exports apply a strictly
+/// finite-only bitwise scrub (`NaN -> +0.0`, `±Inf -> ±65504.0`, leaving all
+/// finite HDR values untouched): default ON unless `XIAOHU_NAN_SCRUB=0` or
+/// `VICTORY_NAN_SCRUB=0`.
+pub fn nan_scrub() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        nan_scrub_for(
+            std::env::var_os("XIAOHU_NAN_SCRUB").as_deref(),
+            std::env::var_os("VICTORY_NAN_SCRUB").as_deref(),
+        )
+    })
+}
+
 /// Whether an unlifted `image_bvh*_intersect_ray` short-circuits to a miss
 /// without reading console BVH memory (`XIAOHU_BVH_MISS` / `VICTORY_BVH_MISS`,
 /// on by default unless `"0"`, and always on when [`hw_rt`] is enabled).
 pub fn bvh_miss() -> bool {
     lower::intersect::bvh_miss()
+}
+
+/// Whether shadow ray programs (`CS_RaytraceShadows*`) answer unlifted BVH node
+/// tests as occluding geometry while [`bvh_miss`] is active and [`hw_rt`] is off
+/// (`XIAOHU_BVH_MISS_SHADE` / `VICTORY_BVH_MISS_SHADE`: strictly opt-in via `"1"`
+/// when `!hw_rt()`, default OFF; always OFF when `hw_rt()` is true).
+pub fn bvh_miss_shade() -> bool {
+    lower::intersect::bvh_miss_shade()
 }
 
 /// Summary of ray-query lifting for a compute shader under [`hw_rt`].
@@ -638,6 +675,7 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = xiaohu_tracy::zone!("shader: emit");
+    let _occlusion = lower::intersect::with_program(c.raw);
     let run = || match emit_forms(c, native, p, st, io, res) {
         // A descriptor only measured: once more with eight-dword loads taken for 2D
         // images ([`lower::with_measured_descriptors`]).
@@ -787,8 +825,8 @@ fn emit_forms(
                     }
                 }
                 // 3. Single-wave groups (`group == 64`): unstripped wave-wide widening with
-                //    `with_console_branches` + `with_made` + `alike`, rejecting any shader
-                //    whose barriers sit inside an unbounded widened or divergent loop.
+                //    `with_console_branches` + `with_made`, rejecting any shader whose
+                //    barriers sit inside an unbounded widened or divergent loop.
                 if matches!(
                     native.io,
                     crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64
@@ -955,7 +993,9 @@ fn safe_single_wave_loops(
         return true;
     }
     let counted = counted::Counted::new(p);
-    let alike = alike::find(p, st, &res.waterfall.reads);
+    // Keep `alike` disabled by default (see `lower::branches_around_of`).
+    let alike: Option<alike::Alike> = None;
+    let _ = &res.waterfall.reads;
     let is_uniform_without_widen = |u: usize| -> bool {
         if wide.contains(&u) || more.contains(&u) {
             return false;

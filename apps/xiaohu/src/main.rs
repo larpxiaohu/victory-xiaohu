@@ -18,6 +18,7 @@ mod nvprofile;
 mod pieces;
 mod preload;
 mod run;
+mod save_import;
 mod shader;
 mod subrender;
 mod translate;
@@ -201,10 +202,10 @@ enum Command {
         /// `ultraperformance`, `dlaa`, `off`, `fsr`).
         #[arg(long, value_name = "MODE")]
         dlss: Option<String>,
-        /// Frame generation multiplier (`0`, `2`, `3`, `4`).
+        /// Frame generation multiplier (`0`, `2`, `3`, `4`, `5`, `6`).
         #[arg(long, value_name = "N")]
         framegen: Option<u32>,
-        /// Frame generator backend (`auto`, `dlss`, `fsr`, `fsr4`, `mvfg`).
+        /// Frame generator backend (`auto`, `dlss`, `fsr`, `fsr4`, `mvfg`, `vfg`).
         #[arg(long = "fg-type", value_name = "TYPE")]
         fg_type: Option<String>,
         /// Frame-rate cap (e.g. `30`, `40`, `60`, `120`; `1000` = uncapped).
@@ -248,6 +249,19 @@ enum Command {
     /// Bundle the latest Xiaohu logs and settings into a `.zip` with the
     /// Windows username stripped out for safe bug reports.
     ZipLogs,
+    /// Import Xbox game saves from another install folder or a `.zip` archive
+    /// into Xiaohu's data directory (backing up existing saves and keeping game settings).
+    ImportSave {
+        /// Path to a save folder (install root, `data`, `<title_id>`, `saves`,
+        /// `<XUID>`, `<SCID>`, or containers folder) or `.zip` file.
+        path: PathBuf,
+        /// Override Xiaohu's data directory (defaults to `config.data_dir`).
+        #[arg(long = "data-dir", value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        /// Override the 8-hex Xbox title ID (defaults to `7952987A`).
+        #[arg(long = "title-id", value_name = "ID", default_value = save_import::DEFAULT_TITLE_ID)]
+        title_id: String,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -335,11 +349,19 @@ impl HardwareSummary {
     }
 }
 
+/// Safe default `--stream-budget` (MB) for 6 GB GPUs (`<= 6500 MB` VRAM).
+const STREAM_BUDGET_6GB_MB: &str = "1500";
+/// Safe default `--stream-budget` (MB) for 8 GB GPUs (`VramTier::Card8Gb`).
+const STREAM_BUDGET_8GB_MB: &str = "2500";
+/// Upper VRAM bound (inclusive, in MiB) for classifying a 6 GB GPU.
+const VRAM_6GB_MAX_MB: u64 = 6_500;
+
 /// Computes safe low-RAM / low-VRAM env defaults without ever overriding
-/// user-set env vars or disturbing 32 GB / 12+ GB PCs.
+/// user-set env vars or disturbing 32 GB / 10+ GB / 12+ GB PCs.
 fn compute_hardware_safe_env(
     ram_16gb: bool,
     vram_tier: VramTier,
+    vram_mb: Option<u64>,
     logical_cores: usize,
     current_env: &BTreeMap<String, String>,
     explicit_process_env: &BTreeSet<String>,
@@ -370,13 +392,35 @@ fn compute_hardware_safe_env(
             if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
                 out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
             }
-            // Cap inherited 3x/4x frame generation from victory-settings.txt down to 2x on
-            // <8.5 GB cards unless explicitly requested via process env.
-            if !explicit_process_env.contains("XIAOHU_FRAME_GENERATION")
+            // Safe default `--stream-budget` for 6-8 GB cards unless explicitly set via
+            // process env, `victory-settings.txt`, or CLI `--stream-budget`.
+            // 10 GB and 12+ GB cards stay completely untouched.
+            let stream_budget_unset = is_unset("XIAOHU_STREAM_BUDGET", &out)
+                && is_unset("VICTORY_STREAM_BUDGET", &out)
+                && !explicit_process_env.contains("XIAOHU_STREAM_BUDGET")
+                && !explicit_process_env.contains("VICTORY_STREAM_BUDGET");
+            if stream_budget_unset {
+                let budget_mb = match vram_mb {
+                    Some(mb) if (1024..=VRAM_6GB_MAX_MB).contains(&mb) => STREAM_BUDGET_6GB_MB,
+                    _ => STREAM_BUDGET_8GB_MB,
+                };
+                out.push(("XIAOHU_STREAM_BUDGET".to_owned(), budget_mb.to_owned()));
+            }
+            // Cap inherited 3x-6x frame generation from victory-settings.txt down to 2x on
+            // <8.5 GB cards unless explicitly requested via process env or VICTORY_FG_NO_8GB_CAP=1.
+            let no_8gb_cap = current_env
+                .get("VICTORY_FG_NO_8GB_CAP")
+                .is_some_and(|v| v.trim() == "1")
+                || current_env
+                    .get("XIAOHU_FG_NO_8GB_CAP")
+                    .is_some_and(|v| v.trim() == "1");
+            if !no_8gb_cap
+                && !explicit_process_env.contains("XIAOHU_FRAME_GENERATION")
+                && !explicit_process_env.contains("VICTORY_FRAMEGEN_X")
                 && let Some(fg) = current_env.get("XIAOHU_FRAME_GENERATION")
                 && matches!(
                     fg.trim().to_ascii_lowercase().as_str(),
-                    "3" | "3x" | "4" | "4x"
+                    "3" | "3x" | "4" | "4x" | "5" | "5x" | "6" | "6x"
                 )
             {
                 out.push(("XIAOHU_FRAME_GENERATION".to_owned(), "2x".to_owned()));
@@ -391,6 +435,31 @@ fn compute_hardware_safe_env(
     }
 
     out
+}
+
+/// Resolves the effective `--stream-budget` (in MB): an explicit CLI flag wins,
+/// otherwise honors `XIAOHU_STREAM_BUDGET` or `VICTORY_STREAM_BUDGET` (including
+/// automatic 6-8 GB safe defaults). Values of `0`, `off`, or `default` explicitly
+/// keep the title's built-in stream budget.
+fn resolve_stream_budget(cli_mb: Option<u64>) -> Option<u64> {
+    if cli_mb.is_some() {
+        return cli_mb;
+    }
+    resolve_stream_budget_from_env(|k| std::env::var(k).ok())
+}
+
+fn resolve_stream_budget_from_env(env: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    let raw = env("XIAOHU_STREAM_BUDGET")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env("VICTORY_STREAM_BUDGET").filter(|v| !v.trim().is_empty()))?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed == "0"
+    {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&mb| mb > 0)
 }
 
 /// Applies `play` CLI flag overrides to process env before logging/threads start.
@@ -444,8 +513,10 @@ unsafe fn apply_play_cli_overrides(
             0 => set_var("XIAOHU_FRAME_GENERATION", "off"),
             1 | 2 => set_var("XIAOHU_FRAME_GENERATION", "2x"),
             3 => set_var("XIAOHU_FRAME_GENERATION", "3x"),
-            4..=6 => set_var("XIAOHU_FRAME_GENERATION", "4x"),
-            other => anyhow::bail!("unsupported --framegen value {other} (expected 0 or 2..=4)"),
+            4 => set_var("XIAOHU_FRAME_GENERATION", "4x"),
+            5 => set_var("XIAOHU_FRAME_GENERATION", "5x"),
+            6 => set_var("XIAOHU_FRAME_GENERATION", "6x"),
+            other => anyhow::bail!("unsupported --framegen value {other} (expected 0 or 2..=6)"),
         }
     }
 
@@ -454,9 +525,9 @@ unsafe fn apply_play_cli_overrides(
             "auto" => {}
             "dlss" => set_var("XIAOHU_FRAME_GENERATOR", "dlss"),
             "fsr" | "fsr3" | "fsr4" => set_var("XIAOHU_FRAME_GENERATOR", "fsr"),
-            "mvfg" => set_var("XIAOHU_FRAME_GENERATOR", "mvfg"),
+            "mvfg" | "vfg" => set_var("XIAOHU_FRAME_GENERATOR", "mvfg"),
             other => anyhow::bail!(
-                "unknown --fg-type {other:?} (expected auto, dlss, fsr, fsr4, or mvfg)"
+                "unknown --fg-type {other:?} (expected auto, dlss, fsr, fsr4, mvfg, or vfg)"
             ),
         }
     }
@@ -562,6 +633,7 @@ unsafe fn prepare_hardware_profile(
     no_ram_16gb: bool,
     card_8gb: bool,
     no_card_8gb: bool,
+    cli_stream_budget: Option<u64>,
     explicit_process_env: &BTreeSet<String>,
 ) -> HardwareSummary {
     let info = advisor::detect_hardware();
@@ -570,12 +642,18 @@ unsafe fn prepare_hardware_profile(
     let logical_cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let current_env: BTreeMap<String, String> = std::env::vars().collect();
 
+    let mut explicit_keys = explicit_process_env.clone();
+    if cli_stream_budget.is_some() {
+        explicit_keys.insert("XIAOHU_STREAM_BUDGET".to_owned());
+    }
+
     let applied_env = compute_hardware_safe_env(
         ram_16gb_on,
         vram_tier,
+        info.vram_mb,
         logical_cores,
         &current_env,
-        explicit_process_env,
+        &explicit_keys,
     );
     for (k, v) in &applied_env {
         // SAFETY: caller guarantees single-threaded startup before threads exist.
@@ -632,6 +710,7 @@ fn main() -> Result<()> {
     match &cli.command {
         Command::Run {
             execute: true,
+            stream_budget,
             ram_16gb,
             no_ram_16gb,
             card_8gb,
@@ -645,6 +724,7 @@ fn main() -> Result<()> {
                     *no_ram_16gb,
                     *card_8gb,
                     *no_card_8gb,
+                    *stream_budget,
                     &settings_report.explicit_env_keys,
                 )
             });
@@ -656,6 +736,7 @@ fn main() -> Result<()> {
             fg_type,
             fps,
             set,
+            stream_budget,
             ram_16gb,
             no_ram_16gb,
             card_8gb,
@@ -678,6 +759,7 @@ fn main() -> Result<()> {
                     *no_ram_16gb,
                     *card_8gb,
                     *no_card_8gb,
+                    *stream_budget,
                     &settings_report.explicit_env_keys,
                 )
             });
@@ -756,19 +838,22 @@ fn main() -> Result<()> {
             title_args,
             ..
         } => {
-            if execute {
+            let effective_stream_budget = if execute {
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();
                 advisor::check();
                 mods::load_all(host);
-            }
+                resolve_stream_budget(stream_budget)
+            } else {
+                stream_budget
+            };
             run::run(
                 &exe,
                 unimplemented,
                 strict,
                 execute,
                 console,
-                stream_budget,
+                effective_stream_budget,
                 card_budget,
                 hardware_summary.as_ref(),
                 active_log_path.as_deref(),
@@ -791,13 +876,14 @@ fn main() -> Result<()> {
             let host = host_name::apply();
             advisor::check();
             mods::load_all(host);
+            let effective_stream_budget = resolve_stream_budget(stream_budget);
             run::run(
                 &exe,
                 unimplemented,
                 strict,
                 true,
                 console,
-                stream_budget,
+                effective_stream_budget,
                 card_budget,
                 hardware_summary.as_ref(),
                 active_log_path.as_deref(),
@@ -806,6 +892,11 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(&settings_report),
         Command::ZipLogs => ziplogs::run(),
+        Command::ImportSave {
+            path,
+            data_dir,
+            title_id,
+        } => save_import::run(&path, data_dir.as_deref(), &title_id),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let own = std::env::current_exe()
@@ -965,9 +1056,45 @@ mod tests {
             &["xiaohu", "shader-info"][..],
             &["xiaohu", "inspect", "foo.exe"][..],
             &["xiaohu", "lib-exports", "foo.lib"][..],
+            &["xiaohu", "import-save", "C:\\saves"][..],
         ] {
             assert!(Cli::try_parse_from(args).is_ok(), "failed to parse {args:?}");
         }
+
+        let import_default = Cli::try_parse_from(["xiaohu", "import-save", "backup.zip"]).unwrap();
+        let Command::ImportSave {
+            path,
+            data_dir,
+            title_id,
+        } = import_default.command
+        else {
+            panic!("expected Command::ImportSave");
+        };
+        assert_eq!(path, PathBuf::from("backup.zip"));
+        assert_eq!(data_dir, None);
+        assert_eq!(title_id, save_import::DEFAULT_TITLE_ID);
+
+        let import_custom = Cli::try_parse_from([
+            "xiaohu",
+            "import-save",
+            "other-folder",
+            "--data-dir",
+            "custom-data",
+            "--title-id",
+            "1234ABCD",
+        ])
+        .unwrap();
+        let Command::ImportSave {
+            path,
+            data_dir,
+            title_id,
+        } = import_custom.command
+        else {
+            panic!("expected Command::ImportSave");
+        };
+        assert_eq!(path, PathBuf::from("other-folder"));
+        assert_eq!(data_dir, Some(PathBuf::from("custom-data")));
+        assert_eq!(title_id, "1234ABCD");
 
         let preload_used = Cli::try_parse_from(["xiaohu", "preload", "--used"]).unwrap();
         assert!(matches!(
@@ -996,32 +1123,195 @@ mod tests {
 
         // 32 GB RAM + 12+ GB VRAM: ZERO overrides.
         assert!(
-            compute_hardware_safe_env(false, VramTier::Standard, 16, &empty_env, &empty_explicit)
-                .is_empty()
+            compute_hardware_safe_env(
+                false,
+                VramTier::Standard,
+                Some(12_010),
+                16,
+                &empty_env,
+                &empty_explicit
+            )
+            .is_empty()
+        );
+
+        // 10 GB VRAM: only staging cap, NEVER sets XIAOHU_STREAM_BUDGET (10 GB untouched).
+        let card10 = compute_hardware_safe_env(
+            false,
+            VramTier::Card10Gb,
+            Some(10_076),
+            16,
+            &empty_env,
+            &empty_explicit,
+        );
+        assert!(card10.contains(&("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned())));
+        assert!(
+            !card10.iter().any(|(k, _)| k == "XIAOHU_STREAM_BUDGET"),
+            "10 GB VRAM must not receive an automatic stream budget"
         );
 
         // 16 GB RAM: bounds staging, preload threads, and decode workers without touching VRAM.
-        let ram16 =
-            compute_hardware_safe_env(true, VramTier::Standard, 16, &empty_env, &empty_explicit);
+        let ram16 = compute_hardware_safe_env(
+            true,
+            VramTier::Standard,
+            Some(16_384),
+            16,
+            &empty_env,
+            &empty_explicit,
+        );
         assert!(ram16.contains(&("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned())));
         assert!(ram16.contains(&("XIAOHU_PRELOAD_THREADS".to_owned(), "6".to_owned())));
         assert!(ram16.contains(&("XIAOHU_DSTORAGE_WORKERS".to_owned(), "6".to_owned())));
+        assert!(!ram16.iter().any(|(k, _)| k == "XIAOHU_STREAM_BUDGET"));
 
-        // 8 GB VRAM: caps inherited 3x FG down to 2x, unless explicit in process env.
+        // 6 GB VRAM (<= 6500 MB): sets safe 1500 MB stream budget default.
+        let card6 = compute_hardware_safe_env(
+            false,
+            VramTier::Card8Gb,
+            Some(6_144),
+            16,
+            &empty_env,
+            &empty_explicit,
+        );
+        assert!(card6.contains(&(
+            "XIAOHU_STREAM_BUDGET".to_owned(),
+            STREAM_BUDGET_6GB_MB.to_owned()
+        )));
+
+        // 8 GB VRAM (> 6500 MB and < 8704 MB): sets safe 2500 MB stream budget default.
+        let card8_default = compute_hardware_safe_env(
+            false,
+            VramTier::Card8Gb,
+            Some(8_151),
+            16,
+            &empty_env,
+            &empty_explicit,
+        );
+        assert!(card8_default.contains(&(
+            "XIAOHU_STREAM_BUDGET".to_owned(),
+            STREAM_BUDGET_8GB_MB.to_owned()
+        )));
+
+        // Explicit XIAOHU_STREAM_BUDGET / VICTORY_STREAM_BUDGET in env or settings is NEVER overridden.
+        for budget_key in ["XIAOHU_STREAM_BUDGET", "VICTORY_STREAM_BUDGET"] {
+            let mut from_settings = BTreeMap::new();
+            from_settings.insert(budget_key.to_owned(), "3000".to_owned());
+            let res_settings = compute_hardware_safe_env(
+                false,
+                VramTier::Card8Gb,
+                Some(6_144),
+                16,
+                &from_settings,
+                &empty_explicit,
+            );
+            assert!(
+                !res_settings.iter().any(|(k, _)| k == "XIAOHU_STREAM_BUDGET"),
+                "expected {budget_key} in settings to skip default stream budget"
+            );
+
+            let mut explicit_set = BTreeSet::new();
+            explicit_set.insert(budget_key.to_owned());
+            let res_explicit = compute_hardware_safe_env(
+                false,
+                VramTier::Card8Gb,
+                Some(8_151),
+                16,
+                &empty_env,
+                &explicit_set,
+            );
+            assert!(
+                !res_explicit.iter().any(|(k, _)| k == "XIAOHU_STREAM_BUDGET"),
+                "expected explicit {budget_key} to skip default stream budget"
+            );
+        }
+
+        // Stream budget env resolver handles explicit MB values and opt-out values (`0`, `off`, `default`).
+        assert_eq!(
+            resolve_stream_budget_from_env(|k| (k == "XIAOHU_STREAM_BUDGET").then(|| "1500".to_owned())),
+            Some(1500)
+        );
+        assert_eq!(
+            resolve_stream_budget_from_env(|k| (k == "VICTORY_STREAM_BUDGET").then(|| "2500".to_owned())),
+            Some(2500)
+        );
+        for disable in ["0", "off", "default"] {
+            assert_eq!(
+                resolve_stream_budget_from_env(|k| {
+                    (k == "XIAOHU_STREAM_BUDGET").then(|| disable.to_owned())
+                }),
+                None,
+                "expected {disable} to disable stream budget override"
+            );
+        }
+
+        // 8 GB VRAM: caps inherited 3x-6x FG down to 2x, unless explicit in process env or override set.
+        for mult in ["3x", "4x", "5x", "6x"] {
+            let mut fg_env = BTreeMap::new();
+            fg_env.insert("XIAOHU_FRAME_GENERATION".to_owned(), mult.to_owned());
+            let card8 = compute_hardware_safe_env(
+                false,
+                VramTier::Card8Gb,
+                Some(8_151),
+                16,
+                &fg_env,
+                &empty_explicit,
+            );
+            assert!(
+                card8.contains(&("XIAOHU_FRAME_GENERATION".to_owned(), "2x".to_owned())),
+                "expected 8 GB cap for {mult}"
+            );
+        }
+
         let mut fg3_env = BTreeMap::new();
         fg3_env.insert("XIAOHU_FRAME_GENERATION".to_owned(), "3x".to_owned());
-        let card8 =
-            compute_hardware_safe_env(false, VramTier::Card8Gb, 16, &fg3_env, &empty_explicit);
-        assert!(card8.contains(&("XIAOHU_FRAME_GENERATION".to_owned(), "2x".to_owned())));
-
         let mut explicit_fg = BTreeSet::new();
         explicit_fg.insert("XIAOHU_FRAME_GENERATION".to_owned());
-        let card8_explicit =
-            compute_hardware_safe_env(false, VramTier::Card8Gb, 16, &fg3_env, &explicit_fg);
+        let card8_explicit = compute_hardware_safe_env(
+            false,
+            VramTier::Card8Gb,
+            Some(8_151),
+            16,
+            &fg3_env,
+            &explicit_fg,
+        );
         assert!(
             !card8_explicit
                 .iter()
                 .any(|(k, _)| k == "XIAOHU_FRAME_GENERATION")
         );
+
+        // Explicit VICTORY_FRAMEGEN_X in process env skips 8 GB cap.
+        let mut explicit_fg_x = BTreeSet::new();
+        explicit_fg_x.insert("VICTORY_FRAMEGEN_X".to_owned());
+        let card8_explicit_x = compute_hardware_safe_env(
+            false,
+            VramTier::Card8Gb,
+            Some(8_151),
+            16,
+            &fg3_env,
+            &explicit_fg_x,
+        );
+        assert!(
+            !card8_explicit_x
+                .iter()
+                .any(|(k, _)| k == "XIAOHU_FRAME_GENERATION")
+        );
+
+        // VICTORY_FG_NO_8GB_CAP=1 / XIAOHU_FG_NO_8GB_CAP=1 skips 8 GB cap.
+        for cap_key in ["VICTORY_FG_NO_8GB_CAP", "XIAOHU_FG_NO_8GB_CAP"] {
+            let mut no_cap_env = fg3_env.clone();
+            no_cap_env.insert(cap_key.to_owned(), "1".to_owned());
+            let res = compute_hardware_safe_env(
+                false,
+                VramTier::Card8Gb,
+                Some(8_151),
+                16,
+                &no_cap_env,
+                &empty_explicit,
+            );
+            assert!(
+                !res.iter().any(|(k, _)| k == "XIAOHU_FRAME_GENERATION"),
+                "expected {cap_key}=1 to skip 8 GB cap"
+            );
+        }
     }
 }

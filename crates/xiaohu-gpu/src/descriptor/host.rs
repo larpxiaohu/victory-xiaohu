@@ -206,6 +206,54 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+/// Locates the active shader-replacement directory using the same search order as
+/// `crate::shader_replace`: explicit `XIAOHU_SHADER_REPLACE` / `VICTORY_SHADER_REPLACE`,
+/// else `<exe_dir>/shader-replace`, `<exe_dir>/../shader-replace`, or `<exe_dir>/../../shader-replace`.
+fn active_shader_replace_dir() -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    for var in ["XIAOHU_SHADER_REPLACE", "VICTORY_SHADER_REPLACE"] {
+        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(dir);
+            return p.is_dir().then_some(p);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let at = exe.parent().unwrap_or(Path::new("."));
+    [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .find(|d| d.is_dir())
+}
+
+/// Counts `.dxil` replacement shaders in `dir` that do not have a matching
+/// wide-heap (`2,097,152`-slot) variant under `dir/heap-2097152`.
+fn missing_wide_variants_in(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let wide_dir = dir.join("heap-2097152");
+    let mut missing = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || !path.extension().is_some_and(|e| e == "dxil") {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if !wide_dir.join(name).is_file() {
+            missing += 1;
+        }
+    }
+    missing
+}
+
+/// Counts active replacement shaders lacking a `heap-2097152` wide-heap variant.
+fn missing_wide_replacement_variants() -> usize {
+    active_shader_replace_dir().map_or(0, |dir| missing_wide_variants_in(&dir))
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -219,6 +267,12 @@ const UNCAPPED_VIEWS: u32 = 1 << 21;
 /// the world: a compute program read view slot 16,777,088 (0xffff80) of a
 /// heap of 1,507,328, past its end. Unclamped, that index is undefined on
 /// any host.
+///
+/// When `heap-2097152` replacement shader variants are absent in the active
+/// replacement folder, wide-heap Tier-3 GPUs (including Intel Arc / Xe) stay
+/// at [`PORTABLE_VIEWS`] (`1,000,000`) so all replacement shaders match the
+/// heap layout (`606,783` / `999,999`). Native Windows AMD also stays at
+/// [`PORTABLE_VIEWS`] unless `XIAOHU_VIEW_HEAP=uncapped` / `VICTORY_VIEW_HEAP=uncapped`.
 pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -236,13 +290,20 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
+        let missing_wide_variants = missing_wide_replacement_variants();
+        let uncapped_override = ["XIAOHU_VIEW_HEAP", "VICTORY_VIEW_HEAP"]
+            .into_iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped")));
+        let amd_capped = !crate::host::on_wine() && host.is_amd() && !uncapped_override;
+        let views = if !amd_capped && missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
+            missing_wide_variants,
+            amd_capped,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -324,6 +385,7 @@ impl HostHeap {
         // slots, then the lists' ones, then null up to and with that slot.
         if !sampler {
             probe_view_limit();
+            prewarm_neutral_stand_ins(&host.device);
         }
         let null = if sampler {
             0
@@ -1250,28 +1312,41 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.dynamic_base) else {
-            return;
-        };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
-        }
-        drop(guard);
         // A list's slots keep nothing (the list holds what they show): what
-        // another user of the slots kept goes here, not when the slot is
-        // next written.
-        let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+        // another user of the slots kept is drained BEFORE marking slots free
+        // so no concurrent `dynamic()` can reallocate a slot and publish a new
+        // kept resource before we clear the old one, and retired outside the lock.
+        let retired = release_dynamic_range(
+            &self.next,
+            &self.free,
+            &self.too_long,
+            self.dynamic_base,
+            self.dynamic,
+            &self.kept,
+            first,
+            n,
+        );
+        for old in retired {
+            crate::host::retire(old);
+        }
+    }
+
+    /// Gives back a batch of `(first, n)` dynamic slot ranges across two short
+    /// holds of the dynamic-slot lock, draining per-slot `kept` mutexes while
+    /// the dynamic-slot lock is free and slots remain reserved.
+    #[allow(dead_code)]
+    pub(crate) fn release_batch(&self, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        let retired = release_dynamic_batch(
+            &self.next,
+            &self.free,
+            &self.too_long,
+            self.dynamic_base,
+            self.dynamic,
+            &self.kept,
+            ranges,
+        );
+        for old in retired {
+            crate::host::retire(old);
         }
     }
 
@@ -1402,6 +1477,10 @@ impl HostHeap {
                 },
             },
         };
+        if srv_exceeds_element_limit(&host.device, offset / 4, elements, 4) {
+            self.null_raw_at(index);
+            return;
+        }
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
@@ -1476,6 +1555,41 @@ impl HostHeap {
             )
         };
         crate::shows::wrote(self.cpu(index), None, "null");
+    }
+
+    /// Makes dynamic slot `index` a 2D texture UAV of `texture` at `mip_slice`
+    /// in this shader-visible heap (`reflect_fast::clear_u31` / `clamp_u31`
+    /// zero-`SetDescriptorHeaps` fast path).
+    pub(crate) fn uav_2d_at(
+        &self,
+        index: u32,
+        texture: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        mip_slice: u32,
+    ) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV {
+                    MipSlice: mip_slice,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        // SAFETY: dynamic slot of our heap and live texture resource.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                texture,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                self.cpu(index),
+            );
+        }
+        crate::shows::wrote(self.cpu(index), Some(texture), "as a 2D texture UAV");
+        self.set_shift(index, 0);
+        self.keep_shown(index, texture);
     }
 
     /// The shader-visible handle of slot `index`.
@@ -1998,6 +2112,14 @@ macro_rules! once {
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
+    // Promote single cubes to 1-cube arrays so all RDNA2 `dim = 3` image ops
+    // lower uniformly as DXIL `TextureCubeArray`.
+    if words[1] == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
+        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
+        words[8] = words[6];
+        words[6] = 0;
+        words[7] = 1;
+    }
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -2703,6 +2825,12 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
+    if srv_exceeds_element_limit(&host.device, first, count, bytes) {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        left_null(w::REFUSED, false, address, len, bytes, first);
+        null_buffer(w::REFUSED);
+        return None;
+    }
     crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
     #[cfg(feature = "diagnostics")]
     made_how(
@@ -2855,6 +2983,13 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
             2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
             // Texture1D and Texture2D arrays.
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // TextureCubeArray: First2DArrayFace + 6 * NumCubes within depth.
+            10 => {
+                within(words[at], words[at + 1], mips)
+                    && words[at + 2] < depth
+                    && words[at + 3] > 0
+                    && u64::from(words[at + 3]) * 6 <= u64::from(depth - words[at + 2])
+            }
             _ => true,
         }
     };
@@ -2885,57 +3020,52 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
     words
 }
 
-/// Creates a typed buffer SRV at an arbitrary byte `offset` and byte `size`
-/// using `ID3D12Device15::TryCreateShaderResourceView`
-/// (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`, `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`).
-/// Returns `true` only if the device supports byte-offset views and creation
-/// succeeded (refusals return an error HRESULT instead of removing the device).
-fn try_byte_offset_srv(
-    device: &ID3D12Device,
-    buffer: &ID3D12Resource,
+/// The last byte a buffer SRV created by element (`CreateShaderResourceView`,
+/// without `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`) may end at on
+/// Microsoft's runtime (measured: `0xFFFF_FFC0` is accepted, `0xFFFF_FFF0`
+/// removes the device; vkd3d-proton under Wine accepts any offset).
+const ELEMENT_SRV_LIMIT: u64 = 0xFFFF_FFC0;
+
+#[repr(C)]
+struct ByteOffsetDesc {
     format: DXGI_FORMAT,
+    dimension: D3D12_SRV_DIMENSION,
+    mapping: u32,
     offset: u64,
     size: u64,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> bool {
+    stride: u32,
+    flags: D3D12_BUFFER_SRV_FLAGS,
+}
+const _: () = assert!(size_of::<ByteOffsetDesc>() == size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>());
+
+type TryCreateByteOffsetSrv = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *const ByteOffsetDesc,
+    D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> windows::core::HRESULT;
+
+struct ByteOffsetSupport {
+    device: windows::core::IUnknown,
+    create: TryCreateByteOffsetSrv,
+}
+// SAFETY: a D3D12 device is free-threaded.
+unsafe impl Send for ByteOffsetSupport {}
+// SAFETY: as above.
+unsafe impl Sync for ByteOffsetSupport {}
+
+/// Cached `ID3D12Device15::TryCreateShaderResourceView` support check
+/// (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`).
+fn by_offset_support(device: &ID3D12Device) -> Option<&'static ByteOffsetSupport> {
     use std::ffi::c_void;
     use std::sync::OnceLock;
-    use windows::core::{GUID, HRESULT, IUnknown, Interface};
+    use windows::core::{GUID, IUnknown, Interface};
 
     const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
     const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
-    const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
 
-    #[repr(C)]
-    struct ByteOffsetDesc {
-        format: DXGI_FORMAT,
-        dimension: D3D12_SRV_DIMENSION,
-        mapping: u32,
-        offset: u64,
-        size: u64,
-        stride: u32,
-        flags: D3D12_BUFFER_SRV_FLAGS,
-    }
-    const _: () = assert!(size_of::<ByteOffsetDesc>() == size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>());
-
-    type TryCreate = unsafe extern "system" fn(
-        *mut c_void,
-        *mut c_void,
-        *const ByteOffsetDesc,
-        D3D12_CPU_DESCRIPTOR_HANDLE,
-    ) -> HRESULT;
-
-    struct ByOffset {
-        device: IUnknown,
-        create: TryCreate,
-    }
-    // SAFETY: a D3D12 device is free-threaded.
-    unsafe impl Send for ByOffset {}
-    // SAFETY: as above.
-    unsafe impl Sync for ByOffset {}
-
-    static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
-    let Some(by_offset) = BY_OFFSET
+    static BY_OFFSET: OnceLock<Option<ByteOffsetSupport>> = OnceLock::new();
+    BY_OFFSET
         .get_or_init(|| {
             let mut options = [0i32; 4];
             // SAFETY: writes `options` of the given size.
@@ -2959,11 +3089,73 @@ fn try_byte_offset_srv(
                 .map(|()| unsafe { IUnknown::from_raw(raw) })?;
             let index = size_of::<ID3D12Device14_Vtbl>() / size_of::<usize>() + 2;
             // SAFETY: `ID3D12Device15` adds `TryCreateShaderResourceView` at `index`.
-            let create = unsafe { *(*dev15.as_raw().cast::<*const TryCreate>()).add(index) };
-            Some(ByOffset { device: dev15, create })
+            let create = unsafe { *(*dev15.as_raw().cast::<*const TryCreateByteOffsetSrv>()).add(index) };
+            Some(ByteOffsetSupport { device: dev15, create })
         })
         .as_ref()
-    else {
+}
+
+/// Pure check for whether a buffer SRV created by element exceeds Microsoft's
+/// 4 GiB limit (`0xFFFF_FFC0`) on Windows when `D3D12_OPTIONS22` byte-offset
+/// views are unavailable.
+const fn exceeds_element_srv_limit(
+    first: u64,
+    count: u32,
+    element: u64,
+    has_byte_offset_views: bool,
+    on_wine: bool,
+) -> bool {
+    if element == 0 || has_byte_offset_views || on_wine {
+        return false;
+    }
+    first.saturating_add(count as u64).saturating_mul(element) > ELEMENT_SRV_LIMIT
+}
+
+/// Returns `true` (and logs once) when a buffer SRV would end past 4 GiB on a
+/// Windows device without `D3D12_OPTIONS22` byte-offset views, so callers make
+/// a null SRV instead of removing the device.
+fn srv_exceeds_element_limit(device: &ID3D12Device, first: u64, count: u32, element: u64) -> bool {
+    let over = exceeds_element_srv_limit(
+        first,
+        count,
+        element,
+        by_offset_support(device).is_some(),
+        crate::host::on_wine(),
+    );
+    if over {
+        let end = first.saturating_add(u64::from(count)).saturating_mul(element);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                end = format_args!("{end:#x}"),
+                first,
+                count,
+                element,
+                "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
+            );
+        });
+    }
+    over
+}
+
+/// Creates a typed buffer SRV at an arbitrary byte `offset` and byte `size`
+/// using `ID3D12Device15::TryCreateShaderResourceView`
+/// (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`, `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`).
+/// Returns `true` only if the device supports byte-offset views and creation
+/// succeeded (refusals return an error HRESULT instead of removing the device).
+fn try_byte_offset_srv(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    offset: u64,
+    size: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    use windows::core::Interface;
+
+    const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
+
+    let Some(by_offset) = by_offset_support(device) else {
         return false;
     };
     let desc = ByteOffsetDesc {
@@ -3687,13 +3879,19 @@ pub(crate) mod texture_check {
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
-    // Unordered views: whether a buffer, and the title's view dimension.
-    let (buffer, dimension) = match view {
+    // Unordered views: whether a buffer, the title's view dimension, and its
+    // 10-word D3D12 UAV description (if any).
+    let (buffer, dimension, uav_words): (bool, Option<u32>, Option<&[u32; 10]>) = match view {
         View::Unordered(r, _, desc) => (
             is_buffer(r) || desc.is_some_and(|d| d[1] == 1),
             desc.map(|d| d[1]),
+            desc.as_ref(),
         ),
-        View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
+        View::Placed(true, resource, desc) => (
+            resource[0] == 1,
+            Some(desc[1]),
+            desc[..10].try_into().ok(),
+        ),
         // Shader views of buffers read nothing through a null buffer view:
         // a null 2D view where the shader expects a buffer is a mismatch
         // the hardware does not survive in general (GPU-based validation
@@ -3723,11 +3921,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_buffer_uav_desc(uav_words)
     } else {
         null_uav_desc(dimension)
     };
@@ -3741,6 +3935,45 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         )
     };
     crate::shows::wrote(at, None, "null");
+}
+
+/// A null buffer UAV descriptor matching the shader's expected access kind:
+/// raw (`R32_TYPELESS` + `D3D12_BUFFER_UAV_FLAG_RAW`) for raw, structured, or
+/// untyped buffer UAVs (which translated shaders access via raw handles), and
+/// typed (`R32_UINT`) for typed `RWBuffer` UAVs.
+fn null_buffer_uav_desc(words: Option<&[u32; 10]>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let typed = words.is_some_and(|w| {
+        let d = uav_desc(w);
+        if d.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+            return false;
+        }
+        // SAFETY: `ViewDimension` checked as `D3D12_UAV_DIMENSION_BUFFER`.
+        let b = unsafe { d.Anonymous.Buffer };
+        let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+        !raw
+            && b.StructureByteStride == 0
+            && d.Format != DXGI_FORMAT_UNKNOWN
+            && d.Format != DXGI_FORMAT_R32_TYPELESS
+    });
+    if typed {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -3873,34 +4106,47 @@ fn neutral_format_ok(fmt: u32) -> bool {
     )
 }
 
-/// Lazily creates and returns the persistent 1x1 neutral `(0.5, 0.5, 0.5, 1.0)`
-/// `R8G8B8A8_UNORM` stand-in texture of `kind`.
+const ALL_NEUTRALS: [Neutral; 4] = [Neutral::Flat, Neutral::Line, Neutral::Volume, Neutral::Cube];
+
+static NEUTRALS: std::sync::OnceLock<[Option<NeutralTexture>; 4]> = std::sync::OnceLock::new();
+
+/// Pre-creates and uploads all 4 tiny 1x1 neutral `(0.5, 0.5, 0.5, 1.0)`
+/// `R8G8B8A8_UNORM` stand-in textures (`Flat`, `Line`, `Volume`, `Cube`) on a
+/// single shared one-shot copy command list once at startup, preventing
+/// mid-frame stalls from per-kind copy-queue creation and synchronous fence
+/// waits.
+pub(crate) fn prewarm_neutral_stand_ins(device: &ID3D12Device) {
+    let _ = NEUTRALS.get_or_init(|| make_all_neutrals(device));
+}
+
+/// Returns the persistent 1x1 neutral `(0.5, 0.5, 0.5, 1.0)` `R8G8B8A8_UNORM`
+/// stand-in texture of `kind`.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
-    static TEXTURES: [std::sync::OnceLock<Option<NeutralTexture>>; 4] =
-        [const { std::sync::OnceLock::new() }; 4];
-    TEXTURES[kind as usize]
-        .get_or_init(|| make_neutral(kind).map(NeutralTexture))
+    NEUTRALS
+        .get_or_init(|| {
+            let Some(host) = host() else {
+                return [const { None }; 4];
+            };
+            make_all_neutrals(&host.device)
+        })[kind as usize]
         .as_ref()
         .map(|t| &t.0)
 }
 
-/// Creates a 1x1 `R8G8B8A8_UNORM` texture filled with `[0x80, 0x80, 0x80, 0xFF]`
-/// (`(0.5, 0.5, 0.5, 1.0)`) using a one-shot copy queue and committed 256-byte
-/// upload buffer (no locks held in `host::heaps`), leaving the texture in
-/// `D3D12_RESOURCE_STATE_COMMON` so read-only SRV promotion works anywhere.
-fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
+/// Creates all 4 1x1 `R8G8B8A8_UNORM` neutral stand-in textures filled with
+/// `[0x80, 0x80, 0x80, 0xFF]` (`(0.5, 0.5, 0.5, 1.0)`) using a single shared
+/// copy queue, command list, 256-byte upload buffer, and fence completion wait,
+/// leaving all textures in `D3D12_RESOURCE_STATE_COMMON` so read-only SRV
+/// promotion works anywhere.
+fn make_all_neutrals(device: &ID3D12Device) -> [Option<NeutralTexture>; 4] {
+    make_all_neutrals_inner(device).unwrap_or([const { None }; 4])
+}
+
+fn make_all_neutrals_inner(device: &ID3D12Device) -> Option<[Option<NeutralTexture>; 4]> {
     use windows::core::Interface;
 
-    let (dimension, depth_or_array) = match kind {
-        Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
-        Neutral::Line => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
-        Neutral::Volume => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1),
-        Neutral::Cube => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6),
-    };
-    let host = host()?;
-    let device = &host.device;
-    // SAFETY: plain D3D12 resource creation, mapping, one-shot copy, and fence
-    // completion wait before the temporary upload/queue/list objects drop.
+    // SAFETY: plain D3D12 resource creation, mapping, single-batch copy, and
+    // fence completion wait before temporary upload/queue/list objects drop.
     unsafe {
         let mut upload: Option<ID3D12Resource> = None;
         device
@@ -3933,32 +4179,6 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
         pixels.fill([0x80, 0x80, 0x80, 0xFF]);
         upload.Unmap(0, None);
 
-        let mut made: Option<ID3D12Resource> = None;
-        device
-            .CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                D3D12_HEAP_FLAG_NONE,
-                &D3D12_RESOURCE_DESC {
-                    Dimension: dimension,
-                    Width: 1,
-                    Height: 1,
-                    DepthOrArraySize: depth_or_array,
-                    MipLevels: 1,
-                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    ..Default::default()
-                },
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut made,
-            )
-            .ok()?;
-        let made = made?;
-        crate::host::name(&made, || format!("neutral stand-in {kind:?}"));
-
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
@@ -3987,21 +4207,58 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
                 PlacedFootprint: footprint,
             },
         };
-        let subresources = if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-            1
-        } else {
-            u32::from(depth_or_array)
-        };
-        for sub in 0..subresources {
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&made),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: sub,
-                },
+
+        let mut created: [Option<NeutralTexture>; 4] = [const { None }; 4];
+        for kind in ALL_NEUTRALS {
+            let (dimension, depth_or_array) = match kind {
+                Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
+                Neutral::Line => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
+                Neutral::Volume => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1),
+                Neutral::Cube => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6),
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+            let mut made: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: dimension,
+                        Width: 1,
+                        Height: 1,
+                        DepthOrArraySize: depth_or_array,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut made,
+                )
+                .ok()?;
+            let made = made?;
+            crate::host::name(&made, || format!("neutral stand-in {kind:?}"));
+            let subresources = if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                1
+            } else {
+                u32::from(depth_or_array)
+            };
+            for sub in 0..subresources {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&made),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: sub,
+                    },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+            }
+            created[kind as usize] = Some(NeutralTexture(made));
         }
+
         list.Close().ok()?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
         let cmd: ID3D12CommandList = list.cast().ok()?;
@@ -4012,8 +4269,8 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
                 .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
                 .ok()?;
         }
-        tracing::info!("textures: neutral 0.5-grey stand-in made for {kind:?} placed SRVs");
-        Some(made)
+        tracing::info!("textures: neutral 0.5-grey stand-ins prewarmed for Flat/Line/Volume/Cube placed SRVs");
+        Some(created)
     }
 }
 
@@ -4112,19 +4369,8 @@ fn try_neutral_placed(
                 },
             ),
         ),
-        TEXTURECUBE => (
-            Neutral::Cube,
-            srv(
-                D3D12_SRV_DIMENSION_TEXTURECUBE,
-                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    TextureCube: D3D12_TEXCUBE_SRV {
-                        MipLevels: 1,
-                        ..Default::default()
-                    },
-                },
-            ),
-        ),
-        TEXTURECUBE_ARRAY => (
+        // Promote single cubes to 1-cube arrays to match `srv_desc` and DXIL `TextureCubeArray`.
+        TEXTURECUBE | TEXTURECUBE_ARRAY => (
             Neutral::Cube,
             srv(
                 D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
@@ -4201,6 +4447,134 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     crate::shows::wrote(at, None, "null");
 }
 
+/// Drains `kept` for taken slots in `[first, first + n)` BEFORE marking those
+/// slots free, returning the drained items so the caller retires/drops them
+/// outside the dynamic-slot lock.
+#[allow(clippy::too_many_arguments)]
+fn release_dynamic_range<T>(
+    next: &Mutex<(u32, Vec<bool>)>,
+    free: &std::sync::atomic::AtomicU32,
+    too_long: &std::sync::atomic::AtomicU32,
+    dynamic_base: u32,
+    dynamic: u32,
+    kept: &[Mutex<Option<T>>],
+    first: u32,
+    n: u32,
+) -> Vec<T> {
+    let Some(at) = first.checked_sub(dynamic_base) else {
+        return Vec::new();
+    };
+    let start = at as usize;
+    let end = at.saturating_add(n).min(dynamic) as usize;
+    if start >= end {
+        return Vec::new();
+    }
+    let mut retired = Vec::new();
+    let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slots) = guard.1.get_mut(start..end) {
+        let mut given = 0u32;
+        for (offset, taken) in slots.iter_mut().enumerate() {
+            if !*taken {
+                continue;
+            }
+            if let Some(slot) = kept.get(dynamic_base as usize + start + offset)
+                && let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                retired.push(old);
+            }
+            *taken = false;
+            given += 1;
+        }
+        if given > 0 {
+            free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    retired
+}
+
+/// Gives back a batch of `(first, n)` dynamic slot ranges across two short
+/// holds of `next`: hold 1 notes which slots are taken (keeping them reserved
+/// so `dynamic()` cannot reallocate them meanwhile), `kept` is drained unlocked
+/// into the returned `Vec`, and hold 2 marks the slots free.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn release_dynamic_batch<T>(
+    next: &Mutex<(u32, Vec<bool>)>,
+    free: &std::sync::atomic::AtomicU32,
+    too_long: &std::sync::atomic::AtomicU32,
+    dynamic_base: u32,
+    dynamic: u32,
+    kept: &[Mutex<Option<T>>],
+    ranges: impl IntoIterator<Item = (u32, u32)>,
+) -> Vec<T> {
+    let mut taken_runs: Vec<(usize, usize)> = Vec::new();
+    {
+        let guard = next.lock().unwrap_or_else(|e| e.into_inner());
+        for (first, n) in ranges {
+            let Some(at) = first.checked_sub(dynamic_base) else {
+                continue;
+            };
+            let start = at as usize;
+            let end = at.saturating_add(n).min(dynamic) as usize;
+            if start >= end {
+                continue;
+            }
+            if let Some(slots) = guard.1.get(start..end) {
+                for (offset, &is_taken) in slots.iter().enumerate() {
+                    if is_taken {
+                        let slot = start + offset;
+                        match taken_runs.last_mut() {
+                            Some((_, run_end)) if *run_end == slot => *run_end = slot + 1,
+                            _ => taken_runs.push((slot, slot + 1)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if taken_runs.is_empty() {
+        return Vec::new();
+    }
+    taken_runs.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(taken_runs.len());
+    for (s, e) in taken_runs {
+        match merged.last_mut() {
+            Some((_, prev_e)) if s <= *prev_e => *prev_e = (*prev_e).max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    let mut retired = Vec::new();
+    for &(s, e) in &merged {
+        let from = dynamic_base as usize + s;
+        let to = dynamic_base as usize + e;
+        for slot in kept.get(from..to).into_iter().flatten() {
+            if let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                retired.push(old);
+            }
+        }
+    }
+    {
+        let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = 0u32;
+        for &(s, e) in &merged {
+            if let Some(slots) = guard.1.get_mut(s..e) {
+                for taken in slots.iter_mut() {
+                    if *taken {
+                        *taken = false;
+                        given += 1;
+                    }
+                }
+            }
+        }
+        if given > 0 {
+            free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    retired
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4233,5 +4607,152 @@ mod tests {
         let oversized = constant_view_desc(0x1000_0000, 128 << 10, 0x2000_0400);
         assert_eq!(oversized.BufferLocation, 0x2000_0400);
         assert_eq!(oversized.SizeInBytes, 64 << 10);
+    }
+
+    #[test]
+    fn null_buffer_uav_uses_raw_for_raw_and_structured_and_typed_for_typed() {
+        // Raw buffer UAV -> R32_TYPELESS + FLAG_RAW
+        let mut raw_words = [0u32; 10];
+        raw_words[0] = DXGI_FORMAT_R32_TYPELESS.0 as u32;
+        raw_words[1] = D3D12_UAV_DIMENSION_BUFFER.0 as u32;
+        raw_words[8] = D3D12_BUFFER_UAV_FLAG_RAW.0 as u32;
+        let d_raw = null_buffer_uav_desc(Some(&raw_words));
+        assert_eq!(d_raw.Format, DXGI_FORMAT_R32_TYPELESS);
+        assert_eq!(d_raw.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+        // SAFETY: buffer UAV union member.
+        let b_raw = unsafe { d_raw.Anonymous.Buffer };
+        assert_eq!(b_raw.Flags, D3D12_BUFFER_UAV_FLAG_RAW);
+        assert_eq!(b_raw.NumElements, 1);
+
+        // Structured buffer UAV (Format UNKNOWN + StructureByteStride > 0) -> R32_TYPELESS + FLAG_RAW
+        let mut struct_words = [0u32; 10];
+        struct_words[0] = DXGI_FORMAT_UNKNOWN.0 as u32;
+        struct_words[1] = D3D12_UAV_DIMENSION_BUFFER.0 as u32;
+        struct_words[5] = 16; // StructureByteStride
+        let d_struct = null_buffer_uav_desc(Some(&struct_words));
+        assert_eq!(d_struct.Format, DXGI_FORMAT_R32_TYPELESS);
+        // SAFETY: buffer UAV union member.
+        let b_struct = unsafe { d_struct.Anonymous.Buffer };
+        assert_eq!(b_struct.Flags, D3D12_BUFFER_UAV_FLAG_RAW);
+        assert_eq!(b_struct.NumElements, 1);
+
+        // None desc -> R32_TYPELESS + FLAG_RAW
+        let d_none = null_buffer_uav_desc(None);
+        assert_eq!(d_none.Format, DXGI_FORMAT_R32_TYPELESS);
+        // SAFETY: buffer UAV union member.
+        assert_eq!(unsafe { d_none.Anonymous.Buffer }.Flags, D3D12_BUFFER_UAV_FLAG_RAW);
+
+        // Typed buffer UAV (Format R32_FLOAT, stride 0, flags 0) -> typed R32_UINT
+        let mut typed_words = [0u32; 10];
+        typed_words[0] = DXGI_FORMAT_R32_FLOAT.0 as u32;
+        typed_words[1] = D3D12_UAV_DIMENSION_BUFFER.0 as u32;
+        let d_typed = null_buffer_uav_desc(Some(&typed_words));
+        assert_eq!(d_typed.Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(d_typed.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+        // SAFETY: buffer UAV union member.
+        assert_eq!(unsafe { d_typed.Anonymous.Buffer }.Flags, D3D12_BUFFER_UAV_FLAG_NONE);
+    }
+
+    #[test]
+    fn srv_desc_promotes_texturecube_to_single_cube_array() {
+        let min_lod_bits = 1.5_f32.to_bits();
+        let mut words = [0u32; 10];
+        words[0] = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32;
+        words[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        words[4] = 2; // MostDetailedMip
+        words[5] = 6; // MipLevels
+        words[6] = min_lod_bits; // ResourceMinLODClamp (TextureCube)
+
+        let desc = srv_desc(&words);
+        assert_eq!(desc.ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+        // SAFETY: checked ViewDimension is TEXTURECUBEARRAY.
+        let arr = unsafe { desc.Anonymous.TextureCubeArray };
+        assert_eq!(arr.MostDetailedMip, 2);
+        assert_eq!(arr.MipLevels, 6);
+        assert_eq!(arr.First2DArrayFace, 0);
+        assert_eq!(arr.NumCubes, 1);
+        assert_eq!(arr.ResourceMinLODClamp.to_bits(), min_lod_bits);
+    }
+
+    #[test]
+    fn element_srv_4gib_guard_triggers_only_on_windows_without_options22() {
+        // Exactly at 0xFFFF_FFC0 is accepted; 0xFFFF_FFF0 exceeds limit.
+        assert!(!exceeds_element_srv_limit(0, 0x3FFF_FFF0, 4, false, false));
+        assert!(exceeds_element_srv_limit(0, 0x3FFF_FFFC, 4, false, false));
+        assert!(exceeds_element_srv_limit(1 << 30, 16, 4, false, false));
+        // Supported D3D12_OPTIONS22 byte-offset views or Wine bypass the 4 GiB element cap.
+        assert!(!exceeds_element_srv_limit(1 << 30, 16, 4, true, false));
+        assert!(!exceeds_element_srv_limit(1 << 30, 16, 4, false, true));
+    }
+
+    #[test]
+    fn release_drains_kept_before_freeing_slots_and_batch_deduplicates() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        let dynamic_base = 10u32;
+        let dynamic = 8u32;
+        let next = Mutex::new((0u32, vec![true; dynamic as usize]));
+        let free = AtomicU32::new(0);
+        let too_long = AtomicU32::new(3);
+        let kept: Vec<Mutex<Option<u32>>> = (0..(dynamic_base + dynamic) as usize)
+            .map(|i| Mutex::new(Some(i as u32)))
+            .collect();
+
+        // Mark slot 5 already free while still holding a value to prove release
+        // never wipes `kept` of an already-free slot.
+        next.lock().unwrap().1[5] = false;
+        free.store(1, Relaxed);
+
+        // Single-range release of slots [dynamic_base + 1 .. dynamic_base + 3).
+        let retired = release_dynamic_range(
+            &next,
+            &free,
+            &too_long,
+            dynamic_base,
+            dynamic,
+            &kept,
+            dynamic_base + 1,
+            2,
+        );
+        assert_eq!(retired, vec![11, 12]);
+        assert_eq!(free.load(Relaxed), 3);
+        assert_eq!(too_long.load(Relaxed), u32::MAX);
+        assert!(kept[11].lock().unwrap().is_none());
+        assert!(kept[12].lock().unwrap().is_none());
+        assert_eq!(*kept[10].lock().unwrap(), Some(10));
+        assert_eq!(*kept[13].lock().unwrap(), Some(13));
+        assert!(!next.lock().unwrap().1[1] && !next.lock().unwrap().1[2]);
+
+        // Releasing a slot below `dynamic_base` is a no-op.
+        let none = release_dynamic_range(&next, &free, &too_long, dynamic_base, dynamic, &kept, 4, 2);
+        assert!(none.is_empty());
+        assert_eq!(*kept[4].lock().unwrap(), Some(4));
+
+        // Batch release with duplicate/overlapping ranges and an already-free slot (5):
+        // each taken slot is drained and counted once; already-free slot 5 keeps its value.
+        too_long.store(2, Relaxed);
+        let batch = release_dynamic_batch(
+            &next,
+            &free,
+            &too_long,
+            dynamic_base,
+            dynamic,
+            &kept,
+            [
+                (dynamic_base + 3, 2),
+                (dynamic_base + 4, 3), // overlaps 4, covers free slot 5, taken slot 6
+                (dynamic_base + 3, 2), // duplicate
+            ],
+        );
+        assert_eq!(batch, vec![13, 14, 16]);
+        assert_eq!(free.load(Relaxed), 6);
+        assert_eq!(too_long.load(Relaxed), u32::MAX);
+        assert!(kept[13].lock().unwrap().is_none());
+        assert!(kept[14].lock().unwrap().is_none());
+        assert_eq!(*kept[15].lock().unwrap(), Some(15), "already-free slot must not be wiped");
+        assert!(kept[16].lock().unwrap().is_none());
+        assert_eq!(*kept[17].lock().unwrap(), Some(17));
+        assert!(next.lock().unwrap().1[7]);
     }
 }

@@ -41,11 +41,11 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     xiaohu_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // Our replacement shaders, before warmup key stamping or the title starts.
+    xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     if execute {
         crate::preload::spawn_auto_stamp_after_warmup(cfg.cache_dir.clone());
     }
-    // Our replacement shaders, before the title starts.
-    xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     xiaohu_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = xiaohu_loader::load(&prepared, &images)?;
@@ -79,18 +79,31 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = xiaohu_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let title_id = format!("{:08X}", title.id);
+    let storage = cfg.data_subdir(&format!("{title_id}/storage"))?;
     println!(
-        "title          {:08X}, storage {} ({} MB)",
-        title.id,
+        "title          {title_id}, storage {} ({} MB)",
         storage.display(),
         title.storage_bytes >> 20
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     xiaohu_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    let temp = cfg.data_subdir(&format!("{title_id}/temp"))?;
     xiaohu_hle::modules::files::mount_at('T', &temp);
     xiaohu_hle::runtime::set_title(xiaohu_hle::runtime::Title { storage, ..title });
+    if execute {
+        match xiaohu_hle::settings::save_share::apply_pending_import(&cfg.data_dir, &title_id) {
+            Ok(Some(msg)) => {
+                tracing::info!(title_id = %title_id, "{msg}");
+                println!("save_share     {msg}");
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(title_id = %title_id, error = %err, "pending save import failed");
+                println!("save_share     WARNING: pending save import failed: {err}");
+            }
+        }
+    }
     xiaohu_hle::console::set(match console {
         Console::SeriesX => xiaohu_hle::console::Console::SeriesX,
         Console::SeriesS => xiaohu_hle::console::Console::SeriesS,

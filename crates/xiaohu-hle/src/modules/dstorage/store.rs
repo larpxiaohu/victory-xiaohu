@@ -22,9 +22,10 @@
 //! record and checks its magic, key, path and CRC before it is served; one
 //! that fails is dropped from the index and decoded again.
 //!
-//! Entries are written by one thread from a queue of at most 256 MiB of
-//! decoded bytes; a result that does not fit is not stored (counted). The
-//! store stops taking entries at `XIAOHU_DSTORAGE_CACHE_GB` of data
+//! Entries are written by one thread from a RAM-scaled queue of at most
+//! 64 MiB (< 20 GiB RAM), 128 MiB (20..44 GiB RAM), or 256 MiB (>= 44 GiB
+//! RAM) of decoded bytes; a result that does not fit is not stored (counted).
+//! The store stops taking entries at `XIAOHU_DSTORAGE_CACHE_GB` of data
 //! (256 by default).
 
 use std::collections::{HashMap, VecDeque};
@@ -55,8 +56,28 @@ const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
-/// Decoded bytes waiting for the writer.
-const QUEUE_BYTES: u64 = 256 << 20;
+/// Scales the writer queue cap by total host physical RAM:
+/// `< 20 GiB -> 64 MiB` (saves 192 MiB on 16 GB PCs),
+/// `20..44 GiB -> 128 MiB`, `>= 44 GiB` (or unknown `0`) `-> 256 MiB`.
+fn queue_bytes_for_ram(total_phys_bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    if total_phys_bytes == 0 {
+        256 << 20
+    } else if total_phys_bytes < 20 * GIB {
+        64 << 20
+    } else if total_phys_bytes < 44 * GIB {
+        128 << 20
+    } else {
+        256 << 20
+    }
+}
+
+/// Decoded bytes waiting for the writer, scaled once by `GlobalMemoryStatusEx`
+/// total physical RAM.
+fn queue_bytes() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| queue_bytes_for_ram(super::total_phys_bytes()))
+}
 const DEFAULT_CAP_GB: u64 = 256;
 
 const FILE_SHARE_READ: u32 = 1;
@@ -561,7 +582,7 @@ impl Wanted<'_> {
             return None;
         }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
+        if PENDING.fetch_add(n, Relaxed) + n > queue_bytes() {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
             return None;
@@ -643,4 +664,22 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_bytes_scales_with_host_ram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(queue_bytes_for_ram(16 * GIB), 64 << 20);
+        assert_eq!(queue_bytes_for_ram(19 * GIB), 64 << 20);
+        assert_eq!(queue_bytes_for_ram(20 * GIB), 128 << 20);
+        assert_eq!(queue_bytes_for_ram(32 * GIB), 128 << 20);
+        assert_eq!(queue_bytes_for_ram(43 * GIB), 128 << 20);
+        assert_eq!(queue_bytes_for_ram(44 * GIB), 256 << 20);
+        assert_eq!(queue_bytes_for_ram(64 * GIB), 256 << 20);
+        assert_eq!(queue_bytes_for_ram(0), 256 << 20);
+    }
 }

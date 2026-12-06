@@ -1019,40 +1019,67 @@ pub fn heap_structures(hash: &str) -> bool {
     HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
 }
 
-/// Deterministic 32-byte digest of all active replacement shaders (paths,
-/// bytecode, `.views` / `.interface` metadata, and `hw_rt()` state). Used by
-/// the pipeline warm-skip manifest so any change in `shader-replace/`
-/// invalidates cached pipeline-key -> blob-name mappings automatically.
-pub(crate) fn digest() -> [u8; 32] {
-    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
-    *DIGEST.get_or_init(|| {
-        let hw_rt = xiaohu_shader::emit::hw_rt();
-        let mut h = blake3::Hasher::new();
-        h.update(b"xiaohu-shader-replace-digest-v1\0");
-        h.update(&[u8::from(hw_rt)]);
-        let mut entries: Vec<(&(String, &'static str), &File)> = files().iter().collect();
-        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for ((hash, stage), file) in entries {
-            if file.is_rt() && !hw_rt {
-                continue;
+fn hash_files(map: &HashMap<(String, &'static str), File>, hw_rt: bool) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"xiaohu-shader-replace-digest-v2\0");
+    h.update(&[u8::from(hw_rt)]);
+    let mut entries: Vec<(&(String, &'static str), &File)> = map.iter().collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for ((hash, stage), file) in entries {
+        if file.is_rt() && !hw_rt {
+            continue;
+        }
+        if skipped_driver_version(hash, stage).is_some() {
+            continue;
+        }
+        h.update(hash.as_bytes());
+        h.update(b":");
+        h.update(stage.as_bytes());
+        h.update(b"\0");
+        h.update(&(file.bytes.len() as u64).to_le_bytes());
+        h.update(&file.bytes);
+        h.update(&[u8::from(file.heap), u8::from(file.interface.is_some())]);
+        h.update(&(file.views.len() as u32).to_le_bytes());
+        for v in &file.views {
+            h.update(&[v.k, v.slot, u8::from(v.positions)]);
+            h.update(&v.dword.to_le_bytes());
+        }
+        if let Some(iface) = &file.interface {
+            h.update(&[u8::from(iface.group_base.is_some()), u8::from(iface.strides)]);
+            if let Some(gb) = iface.group_base {
+                h.update(&gb.to_le_bytes());
             }
-            if skipped_driver_version(hash, stage).is_some() {
-                continue;
-            }
-            h.update(hash.as_bytes());
-            h.update(b":");
-            h.update(stage.as_bytes());
-            h.update(b"\0");
-            h.update(&(file.bytes.len() as u64).to_le_bytes());
-            h.update(&file.bytes);
-            h.update(&[u8::from(file.heap), u8::from(file.interface.is_some())]);
-            h.update(&(file.views.len() as u32).to_le_bytes());
-            for v in &file.views {
-                h.update(&[v.k, v.slot, u8::from(v.positions)]);
-                h.update(&v.dword.to_le_bytes());
+            h.update(&(iface.samplers.len() as u32).to_le_bytes());
+            for &(words, compare) in &iface.samplers {
+                for w in words {
+                    h.update(&w.to_le_bytes());
+                }
+                h.update(&[u8::from(compare)]);
             }
         }
-        *h.finalize().as_bytes()
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Deterministic 32-byte digest of all active replacement shaders for a given
+/// `hw_rt` mode (bytecode, `.views` / `.interface` metadata, and driver skips).
+/// Ensures [`open`] has run so callers querying a settings-file `hw_rt` value
+/// (e.g. `shader-key --settings`) never hash an uninitialized empty table.
+pub fn digest_for_hw_rt(hw_rt: bool) -> [u8; 32] {
+    let _ = open();
+    hash_files(files(), hw_rt)
+}
+
+/// Deterministic 32-byte digest of all active replacement shaders (paths,
+/// bytecode, `.views` / `.interface` metadata, and `hw_rt()` state). Used by
+/// the pipeline warm-skip manifest and `shader-key` so any change in
+/// `shader-replace/` invalidates cached pipeline-key -> blob-name mappings and
+/// preloaded keys automatically on the first launch.
+pub fn digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let _ = open();
+        hash_files(files(), xiaohu_shader::emit::hw_rt())
     })
 }
 
@@ -1193,6 +1220,71 @@ mod tests {
                         "{hash}.{stage} binds RTAS at unexpected register {b}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn digest_hashes_interface_fields_and_hw_rt() {
+        let make_file = |iface: Option<Interface>| File {
+            path: PathBuf::from("0123456789abcdef.compute.dxil"),
+            bytes: vec![1, 2, 3, 4],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: iface,
+        };
+        let digest_with = |iface: Option<Interface>, hw_rt: bool| {
+            let mut m = HashMap::new();
+            m.insert(("0123456789abcdef".to_owned(), "compute"), make_file(iface));
+            hash_files(&m, hw_rt)
+        };
+
+        let d_none = digest_with(None, false);
+        let d_empty = digest_with(Some(Interface::default()), false);
+        let d_gb = digest_with(
+            Some(Interface { group_base: Some(7), strides: false, samplers: Vec::new() }),
+            false,
+        );
+        let d_gb2 = digest_with(
+            Some(Interface { group_base: Some(8), strides: false, samplers: Vec::new() }),
+            false,
+        );
+        let d_strides = digest_with(
+            Some(Interface { group_base: Some(7), strides: true, samplers: Vec::new() }),
+            false,
+        );
+        let d_samp_a = digest_with(
+            Some(Interface {
+                group_base: Some(7),
+                strides: true,
+                samplers: vec![([1, 2, 3, 4], false)],
+            }),
+            false,
+        );
+        let d_samp_b = digest_with(
+            Some(Interface {
+                group_base: Some(7),
+                strides: true,
+                samplers: vec![([1, 2, 3, 4], true)],
+            }),
+            false,
+        );
+        let d_samp_c = digest_with(
+            Some(Interface {
+                group_base: Some(7),
+                strides: true,
+                samplers: vec![([1, 2, 3, 5], true)],
+            }),
+            false,
+        );
+        let d_rt = digest_with(Some(Interface::default()), true);
+
+        let all = [d_none, d_empty, d_gb, d_gb2, d_strides, d_samp_a, d_samp_b, d_samp_c, d_rt];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(all[i], all[j], "digest pair ({i}, {j}) should differ");
             }
         }
     }

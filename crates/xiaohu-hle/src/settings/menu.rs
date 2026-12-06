@@ -372,11 +372,32 @@ fn spawn_launcher_restart(play: String, args: String, preload: bool) {
         "Start-Sleep -Milliseconds 1500; $env:VICTORY_MENU_RESTART='1'; {preload_env}& '{}' {args}",
         esc(&play)
     );
+    const RESTART_CLEAR_ENV: &[&str] = &[
+        "XIAOHU_FRAME_GENERATION",
+        "XIAOHU_FRAME_GENERATOR",
+        "XIAOHU_UPSCALER",
+        "XIAOHU_UPSCALER_SCALE",
+        "XIAOHU_RESOLUTION",
+        "XIAOHU_FRAME_RATE",
+        "XIAOHU_REFLEX",
+        "XIAOHU_SHARPENING",
+        "XIAOHU_CONTROLS",
+        "XIAOHU_CONTROLS_INI",
+        "XIAOHU_PROMPTS",
+        "XIAOHU_CORES",
+        "XIAOHU_DLSS_PRESET",
+        "XIAOHU_DS_TRIGGERS",
+        "XIAOHU_PERF_OVERLAY",
+        "XIAOHU_HW_RT",
+        "VICTORY_HW_RT",
+    ];
     let mut launched = false;
     for shell in ["pwsh.exe", "powershell.exe"] {
-        let res = std::process::Command::new(shell)
-            .env_remove("XIAOHU_HW_RT")
-            .env_remove("VICTORY_HW_RT")
+        let mut cmd = std::process::Command::new(shell);
+        for var in RESTART_CLEAR_ENV {
+            cmd.env_remove(var);
+        }
+        let res = cmd
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn();

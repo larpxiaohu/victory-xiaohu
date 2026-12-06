@@ -428,3 +428,91 @@ fn hwrt_min_t_defaults_on_unless_zero() {
         "XIAOHU_HWRT_MIN_T=0 overrides VICTORY_HWRT_MIN_T=1"
     );
 }
+
+/// `TEST_SHADE` scoped to this test thread.
+struct Shade(Option<bool>);
+
+impl Shade {
+    fn set(on: bool) -> Self {
+        Self(lower::intersect::TEST_SHADE.replace(Some(on)))
+    }
+}
+
+impl Drop for Shade {
+    fn drop(&mut self) {
+        lower::intersect::TEST_SHADE.set(self.0);
+    }
+}
+
+#[test]
+fn bvh_miss_shade_defaults_off_opt_in_when_hw_rt_off_and_always_off_when_hw_rt_on() {
+    use std::ffi::OsStr;
+    // Strictly opt-in: default OFF when unset or anything other than "1".
+    assert!(!lower::intersect::bvh_miss_shade_for(false, None, None));
+    assert!(!lower::intersect::bvh_miss_shade_for(false, Some(OsStr::new("0")), None));
+    assert!(!lower::intersect::bvh_miss_shade_for(false, Some(OsStr::new(" 0 ")), None));
+    assert!(!lower::intersect::bvh_miss_shade_for(false, None, Some(OsStr::new("0"))));
+    assert!(!lower::intersect::bvh_miss_shade_for(false, Some(OsStr::new("true")), None));
+    // Opt-in via "1" when HW RT is off, with XIAOHU taking precedence over VICTORY.
+    assert!(lower::intersect::bvh_miss_shade_for(false, Some(OsStr::new("1")), None));
+    assert!(lower::intersect::bvh_miss_shade_for(false, Some(OsStr::new(" 1 ")), None));
+    assert!(lower::intersect::bvh_miss_shade_for(false, None, Some(OsStr::new("1"))));
+    assert!(lower::intersect::bvh_miss_shade_for(false, Some(OsStr::new("1")), Some(OsStr::new("0"))));
+    assert!(!lower::intersect::bvh_miss_shade_for(false, Some(OsStr::new("0")), Some(OsStr::new("1"))));
+    // Always OFF whenever hardware ray tracing is enabled, even with "1".
+    assert!(!lower::intersect::bvh_miss_shade_for(true, None, None));
+    assert!(!lower::intersect::bvh_miss_shade_for(true, Some(OsStr::new("1")), Some(OsStr::new("1"))));
+}
+
+#[test]
+fn bvh_miss_shade_occludes_shadow_containers_only_when_opt_in_and_hw_rt_off() {
+    assert!(lower::intersect::occlusion_program(b"prefix_CS_RaytraceShadows_Mixed_suffix"));
+    assert!(!lower::intersect::occlusion_program(b"prefix_CS_RayPrePass_Opaque_SSR"));
+
+    let shadow_bytes = b"CS_RaytraceShadows_Mixed";
+    for wide in [true, false] {
+        let words = single_bvh_program(wide);
+        let plain_miss = {
+            let _g = HwRt::on(false);
+            let _m = Miss::set(true);
+            lowered(&words)
+        };
+        let default_off = {
+            let _g = HwRt::on(false);
+            let _m = Miss::set(true);
+            let _s = Shade::set(false);
+            let _occ = lower::intersect::with_program(shadow_bytes);
+            lowered(&words)
+        };
+        let mut shaded = {
+            let _g = HwRt::on(false);
+            let _m = Miss::set(true);
+            let _s = Shade::set(true);
+            let _occ = lower::intersect::with_program(shadow_bytes);
+            lowered(&words)
+        };
+        let non_shadow = {
+            let _g = HwRt::on(false);
+            let _m = Miss::set(true);
+            let _s = Shade::set(true);
+            let _occ = lower::intersect::with_program(b"CS_RayPrePass_Opaque");
+            lowered(&words)
+        };
+        let hw_rt_shadow = {
+            let _g = HwRt::on(true);
+            let _s = Shade::set(true);
+            let _occ = lower::intersect::with_program(shadow_bytes);
+            lowered(&words)
+        };
+        assert_eq!(default_off.dxil, plain_miss.dxil, "wide={wide}: default OFF emits plain miss");
+        assert_ne!(shaded.dxil, plain_miss.dxil, "wide={wide}: opt-in shadow program uses occluded fallback");
+        assert!(!shaded.root_srvs.contains(&SLOT_MEMORY), "wide={wide}: reads no title memory");
+        assert!(!shaded.root_uavs.contains(&SLOT_FAULTS), "wide={wide}: records no faults");
+        assert_eq!(non_shadow.dxil, plain_miss.dxil, "wide={wide}: non-shadow container still misses");
+        assert_eq!(hw_rt_shadow.dxil, plain_miss.dxil, "wide={wide}: HW RT forces bvh_miss_shade off");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shaded.dxil)
+                .unwrap_or_else(|e| panic!("wide={wide}: shaded DXIL invalid: {e}"));
+        }
+    }
+}

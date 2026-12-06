@@ -17,6 +17,49 @@ use std::fmt;
 #[path = "bc2_tables.rs"]
 mod bc2_tables;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "avx2.rs"]
+mod avx2;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    /// Per-thread override for unit tests: `0` = default runtime check,
+    /// `1` = force scalar rounds, `2` = force AVX2 rounds when supported.
+    static AVX2_OVERRIDE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns whether the 16-lane AVX2 + POPCNT rANS fast path is active.
+/// Automatically enabled on supported x86_64 CPUs unless opted out via
+/// `XIAOHU_BCPACK_SCALAR=1` or `VICTORY_BCPACK_SCALAR=1`.
+#[inline]
+fn avx2_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(test)]
+        match AVX2_OVERRIDE.get() {
+            1 => return false,
+            2 => return avx2::usable(),
+            _ => {}
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let force_scalar = ["VICTORY_BCPACK_SCALAR", "XIAOHU_BCPACK_SCALAR"]
+                .iter()
+                .any(|k| std::env::var(k).ok().is_some_and(|v| v.trim() == "1"));
+            !force_scalar && avx2::usable()
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Reports whether the 16-lane AVX2 rANS payload decoder is active on this host.
+pub fn vector_lanes() -> bool {
+    avx2_enabled()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -804,6 +847,35 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
     let mut slots = 0u32;
     let mut idle = 0;
     loop {
+        // While every lane is inside a payload (`phase == 3 && left > 0`) or
+        // draining one (`phase == 4`) with symbols remaining, step up to 16
+        // lanes in parallel via AVX2. Fragment headers, fragment ends, stream
+        // tails (< 16 bytes left), and errors fall through to scalar below.
+        #[cfg(target_arch = "x86_64")]
+        if pos < symbols && src.len() - *src_pos >= 16 && avx2_enabled() {
+            let mut most = usize::MAX;
+            for lane in lanes.iter() {
+                most = most.min(if lane.phase == 4 || (lane.phase == 3 && lane.left > 0) {
+                    lane.remaining
+                } else {
+                    0
+                });
+            }
+            // SAFETY: `avx2_enabled()` only returns `true` when `avx2::usable()` is true.
+            if most > 0
+                && unsafe {
+                    avx2::rounds::<LANES, PER, STRIDE>(
+                        t, lanes, src, src_pos, records, &mut pos, &mut slots, most,
+                    )
+                }
+            {
+                idle = 0;
+                if !final_strip && pos == symbols {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
         // Inside payloads, neither headers nor flush transitions can occur
         // for min(left, remaining) - 1 rounds. Fuse the two phases per lane
         // there, retaining the input grant and output-slot backpressure.
@@ -868,6 +940,8 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             }
             rounds -= 1;
         }
+        #[cfg(all(test, target_arch = "x86_64"))]
+        avx2::COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut taken = 0;
         let mut stalled = 0u32;
         let mut progress = false;
@@ -1344,13 +1418,6 @@ impl Bits {
     fn write_to(&self, out: &mut [u8]) {
         out[..8].copy_from_slice(&self.lo.to_le_bytes());
         out[8..16].copy_from_slice(&self.hi.to_le_bytes());
-    }
-
-    #[cfg(test)]
-    fn to_le_bytes(&self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        self.write_to(&mut out);
-        out
     }
 }
 

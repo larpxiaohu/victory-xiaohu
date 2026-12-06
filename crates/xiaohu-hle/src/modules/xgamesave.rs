@@ -181,12 +181,86 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
     (out.len() >= 2).then_some(out)
 }
 
+/// Parses a canonical committed version folder name (`v0`, `v1`, `v2`, ...),
+/// rejecting non-canonical names such as leading zeros (`v00`, `v09`) or signs (`v+1`).
+fn version_number(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix('v')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if rest.len() > 1 && rest.starts_with('0') {
+        return None;
+    }
+    rest.parse::<u64>().ok()
+}
+
+/// Highest canonical `v{n}` version number present in `dir`, regardless of
+/// whether its manifest or blobs are readable.
+fn highest_version(dir: &Path) -> std::io::Result<Option<u64>> {
+    let mut highest: Option<u64> = None;
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        if let Some(n) = version_number(&file) {
+            highest = Some(highest.map_or(n, |cur| cur.max(n)));
+        }
+    }
+    Ok(highest)
+}
+
+/// True if `dir`'s folder name matches the expected `container_dir` name for
+/// `name` (ASCII case-insensitive), preventing pruning in an unexpected folder.
+fn dir_matches_name(dir: &Path, name: &str) -> bool {
+    let expected = container_dir(Path::new(""), name);
+    match (
+        dir.file_name().and_then(|s| s.to_str()),
+        expected.file_name().and_then(|s| s.to_str()),
+    ) {
+        (Some(actual), Some(expected)) => actual.eq_ignore_ascii_case(expected),
+        _ => false,
+    }
+}
+
+/// Renames `from` to `to`, retrying up to 8 times (25 ms apart) on transient
+/// Windows AV/Defender locks (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`).
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    const MAX_RETRIES: usize = 8;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let transient = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    );
+                if !transient || attempt >= MAX_RETRIES {
+                    return Err(e);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+/// Appends `.gone` to `dir` without replacing any existing dot-separated extension.
+fn gone_path(dir: &Path) -> PathBuf {
+    let mut gone = dir.as_os_str().to_os_string();
+    gone.push(".gone");
+    PathBuf::from(gone)
+}
+
 /// The container's newest readable committed version, if any. Removes
 /// unfinished `.new` directories and committed versions strictly older than
 /// the newest readable version; if a newer version has an unreadable or
-/// corrupt manifest, falls back cleanly to the newest readable older version
-/// and tracks `highest` so the next write creates `v{highest + 1}`. Leaves all
-/// committed directories untouched if none parses.
+/// corrupt manifest or missing blob files, falls back cleanly to the newest
+/// readable older version and tracks `highest` so the next write creates
+/// `v{highest + 1}`. Leaves all committed directories untouched if none parses.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     for entry in std::fs::read_dir(dir)?.flatten() {
@@ -194,11 +268,12 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
             std::fs::remove_dir_all(entry.path())?;
-        } else if let Some(n) = file.strip_prefix('v').and_then(|n| n.parse::<u64>().ok()) {
+        } else if let Some(n) = version_number(&file) {
             committed.push(n);
         }
     }
     committed.sort_unstable();
+    committed.dedup();
     let Some(&highest) = committed.last() else {
         return Ok(None);
     };
@@ -214,7 +289,18 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
                     %e,
                     "game save: unreadable manifest, trying older version"
                 );
-                last_err = Some(e);
+                // A missing manifest inside an existing committed `v{n}` entry is
+                // a corrupt version (not a missing container), so report InvalidData.
+                last_err = Some(
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) {
+                        bad()
+                    } else {
+                        e
+                    },
+                );
                 continue;
             }
         };
@@ -231,10 +317,27 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             last_err = Some(bad());
             continue;
         };
-        // Only remove versions strictly older than the newest readable version.
-        for &old in &committed {
-            if old < number {
-                let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+        let blobs_ok = (0..blobs.len())
+            .all(|i| version.join(i.to_string()).metadata().is_ok_and(|m| m.is_file()));
+        if !blobs_ok {
+            tracing::warn!(
+                dir = %version.display(),
+                expected_blobs = blobs.len(),
+                "game save: missing or invalid blob file, trying older version"
+            );
+            last_err = Some(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing save blob",
+            ));
+            continue;
+        }
+        // Only remove versions strictly older than the newest readable version,
+        // and only when the parent directory matches the manifest's container name.
+        if dir_matches_name(dir, &name) {
+            for &old in &committed {
+                if old < number {
+                    let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+                }
             }
         }
         return Ok(Some(Version {
@@ -294,7 +397,7 @@ fn commit(
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    rename_with_retry(&staged, &dir.join(format!("v{number}")))?;
     Ok(())
 }
 
@@ -453,9 +556,29 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        let mut corrupt_highest: Option<u64> = None;
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                // Every committed version in this slot is corrupt: scan for the
+                // highest occupied `v{n}`, start from an empty prior blob map,
+                // and commit cleanly to `v{highest + 1}` so the player can
+                // overwrite and recover the corrupt slot.
+                match highest_version(&self.dir) {
+                    Ok(h) => {
+                        corrupt_highest = h;
+                        tracing::warn!(
+                            dir = %self.dir.display(),
+                            highest = ?h,
+                            %e,
+                            "game save: all committed versions corrupt, recovering via fresh version"
+                        );
+                        None
+                    }
+                    Err(scan_err) => return io_error(&self.dir, &scan_err),
+                }
+            }
             Err(e) => return io_error(&self.dir, &e),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
@@ -499,7 +622,20 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.highest + 1);
+        let prior_highest = current.as_ref().map(|v| v.highest).or(corrupt_highest);
+        let number = match prior_highest {
+            Some(highest) => match highest.checked_add(1) {
+                Some(next) => next,
+                None => {
+                    tracing::warn!(
+                        dir = %self.dir.display(),
+                        "game save: version number overflow"
+                    );
+                    return NO_ACCESS;
+                }
+            },
+            None => 1,
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -514,6 +650,13 @@ impl Update {
                 );
             }
             let _ = std::fs::remove_dir_all(&old.dir);
+        } else if let Some(prev_highest) = corrupt_highest {
+            tracing::info!(
+                dir = %self.dir.display(),
+                corrupt_highest = prev_highest,
+                next = number,
+                "game save: committed fresh version past corrupt slot"
+            );
         }
         S_OK
     }
@@ -528,9 +671,9 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
     }
-    let gone = dir.with_extension("gone");
+    let gone = gone_path(&dir);
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = rename_with_retry(&dir, &gone) {
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
@@ -1045,6 +1188,145 @@ mod tests {
         assert!(current(&dir).is_err());
         assert!(dir.join("v1").is_dir());
         assert!(dir.join("v2").is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_blob_file_rejected_and_falls_back_to_older_version() {
+        let root = temp_save_dir("missing-blob");
+        let dir = container_dir(&root, "slot-blob");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        commit(
+            &dir,
+            1,
+            "slot-blob",
+            "Slot Blob",
+            &[("a", Source::Data(b"v1-a")), ("b", Source::Data(b"v1-b"))],
+        )
+        .unwrap();
+        commit(
+            &dir,
+            2,
+            "slot-blob",
+            "Slot Blob",
+            &[("a", Source::Data(b"v2-a")), ("b", Source::Data(b"v2-b"))],
+        )
+        .unwrap();
+        // Delete blob `1` from v2: v2 must be rejected and v1 chosen instead.
+        std::fs::remove_file(dir.join("v2").join("1")).unwrap();
+
+        let recovered = current(&dir)
+            .expect("current must fall back to v1")
+            .expect("v1 must exist");
+        assert_eq!(recovered.number, 1);
+        assert_eq!(recovered.highest, 2);
+        assert_eq!(std::fs::read(recovered.blob(0)).unwrap(), b"v1-a");
+        assert_eq!(std::fs::read(recovered.blob(1)).unwrap(), b"v1-b");
+
+        // Replacing blob `0` in v1 with a directory (non-file) rejects v1 too.
+        std::fs::remove_file(dir.join("v1").join("0")).unwrap();
+        std::fs::create_dir(dir.join("v1").join("0")).unwrap();
+        match current(&dir) {
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+            Ok(_) => panic!("expected InvalidData when every version has missing/non-file blobs"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_corrupt_slot_cleanly_overwritten_via_submit() {
+        let root = temp_save_dir("submit-recover");
+        let dir = container_dir(&root, "slot-broken");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        commit(&dir, 1, "slot-broken", "Broken", &[("save", Source::Data(b"v1"))]).unwrap();
+        commit(&dir, 2, "slot-broken", "Broken", &[("save", Source::Data(b"v2"))]).unwrap();
+        std::fs::write(dir.join("v1").join(MANIFEST), b"corrupt").unwrap();
+        std::fs::remove_file(dir.join("v2").join(MANIFEST)).unwrap();
+
+        match current(&dir) {
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+            Ok(_) => panic!("expected InvalidData for all-corrupt slot"),
+        }
+
+        let update = Update {
+            name: "slot-broken".into(),
+            dir: dir.clone(),
+            display: Some("Recovered".into()),
+            changes: vec![("save".into(), Some(b"v3-recovered".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert!(dir.join("v3").is_dir());
+
+        let latest = current(&dir).unwrap().unwrap();
+        assert_eq!(latest.number, 3);
+        assert_eq!(latest.highest, 3);
+        assert_eq!(latest.display, "Recovered");
+        assert_eq!(std::fs::read(latest.blob(0)).unwrap(), b"v3-recovered");
+        assert!(!dir.join("v1").exists());
+        assert!(!dir.join("v2").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_canonical_leading_zero_version_names_ignored() {
+        assert_eq!(version_number("v0"), Some(0));
+        assert_eq!(version_number("v1"), Some(1));
+        assert_eq!(version_number("v10"), Some(10));
+        assert_eq!(version_number("v00"), None);
+        assert_eq!(version_number("v09"), None);
+        assert_eq!(version_number("v+1"), None);
+        assert_eq!(version_number("v"), None);
+        assert_eq!(version_number("V1"), None);
+
+        let root = temp_save_dir("leading-zero");
+        let dir = container_dir(&root, "slot-lz");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        commit(&dir, 1, "slot-lz", "Slot LZ", &[("save", Source::Data(b"v1-good"))]).unwrap();
+        // Plant a non-canonical `v09` folder with a valid manifest and blob.
+        let rogue = dir.join("v09");
+        std::fs::create_dir_all(&rogue).unwrap();
+        std::fs::write(rogue.join("0"), b"v09-rogue").unwrap();
+        std::fs::write(rogue.join(MANIFEST), manifest("slot-lz", "Rogue", &["save"])).unwrap();
+
+        let latest = current(&dir).unwrap().unwrap();
+        assert_eq!(latest.number, 1);
+        assert_eq!(latest.highest, 1);
+        assert_eq!(std::fs::read(latest.blob(0)).unwrap(), b"v1-good");
+        assert!(rogue.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gone_path_preserves_dots_in_container_path() {
+        let dotted = PathBuf::from("saves").join("slot.bak~0123456789abcdef");
+        assert_eq!(
+            gone_path(&dotted),
+            PathBuf::from("saves").join("slot.bak~0123456789abcdef.gone")
+        );
+        let multi = PathBuf::from("saves").join("a.b.c");
+        assert_eq!(gone_path(&multi), PathBuf::from("saves").join("a.b.c.gone"));
+    }
+
+    #[test]
+    fn mismatched_folder_name_does_not_prune_older_versions() {
+        let root = temp_save_dir("mismatch-folder");
+        let dir = root.join("unexpected-folder");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        commit(&dir, 1, "slot0", "Slot 0", &[("save", Source::Data(b"v1"))]).unwrap();
+        commit(&dir, 2, "slot0", "Slot 0", &[("save", Source::Data(b"v2"))]).unwrap();
+
+        let latest = current(&dir).unwrap().unwrap();
+        assert_eq!(latest.number, 2);
+        // Must not prune `v1` when `dir`'s folder name does not match `container_dir("", "slot0")`.
+        assert!(dir.join("v1").is_dir());
 
         let _ = std::fs::remove_dir_all(&root);
     }
