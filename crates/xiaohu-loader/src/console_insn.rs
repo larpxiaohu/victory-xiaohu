@@ -640,19 +640,19 @@ mod tests {
     #[test]
     fn single_instructions_and_clwb_encodings() {
         // MONITORX
-        let code = [0x0F, 0x01, 0xFA];
+        let code: [u8; 3] = [0x0F, 0x01, 0xFA];
         let mut ctx = blank_ctx(code.as_ptr() as usize);
         assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
         assert_eq!(ctx.Rip, code.as_ptr() as u64 + 3);
 
         // MWAITX
-        let code = [0x0F, 0x01, 0xFB];
+        let code: [u8; 3] = [0x0F, 0x01, 0xFB];
         let mut ctx = blank_ctx(code.as_ptr() as usize);
         assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
         assert_eq!(ctx.Rip, code.as_ptr() as u64 + 3);
 
         // RDPRU zeroes RAX and RDX
-        let code = [0x0F, 0x01, 0xFD];
+        let code: [u8; 3] = [0x0F, 0x01, 0xFD];
         let mut ctx = blank_ctx(code.as_ptr() as usize);
         ctx.Rax = 0xDEAD;
         ctx.Rdx = 0xBEEF;
@@ -662,18 +662,18 @@ mod tests {
         assert_eq!(ctx.Rip, code.as_ptr() as u64 + 3);
 
         // CLWB with REX + SIB + disp32 (10 bytes total: previously truncated at 8 bytes!)
-        let clwb_10 = [0x66, 0x41, 0x0F, 0xAE, 0xB4, 0x24, 0x40, 0x01, 0x00, 0x00];
+        let clwb_10: [u8; 10] = [0x66, 0x41, 0x0F, 0xAE, 0xB4, 0x24, 0x40, 0x01, 0x00, 0x00];
         let mut ctx = blank_ctx(clwb_10.as_ptr() as usize);
         assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
         assert_eq!(ctx.Rip, clwb_10.as_ptr() as u64 + 10);
 
         // CLFLUSHOPT (/7) must NOT be treated as CLWB (/6).
-        let clflushopt = [0x66, 0x0F, 0xAE, 0x38];
+        let clflushopt: [u8; 4] = [0x66, 0x0F, 0xAE, 0x38];
         let mut ctx = blank_ctx(clflushopt.as_ptr() as usize);
         assert_eq!(unsafe { emulate(&mut ctx) }, 0);
 
         // RDPID r9 (`F3 41 0F C7 F9`)
-        let rdpid_r9 = [0xF3, 0x41, 0x0F, 0xC7, 0xF9];
+        let rdpid_r9: [u8; 5] = [0xF3, 0x41, 0x0F, 0xC7, 0xF9];
         let mut ctx = blank_ctx(rdpid_r9.as_ptr() as usize);
         ctx.R9 = u64::MAX;
         assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
@@ -692,7 +692,7 @@ mod tests {
         let end = start + 64 * 8; // 8 cache lines = 512 bytes
 
         // Pattern A1: `clzero; add rax, 0x40; cmp rax, r10; jb top`
-        let loop_jb = [
+        let loop_jb: [u8; 12] = [
             0x0F, 0x01, 0xFC, // clzero
             0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
             0x4C, 0x39, 0xD0, // cmp rax, r10
@@ -713,7 +713,7 @@ mod tests {
 
         // Pattern A2: reversed `cmp rcx, rax; ja top` (`0x39`)
         buf.0.fill(0x55);
-        let loop_ja = [
+        let loop_ja: [u8; 12] = [
             0x0F, 0x01, 0xFC, // clzero
             0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
             0x48, 0x39, 0xC1, // cmp rcx, rax
@@ -731,7 +731,7 @@ mod tests {
 
         // Pattern A3: `cmp rax, rdx; jbe top` with inclusive last line
         buf.0.fill(0x77);
-        let loop_jbe = [
+        let loop_jbe: [u8; 12] = [
             0x0F, 0x01, 0xFC, // clzero
             0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
             0x48, 0x39, 0xD0, // cmp rax, rdx
@@ -756,7 +756,7 @@ mod tests {
         let start = buf.0.as_mut_ptr() as usize + 64;
 
         // Form 2a: `sub rcx, 1; jne top`
-        let loop_sub = [
+        let loop_sub: [u8; 13] = [
             0x0F, 0x01, 0xFC, // clzero
             0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
             0x48, 0x83, 0xE9, 0x01, // sub rcx, 1
@@ -778,7 +778,7 @@ mod tests {
 
         // Form 2b: `dec r9; jne top` preserves CF
         buf.0.fill(0x33);
-        let loop_dec = [
+        let loop_dec: [u8; 12] = [
             0x0F, 0x01, 0xFC, // clzero
             0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
             0x49, 0xFF, 0xC9, // dec r9
@@ -806,7 +806,7 @@ mod tests {
             // SAFETY: allocates a committed read-write page.
             let rw = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
             assert!(!rw.is_null());
-            let code = [0x0F, 0x01, 0xFC];
+            let code: [u8; 3] = [0x0F, 0x01, 0xFC];
             let mut ctx = blank_ctx(code.as_ptr() as usize);
             ctx.Rax = rw as u64;
             assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);

@@ -111,7 +111,7 @@
 //! title's premises the design rests on.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -299,6 +299,22 @@ unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
+/// Lock-free hint that `State::copies` is non-empty: updated under [`STATE`],
+/// checked by [`take`] before locking `STATE`.
+static HAS_COPIES: AtomicBool = AtomicBool::new(false);
+/// Submission number of the oldest entry in `State::resting` (`u64::MAX` when
+/// empty): updated under [`STATE`], checked by [`take`] before locking `STATE`.
+static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// D3D12 buffers and host-copy wrappers settled by [`State::settle`], dropped
+/// *outside* the [`STATE`] mutex guard so COM release never blocks piece work.
+#[derive(Default)]
+struct SettledDrops {
+    #[allow(dead_code)]
+    buffers: Vec<Buffer>,
+    #[allow(dead_code)]
+    shadows: Vec<Arc<Shadow>>,
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -335,8 +351,10 @@ impl State {
     }
 
     /// What waited for submissions that have now finished is free again.
-    fn settle(&mut self) {
+    /// Returns settled buffers/shadows to be dropped *outside* [`STATE`].
+    fn settle(&mut self) -> SettledDrops {
         let finished = crate::host::submissions().1;
+        let mut dropped = SettledDrops::default();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
@@ -349,23 +367,29 @@ impl State {
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                        for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
+                        {
+                            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                            for s in slot..slot + b.slots {
+                                self.taken[s as usize] = false;
+                                if let Some(e) = shadows.get_mut(s as usize)
+                                    && let Some(old) = e.take()
+                                {
+                                    dropped.shadows.push(old);
+                                }
                             }
                         }
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
                         // Lists not yet run that still hold the host copy
-                        // keep the buffer.
-                        drop(b);
+                        // keep the buffer; drop outside `STATE`.
+                        dropped.buffers.push(b);
                     }
                 }
             }
         }
+        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Release);
+        dropped
     }
 
     /// The first run of `n` free slots.
@@ -513,6 +537,9 @@ impl State {
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
+        if let Some(&(front, _)) = self.resting.front() {
+            NEXT_REST.store(front, Release);
+        }
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -664,10 +691,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let (address, id) = {
+    let (address, id, dropped) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        s.settle();
+        let dropped = s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
@@ -694,6 +721,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         }
         let Some((slot, offset, span)) = s.room(plen) else {
             add(REFUSED, 1);
+            drop(g);
+            drop(dropped);
             return None;
         };
         let address = slot_address(slot) + offset;
@@ -721,8 +750,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
-        (address, id)
+        (address, id, dropped)
     };
+    drop(dropped);
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -798,6 +828,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+    HAS_COPIES.store(true, Release);
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -826,16 +857,30 @@ fn release_room(len: u64) {
     }
 }
 
+/// Lock-free fast-path predicate for [`take`]: skips locking [`STATE`] when no
+/// copies wait and no resting entry has settled yet behind `finished`.
+#[inline]
+fn take_can_skip(has_copies: bool, next_rest: u64, finished: u64) -> bool {
+    !has_copies && next_rest > finished
+}
+
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
+    if take_can_skip(HAS_COPIES.load(Acquire), NEXT_REST.load(Acquire), crate::host::submissions().1) {
+        return Vec::new();
+    }
+    let (copies, had, dropped) = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return Vec::new() };
+        let dropped = s.settle();
+        let copies = std::mem::take(&mut s.copies);
+        HAS_COPIES.store(false, Release);
+        let had = s.bytes;
+        s.bytes = 0;
+        (copies, had, dropped)
+    };
+    drop(dropped);
     if had != 0 {
         DRAINED.notify_all();
     }
@@ -1513,5 +1558,21 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_fast_path_skips_only_when_no_copies_and_no_ready_rest() {
+        assert!(take_can_skip(false, u64::MAX, 0));
+        assert!(take_can_skip(false, u64::MAX, 1_000_000));
+        assert!(take_can_skip(false, 42, 41));
+        assert!(!take_can_skip(false, 42, 42));
+        assert!(!take_can_skip(false, 42, 100));
+        assert!(!take_can_skip(true, u64::MAX, 0));
+        assert!(!take_can_skip(true, 42, 10));
     }
 }

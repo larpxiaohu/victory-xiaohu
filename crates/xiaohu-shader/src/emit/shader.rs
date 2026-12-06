@@ -485,7 +485,8 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
-        let bounded: Vec<V>;
+        let mut bounded_stack = [V::Const(0); 16];
+        let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
@@ -497,25 +498,36 @@ impl Shader {
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    let mut all = args.to_vec();
-                    all[at] = v;
-                    bounded = all;
-                    &bounded[..]
+                    if args.len() <= bounded_stack.len() {
+                        bounded_stack[..args.len()].copy_from_slice(args);
+                        bounded_stack[at] = v;
+                        &bounded_stack[..args.len()]
+                    } else {
+                        let mut all = args.to_vec();
+                        all[at] = v;
+                        bounded_heap = all;
+                        &bounded_heap[..]
+                    }
                 } else {
                     args
                 }
             }
             _ => args,
         };
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(f) = self.m.lookup_dx_op(name, ret, self.t.i32, args) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false)
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 

@@ -17,7 +17,8 @@
 //! A system call writing into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -44,7 +45,15 @@ struct Journal {
     kept: bool,
 }
 
-static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
+impl Journal {
+    /// Whether `[first, last)` is covered by an ahead asking in `self.ahead`.
+    #[inline]
+    fn has_ahead(&self, first: usize, last: usize) -> bool {
+        self.ahead.iter().any(|&(a, b)| a <= first && last <= b)
+    }
+}
+
+static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
@@ -52,6 +61,24 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     ahead_asked: 0,
     kept: false,
 });
+
+/// Mirrors [`Journal::kept`] for lock-free fast paths in [`ask_ahead`],
+/// [`ask_ahead_done`], [`ask_once_end`], and [`wrote`].
+static AHEAD_KEPT: AtomicBool = AtomicBool::new(false);
+
+/// Folds 4 KiB kernel write-watch addresses into 64 KiB [`PAGE`] entries in
+/// `written`, skipping consecutive duplicates (up to 16 per 64 KiB page) so
+/// each dirty 64 KiB page touches the map once without temporary allocations.
+fn record_kernel_pages(written: &mut BTreeMap<usize, u64>, found: &[usize], now: u64) {
+    let mut prev = usize::MAX;
+    for &at in found {
+        let page = at / PAGE;
+        if page != prev {
+            prev = page;
+            written.insert(page, now);
+        }
+    }
+}
 
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
@@ -69,6 +96,9 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let _zone = xiaohu_tracy::zone!("write watch: ask ahead");
+    if AHEAD_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|r| r.0 < r.1)
@@ -79,7 +109,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     {
         let g = guards();
         let before = pieces.len();
-        pieces.retain(|p| !known_view(&g, p.0));
+        pieces.retain(|p| !known_view_in_range(&g, p.0, p.1));
         for _ in pieces.len()..before {
             crate::vmcalls::spared();
         }
@@ -88,7 +118,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable();
-    let mut j = journal();
+    let mut j = journal_write();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
     if j.kept {
@@ -144,7 +174,10 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
-    let mut j = journal();
+    if AHEAD_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut j = journal_write();
     if !j.kept {
         j.ahead.clear();
     }
@@ -171,7 +204,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = xiaohu_tracy::zone!("write watch: one asking");
     ask_once_end();
     ask_ahead(ranges);
-    let mut j = journal();
+    let mut j = journal_write();
     let j = &mut *j;
     if j.ahead.is_empty() {
         // `ask_ahead` asked nothing (fewer than two ranges).
@@ -188,15 +221,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if known_view(&guards(), first) {
-            crate::vmcalls::spared();
-            continue;
-        }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+        if !j.has_ahead(first, last) && ask_kernel(j, first, last) {
             j.ahead.push((first, last));
         }
     }
     j.kept = !j.ahead.is_empty();
+    AHEAD_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
 }
@@ -204,10 +234,14 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
-    let mut j = journal();
+    if !AHEAD_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut j = journal_write();
     if j.kept {
         j.kept = false;
         j.ahead.clear();
+        AHEAD_KEPT.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -215,8 +249,11 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    let mut j = journal();
-    if !j.kept || len == 0 {
+    if len == 0 || !AHEAD_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut j = journal_write();
+    if !j.kept {
         return;
     }
     j.asked += 1;
@@ -247,9 +284,17 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
 /// them in the journal under the ahead asking; false (and nothing changed)
-/// if the range is not write-watched memory of one reservation.
+/// if the range is not write-watched memory of one reservation (or spans a
+/// known guarded physical-page view in [`GUARDS`]).
 fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     let _zone = xiaohu_tracy::zone!("write watch: GetWriteWatch over the asked run");
+    if first >= last {
+        return false;
+    }
+    if known_view_in_range(&guards(), first, last) {
+        crate::vmcalls::spared();
+        return false;
+    }
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -284,10 +329,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    for k in 0..count {
-        let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
-    }
+    record_kernel_pages(&mut j.written, &j.found[..count], now);
     true
 }
 
@@ -298,10 +340,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    let j = journal_read();
+    j.has_ahead(first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -315,10 +355,37 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let mut j = journal();
+    // Read-only fast path under shared `RwLock`: parallel shadow refreshes
+    // covered by `ahead` (or over completely clean guarded views) never block
+    // each other on `JOURNAL`.
+    {
+        let j = journal_read();
+        if j.has_ahead(first, last) {
+            return Some((
+                j.ahead_asked,
+                j.written
+                    .range(first..last)
+                    .map(|(&p, &w)| (p, w))
+                    .collect(),
+            ));
+        }
+        if j.asked > 0 && first < last && is_all_clean(&guards(), first, last) {
+            crate::vmcalls::spared();
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::Watches, 1);
+            return Some((
+                j.asked,
+                j.written
+                    .range(first..last)
+                    .map(|(&p, &w)| (p, w))
+                    .collect(),
+            ));
+        }
+    }
+    let mut j = journal_write();
     let j = &mut *j;
-    // Asked ahead with the submission's other ranges: the journal has it.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    // Re-check under the write lock in case `ask_ahead`/`ask_once` populated `ahead`.
+    if j.has_ahead(first, last) {
         return Some((
             j.ahead_asked,
             j.written
@@ -332,8 +399,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // A known view: the asking would fail.
-    let view = known_view(&guards(), first);
+    // A known view: the asking would fail; bypass `GetWriteWatch` directly.
+    let view = known_view_in_range(&guards(), first, last);
     if view {
         crate::vmcalls::spared();
     }
@@ -376,8 +443,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
+    record_kernel_pages(&mut j.written, &j.found[..count], now);
+    for page in guarded {
         j.written.insert(page, now);
     }
     Some((
@@ -501,13 +568,89 @@ fn known_view(g: &Guards, block: usize) -> bool {
     g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
 }
 
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    locked(&GUARDS, 0)
+/// Whether any block in `[first, last)` is known view memory (cannot be
+/// write-watched; `GetWriteWatch` over any span overlapping it would fail).
+fn known_view_in_range(g: &Guards, first: usize, last: usize) -> bool {
+    if first >= last {
+        return false;
+    }
+    g.views.range(first..last).next().is_some()
+        || g.protected.range(first..last).next().is_some()
+        || g.absent.range(first..last).next().is_some()
 }
 
-/// The write-watch journal, its lock taken.
-fn journal() -> std::sync::MutexGuard<'static, Journal> {
-    locked(&JOURNAL, 1)
+/// Whether every block in `[first, last)` (`first < last`) is currently guarded
+/// and clean (no writes since the last copy), checked without allocating.
+fn is_all_clean(g: &Guards, first: usize, last: usize) -> bool {
+    if first >= last {
+        return false;
+    }
+    let mut expected = first;
+    for &b in g.clean.range(first..last) {
+        if b != expected {
+            return false;
+        }
+        expected += 1;
+    }
+    expected == last
+}
+
+fn note_lock_wait(which: usize, started: std::time::Instant) {
+    let us = started.elapsed().as_micros() as u64;
+    LOCK_WAITS[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    if us >= 100 {
+        LOCK_WAITS[2 + which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn guards() -> std::sync::MutexGuard<'static, Guards> {
+    let g = match GUARDS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
+            let g = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+            note_lock_wait(0, started);
+            g
+        }
+    };
+    crate::stall::took(0);
+    g
+}
+
+/// The write-watch journal, shared read lock taken.
+fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
+    let g = match JOURNAL.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
+            let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
+            note_lock_wait(1, started);
+            g
+        }
+    };
+    crate::stall::took(1);
+    g
+}
+
+/// The write-watch journal, exclusive write lock taken.
+fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
+    let g = match JOURNAL.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
+            let g = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+            note_lock_wait(1, started);
+            g
+        }
+    };
+    crate::stall::took(1);
+    g
 }
 
 /// Diagnostics, since the last frame-rate line: the time threads waited
@@ -515,36 +658,13 @@ fn journal() -> std::sync::MutexGuard<'static, Journal> {
 /// 100 us or more.
 pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
-/// guards, 1 the journal) when it is not free at once.
-fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
-    let g = match lock.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let what = if which == 0 { crate::stall::Doing::GuardsLock } else { crate::stall::Doing::JournalLock };
-            let _noted = crate::stall::doing(what, 0);
-            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-            if us >= 100 {
-                LOCK_WAITS[2 + which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            g
-        }
-    };
-    crate::stall::took(which);
-    g
-}
-
 /// For [`crate::stall`]: whether the guards' lock and the journal's are
 /// held now, and what can be seen without waiting (reads in place and
 /// changes of mapping).
 pub(crate) fn locks_state() -> (bool, bool, String) {
     let mut text = String::new();
     let guards_held = matches!(GUARDS.try_lock(), Err(std::sync::TryLockError::WouldBlock));
-    let journal_held = matches!(JOURNAL.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+    let journal_held = matches!(JOURNAL.try_write(), Err(std::sync::TryLockError::WouldBlock));
     match SPANS.try_lock() {
         Ok(s) => {
             text += &format!(
@@ -571,52 +691,60 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // first one's state, and a guarded view is one long run of read-only
     // pages: 0.6 ms for the title's 174 MB heap, 16 times a frame, and most
     // of the 68 ms a frame of "guards".
-    let known = {
-        let g = guards();
-        let first = start / BLOCK;
-        g.protected.contains(&first) || g.absent.contains(&first) || g.views.contains(&first)
-    };
-    if !known && !is_view(start, end) {
-        return None;
-    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     {
         let mut g = guards();
-        if !g.views.contains(&(start / BLOCK)) {
-            g.views.extend(start / BLOCK..end.div_ceil(BLOCK));
+        if known_view(&g, first) {
+            if first < last && (!g.views.contains(&first) || !g.views.contains(&(last - 1))) {
+                g.views.extend(first..last);
+            }
+            return Some(guard_view_locked(&mut g, first, last));
         }
     }
-    Some(guard_view(start, end))
-}
-
-/// [`guard`] for memory known to be a view, under the guards' lock
-/// throughout.
-fn guard_view(start: usize, end: usize) -> Vec<usize> {
-    let _zone = xiaohu_tracy::zone_fine!("guards: guard a view");
+    if !is_view(start, end) {
+        return None;
+    }
     install();
     let mut g = guards();
+    g.views.extend(first..last);
+    Some(guard_view_locked(&mut g, first, last))
+}
+
+/// [`guard`] for memory known to be a view, with [`GUARDS`] already held.
+/// Avoids allocating any `Vec` on the common all-clean path.
+fn guard_view_locked(g: &mut Guards, first: usize, last: usize) -> Vec<usize> {
+    let _zone = xiaohu_tracy::zone_fine!("guards: guard a view");
+    if first >= last {
+        return Vec::new();
+    }
+    // Scan contiguous clean blocks without allocating, stopping at the first
+    // dirty/unprotected block `expected`.
+    let mut expected = first;
+    for &b in g.clean.range(first..last) {
+        if b != expected {
+            break;
+        }
+        expected += 1;
+    }
+    if expected == last {
+        // Nothing written, mapped or new since the range was last taken.
+        return Vec::new();
+    }
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
-    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // The range's clean blocks, in order: read off the set in one pass,
-    // not looked up one block at a time. A frame asks about some 10 GB of
-    // view memory, 150,000 blocks, nearly all clean: the lookups were most
-    // of the 60-90 ms a frame of "guards". What the loop adds to
-    // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
-        // Nothing written, mapped or new since the range was last taken.
-        return written;
-    }
+    // The remaining clean blocks, in order: read off the set in one pass,
+    // not looked up one block at a time.
+    let clean: Vec<usize> = g.clean.range(expected..last).copied().collect();
     let mut next_clean = 0;
-    let mut uncommitted_until = first;
-    for block in first..=last {
+    let mut uncommitted_until = expected;
+    for block in expected..=last {
         while next_clean < clean.len() && clean[next_clean] < block {
             next_clean += 1;
         }
         let is_clean = next_clean < clean.len() && clean[next_clean] == block;
         if block < last && g.is_writing(block) {
             if let Some(from) = run.take() {
-                protect(&mut g, from, block);
+                protect(g, from, block);
             }
             // An `our_write` is in flight on this block: report it written and
             // leave it unprotected/dirty so the next refresh after the write
@@ -643,17 +771,16 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
                 g.clean.insert(block);
                 // A view of its bytes mapped since ([`views_mapped`]) is
                 // guarded now (none changes if all are read-only already).
-                protect_aliases(&mut g, block, block + 1);
+                protect_aliases(g, block, block + 1);
             } else {
                 run.get_or_insert(block);
                 continue;
             }
         }
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            protect(g, from, block);
         }
     }
-    drop(g);
     written
 }
 
@@ -1754,5 +1881,82 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_guards() -> Guards {
+        Guards {
+            protected: BTreeSet::new(),
+            clean: BTreeSet::new(),
+            absent: BTreeSet::new(),
+            alias: BTreeMap::new(),
+            alias_of: BTreeMap::new(),
+            views: BTreeSet::new(),
+            next_write: 1,
+            writing: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn record_kernel_pages_deduplicates_4k_pages_into_64k_pages() {
+        let mut written = BTreeMap::new();
+        // 16 consecutive 4 KiB pages within 64 KiB page 3, plus 4 within page 7.
+        let mut found: Vec<usize> = (0..16).map(|i| 3 * PAGE + i * KERNEL_PAGE).collect();
+        found.extend((0..4).map(|i| 7 * PAGE + i * KERNEL_PAGE));
+        record_kernel_pages(&mut written, &found, 42);
+        assert_eq!(written.len(), 2);
+        assert_eq!(written.get(&3), Some(&42));
+        assert_eq!(written.get(&7), Some(&42));
+    }
+
+    #[test]
+    fn guards_range_and_clean_helpers_are_exact() {
+        let mut g = empty_guards();
+        g.views.insert(12);
+        g.protected.extend(20..25);
+        g.clean.extend(20..25);
+        g.absent.insert(30);
+
+        assert!(!known_view_in_range(&g, 10, 10));
+        assert!(!known_view_in_range(&g, 10, 12));
+        assert!(known_view_in_range(&g, 10, 13));
+        assert!(known_view_in_range(&g, 15, 21));
+        assert!(known_view_in_range(&g, 29, 35));
+        assert!(!known_view_in_range(&g, 31, 40));
+
+        assert!(!is_all_clean(&g, 20, 20));
+        assert!(is_all_clean(&g, 20, 25));
+        assert!(is_all_clean(&g, 21, 24));
+        assert!(!is_all_clean(&g, 19, 25));
+        assert!(!is_all_clean(&g, 20, 26));
+
+        // Clean path in `guard_view_locked` returns empty without touching OS APIs.
+        assert!(guard_view_locked(&mut g, 20, 25).is_empty());
+
+        g.clean.remove(&22);
+        assert!(!is_all_clean(&g, 20, 25));
+        assert!(is_all_clean(&g, 20, 22));
+        assert!(is_all_clean(&g, 23, 25));
+    }
+
+    #[test]
+    fn journal_has_ahead_matches_enclosing_ranges() {
+        let j = Journal {
+            asked: 1,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: vec![(10, 20), (30, 40)],
+            ahead_asked: 1,
+            kept: true,
+        };
+        assert!(j.has_ahead(10, 20));
+        assert!(j.has_ahead(12, 18));
+        assert!(!j.has_ahead(9, 20));
+        assert!(!j.has_ahead(10, 21));
+        assert!(j.has_ahead(35, 40));
     }
 }

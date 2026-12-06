@@ -16,6 +16,7 @@
 //! program's VGPR count, all read (and all written, for a destination).
 
 use crate::ShaderError;
+use crate::fx::{FxMap, FxSet};
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
@@ -79,12 +80,72 @@ pub enum Exit {
     Indirect,
 }
 
+/// A block's successors (at most two), stored inline on the stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Succs {
+    to: [usize; 2],
+    len: usize,
+}
+
+impl std::ops::Deref for Succs {
+    type Target = [usize];
+    #[inline]
+    fn deref(&self) -> &[usize] {
+        &self.to[..self.len]
+    }
+}
+
+pub struct SuccsIter {
+    to: [usize; 2],
+    pos: usize,
+    len: usize,
+}
+
+impl Iterator for SuccsIter {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.pos < self.len {
+            let v = self.to[self.pos];
+            self.pos += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.len - self.pos;
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for SuccsIter {}
+
+impl IntoIterator for Succs {
+    type Item = usize;
+    type IntoIter = SuccsIter;
+    #[inline]
+    fn into_iter(self) -> SuccsIter {
+        SuccsIter {
+            to: self.to,
+            pos: 0,
+            len: self.len,
+        }
+    }
+}
+
 impl Exit {
-    pub fn successors(&self) -> Vec<usize> {
+    #[inline]
+    pub fn successors(&self) -> Succs {
         match *self {
-            Exit::Jump(b) => vec![b],
-            Exit::Branch { taken, not_taken } => vec![taken, not_taken],
-            Exit::End | Exit::Indirect => vec![],
+            Exit::Jump(b) => Succs { to: [b, 0], len: 1 },
+            Exit::Branch { taken, not_taken } => Succs {
+                to: [taken, not_taken],
+                len: 2,
+            },
+            Exit::End | Exit::Indirect => Succs { to: [0, 0], len: 0 },
         }
     }
 }
@@ -101,6 +162,7 @@ pub struct Phi {
 pub struct Inst {
     pub machine: Instruction,
     pub fields: Fields,
+    name: &'static str,
     /// Every register dword read, with the value it holds.
     pub reads: Vec<(Reg, Value)>,
     /// Every register dword written, with the value it receives.
@@ -108,8 +170,9 @@ pub struct Inst {
 }
 
 impl Inst {
+    #[inline]
     pub fn name(&self) -> &'static str {
-        self.machine.name().unwrap_or("")
+        self.name
     }
 
     /// The value `reg` holds when this instruction reads it.
@@ -209,6 +272,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             blocks[b].insts.push(Inst {
                 machine,
                 fields,
+                name,
                 reads: unset(reads),
                 writes: unset(writes),
             });
@@ -253,6 +317,12 @@ fn unspill(
     lanes: u8,
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
+    if !list
+        .iter()
+        .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    {
+        return Vec::new();
+    }
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
@@ -385,13 +455,22 @@ fn unspill(
             None
         }
     };
+    let mut slot_insts: FxMap<(u8, u32), Vec<usize>> = FxMap::default();
+    for (i, park) in parks.iter().enumerate() {
+        if let Some(p) = park {
+            slot_insts.entry((p.1, p.3)).or_default().push(i);
+        }
+    }
     let mut pairs: Vec<(u8, u32)> = Vec::new();
     for &(reg, lane) in &slots {
-        if !wave64 || pairs.iter().any(|&(r, l)| r == reg && l + 1 == lane) || !slots.contains(&(reg, lane + 1)) {
+        if !wave64 || pairs.iter().any(|&(r, l)| r == reg && l + 1 == lane) {
             continue;
         }
-        let lower: Vec<usize> = (0..list.len()).filter(|&i| parks[i].is_some_and(|p| (p.1, p.3) == (reg, lane))).collect();
-        let upper = parks.iter().flatten().filter(|p| (p.1, p.3) == (reg, lane + 1)).count();
+        let Some(upper_list) = slot_insts.get(&(reg, lane + 1)) else {
+            continue;
+        };
+        let lower = &slot_insts[&(reg, lane)];
+        let upper = upper_list.len();
         let partners: Vec<Option<usize>> = lower.iter().map(|&i| partner(i)).collect();
         let mut distinct: Vec<usize> = partners.iter().flatten().copied().collect();
         distinct.sort_unstable();
@@ -436,7 +515,7 @@ fn unspill(
             offset: list[i].offset,
             encoding,
             opcode,
-            words: vec![word],
+            words: gfx10::Words::one(word),
         };
     };
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
@@ -588,6 +667,7 @@ pub(crate) fn inst_of(machine: Instruction, wave64: bool, vgprs: u16) -> Result<
     Ok(Some(Inst {
         machine,
         fields,
+        name,
         reads: unset(reads),
         writes: unset(writes),
     }))
@@ -717,6 +797,30 @@ pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let r = f();
     GONE.set(before);
     r
+}
+
+/// Whether [`without_skips`] omits the cautious `reads_lanes && any_cycle` stall
+/// guard while keeping the strict `decided_cycle` guard intact ([`with_stall_guard_off`]).
+fn stall_guard_off() -> bool {
+    STALL_GUARD_OFF.get()
+}
+
+thread_local! {
+    /// See [`stall_guard_off`].
+    static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the cautious `reads_lanes && any_cycle` stall guard disabled
+/// in [`without_skips`], restoring the previous value even on panic.
+pub(crate) fn with_stall_guard_off<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STALL_GUARD_OFF.set(self.0);
+        }
+    }
+    let _guard = Guard(STALL_GUARD_OFF.replace(true));
+    f()
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -876,7 +980,7 @@ fn unfit(p: &Program) -> Vec<usize> {
         // the ways a wave with no lane left may go, inside the region: no cycle
         let next = |x: usize| -> Vec<usize> {
             let all = match ways[x] {
-                Some(w) if site.region[w.header] => vec![w.to],
+                Some(w) if site.region[w.header] => Succs { to: [w.to, 0], len: 1 },
                 _ => p.blocks[x].exit.successors(),
             };
             all.into_iter().filter(|&t| site.region[t]).collect()
@@ -943,14 +1047,26 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         p.blocks[b].exit == Exit::End
             && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
     };
+    let max_val = p
+        .inputs
+        .iter()
+        .map(|i| i.1.0 as usize + 1)
+        .chain(p.blocks.iter().flat_map(|b| {
+            b.phis
+                .iter()
+                .map(|phi| phi.value.0 as usize + 1)
+                .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1.0 as usize + 1)))
+        }))
+        .max()
+        .unwrap_or(0);
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    let mut copy: FxMap<Value, Value> = FxMap::default();
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+    let mut live: Vec<bool> = vec![false; max_val];
+    let idle = |inst: &Inst, live: &[bool]| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
@@ -959,7 +1075,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 || name.starts_with("s_rfe")
                 || name.starts_with("s_movrel")
                 || name.starts_with("s_subvector"))
-            && inst.writes.iter().all(|w| !live.contains(&w.1))
+            && inst.writes.iter().all(|w| !live[w.1.0 as usize])
     };
     for block in &p.blocks {
         for inst in &block.insts {
@@ -978,14 +1094,22 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             for inst in &block.insts {
                 if !idle(inst, &live) {
                     for r in &inst.reads {
-                        changed |= live.insert(r.1);
+                        let idx = r.1.0 as usize;
+                        if idx < live.len() && !live[idx] {
+                            live[idx] = true;
+                            changed = true;
+                        }
                     }
                 }
             }
             for phi in &block.phis {
-                if live.contains(&phi.value) {
+                if live[phi.value.0 as usize] {
                     for &a in &phi.args {
-                        changed |= live.insert(a);
+                        let idx = a.0 as usize;
+                        if idx < live.len() && !live[idx] {
+                            live[idx] = true;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1002,7 +1126,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
     // mosaic slabs on the water surface, Issue #24).
     let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
-        use std::collections::{BTreeMap, BTreeSet, HashSet};
+        use std::collections::{BTreeMap, BTreeSet};
         type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
         type State = (usize, usize, Facts);
         let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
@@ -1107,14 +1231,15 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         };
         let decided_cycle = |start: State| -> bool {
-            let mut seen: HashSet<State> = HashSet::new();
+            let mut seen: FxSet<State> = FxSet::default();
             let mut work = vec![start];
             let mut budget = 20_000u32;
             while let Some(start) = work.pop() {
                 if !seen.insert(start.clone()) {
                     continue;
                 }
-                let mut chain = vec![start.clone()];
+                let mut chain: FxSet<State> = FxSet::default();
+                chain.insert(start.clone());
                 let mut at = start;
                 loop {
                     budget -= 1;
@@ -1135,15 +1260,15 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     if !seen.insert(next.clone()) {
                         break;
                     }
-                    chain.push(next.clone());
+                    chain.insert(next.clone());
                     at = next;
                 }
             }
             false
         };
         let any_cycle = |start: State| -> bool {
-            let mut visiting = HashSet::new();
-            let mut finished = HashSet::new();
+            let mut visiting: FxSet<State> = FxSet::default();
+            let mut finished: FxSet<State> = FxSet::default();
             let mut work = vec![(false, start)];
             let mut budget = 20_000u32;
             while let Some((leaving, state)) = work.pop() {
@@ -1172,7 +1297,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+        decided_cycle(start.clone()) || (!stall_guard_off() && reads_lanes && any_cycle(start))
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1206,7 +1331,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
-            if !scalar || deep && !live.contains(&phi.value) {
+            if !scalar || deep && !live[phi.value.0 as usize] {
                 continue;
             }
             let before: Vec<Value> =
@@ -1321,9 +1446,18 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
 
 /// In [`Reg`] order, which is also index order.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
+    set.iter().enumerate().flat_map(|(word_idx, &word)| {
+        let mut w = word;
+        let base = word_idx * 64;
+        std::iter::from_fn(move || {
+            if w == 0 {
+                return None;
+            }
+            let tz = w.trailing_zeros() as usize;
+            w &= w - 1;
+            Some(reg_at(base + tz))
+        })
+    })
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -1517,12 +1651,9 @@ fn multi_entry_loop(blocks: &[Block], inside: &[bool]) -> Option<(Vec<bool>, Vec
         let mut seen = vec![false; blocks.len()];
         let mut stack = vec![from];
         while let Some(b) = stack.pop() {
-            let next = if forward {
-                blocks[b].exit.successors()
-            } else {
-                blocks[b].preds.clone()
-            };
-            for n in next {
+            let succs = blocks[b].exit.successors();
+            let next: &[usize] = if forward { &succs } else { &blocks[b].preds };
+            for &n in next {
                 if inside[n] && !seen[n] {
                     seen[n] = true;
                     stack.push(n);
@@ -1962,10 +2093,10 @@ fn effects(
     if vector {
         r.extend(mask(EXEC));
     }
-    let mut seen = Vec::with_capacity(r.len());
-    r.retain(|reg| {
-        let new = !seen.contains(reg);
-        seen.push(*reg);
+    let mut seen: RegSet = [0; REGS.div_ceil(64)];
+    r.retain(|&reg| {
+        let new = !contains(&seen, reg);
+        insert(&mut seen, reg);
         new
     });
     Ok(Some((r, w)))

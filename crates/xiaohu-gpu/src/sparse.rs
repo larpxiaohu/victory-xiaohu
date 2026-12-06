@@ -22,7 +22,7 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
+//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`idle_us`] is
 //! unmapped: a structure freed and another built in its place a frame later costs no queue
 //! operation.
 //!
@@ -67,7 +67,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -76,8 +76,49 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+/// Resolves the idle timeout (in microseconds) before unmapping unused sparse
+/// tiles, honoring `VICTORY_SPARSE_IDLE_MS` / `XIAOHU_SPARSE_IDLE_MS` when set
+/// and otherwise scaling with dedicated VRAM so high-VRAM GPUs avoid tile/heap
+/// churn during brief pauses.
+fn resolve_idle_us(env_raw: Option<&str>, vram_mb: Option<u64>) -> u64 {
+    if let Some(ms) = env_raw.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return ms.min(3_600_000) * 1_000;
+    }
+    let gib = vram_mb.map_or(0, |mb| (mb + 512) / 1024);
+    match gib {
+        0..=10 => 2_000_000,
+        11..=14 => 15_000_000,
+        15..=20 => 60_000_000,
+        _ => 300_000_000,
+    }
+}
+
+/// How long a mapped chunk stands with no user before it is unmapped, in
+/// microseconds. Cached once on first use; overridable via
+/// `VICTORY_SPARSE_IDLE_MS` / `XIAOHU_SPARSE_IDLE_MS`.
+fn idle_us() -> u64 {
+    static IDLE: OnceLock<u64> = OnceLock::new();
+    *IDLE.get_or_init(|| {
+        let env = std::env::var("VICTORY_SPARSE_IDLE_MS")
+            .or_else(|_| std::env::var("XIAOHU_SPARSE_IDLE_MS"))
+            .ok();
+        let dedicated = crate::host::host().and_then(crate::host::Host::dedicated_vram_mb);
+        let vram_mb = match (dedicated, crate::cardmem::figures()) {
+            (Some(d), Some(f)) if f.budget < f.system => Some(d.min(f.budget >> 20)),
+            (Some(d), _) => Some(d),
+            (None, Some(f)) if f.budget > 0 => Some(f.budget >> 20),
+            _ => None,
+        };
+        let us = resolve_idle_us(env.as_deref(), vram_mb);
+        tracing::info!(
+            idle_s = format_args!("{:.1}", us as f64 / 1_000_000.0),
+            vram_mb = vram_mb.unwrap_or(0),
+            override_env = env.is_some(),
+            "sparse buffers: idle tile-unmap timeout configured (VICTORY_SPARSE_IDLE_MS / XIAOHU_SPARSE_IDLE_MS)"
+        );
+        us
+    })
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -429,13 +470,14 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`idle_us`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
         return;
     }
     let now = crate::host::now_us();
+    let idle_timeout = idle_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -463,7 +505,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at.saturating_add(idle_timeout) > now {
                 break;
             }
             idle.pop_front();
@@ -581,5 +623,30 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_idle_timeout_scales_by_vram_and_honors_override() {
+        assert_eq!(resolve_idle_us(None, None), 2_000_000);
+        assert_eq!(resolve_idle_us(None, Some(8_192)), 2_000_000);
+        assert_eq!(resolve_idle_us(None, Some(10_067)), 2_000_000);
+        assert_eq!(resolve_idle_us(None, Some(10_240)), 2_000_000);
+        assert_eq!(resolve_idle_us(None, Some(11_264)), 15_000_000);
+        assert_eq!(resolve_idle_us(None, Some(12_000)), 15_000_000);
+        assert_eq!(resolve_idle_us(None, Some(14_336)), 15_000_000);
+        assert_eq!(resolve_idle_us(None, Some(15_360)), 60_000_000);
+        assert_eq!(resolve_idle_us(None, Some(16_050)), 60_000_000);
+        assert_eq!(resolve_idle_us(None, Some(20_480)), 60_000_000);
+        assert_eq!(resolve_idle_us(None, Some(21_504)), 300_000_000);
+        assert_eq!(resolve_idle_us(None, Some(24_142)), 300_000_000);
+        assert_eq!(resolve_idle_us(None, Some(32_200)), 300_000_000);
+        assert_eq!(resolve_idle_us(Some("5000"), Some(32_768)), 5_000_000);
+        assert_eq!(resolve_idle_us(Some("0"), Some(24_576)), 0);
+        assert_eq!(resolve_idle_us(Some("99999999"), Some(8_192)), 3_600_000_000);
     }
 }

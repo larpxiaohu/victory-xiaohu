@@ -30,7 +30,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -48,8 +48,11 @@ const BUILTIN_EARLY_KEYS: &str =
 const EARLY_FILE: &str = "early-pipelines.txt";
 const EARLY_MORE_FILE: &str = "early-pipelines-more.txt";
 
-/// Maximum keys kept in `early-pipelines.txt` on disk.
-const EARLY_DISK_MAX: usize = 12000;
+/// Maximum keys kept in `early-pipelines.txt` on disk (at least 16,000, or up to
+/// [`warm_graphics_cap`] when a higher cap is explicitly configured).
+fn early_disk_max() -> usize {
+    (warm_graphics_cap() as usize).max(16_000)
+}
 
 fn parse_early_keys(text: &str, out: &mut HashSet<String>) {
     for line in text.lines() {
@@ -86,28 +89,34 @@ fn is_early_key(key: &str) -> bool {
     early_keys().contains(key)
 }
 
+/// Resolves [`warm_graphics_cap`] from an optional env override and total host
+/// physical RAM in bytes. Explicit values clamp at `120,000`; default scales
+/// smoothly with host RAM (`2,000` on `<20 GB`, `5,000` on `20-24 GB`,
+/// `8,000` on `24-48 GB`, `16,000` on `>=48 GB`).
+fn resolve_warm_graphics_cap(env_raw: Option<&str>, total_phys: Option<u64>) -> u64 {
+    match env_raw.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(v) => v.min(120_000),
+        None => match total_phys {
+            Some(total) if total > 0 && total < (20 << 30) => 2000,
+            Some(total) if total >= (48 << 30) => 16000,
+            Some(total) if total >= (24 << 30) => 8000,
+            _ => 5000,
+        },
+    }
+}
+
 /// Maximum count of early graphics/mesh pipelines kept resident in RAM at menu
 /// warmup (`VICTORY_WARM_GRAPHICS_CAP` / `XIAOHU_WARM_GRAPHICS_CAP`; `0` off).
-/// Default: 8,000 (~160 MB RAM) on >=24 GB hosts, 5,000 on 20-24 GB hosts,
-/// 2,000 (~40 MB) on <20 GB hosts.
+/// Default: 16,000 on >=48 GB hosts, 8,000 (~160 MB RAM) on 24-48 GB hosts,
+/// 5,000 on 20-24 GB hosts, 2,000 (~40 MB) on <20 GB hosts.
 fn warm_graphics_cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| {
         let env = std::env::var("VICTORY_WARM_GRAPHICS_CAP")
             .or_else(|_| std::env::var("XIAOHU_WARM_GRAPHICS_CAP"))
             .ok();
-        let cap = match env.as_deref().and_then(|s| s.trim().parse::<u64>().ok()) {
-            Some(v) => v.min(16000),
-            None => {
-                if is_low_ram_host() {
-                    2000
-                } else if host_memory_status().is_some_and(|(total, _, _)| total >= (24 << 30)) {
-                    8000
-                } else {
-                    5000
-                }
-            }
-        };
+        let total_phys = host_memory_status().map(|(total, _, _)| total);
+        let cap = resolve_warm_graphics_cap(env.as_deref(), total_phys);
         tracing::info!(
             cap,
             low_ram = is_low_ram_host(),
@@ -136,7 +145,7 @@ fn note_early(key: &str) {
         seen: HashSet::new(),
         fresh: Vec::new(),
     });
-    if learned.seen.len() < EARLY_DISK_MAX && learned.seen.insert(key.to_owned()) {
+    if learned.seen.len() < early_disk_max() && learned.seen.insert(key.to_owned()) {
         learned.fresh.push(key.to_owned());
     }
 }
@@ -168,7 +177,7 @@ pub(crate) fn save_early() {
     if let Ok(text) = std::fs::read_to_string(&path) {
         parse_early_keys(&text, &mut existing);
     }
-    let remaining = EARLY_DISK_MAX.saturating_sub(existing.len());
+    let remaining = early_disk_max().saturating_sub(existing.len());
     if remaining == 0 {
         return;
     }
@@ -211,6 +220,10 @@ pub(crate) struct Pending {
     /// First frame that waited (or saw budget exhausted) for this pipeline under
     /// `VICTORY_PIPELINE_WAIT_ONCE`.
     waited_frame: AtomicU64,
+    /// Set once a draw was dropped for this pipeline under a per-frame wait
+    /// budget (`VICTORY_PIPELINE_WAIT_MS`): the next draw using it waits in
+    /// full so no pipeline is ever dropped twice.
+    dropped_once: AtomicBool,
     /// Whether this pipeline is in the early gameplay set kept warm in RAM.
     early: bool,
     /// It was made with nothing asking for it and released
@@ -245,6 +258,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             asked_queued: AtomicBool::new(false),
             waited_frame: AtomicU64::new(u64::MAX),
+            dropped_once: AtomicBool::new(false),
             early,
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -266,6 +280,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             asked_queued: AtomicBool::new(false),
             waited_frame: AtomicU64::new(u64::MAX),
+            dropped_once: AtomicBool::new(false),
             early: base.early,
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -293,15 +308,13 @@ impl Pending {
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
             return;
         }
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::new_for_pending(&self.shaders, self.graphics.as_deref(), false, &self.key),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new_for_pending(&self.shaders, base.graphics.as_deref(), true, &self.key);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
@@ -323,7 +336,12 @@ impl Pending {
         let warming = !self.computes()
             && !keep_warm
             && self.asked.load(Ordering::Acquire) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let (mut made, passed) = if warming && super::blobs::warm_map_hit(&self.key) {
+            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            (None, true)
+        } else {
+            super::blobs::unless_on_disk(warming, host)
+        };
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -335,9 +353,7 @@ impl Pending {
                 !asked
             };
             if released {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+                notify_done();
                 return;
             }
             made = host();
@@ -367,11 +383,7 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        notify_done();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -396,6 +408,13 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
+    /// Whether this pipeline belongs to Tier-1 (active working set warmed at
+    /// startup and by `preload --used`): all compute pipelines, early gameplay
+    /// graphics/mesh pipelines, quad-mask variants, and decoration-bake shaders.
+    fn is_tier1(&self) -> bool {
+        self.computes() || self.early || self.base.is_some() || self.lasting()
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -492,6 +511,36 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
+/// Active title threads waiting on [`DONE`]. Allows [`notify_done`] to skip
+/// locking `DONE` and broadcasting when nobody is waiting.
+static DONE_WAITERS: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard tracking a waiter on [`DONE`]; must be constructed BEFORE locking
+/// `DONE` and checking `p.made.get().is_none()` so no wakeup can be lost.
+struct DoneWaiterGuard;
+
+impl DoneWaiterGuard {
+    fn enter() -> Self {
+        DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for DoneWaiterGuard {
+    fn drop(&mut self) {
+        DONE_WAITERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn notify_done() {
+    fence(Ordering::SeqCst);
+    if DONE_WAITERS.load(Ordering::Acquire) > 0 {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
+
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
@@ -501,6 +550,16 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Returns the per-frame wait budget to use for `p`, or `None` when `p` must
+/// wait in full (lasting pipelines, unconfigured budget, or once already
+/// dropped under a wait budget).
+fn budget_for_ready(p: &Pending, configured: Option<Duration>) -> Option<Duration> {
+    if p.lasting() || p.dropped_once.load(Ordering::Relaxed) {
+        return None;
+    }
+    configured
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -524,11 +583,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if !p.lasting()
-            && let Some(budget) = pipeline_wait_budget()
-        {
+        let must_wait = p.dropped_once.load(Ordering::Relaxed);
+        if let Some(budget) = budget_for_ready(p, pipeline_wait_budget()) {
             wait_budgeted(p, frame, budget);
-        } else if waits_for_all() {
+            if p.made.get().is_none() {
+                p.dropped_once.store(true, Ordering::Relaxed);
+            }
+        } else if must_wait || waits_for_all() {
             wait_for(p, frame);
         } else {
             wait(p, frame);
@@ -582,10 +643,30 @@ fn pipeline_wait_budget() -> Option<Duration> {
     })
 }
 
+/// Two-tier startup pipeline compilation (`VICTORY_TWO_TIER` / `XIAOHU_TWO_TIER`,
+/// on by default; `0` disables and restores eager queueing of all ~84k pipelines).
+/// Tier-1 covers compute, early gameplay, quad variants, and bake shaders;
+/// Tier-2 compiles lazily on first draw (auto-promoting to Tier-1 via `note_early`).
+fn two_tier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_TWO_TIER")
+            .or_else(|_| std::env::var("XIAOHU_TWO_TIER"))
+            .ok();
+        let on = !matches!(raw.as_deref().map(str::trim), Some("0"));
+        tracing::info!(
+            on,
+            "pipelines: two-tier compilation mode (VICTORY_TWO_TIER=0 disables)"
+        );
+        on
+    })
+}
+
 /// Opt-in fast startup (`VICTORY_FAST_START=1` / `XIAOHU_FAST_START=1`):
 /// trims warm menu hold delay when all listed pipelines hit the blob cache
 /// and polls progress faster during initial hold. Zero change to pipeline keys
 /// or GPU state.
+#[allow(dead_code)]
 pub(crate) fn fast_start() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -797,6 +878,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let _waiter = DoneWaiterGuard::enter();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
@@ -827,7 +909,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 }
 
 /// Ends the episode if no wait is under way and the last ended a second
-/// ago or more: said in a line if it took a second or more.
+/// ago or more: logged at `info` for `>= 250 ms` and `warn` for `>= 1 s`.
 fn end_episode() {
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(e) = episode.as_ref() else { return };
@@ -837,7 +919,7 @@ fn end_episode() {
     }
     let took = ended.duration_since(e.began);
     if took >= Duration::from_secs(1) {
-        tracing::debug!(
+        tracing::warn!(
             frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
             first_frame = e.frame,
             s = format_args!("{:.1}", took.as_secs_f64()),
@@ -848,6 +930,20 @@ fn end_episode() {
             still_being_made = waiting(),
             "pipelines: title threads waited for pipelines being made"
         );
+    } else if took >= Duration::from_millis(250) {
+        tracing::info!(
+            frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
+            first_frame = e.frame,
+            s = format_args!("{:.2}", took.as_secs_f64()),
+            pipelines_made_meanwhile = made_so_far().saturating_sub(e.made),
+            made_by_title_threads = MADE_HERE.load(Ordering::Relaxed).saturating_sub(e.here),
+            waits = e.waits,
+            longest_s = format_args!("{:.2}", e.longest.as_secs_f64()),
+            still_being_made = waiting(),
+            "pipelines: title threads waited for pipelines being made"
+        );
+        SHORT[0].fetch_add(1, Ordering::Relaxed);
+        SHORT[1].fetch_add(took.as_millis() as u64, Ordering::Relaxed);
     } else {
         SHORT[0].fetch_add(1, Ordering::Relaxed);
         SHORT[1].fetch_add(took.as_millis() as u64, Ordering::Relaxed);
@@ -909,6 +1005,7 @@ fn feeder() {
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
+                        || HOLD.load(Ordering::Relaxed)
                         || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
                 {
@@ -1109,6 +1206,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
+    let _waiter = DoneWaiterGuard::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -1149,22 +1247,175 @@ fn queue(p: &Arc<Pending>) {
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
-/// the workers. The first creation starts the listed ones ([`listed`]).
+/// the workers (under two-tier mode, only Tier-1 pipelines are eagerly queued;
+/// Tier-2 compiles lazily on first draw and auto-promotes via [`note_early`]).
+/// The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if !two_tier() || p.is_tier1() {
+        queue(&p);
+    } else if p.made.get().is_none() && super::blobs::warm_map_hit(p.key()) {
+        p.warmed.store(true, Ordering::Release);
+    }
     p
 }
 
-/// Queues every pipeline the list of earlier runs names
-/// (`super::created`), on a thread of its own, and starts the progress
-/// ([`progress`]). The title creates its first pipelines in its first
-/// seconds, before its menu; from then the workers have the whole set, the
-/// second batch included, which the title itself creates only when its
-/// world loads.
+/// Maximum number of pipelines from one shader-tuple group bundled into a single
+/// worker chunk so one thread compiles the representative and immediately reuses
+/// the driver's hot in-process stage cache for up to 15 state permutations with
+/// zero cross-thread convoying; overflow items fan out at the tail.
+const LPT_GROUP_CHUNK_MAX: usize = 16;
+
+/// Canonical shader-tuple identity for grouping state permutations that share
+/// identical shader stages (and quad-mask mode).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShaderTupleKey {
+    quad: bool,
+    stages: Vec<(&'static str, String)>,
+}
+
+fn shader_tuple_key(p: &Pending) -> ShaderTupleKey {
+    let mut stages: Vec<(&'static str, String)> = p
+        .shaders
+        .iter()
+        .map(|s| (s.stage, s.hash.clone()))
+        .collect();
+    stages.sort_unstable();
+    ShaderTupleKey {
+        quad: p.base.is_some(),
+        stages,
+    }
+}
+
+fn shader_weight(s: &Shader, quad: bool) -> usize {
+    let translated = if quad && s.stage == "pixel" {
+        s.quad.get().and_then(Option::as_ref)
+    } else {
+        s.translated.get().and_then(Option::as_ref)
+    };
+    translated.map_or_else(|| s.container_len(), |t| t.host.dxil.len())
+}
+
+fn pipeline_weight(p: &Pending) -> usize {
+    let quad = p.base.is_some();
+    p.shaders.iter().map(|s| shader_weight(s, quad)).sum()
+}
+
+/// Phase 1: collects unique `(Arc<Shader>, quad)` pairs needed by `items`
+/// (excluding items where `skip(p)` is true), sorts descending by
+/// `shader.container_len()` (LPT), and pre-translates in parallel across
+/// `workers` threads so PSO compilation never stalls on `OnceLock` convoys.
+fn pretranslate_unique_shaders(
+    items: &[Arc<Pending>],
+    workers: usize,
+    skip: impl Fn(&Pending) -> bool,
+) -> usize {
+    let mut seen: HashSet<(usize, bool)> = HashSet::new();
+    let mut unique: Vec<(Arc<Shader>, bool)> = Vec::new();
+    for p in items {
+        if skip(p) {
+            continue;
+        }
+        let is_quad_variant = p.base.is_some();
+        for s in &p.shaders {
+            let quad = is_quad_variant && s.stage == "pixel";
+            let already = if quad {
+                s.quad.get().is_some()
+            } else {
+                s.translated.get().is_some()
+            };
+            if already {
+                continue;
+            }
+            if seen.insert((Arc::as_ptr(s) as usize, quad)) {
+                unique.push((s.clone(), quad));
+            }
+        }
+    }
+    let count = unique.len();
+    if count == 0 {
+        return 0;
+    }
+    unique.sort_unstable_by(|(a, aq), (b, bq)| {
+        b.container_len()
+            .cmp(&a.container_len())
+            .then_with(|| aq.cmp(bq))
+    });
+    let threads = workers.clamp(1, 32).min(count);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((shader, quad)) = unique.get(i) else {
+                    break;
+                };
+                if *quad {
+                    let _ = shader.quad_translated();
+                } else {
+                    let _ = shader.translated();
+                }
+            });
+        }
+    });
+    count
+}
+
+/// Phase 2: groups pipelines by canonical shader tuple, sorts groups descending
+/// by `(is_compute, sum_dxil_len, group_len)` (LPT), and builds a chunk queue:
+/// `group[..min(max_inline, len)]` as one inline chunk in LPT order, with any
+/// overflow `group[max_inline..]` appended as individual 1-item chunks at the tail.
+fn build_grouped_lpt_chunks(
+    items: Vec<Arc<Pending>>,
+    max_inline: usize,
+) -> Vec<Vec<Arc<Pending>>> {
+    let max_inline = max_inline.max(1);
+    let mut groups: HashMap<ShaderTupleKey, Vec<Arc<Pending>>> = HashMap::new();
+    for p in items {
+        groups.entry(shader_tuple_key(&p)).or_default().push(p);
+    }
+    let mut ranked: Vec<(bool, usize, usize, String, Vec<Arc<Pending>>)> = groups
+        .into_values()
+        .map(|g| {
+            let rep = &g[0];
+            let is_compute = rep.computes();
+            let weight = pipeline_weight(rep);
+            let len = g.len();
+            let tie = rep.key.clone();
+            (is_compute, weight, len, tie, g)
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    let mut chunks: Vec<Vec<Arc<Pending>>> = Vec::with_capacity(ranked.len());
+    let mut overflow: Vec<Vec<Arc<Pending>>> = Vec::new();
+    for (_, _, _, _, mut g) in ranked {
+        if g.len() <= max_inline {
+            chunks.push(g);
+        } else {
+            let rest = g.split_off(max_inline);
+            chunks.push(g);
+            for p in rest {
+                overflow.push(vec![p]);
+            }
+        }
+    }
+    chunks.extend(overflow);
+    chunks
+}
+
+/// Queues the pipelines the list of earlier runs names (`super::created`) on a
+/// thread of its own, and starts the progress ([`progress`]). Under two-tier
+/// mode (default on), only Tier-1 pipelines (compute, early gameplay, quad-mask
+/// variants, decoration bake) are queued; Tier-2 compiles lazily on first draw.
 ///
 /// Prewarm quad mask variants ([`Pending::quad_of`]) only for pipeline
 /// keys a previous draw requested. Many pipelines share render targets
@@ -1172,44 +1423,196 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
+    super::blobs::set_preload_priority(true);
     let spawned = std::thread::Builder::new().name("xiaohu-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
+        let (list, whole) = super::created::list_with_whole();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new_and_cache_disk(&bytes);
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
+        let use_two_tier = two_tier();
+
+        let mut resolved: Vec<Option<Vec<Arc<Shader>>>> = Vec::with_capacity(list.len());
+        let mut without_shader = 0u64;
+        for item in &list {
+            let shaders: Option<Vec<Arc<Shader>>> = item
                 .shaders
                 .iter()
                 .map(|(stage, hash)| stored.resolve(stage, hash))
                 .collect();
-            let Some(shaders) = shaders else {
+            if shaders.is_none() {
                 without_shader += 1;
-                continue;
-            };
-            let p = shared(Pending::new(shaders, listed.graphics()));
-            queue(&p);
-            queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
+            }
+            resolved.push(shaders);
+        }
+        drop(stored);
+        drop(bytes);
+
+        let _ = early_keys();
+
+        // Build `Pending` objects (`Listed::graphics()` + `describe_str()` + `key_of()`)
+        // and collect every parsed pipeline key in parallel across threads.
+        let mut all_keys: HashSet<String> = HashSet::with_capacity(list.len());
+        let mut raw_selected: Vec<(Arc<Pending>, bool)> = Vec::new();
+        if !list.is_empty() {
+            let threads = worker_count().min(list.len()).max(1);
+            let chunk_size = list.len().div_ceil(threads);
+            let mut pairs: Vec<(&super::created::Listed, Option<Vec<Arc<Shader>>>)> =
+                list.iter().zip(resolved).collect();
+            let results: Vec<(Vec<String>, Vec<(Arc<Pending>, bool)>)> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads);
+                let mut slice = pairs.as_mut_slice();
+                while !slice.is_empty() {
+                    let take = chunk_size.min(slice.len());
+                    let (chunk, rest) = slice.split_at_mut(take);
+                    slice = rest;
+                    let with_variant = &with_variant;
+                    handles.push(s.spawn(move || {
+                        let mut local_keys = Vec::with_capacity(chunk.len());
+                        let mut local_selected = Vec::new();
+                        for (item, shaders_opt) in chunk.iter_mut() {
+                            let Some(shaders) = shaders_opt.take() else {
+                                local_keys.push(item.key());
+                                continue;
+                            };
+                            let p = Pending::new(shaders, item.graphics());
+                            local_keys.push(p.key.clone());
+                            let has_quad = p.graphics.is_some() && with_variant.contains(p.key());
+                            let keep_base = !use_two_tier || p.is_tier1();
+                            if keep_base || has_quad {
+                                let arc = Arc::new(p);
+                                if keep_base {
+                                    local_selected.push((arc.clone(), false));
+                                }
+                                if has_quad {
+                                    local_selected.push((Arc::new(Pending::quad_of(&arc)), true));
+                                }
+                            }
+                        }
+                        (local_keys, local_selected)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            for (lk, ls) in results {
+                all_keys.extend(lk);
+                raw_selected.extend(ls);
             }
         }
+
+        super::created::cache_scanned_pipeline_keys(all_keys, whole);
+
+        // Batch-insert selected items into `SHARED` under ONE lock.
+        let mut queued = 0u64;
+        let mut variants = 0u64;
+        let selected: Vec<Arc<Pending>> = {
+            let mut map_guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let map = map_guard.get_or_insert_with(|| HashMap::with_capacity(raw_selected.len()));
+            let mut deduped = Vec::with_capacity(raw_selected.len());
+            let mut seen = HashSet::with_capacity(raw_selected.len());
+            for (p, is_variant) in raw_selected {
+                let arc = map.entry(p.key.clone()).or_insert(p).clone();
+                if seen.insert(arc.key.clone()) {
+                    if is_variant {
+                        variants += 1;
+                    } else {
+                        queued += 1;
+                    }
+                    deduped.push(arc);
+                }
+            }
+            deduped
+        };
+
+        // Phase 1: pre-translate unique shaders in parallel (LPT by container size),
+        // skipping pipelines that will warm-skip via `warm_map_hit`.
+        let cap = warm_graphics_cap();
+        let mut early_budget = 0u64;
+        let mut skip_pretranslate: HashSet<String> = HashSet::new();
+        for p in &selected {
+            if left_out(&p.shaders).is_some()
+                || super::skipped_shader(&p.shaders).is_some()
+                || p.shaders.is_empty()
+            {
+                skip_pretranslate.insert(p.key.clone());
+                continue;
+            }
+            let keep_warm = if !p.computes() && p.early && early_budget < cap {
+                early_budget += 1;
+                true
+            } else {
+                false
+            };
+            let will_warm = !p.computes()
+                && !keep_warm
+                && p.asked.load(Ordering::Acquire) == u64::MAX;
+            if will_warm && super::blobs::warm_map_hit(p.key()) {
+                skip_pretranslate.insert(p.key.clone());
+            }
+        }
+        let pretranslated = pretranslate_unique_shaders(&selected, worker_count(), |p| {
+            skip_pretranslate.contains(p.key())
+        });
+
+        // Phase 2: LPT unique-tuple-grouped ordering, then batch-push into `QUEUE`
+        // under ONE lock and wake BOTH background and urgent worker pools.
+        let ordered: Vec<Arc<Pending>> = build_grouped_lpt_chunks(selected, LPT_GROUP_CHUNK_MAX)
+            .into_iter()
+            .flatten()
+            .collect();
+
+        if !workers() {
+            for p in &ordered {
+                if !p.warmed.load(Ordering::Relaxed)
+                    && super::skipped_shader(&p.shaders).is_none()
+                    && !p.shaders.is_empty()
+                    && p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED
+                {
+                    p.make();
+                }
+            }
+        } else {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut newly_queued = 0u64;
+            for p in &ordered {
+                if p.warmed.load(Ordering::Relaxed)
+                    || super::skipped_shader(&p.shaders).is_some()
+                    || p.shaders.is_empty()
+                {
+                    continue;
+                }
+                if let Some(true) = queue.push(p, QUEUED) {
+                    newly_queued += 1;
+                }
+            }
+            if newly_queued > 0 {
+                let now_waiting = WAITING.fetch_add(newly_queued, Ordering::Relaxed) + newly_queued;
+                PEAK.fetch_max(now_waiting, Ordering::Relaxed);
+                AVAILABLE.notify_all();
+                if URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
+                    URGENT_AVAILABLE.notify_all();
+                }
+            }
+        }
+
         tracing::info!(
             listed = list.len(),
+            two_tier = use_two_tier,
             queued,
             quad_mask_variants = variants,
+            pretranslated_shaders = pretranslated,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -1256,6 +1659,10 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    if waiting > 0 && URGENT_WORKERS.load(Ordering::Relaxed) > 0 {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        URGENT_AVAILABLE.notify_all();
+    }
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1292,7 +1699,7 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
         loop {
-            let poll = if fast_start() && HOLD.load(Ordering::Relaxed) {
+            let poll = if HOLD.load(Ordering::Relaxed) {
                 Duration::from_millis(100)
             } else {
                 Duration::from_millis(250)
@@ -1304,13 +1711,15 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                let hold_empty = if fast_start() && super::blobs::MADE.load(Ordering::Relaxed) == 0 {
+                let hold_empty = if super::blobs::MADE.load(Ordering::Relaxed) == 0 {
                     Duration::from_millis(500)
                 } else {
                     HOLD_EMPTY
                 };
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= hold_empty {
+                if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= hold_empty {
                     HOLD.store(false, Ordering::Relaxed);
+                    super::blobs::set_preload_priority(false);
+                    super::blobs::commit_driver_stamp();
                     tracing::info!(
                         made,
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -1338,6 +1747,7 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
+        super::blobs::set_preload_priority(false);
     }
 }
 
@@ -1629,15 +2039,25 @@ fn start(p: &Arc<Pending>, priority: u8) {
             URGENT_AVAILABLE.notify_one();
         } else {
             AVAILABLE.notify_one();
+            if (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed))
+                && URGENT_WORKERS.load(Ordering::Relaxed) > 0
+            {
+                URGENT_AVAILABLE.notify_one();
+            }
         }
     }
 }
 
-fn next_urgent() -> Arc<Pending> {
+fn next_urgent() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop_requested() {
-            return p;
+            return (p, true);
+        }
+        if (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed))
+            && let Some(p) = queue.pop_queued()
+        {
+            return (p, false);
         }
         queue = URGENT_AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1664,40 +2084,57 @@ fn next() -> (Arc<Pending>, bool) {
     }
 }
 
-/// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24. A worker is busy for the whole of a compile (the
-/// driver's compiler runs on the calling thread), and the whole set is
-/// made while the title stands at its menu ([`holding_input`]), where it
-/// has little to do itself. On a 32-thread PC (16 cores) the
-/// driver's compiles run side by side, at a cost each: the 176 compute
-/// pipelines over 0.2 s that one run made one or two at a time took 344 s
-/// there, 427 s with eight in flight (1.24 times as long each)
-/// and 710 s with 24 (an offline warm of that time on an empty cache, our
-/// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
-/// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
-/// 83,579 listed pipelines anew in 253 s.
-fn worker_count() -> usize {
+fn resolve_worker_count(default_workers: usize) -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let default_workers = if is_low_ram_host() {
-        (logical / 2).clamp(2, 8)
-    } else {
-        (logical * 3 / 4).clamp(2, 24)
-    };
     let env_val = std::env::var("VICTORY_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("VICTORY_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("VICTORY_PRELOAD_CPU"))
         .or_else(|_| std::env::var("XIAOHU_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("XIAOHU_PRELOAD_CPU"))
         .ok();
-    let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => (logical / 4).max(1),
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or(default_workers),
         None => default_workers,
+    }
+}
+
+/// How many background workers make pipelines: three quarters of the logical
+/// processors, 2 to 24 (paired with 4 NORMAL-priority urgent workers that also
+/// help drain startup/batch-2 warmup during `HOLD || AT_PHASES`).
+fn worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default_workers = if is_low_ram_host() {
+            (logical / 2).clamp(2, 8)
+        } else {
+            (logical * 3 / 4).clamp(2, 24)
+        };
+        let workers = resolve_worker_count(default_workers);
+        tracing::info!(workers, low_ram = is_low_ram_host(), "host pipeline workers: started");
+        workers
+    })
+}
+
+/// Worker count for offline `preload`: honors explicit worker env vars
+/// identically to [`worker_count`], otherwise uses all logical cores
+/// (`logical.clamp(2, 32)`) on `>=24 GB` hosts and `(logical / 2).clamp(2, 8)`
+/// on `<20 GB` low-RAM hosts.
+fn preload_worker_count() -> usize {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let default_workers = if is_low_ram_host() {
+        (logical / 2).clamp(2, 8)
+    } else if host_memory_status().is_some_and(|(total, _, _)| total >= (24 << 30)) {
+        logical.clamp(2, 32)
+    } else {
+        (logical * 3 / 4).clamp(2, 24)
     };
-    tracing::info!(workers, low_ram = is_low_ram_host(), "host pipeline workers: started");
+    let workers = resolve_worker_count(default_workers);
+    tracing::info!(workers, low_ram = is_low_ram_host(), "offline preload workers: configured");
     workers
 }
 
@@ -1740,9 +2177,9 @@ fn workers() -> bool {
         let workers = worker_count();
         let explicit = explicit_worker_priority();
         // Dedicated NORMAL-priority urgent workers strictly for live gameplay
-        // `REQUESTED` PSOs: never starved behind BELOW_NORMAL threads, never
-        // blocked behind slow background compiles, and bounded to 2-4 threads
-        // to prevent driver PSO-lock convoying during gameplay bursts.
+        // `REQUESTED` PSOs (and helping drain startup/batch-2 warmup while
+        // `HOLD || AT_PHASES` is active): never starved behind BELOW_NORMAL
+        // threads, and bounded to 2-4 threads during gameplay bursts.
         let urgent_count = if is_low_ram_host() { 2 } else { 4 };
         let urgent_prio = explicit.map_or(0, |p| p.max(0));
         for i in 0..urgent_count {
@@ -1754,7 +2191,10 @@ fn workers() -> bool {
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next_urgent();
+                        let (p, is_requested) = next_urgent();
+                        if !is_requested {
+                            pace_worker_compile();
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
@@ -1910,10 +2350,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// Options for offline pipeline preloading (`victory preload`).
 #[derive(Debug, Clone, Default)]
 pub struct PreloadOptions {
-    /// Explicit worker thread count (defaults to stock `worker_count()`).
+    /// Explicit worker thread count (defaults to [`preload_worker_count`]).
     pub jobs: Option<usize>,
-    /// Unused by stock path unless explicitly requested.
+    /// Re-verify and rebuild cached pipeline blobs (e.g. after a GPU driver update).
     pub force: bool,
+    /// Only preload Tier-1 active working-set pipelines (compute, early gameplay,
+    /// quad-mask variants, and decoration-bake shaders) instead of all ~84k.
+    pub used_only: bool,
 }
 
 /// Summary returned by [`preload`].
@@ -1926,12 +2369,28 @@ pub struct PreloadReport {
     pub elapsed_s: f64,
 }
 
+struct PreloadPriorityGuard;
+
+impl PreloadPriorityGuard {
+    fn enter() -> Self {
+        super::blobs::set_preload_priority(true);
+        Self
+    }
+}
+
+impl Drop for PreloadPriorityGuard {
+    fn drop(&mut self) {
+        super::blobs::set_preload_priority(false);
+    }
+}
+
 /// Standalone offline pipeline preloader (`victory preload`): opens the stock
 /// D3D12 host device, reads `created-pipelines.bin` + `created-shaders.bin` +
-/// `quad-pipelines.txt`, and calls stock `HostPipeline::new()` / `blobs::unless_on_disk`
-/// without altering any runtime pipeline compilation or caching behavior.
+/// `quad-pipelines.txt`, and compiles/caches missing blobs via two-phase
+/// unique-shader pre-translation + grouped LPT unique-tuple scheduling.
 pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let began = Instant::now();
+    let _prio_guard = PreloadPriorityGuard::enter();
     if crate::host::host().is_none() {
         return Err("could not initialize Direct3D 12 host device for shader preload".to_owned());
     }
@@ -1952,106 +2411,217 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let mut stored = super::created::ListedShaders::new_and_cache_disk(&bytes);
     let with_variant = super::created::quads();
 
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(list.len());
-    let mut work: Vec<Arc<Pending>> = Vec::with_capacity(list.len());
-    for listed in &list {
-        let shaders: Option<Vec<Arc<Shader>>> = listed
+    let mut resolved: Vec<Option<Vec<Arc<Shader>>>> = Vec::with_capacity(list.len());
+    for item in &list {
+        let shaders: Option<Vec<Arc<Shader>>> = item
             .shaders
             .iter()
             .map(|(stage, hash)| stored.resolve(stage, hash))
             .collect();
-        let Some(shaders) = shaders else { continue };
-        let p = shared(Pending::new(shaders, listed.graphics()));
-        if seen.insert(p.key().to_owned()) {
-            work.push(p.clone());
+        resolved.push(shaders);
+    }
+    drop(stored);
+    drop(bytes);
+
+    let workers = opts
+        .jobs
+        .map(|n| n.clamp(1, 32))
+        .unwrap_or_else(preload_worker_count);
+
+    let _ = early_keys();
+
+    // Build `Pending` objects directly with `Arc::new(Pending::new(...))` across
+    // threads (skipping the global `SHARED` mutex), then deduplicate locally.
+    let build_threads = workers.min(list.len()).max(1);
+    let chunk_size = list.len().div_ceil(build_threads);
+    let mut pairs: Vec<(&super::created::Listed, Option<Vec<Arc<Shader>>>)> =
+        list.iter().zip(resolved).collect();
+    let per_thread: Vec<Vec<Arc<Pending>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(build_threads);
+        let mut slice = pairs.as_mut_slice();
+        while !slice.is_empty() {
+            let take = chunk_size.min(slice.len());
+            let (chunk, rest) = slice.split_at_mut(take);
+            slice = rest;
+            let with_variant = &with_variant;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (item, shaders_opt) in chunk.iter_mut() {
+                    let Some(shaders) = shaders_opt.take() else {
+                        continue;
+                    };
+                    let p = Arc::new(Pending::new(shaders, item.graphics()));
+                    let has_quad = p.graphics.is_some() && with_variant.contains(p.key());
+                    local.push(p.clone());
+                    if has_quad {
+                        local.push(Arc::new(Pending::quad_of(&p)));
+                    }
+                }
+                local
+            }));
         }
-        if p.graphics.is_some() && with_variant.contains(p.key()) {
-            let q = shared(Pending::quad_of(&p));
-            if seen.insert(q.key().to_owned()) {
-                work.push(q);
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    let mut seen: HashSet<String> = HashSet::with_capacity(list.len());
+    let mut work: Vec<Arc<Pending>> = Vec::with_capacity(list.len());
+    for batch in per_thread {
+        for p in batch {
+            if seen.insert(p.key.clone()) {
+                work.push(p);
             }
         }
     }
 
+    let all_total = work.len();
+    if opts.used_only {
+        work.retain(|p| p.is_tier1());
+    }
     let total = work.len();
-    let workers = opts
-        .jobs
-        .map(|n| n.clamp(1, 32))
-        .unwrap_or_else(worker_count);
-    println!("Preloading {total} pipelines with {workers} worker threads...");
+    if opts.used_only {
+        println!(
+            "Preloading {total} Tier-1 active pipelines (of {all_total} recorded) with {workers} worker threads..."
+        );
+    } else {
+        println!("Preloading {total} pipelines with {workers} worker threads...");
+    }
+
+    if total == 0 {
+        return Ok(PreloadReport {
+            total: 0,
+            cached: 0,
+            compiled: 0,
+            failed: 0,
+            elapsed_s: began.elapsed().as_secs_f64(),
+        });
+    }
 
     let base_loaded = super::blobs::LOADED.load(Ordering::Relaxed) as usize;
     let base_passed = super::blobs::PASSED_OVER.load(Ordering::Relaxed) as usize;
     let base_made = super::blobs::MADE.load(Ordering::Relaxed) as usize;
-    let next_idx = AtomicUsize::new(0);
-    let done_count = AtomicUsize::new(0);
+
+    // Partition out left-out/skipped pipelines and (when `!opts.force`) instant
+    // `warm_map_hit` cached pipelines WITHOUT touching `shaders/` or `HostPipeline`.
+    let mut warm_hits = 0usize;
+    let mut skipped_left_out = 0usize;
+    let mut compile_work: Vec<Arc<Pending>> = Vec::with_capacity(total);
+    for p in work {
+        if left_out(&p.shaders).is_some()
+            || super::skipped_shader(&p.shaders).is_some()
+            || p.shaders.is_empty()
+        {
+            skipped_left_out += 1;
+        } else if !opts.force && super::blobs::warm_map_hit(p.key()) {
+            warm_hits += 1;
+        } else {
+            compile_work.push(p);
+        }
+    }
+    if warm_hits > 0 {
+        super::blobs::PASSED_OVER.fetch_add(warm_hits as u64, Ordering::Relaxed);
+    }
+
     let failed_count = AtomicUsize::new(0);
-    let finished_flag = AtomicBool::new(false);
+    let initial_done = warm_hits + skipped_left_out;
 
-    std::thread::scope(|s| {
-        let progress_handle = s.spawn(|| {
-            let mut last_done = 0usize;
-            while !finished_flag.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_secs(2));
-                if finished_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let done = done_count.load(Ordering::Relaxed);
-                let cached = (super::blobs::LOADED.load(Ordering::Relaxed) as usize)
-                    .saturating_sub(base_loaded)
-                    + (super::blobs::PASSED_OVER.load(Ordering::Relaxed) as usize)
-                        .saturating_sub(base_passed);
-                let compiled = (super::blobs::MADE.load(Ordering::Relaxed) as usize)
-                    .saturating_sub(base_made);
-                let failed = failed_count.load(Ordering::Relaxed);
-                let pct = if total == 0 { 100.0 } else { (done as f64 / total as f64) * 100.0 };
-                let elapsed = began.elapsed().as_secs_f64().max(0.001);
-                let rate = (done.saturating_sub(last_done)) as f64 / 2.0;
-                last_done = done;
-                println!(
-                    "[preload] {done} / {total} ({pct:.1}%) | cached: {cached} | compiled: {compiled} | failed: {failed} | {rate:.1}/s | {elapsed:.0}s"
-                );
-            }
-        });
+    if !compile_work.is_empty() {
+        // Phase 1: pre-translate unique shaders in parallel (LPT by container size).
+        let phase1_began = Instant::now();
+        let pretranslated = pretranslate_unique_shaders(&compile_work, workers, |_| false);
+        if pretranslated > 0 {
+            println!(
+                "[preload] pre-translated {pretranslated} unique shaders in {:.1}s",
+                phase1_began.elapsed().as_secs_f64()
+            );
+        }
 
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(s.spawn(|| {
-                loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(p) = work.get(i) else { break };
-                    if left_out(&p.shaders).is_some()
-                        || super::skipped_shader(&p.shaders).is_some()
-                        || p.shaders.is_empty()
-                    {
-                        done_count.fetch_add(1, Ordering::Relaxed);
-                        continue;
+        // Phase 2: grouped unique-tuple LPT compilation.
+        let chunks = build_grouped_lpt_chunks(compile_work, LPT_GROUP_CHUNK_MAX);
+        let next_chunk = AtomicUsize::new(0);
+        let done_count = AtomicUsize::new(initial_done);
+        let progress_done = (Mutex::new(false), Condvar::new());
+
+        std::thread::scope(|s| {
+            let progress_handle = s.spawn(|| {
+                let mut last_done = initial_done;
+                let mut done_guard = progress_done.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done_guard {
+                    let (guard, _) = progress_done
+                        .1
+                        .wait_timeout(done_guard, Duration::from_secs(2))
+                        .unwrap_or_else(|e| e.into_inner());
+                    done_guard = guard;
+                    if *done_guard {
+                        break;
                     }
-                    pace_worker_compile();
-                    let make_one = || match &p.base {
-                        None => HostPipeline::new(&p.shaders, p.graphics.as_deref(), false),
-                        Some(base) => HostPipeline::new(&p.shaders, base.graphics.as_deref(), true),
+                    let done = done_count.load(Ordering::Relaxed);
+                    let cached = (super::blobs::LOADED.load(Ordering::Relaxed) as usize)
+                        .saturating_sub(base_loaded)
+                        + (super::blobs::PASSED_OVER.load(Ordering::Relaxed) as usize)
+                            .saturating_sub(base_passed);
+                    let compiled = (super::blobs::MADE.load(Ordering::Relaxed) as usize)
+                        .saturating_sub(base_made);
+                    let failed = failed_count.load(Ordering::Relaxed);
+                    let pct = if total == 0 {
+                        100.0
+                    } else {
+                        (done as f64 / total as f64) * 100.0
                     };
-                    let (made, passed) = super::blobs::unless_on_disk(!opts.force && !p.computes(), make_one);
-                    if !passed {
-                        if let Some(pso) = made {
-                            drop(pso);
-                        } else {
+                    let elapsed = began.elapsed().as_secs_f64().max(0.001);
+                    let rate = (done.saturating_sub(last_done)) as f64 / 2.0;
+                    last_done = done;
+                    println!(
+                        "[preload] {done} / {total} ({pct:.1}%) | cached: {cached} | compiled: {compiled} | failed: {failed} | {rate:.1}/s | {elapsed:.0}s"
+                    );
+                }
+            });
+
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| loop {
+                    let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    let Some(chunk) = chunks.get(ci) else { break };
+                    for p in chunk {
+                        pace_worker_compile();
+                        BUSY.fetch_add(1, Ordering::Relaxed);
+                        let (ok, passed) = super::blobs::unless_on_disk_all(!opts.force, true, || {
+                            match &p.base {
+                                None => HostPipeline::preload_one(
+                                    &p.shaders,
+                                    p.graphics.as_deref(),
+                                    false,
+                                    p.key(),
+                                ),
+                                Some(base) => HostPipeline::preload_one(
+                                    &p.shaders,
+                                    base.graphics.as_deref(),
+                                    true,
+                                    p.key(),
+                                ),
+                            }
+                        });
+                        BUSY.fetch_sub(1, Ordering::Relaxed);
+                        if !passed && !ok {
                             failed_count.fetch_add(1, Ordering::Relaxed);
                         }
+                        done_count.fetch_add(1, Ordering::Relaxed);
                     }
-                    done_count.fetch_add(1, Ordering::Relaxed);
-                }
-            }));
-        }
-        for h in handles {
-            let _ = h.join();
-        }
-        finished_flag.store(true, Ordering::Relaxed);
-        let _ = progress_handle.join();
-    });
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            *progress_done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            progress_done.1.notify_all();
+            let _ = progress_handle.join();
+        });
+    }
 
     super::blobs::wait_for_writer_idle();
+    super::blobs::commit_driver_stamp();
     let cached = (super::blobs::LOADED.load(Ordering::Relaxed) as usize)
         .saturating_sub(base_loaded)
         + (super::blobs::PASSED_OVER.load(Ordering::Relaxed) as usize)
@@ -2125,5 +2695,109 @@ mod tests {
         parse_early_keys(BUILTIN_EARLY_KEYS, &mut set);
         assert!(set.len() >= 1900);
         assert!(set.iter().all(|k| k.len() == 32));
+    }
+
+    #[test]
+    fn grouped_lpt_chunks_prioritize_compute_weight_and_split_overflow() {
+        let cs_big = super::super::shader("compute", &vec![0x11u8; 4096]);
+        let cs_small = super::super::shader("compute", &vec![0x22u8; 512]);
+        let ms_heavy = super::super::shader("mesh", &vec![0x33u8; 2048]);
+        let ps_heavy = super::super::shader("pixel", &vec![0x44u8; 1024]);
+        let vs_light = super::super::shader("vertex", &vec![0x55u8; 128]);
+        let ps_light = super::super::shader("pixel", &vec![0x66u8; 128]);
+
+        let p_cs_small = Arc::new(Pending::new(vec![cs_small], None));
+        let p_cs_big = Arc::new(Pending::new(vec![cs_big], None));
+        let p_mesh_1 = Arc::new(Pending::new(
+            vec![ms_heavy.clone(), ps_heavy.clone()],
+            Some(Box::new(GraphicsState::default())),
+        ));
+        let p_mesh_2 = Arc::new(Pending::new(
+            vec![ms_heavy, ps_heavy],
+            Some(Box::new(GraphicsState::default())),
+        ));
+        let p_mesh_quad = Arc::new(Pending::quad_of(&p_mesh_1));
+
+        assert!(p_cs_big.is_tier1());
+        assert!(p_mesh_quad.is_tier1());
+        assert!(!p_mesh_1.is_tier1());
+
+        let light_perms: Vec<Arc<Pending>> = (0..6)
+            .map(|_| {
+                Arc::new(Pending::new(
+                    vec![vs_light.clone(), ps_light.clone()],
+                    Some(Box::new(GraphicsState::default())),
+                ))
+            })
+            .collect();
+
+        let mut input = vec![
+            light_perms[0].clone(),
+            p_mesh_1.clone(),
+            p_cs_small.clone(),
+            p_mesh_quad.clone(),
+            light_perms[1].clone(),
+            p_cs_big.clone(),
+            light_perms[2].clone(),
+            p_mesh_2.clone(),
+        ];
+        input.extend(light_perms[3..].iter().cloned());
+
+        let chunks = build_grouped_lpt_chunks(input, 4);
+        assert_eq!(chunks.len(), 7);
+        assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 11);
+
+        // Compute groups first, largest weight descending.
+        assert_eq!(chunks[0].len(), 1);
+        assert_eq!(chunks[0][0].key(), p_cs_big.key());
+        assert_eq!(chunks[1].len(), 1);
+        assert_eq!(chunks[1][0].key(), p_cs_small.key());
+        // Heaviest graphics/mesh groups next: len 2 non-quad before len 1 quad variant.
+        assert_eq!(chunks[2].len(), 2);
+        assert!(chunks[2].iter().all(|p| p.base.is_none()));
+        assert_eq!(chunks[3].len(), 1);
+        assert!(chunks[3][0].base.is_some());
+        // Light group head capped at max_inline = 4, overflow 1-item chunks at tail.
+        assert_eq!(chunks[4].len(), 4);
+        assert_eq!(chunks[4][0].key(), light_perms[0].key());
+        assert_eq!(chunks[5].len(), 1);
+        assert_eq!(chunks[6].len(), 1);
+        assert_eq!(chunks[5][0].key(), light_perms[0].key());
+        assert_eq!(chunks[6][0].key(), light_perms[0].key());
+    }
+
+    #[test]
+    fn warm_graphics_cap_scales_with_ram_and_clamps_to_120k() {
+        let gib = 1u64 << 30;
+        assert_eq!(resolve_warm_graphics_cap(None, Some(16 * gib)), 2000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(19 * gib)), 2000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(20 * gib)), 5000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(23 * gib)), 5000);
+        assert_eq!(resolve_warm_graphics_cap(None, None), 5000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(24 * gib)), 8000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(32 * gib)), 8000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(47 * gib)), 8000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(48 * gib)), 16000);
+        assert_eq!(resolve_warm_graphics_cap(None, Some(64 * gib)), 16000);
+        assert_eq!(resolve_warm_graphics_cap(Some("0"), Some(64 * gib)), 0);
+        assert_eq!(resolve_warm_graphics_cap(Some("90000"), Some(32 * gib)), 90_000);
+        assert_eq!(resolve_warm_graphics_cap(Some("200000"), Some(64 * gib)), 120_000);
+    }
+
+    #[test]
+    fn dropped_once_disables_wait_budget_on_subsequent_draw() {
+        let vs = super::super::shader("vertex", &[1u8; 64]);
+        let ps = super::super::shader("pixel", &[2u8; 64]);
+        let p = Pending::new(vec![vs, ps], Some(Box::new(GraphicsState::default())));
+        let budget = Some(Duration::from_millis(8));
+        assert!(!p.dropped_once.load(Ordering::Relaxed));
+        assert_eq!(budget_for_ready(&p, budget), budget);
+        p.dropped_once.store(true, Ordering::Relaxed);
+        assert_eq!(budget_for_ready(&p, budget), None);
+
+        // Lasting (compute) pipelines never use the wait budget.
+        let cs = super::super::shader("compute", &[3u8; 64]);
+        let pc = Pending::new(vec![cs], None);
+        assert_eq!(budget_for_ready(&pc, budget), None);
     }
 }

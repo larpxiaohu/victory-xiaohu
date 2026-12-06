@@ -64,6 +64,13 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Lazily decoded console metadata (`used`, `stores*`, `threads`), shared
+    /// between normal and quad-masked variants and skipped completely during
+    /// offline preload or warm blob skips.
+    native_meta: OnceLock<NativeMeta>,
+    /// Cached synthesized quad-mask pixel stage for depth-only pipelines using
+    /// this vertex/mesh shader as their first stage.
+    quad_mask_ps: OnceLock<Option<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,32 +119,63 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                native_meta: OnceLock::new(),
+                quad_mask_ps: OnceLock::new(),
             })
         })
         .clone()
 }
 
-/// A translated shader and the console resources its code reads.
+/// Lazily computed console metadata decoded from the container's native GFX10
+/// program once per unique shader (single-pass decode instead of 3x).
+pub(crate) struct NativeMeta {
+    pub(crate) used: Vec<xiaohu_shader::UsedResource>,
+    /// Whether the shader's code can store to buffer memory; true when unknown.
+    pub(crate) stores: bool,
+    /// Whether it can store through raw addresses; true when unknown.
+    pub(crate) stores_by_address: bool,
+    /// Whether it can store to textures through unordered access; true when unknown.
+    pub(crate) stores_images: bool,
+    /// A compute program's thread-group size on the console (`numthreads`).
+    pub(crate) threads: Option<[u32; 3]>,
+}
+
+/// A translated shader and its cached host-binding metadata.
 pub(crate) struct Translated {
     pub(crate) host: xiaohu_shader::emit::HostShader,
-    pub(crate) used: Vec<xiaohu_shader::UsedResource>,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
-    /// true when its code is not known.
-    pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]);
-    /// true when its code is not known.
-    pub(crate) stores_by_address: bool,
-    /// Whether it can store to textures through unordered access
-    /// ([`stores_images`]); true when its code is not known.
-    pub(crate) stores_images: bool,
-    /// A compute program's thread-group size on the console (`numthreads`;
-    /// a host group runs one console group, whatever its own size).
-    pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Cached `Plan` built lazily on first live `HostPipeline` construction
+    /// (zero allocations during preload or warm blob skips).
+    plan: OnceLock<Arc<host::Plan>>,
+}
+
+impl Translated {
+    pub(crate) fn plan(&self, shader: &Shader) -> Arc<host::Plan> {
+        self.plan
+            .get_or_init(|| Arc::new(host::Plan::of(self, shader.native_meta())))
+            .clone()
+    }
+}
+
+fn shader_save_dir() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("XIAOHU_SHADER_SAVE").map(std::path::PathBuf::from))
+        .as_deref()
 }
 
 impl Shader {
+    pub(crate) fn container_len(&self) -> usize {
+        self.container.len()
+    }
+
+    /// Lazily decodes the console container's native program metadata in a
+    /// single `gfx10::decode` pass (instead of 3 separate passes on every
+    /// shader cache hit).
+    pub(crate) fn native_meta(&self) -> &NativeMeta {
+        self.native_meta.get_or_init(|| native_meta_of(&self.container))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -145,7 +183,12 @@ impl Shader {
             &self.translated,
             || {
                 let zone = xiaohu_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let unlifted = crate::shader_replace::has_active_replacement(&self.hash, self.stage);
+                let mut done = if unlifted {
+                    xiaohu_shader::emit::with_hw_rt_lift(false, || translate(&self.container, false))
+                } else {
+                    translate(&self.container, false)
+                };
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -164,9 +207,8 @@ impl Shader {
                 }
                 // `XIAOHU_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("XIAOHU_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
+                if let Some(dir) = shader_save_dir() {
+                    let _ = std::fs::create_dir_all(dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
@@ -281,16 +323,19 @@ impl Shader {
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
-                        let stores = t.stores || t.stores_images;
-                        tracing::trace!(
-                            hash = %self.hash,
-                            depth_tested_first_on_the_console = first,
-                            stores,
-                            "quad mask variant: translated"
-                        );
-                        #[cfg(feature = "diagnostics")]
-                        crate::draw::quad_variant_translated(first, stores);
+                        if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::TRACE) {
+                            let first = depth_first(&self.container);
+                            let meta = self.native_meta();
+                            let stores = meta.stores || meta.stores_images;
+                            tracing::trace!(
+                                hash = %self.hash,
+                                depth_tested_first_on_the_console = first,
+                                stores,
+                                "quad mask variant: translated"
+                            );
+                            #[cfg(feature = "diagnostics")]
+                            crate::draw::quad_variant_translated(first, stores);
+                        }
                         Some(t)
                     }
                     Err(e) => {
@@ -354,33 +399,44 @@ fn depth_first(container: &[u8]) -> bool {
 
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`xiaohu_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
+/// nothing of the title's and stores nothing. Cached once per `first` shader.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match xiaohu_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
-        Ok(host) => host,
-        Err(e) => {
-            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
-            return None;
-        }
-    };
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
-        host,
-        used: Vec::new(),
-        stores: false,
-        stores_by_address: false,
-        stores_images: false,
-        threads: None,
-        replaced: false,
-    }));
-    Some(Arc::new(Shader {
-        stage: "pixel",
-        // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
-        translated,
-        quad: OnceLock::new(),
-    }))
+    first
+        .quad_mask_ps
+        .get_or_init(|| {
+            let host = match xiaohu_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+                Ok(host) => host,
+                Err(e) => {
+                    tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+                    return None;
+                }
+            };
+            let translated = OnceLock::new();
+            let _ = translated.set(Some(Translated {
+                host,
+                replaced: false,
+                plan: OnceLock::new(),
+            }));
+            let native_meta = OnceLock::new();
+            let _ = native_meta.set(NativeMeta {
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+            });
+            Some(Arc::new(Shader {
+                stage: "pixel",
+                // (not a program's hash: nothing is found by it)
+                hash: format!("{}-quad-mask", first.hash),
+                container: Vec::new(),
+                translated,
+                quad: OnceLock::new(),
+                native_meta,
+                quad_mask_ps: OnceLock::new(),
+            }))
+        })
+        .clone()
 }
 
 /// For a program that does not translate, what its replacement binds when
@@ -393,34 +449,69 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     use xiaohu_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(Translated {
+        host,
+        replaced: false,
+        plan: OnceLock::new(),
+    })
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`xiaohu_shader::emit::translate_quad_masked`).
+///
+/// Note: console native metadata (`used`, `stores*`, `threads`) is decoded
+/// lazily by [`Shader::native_meta`] on first live pipeline construction, so
+/// warm shader cache hits, offline `preload`, and warm-skipped PSOs perform
+/// zero zlib decompressions and zero GFX10 disassemblies.
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    use xiaohu_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => xiaohu_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    Ok(native_half(host, programs))
+    Ok(Translated {
+        host,
+        replaced: false,
+        plan: OnceLock::new(),
+    })
 }
 
-/// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: xiaohu_shader::emit::HostShader, programs: Vec<xiaohu_shader::NativeProgram>) -> Translated {
-    use xiaohu_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+/// Decodes console native metadata (`used`, `stores*`, `threads`) from
+/// `container` in a single `gfx10::decode` pass per program.
+fn native_meta_of(container: &[u8]) -> NativeMeta {
+    use xiaohu_shader::{Container, FourCC, HwStage};
+    let programs = Container::parse(container)
+        .ok()
+        .and_then(|c| {
+            match c.part(FourCC::DXIL) {
+                Some(part) => xiaohu_shader::native_programs(part.data).ok(),
+                None => Some(Vec::new()),
+            }
+        })
+        .unwrap_or_default();
+    if programs.is_empty() {
+        return NativeMeta {
+            used: Vec::new(),
+            stores: true,
+            stores_by_address: true,
+            stores_images: true,
+            threads: None,
+        };
+    }
+    let mut stores = false;
+    let mut stores_by_address = false;
+    let mut stores_images = false;
+    for p in &programs {
+        let (s, sba, si) = analyze_stores(p);
+        stores |= s;
+        stores_by_address |= sba;
+        stores_images |= si;
+        if stores && stores_by_address && stores_images {
+            break;
+        }
+    }
     let threads = programs.iter().find_map(|p| match p.io {
         xiaohu_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -435,7 +526,13 @@ fn native_half(host: xiaohu_shader::emit::HostShader, programs: Vec<xiaohu_shade
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    NativeMeta {
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -463,67 +560,61 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &xiaohu_shader::NativeProgram) -> bool {
+/// Single-pass GFX10 instruction scan computing `(stores, stores_by_address,
+/// stores_images)` identically to the previous three separate `decode()` passes.
+fn analyze_stores(program: &xiaohu_shader::NativeProgram) -> (bool, bool, bool) {
     use xiaohu_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true, true);
     };
-    code.iter().any(|i| {
-        let name = i.name();
+    let mut stores = false;
+    let mut stores_by_address = false;
+    let mut stores_images = false;
+    for i in &code {
         match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &xiaohu_shader::NativeProgram) -> bool {
-    use xiaohu_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &xiaohu_shader::NativeProgram) -> bool {
-    use xiaohu_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if !stores
+                    && i.name().is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    })
+                {
+                    stores = true;
+                }
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if (!stores || !stores_by_address)
+                    && i.name().is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    })
+                {
+                    stores = true;
+                    stores_by_address = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if (!stores || !stores_by_address)
+                    && i.name()
+                        .is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                {
+                    stores = true;
+                    stores_by_address = true;
+                }
+            }
+            Encoding::Mimg => {
+                if !stores_images
+                    && i.name()
+                        .is_none_or(|n| n.contains("store") || n.contains("atomic"))
+                {
+                    stores_images = true;
+                }
+            }
+            _ => {}
         }
-    })
+        if stores && stores_by_address && stores_images {
+            break;
+        }
+    }
+    (stores, stores_by_address, stores_images)
 }
 
 #[repr(C)]

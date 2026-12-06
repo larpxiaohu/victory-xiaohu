@@ -20,8 +20,6 @@ mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
 
-use std::collections::BTreeMap;
-
 use crate::ShaderError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,6 +46,67 @@ pub enum Encoding {
     Scratch,
 }
 
+/// Inline storage for a GFX10 instruction's 1..=5 machine dwords.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Words {
+    data: [u32; 5],
+    len: u8,
+}
+
+impl Words {
+    #[inline]
+    pub const fn one(w: u32) -> Self {
+        Self {
+            data: [w, 0, 0, 0, 0],
+            len: 1,
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.data[..usize::from(self.len)]
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u32]> for Words {
+    #[inline]
+    fn as_ref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for Words {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl PartialEq<[u32]> for Words {
+    fn eq(&self, other: &[u32]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u32]> for Words {
+    fn eq(&self, other: &&[u32]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u32>> for Words {
+    fn eq(&self, other: &Vec<u32>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     /// Byte offset in the program.
@@ -55,11 +114,12 @@ pub struct Instruction {
     pub encoding: Encoding,
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
-    pub words: Vec<u32>,
+    pub words: Words,
 }
 
 impl Instruction {
     /// AMD's name for the opcode, if it is in our table.
+    #[inline]
     pub fn name(&self) -> Option<&'static str> {
         name(self.encoding, self.opcode)
     }
@@ -70,16 +130,20 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
-    let mut found = BTreeMap::new();
+    let slots = code.len() / 4;
+    let mut found: Vec<Option<Instruction>> = vec![None; slots];
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while !found.contains_key(&offset) {
+        while found.get(offset >> 2).is_none_or(Option::is_none) {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
-                found.range(..at).next_back().map(|(_, i)| i)
+                found[..(at >> 2).min(slots)]
+                    .iter()
+                    .rev()
+                    .find_map(Option::as_ref)
             })?;
-            found.insert(offset, inst);
+            found[offset >> 2] = Some(inst);
             match flow {
                 Flow::Next => offset = next,
                 Flow::Stop => break,
@@ -91,7 +155,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
             }
         }
     }
-    let list: Vec<Instruction> = found.into_values().collect();
+    let list: Vec<Instruction> = found.into_iter().flatten().collect();
     if let Some(w) = list
         .windows(2)
         .find(|w| w[0].offset + 4 * w[0].words.len() > w[1].offset)
@@ -282,48 +346,84 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let mut data = [0u32; 5];
+    data[0] = w;
+    for (i, slot) in data.iter_mut().enumerate().take(len).skip(1) {
+        *slot = word(i)?;
+    }
     Ok(Instruction {
         offset,
         encoding,
         opcode: opcode as u16,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words: Words {
+            data,
+            len: len as u8,
+        },
     })
 }
 
+const fn make_table<const N: usize>(pairs: &[(u16, &'static str)]) -> [Option<&'static str>; N] {
+    let mut out = [None; N];
+    let mut i = 0;
+    while i < pairs.len() {
+        let (op, s) = pairs[i];
+        out[op as usize] = Some(s);
+        i += 1;
+    }
+    out
+}
+
+const SOP2_LUT: [Option<&'static str>; 0x40] = make_table(opcodes::SOP2);
+const SOPK_LUT: [Option<&'static str>; 0x20] = make_table(opcodes::SOPK);
+const SOP1_LUT: [Option<&'static str>; 0x50] = make_table(opcodes::SOP1);
+const SOPC_LUT: [Option<&'static str>; 0x20] = make_table(opcodes::SOPC);
+const SOPP_LUT: [Option<&'static str>; 0x30] = make_table(opcodes::SOPP);
+const SMEM_LUT: [Option<&'static str>; 0xB0] = make_table(opcodes::SMEM);
+const VOP2_LUT: [Option<&'static str>; 0x40] = make_table(opcodes::VOP2);
+const VOP1_LUT: [Option<&'static str>; 0x70] = make_table(opcodes::VOP1);
+const VOPC_LUT: [Option<&'static str>; 0x100] = make_table(opcodes::VOPC);
+const VOP3_LUT: [Option<&'static str>; 0x380] = make_table(opcodes::VOP3);
+const VOP3P_LUT: [Option<&'static str>; 0x30] = make_table(opcodes::VOP3P);
+const VINTRP_LUT: [Option<&'static str>; 4] = make_table(opcodes::VINTRP);
+const DS_LUT: [Option<&'static str>; 0x100] = make_table(opcodes::DS);
+const MUBUF_LUT: [Option<&'static str>; 0x90] = make_table(opcodes::MUBUF);
+const MTBUF_LUT: [Option<&'static str>; 0x10] = make_table(opcodes::MTBUF);
+const MIMG_LUT: [Option<&'static str>; 0xF0] = make_table(opcodes::MIMG);
+const FLAT_LUT: [Option<&'static str>; 0x68] = make_table(opcodes::FLAT);
+const GLOBAL_LUT: [Option<&'static str>; 0x68] = make_table(opcodes::GLOBAL);
+const SCRATCH_LUT: [Option<&'static str>; 0x30] = make_table(opcodes::SCRATCH);
+
+#[inline]
 fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
-    use opcodes as t;
-    let (table, op) = match encoding {
-        Encoding::Sop2 => (t::SOP2, opcode),
-        Encoding::Sopk => (t::SOPK, opcode),
-        Encoding::Sop1 => (t::SOP1, opcode),
-        Encoding::Sopc => (t::SOPC, opcode),
-        Encoding::Sopp => (t::SOPP, opcode),
-        Encoding::Smem => (t::SMEM, opcode),
-        Encoding::Vop2 => (t::VOP2, opcode),
-        Encoding::Vop1 => (t::VOP1, opcode),
-        Encoding::Vopc => (t::VOPC, opcode),
+    let (table, op): (&[Option<&'static str>], usize) = match encoding {
+        Encoding::Sop2 => (&SOP2_LUT, usize::from(opcode)),
+        Encoding::Sopk => (&SOPK_LUT, usize::from(opcode)),
+        Encoding::Sop1 => (&SOP1_LUT, usize::from(opcode)),
+        Encoding::Sopc => (&SOPC_LUT, usize::from(opcode)),
+        Encoding::Sopp => (&SOPP_LUT, usize::from(opcode)),
+        Encoding::Smem => (&SMEM_LUT, usize::from(opcode)),
+        Encoding::Vop2 => (&VOP2_LUT, usize::from(opcode)),
+        Encoding::Vop1 => (&VOP1_LUT, usize::from(opcode)),
+        Encoding::Vopc => (&VOPC_LUT, usize::from(opcode)),
         // VOP3 also encodes the VOPC, VOP2 and VOP1 opcodes at fixed bases.
         Encoding::Vop3 => match opcode {
-            0x000..0x100 => (t::VOPC, opcode),
-            0x100..0x140 => (t::VOP2, opcode - 0x100),
-            0x180..0x200 => (t::VOP1, opcode - 0x180),
-            _ => (t::VOP3, opcode),
+            0x000..0x100 => (&VOPC_LUT, usize::from(opcode)),
+            0x100..0x140 => (&VOP2_LUT, usize::from(opcode - 0x100)),
+            0x180..0x200 => (&VOP1_LUT, usize::from(opcode - 0x180)),
+            _ => (&VOP3_LUT, usize::from(opcode)),
         },
-        Encoding::Vop3p => (t::VOP3P, opcode),
-        Encoding::Vintrp => (t::VINTRP, opcode),
-        Encoding::Ds => (t::DS, opcode),
-        Encoding::Mubuf => (t::MUBUF, opcode),
-        Encoding::Mtbuf => (t::MTBUF, opcode),
-        Encoding::Mimg => (t::MIMG, opcode),
+        Encoding::Vop3p => (&VOP3P_LUT, usize::from(opcode)),
+        Encoding::Vintrp => (&VINTRP_LUT, usize::from(opcode)),
+        Encoding::Ds => (&DS_LUT, usize::from(opcode)),
+        Encoding::Mubuf => (&MUBUF_LUT, usize::from(opcode)),
+        Encoding::Mtbuf => (&MTBUF_LUT, usize::from(opcode)),
+        Encoding::Mimg => (&MIMG_LUT, usize::from(opcode)),
         Encoding::Exp => return Some("exp"),
-        Encoding::Flat => (t::FLAT, opcode),
-        Encoding::Global => (t::GLOBAL, opcode),
-        Encoding::Scratch => (t::SCRATCH, opcode),
+        Encoding::Flat => (&FLAT_LUT, usize::from(opcode)),
+        Encoding::Global => (&GLOBAL_LUT, usize::from(opcode)),
+        Encoding::Scratch => (&SCRATCH_LUT, usize::from(opcode)),
     };
-    table
-        .binary_search_by_key(&op, |&(o, _)| o)
-        .ok()
-        .map(|i| table[i].1)
+    table.get(op).copied().flatten()
 }
 
 fn isa(offset: usize, reason: &'static str) -> ShaderError {

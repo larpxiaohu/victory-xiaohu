@@ -13,9 +13,10 @@
 //! loaded from is named for the host ([`super::super::HostShader::half_views`]),
 //! which shows a 16-bit float or signed view there as its unsigned twin.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use super::{Fields, Inst, Lower, Operand, Reg, Role, RootType, Source};
+use crate::fx::FxSet;
 use crate::ir::Value;
 
 impl<'a> Lower<'a> {
@@ -44,47 +45,67 @@ impl<'a> Lower<'a> {
     /// count. False without a use.
     pub(super) fn read_only_as_halves(&self, value: Value) -> bool {
         let p = self.x.p;
+        let r = &self.readers;
         let mut used = false;
-        let mut seen = HashSet::from([value]);
+        let mut seen = FxSet::default();
+        seen.insert(value);
         let mut todo = vec![value];
         while let Some(value) = todo.pop() {
-            for b in &p.blocks {
-                for phi in b.phis.iter().filter(|phi| phi.args.contains(&value)) {
-                    if seen.insert(phi.value) {
-                        todo.push(phi.value);
+            for &phi in r.phis_of(value) {
+                if seen.insert(phi) {
+                    todo.push(phi);
+                }
+            }
+            for &(b, idx) in r.insts_of(value) {
+                let (b, idx) = (b as usize, idx as usize);
+                let i = &p.blocks[b].insts[idx];
+                let mut operands: Option<Vec<Reg>> = None;
+                let mut regs = [Reg::Scc; 8];
+                let mut regs_len = 0usize;
+                let mut regs_heap: Option<Vec<Reg>> = None;
+                for &(reg, rv) in &i.reads {
+                    if rv != value {
+                        continue;
+                    }
+                    let is_operand = !matches!(reg, Reg::V(_))
+                        || i.write(reg).is_none()
+                        || operands
+                            .get_or_insert_with(|| crate::ir::operand_reads(p, i))
+                            .contains(&reg);
+                    if !is_operand {
+                        continue;
+                    }
+                    if let Some(h) = &mut regs_heap {
+                        h.push(reg);
+                    } else if regs_len < regs.len() {
+                        regs[regs_len] = reg;
+                        regs_len += 1;
+                    } else {
+                        let mut h = regs.to_vec();
+                        h.push(reg);
+                        regs_heap = Some(h);
                     }
                 }
-                for i in &b.insts {
-                    if !i.reads.iter().any(|r| r.1 == value) {
-                        continue;
-                    }
-                    let operands = crate::ir::operand_reads(p, i);
-                    let regs: Vec<Reg> = i
-                        .reads
-                        .iter()
-                        .filter(|r| r.1 == value && operands.contains(&r.0))
-                        .map(|r| r.0)
-                        .collect();
-                    if regs.is_empty() {
-                        continue;
-                    }
-                    used = true;
-                    let Fields::Valu(v) = &i.fields else {
-                        return false;
-                    };
-                    match i.name() {
-                        "v_cvt_f32_f16" => {}
-                        "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                            let whole = v.src.iter().enumerate().any(|(k, op)| {
-                                matches!(*op, Operand::Vector { reg, .. } if regs.contains(&Reg::V(reg)))
-                                    && v.opsel_hi >> k & 1 == 0
-                            });
-                            if whole {
-                                return false;
-                            }
+                let regs_slice = regs_heap.as_deref().unwrap_or(&regs[..regs_len]);
+                if regs_slice.is_empty() {
+                    continue;
+                }
+                used = true;
+                let Fields::Valu(v) = &i.fields else {
+                    return false;
+                };
+                match i.name() {
+                    "v_cvt_f32_f16" => {}
+                    "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                        let whole = v.src.iter().enumerate().any(|(k, op)| {
+                            matches!(*op, Operand::Vector { reg, .. } if regs_slice.contains(&Reg::V(reg)))
+                                && v.opsel_hi >> k & 1 == 0
+                        });
+                        if whole {
+                            return false;
                         }
-                        _ => return false,
                     }
+                    _ => return false,
                 }
             }
         }
@@ -134,7 +155,7 @@ impl<'a> Lower<'a> {
     pub(super) fn places_read_as_halves(&self) -> BTreeSet<(u8, u32)> {
         let mut halves = BTreeSet::new();
         let mut other = BTreeSet::new();
-        let mut picked = HashSet::new();
+        let mut picked = FxSet::default();
         for d in &self.x.res.descriptors {
             if d.role == Role::Sampler {
                 continue;

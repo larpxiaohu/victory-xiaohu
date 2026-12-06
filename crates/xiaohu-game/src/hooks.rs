@@ -1191,6 +1191,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub first_person: Option<FirstPerson>,
+    pub audio_lock_fix: Option<AudioLockFix>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1881,7 +1882,35 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    audio_lock_fix: Some(AudioLockFix {
+        // `aud_mix_output_streams_q` (+0x5267720) acquires the recursive audio
+        // lock at +0x526773b, checks `cmp dword ptr [rdi+0x52c], 0` (+0x5267740),
+        // and branches on zero (+0x5267747) straight to a raw `ret` epilogue
+        // (+0x5267cfb) without unlocking. Redirect the `je` to the unlocking
+        // epilogue (+0x5267c7f: `mov rcx, rdi; add rsp, 0x468; pop ...; jmp unlock`).
+        branch_rva: 0x526_7747,
+        old: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        new: [0x0F, 0x84, 0x32, 0x05, 0x00, 0x00],
+        epilogue_rva: 0x526_7C7F,
+        epilogue_bytes: &[0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00],
+    }),
 }];
+
+/// Patch for the `aud_mix_output_streams_q` early-return audio lock leak that
+/// triggers a `0x80000003` (`int 3`) crash around frame 82 (`title+0x4dcbc9d`).
+#[derive(Debug, Clone, Copy)]
+pub struct AudioLockFix {
+    /// RVA of the 6-byte `je rel32` instruction (`0F 84 <rel32>`).
+    pub branch_rva: usize,
+    /// Exact original bytes checked before patching.
+    pub old: [u8; 6],
+    /// Replacement `je rel32` targeting `epilogue_rva`.
+    pub new: [u8; 6],
+    /// RVA of the unlocking epilogue, verified before patching.
+    pub epilogue_rva: usize,
+    /// Expected leading bytes of the unlocking epilogue (`mov rcx, rdi; add rsp, 0x468`).
+    pub epilogue_bytes: &'static [u8],
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`xiaohu_hle::firstperson`). Seen working in this build on foot and in a

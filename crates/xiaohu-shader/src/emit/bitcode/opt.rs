@@ -40,13 +40,14 @@
 //! Which passes run is `emit::shader_opt()` (`XIAOHU_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::fx::{Fx, FxMap};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -91,17 +92,278 @@ pub(crate) struct Usage {
     pub raytracing_tier_1_1: bool,
 }
 
-/// What makes two instructions without an effect the same value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Key {
-    Bin(u8, V, V),
-    Cast(u8, Ty, V),
-    Cmp(u8, V, V),
-    Select(V, V, V),
-    Extract(V, u32),
-    Call(u32, Vec<V>),
-    Gep(Ty, V, Vec<V>),
-    Load(V),
+/// Precomputed per-function facts hoisted across optimisation rounds.
+struct FuncInfo {
+    effects: Vec<Effect>,
+    buf_writes: Vec<bool>,
+    buf_loads: Vec<bool>,
+    annotate_fn: Option<u32>,
+    binding_fn: Option<u32>,
+}
+
+impl FuncInfo {
+    fn of(m: &Module) -> Self {
+        let mut effects = Vec::with_capacity(m.funcs.len());
+        let mut buf_writes = Vec::with_capacity(m.funcs.len());
+        let mut buf_loads = Vec::with_capacity(m.funcs.len());
+        let mut annotate_fn = None;
+        let mut binding_fn = None;
+        for (idx, f) in m.funcs.iter().enumerate() {
+            effects.push(effect(f));
+            let name = f.name.as_str();
+            let short = name.strip_prefix("dx.op.").unwrap_or(name);
+            buf_writes.push(
+                short.starts_with("bufferStore")
+                    || short.starts_with("rawBufferStore")
+                    || short.starts_with("atomic"),
+            );
+            buf_loads.push(short.starts_with("rawBufferLoad") || short.starts_with("bufferLoad"));
+            if name == "dx.op.annotateHandle" {
+                annotate_fn = Some(idx as u32);
+            } else if name == "dx.op.createHandleFromBinding" {
+                binding_fn = Some(idx as u32);
+            }
+        }
+        Self {
+            effects,
+            buf_writes,
+            buf_loads,
+            annotate_fn,
+            binding_fn,
+        }
+    }
+}
+
+#[inline]
+fn norm_bin(m: &Module, ty: Ty, op: Bin, a: V, b: V) -> (V, V) {
+    let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+        && m.int_bits(ty).is_some();
+    if commutes && b < a { (b, a) } else { (a, b) }
+}
+
+/// Computes a 32-bit FxHash for instruction `i`'s value-numbering key directly
+/// from `m.insts[i]` without cloning `Op::Call` or `Op::Gep` operand vectors.
+fn inst_hash(m: &Module, i: u32) -> Option<u32> {
+    let inst = &m.insts[i as usize];
+    let mut h = Fx::default();
+    match &inst.op {
+        Op::Bin(op, a, b) => {
+            let (a, b) = norm_bin(m, inst.ty, *op, *a, *b);
+            0u8.hash(&mut h);
+            (*op as u8).hash(&mut h);
+            a.hash(&mut h);
+            b.hash(&mut h);
+        }
+        Op::Cast(op, v) => {
+            1u8.hash(&mut h);
+            (*op as u8).hash(&mut h);
+            inst.ty.hash(&mut h);
+            v.hash(&mut h);
+        }
+        Op::Cmp(p, a, b) => {
+            2u8.hash(&mut h);
+            p.hash(&mut h);
+            a.hash(&mut h);
+            b.hash(&mut h);
+        }
+        Op::Select(c, t, f) => {
+            3u8.hash(&mut h);
+            c.hash(&mut h);
+            t.hash(&mut h);
+            f.hash(&mut h);
+        }
+        Op::Extract(a, n) => {
+            4u8.hash(&mut h);
+            a.hash(&mut h);
+            n.hash(&mut h);
+        }
+        Op::Call(f, args) => {
+            5u8.hash(&mut h);
+            f.hash(&mut h);
+            args.hash(&mut h);
+        }
+        Op::Gep(ty, p, idx) => {
+            6u8.hash(&mut h);
+            ty.hash(&mut h);
+            p.hash(&mut h);
+            idx.hash(&mut h);
+        }
+        Op::Load(p) => {
+            7u8.hash(&mut h);
+            p.hash(&mut h);
+        }
+        _ => return None,
+    }
+    let full = h.finish();
+    Some((full ^ (full >> 32)) as u32)
+}
+
+fn inst_eq(m: &Module, a: u32, b: u32) -> bool {
+    let ia = &m.insts[a as usize];
+    let ib = &m.insts[b as usize];
+    match (&ia.op, &ib.op) {
+        (Op::Bin(oa, xa, ya), Op::Bin(ob, xb, yb)) => {
+            *oa == *ob
+                && norm_bin(m, ia.ty, *oa, *xa, *ya) == norm_bin(m, ib.ty, *ob, *xb, *yb)
+        }
+        (Op::Cast(oa, va), Op::Cast(ob, vb)) => *oa == *ob && ia.ty == ib.ty && *va == *vb,
+        (Op::Cmp(pa, xa, ya), Op::Cmp(pb, xb, yb)) => *pa == *pb && *xa == *xb && *ya == *yb,
+        (Op::Select(ca, ta, fa), Op::Select(cb, tb, fb)) => {
+            *ca == *cb && *ta == *tb && *fa == *fb
+        }
+        (Op::Extract(va, na), Op::Extract(vb, nb)) => *va == *vb && *na == *nb,
+        (Op::Call(fa, aa), Op::Call(fb, ab)) => *fa == *fb && aa == ab,
+        (Op::Gep(ta, pa, ia_idx), Op::Gep(tb, pb, ib_idx)) => {
+            *ta == *tb && *pa == *pb && ia_idx == ib_idx
+        }
+        (Op::Load(pa), Op::Load(pb)) => *pa == *pb,
+        _ => false,
+    }
+}
+
+/// Open-addressed value-numbering table storing `(inst_idx, hash32)` with
+/// backward-shift deletion so `known` never clones `Call`/`Gep` operand vecs.
+struct InstTable {
+    slots: Vec<(u32, u32)>,
+    len: usize,
+}
+
+impl InstTable {
+    const EMPTY: u32 = u32::MAX;
+
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(64);
+        let mask = new_cap - 1;
+        let mut next = vec![(Self::EMPTY, 0u32); new_cap];
+        for &(inst, hash) in &self.slots {
+            if inst != Self::EMPTY {
+                let mut idx = (hash as usize) & mask;
+                while next[idx].0 != Self::EMPTY {
+                    idx = (idx + 1) & mask;
+                }
+                next[idx] = (inst, hash);
+            }
+        }
+        self.slots = next;
+    }
+
+    fn insert_or_get(&mut self, m: &Module, i: u32, hash: u32) -> Option<u32> {
+        if self.len * 2 >= self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let (cur, cur_h) = self.slots[idx];
+            if cur == Self::EMPTY {
+                self.slots[idx] = (i, hash);
+                self.len += 1;
+                return None;
+            }
+            if cur_h == hash && inst_eq(m, cur, i) {
+                return Some(cur);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn remove_exact(&mut self, i: u32, hash: u32) {
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        while self.slots[idx].0 != i {
+            idx = (idx + 1) & mask;
+        }
+        self.len -= 1;
+        let mut hole = idx;
+        loop {
+            idx = (idx + 1) & mask;
+            let (cur, cur_h) = self.slots[idx];
+            if cur == Self::EMPTY {
+                self.slots[hole] = (Self::EMPTY, 0);
+                break;
+            }
+            let ideal = (cur_h as usize) & mask;
+            if (hole.wrapping_sub(ideal) & mask) < (idx.wrapping_sub(ideal) & mask) {
+                self.slots[hole] = (cur, cur_h);
+                hole = idx;
+            }
+        }
+    }
+}
+
+/// Generation-stamped open-addressed table for block-local `read` CSE: O(1)
+/// `clear()` via epoch bump with zero heap churn.
+struct ReadTable {
+    slots: Vec<(u32, u32, u32)>,
+    epoch: u32,
+    len: usize,
+}
+
+impl ReadTable {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            epoch: 1,
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        self.len = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.slots.fill((0, 0, 0));
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(32);
+        let mask = new_cap - 1;
+        let cur_epoch = self.epoch;
+        let mut next = vec![(0u32, 0u32, 0u32); new_cap];
+        for &(g, inst, hash) in &self.slots {
+            if g == cur_epoch {
+                let mut idx = (hash as usize) & mask;
+                while next[idx].0 == cur_epoch {
+                    idx = (idx + 1) & mask;
+                }
+                next[idx] = (cur_epoch, inst, hash);
+            }
+        }
+        self.slots = next;
+    }
+
+    fn insert_or_get(&mut self, m: &Module, i: u32, hash: u32) -> Option<u32> {
+        if self.len * 2 >= self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let cur_epoch = self.epoch;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let (g, cur, cur_h) = self.slots[idx];
+            if g != cur_epoch {
+                self.slots[idx] = (cur_epoch, i, hash);
+                self.len += 1;
+                return None;
+            }
+            if cur_h == hash && inst_eq(m, cur, i) {
+                return Some(cur);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
 }
 
 /// The blocks reached from the entry, each after the blocks that dominate
@@ -135,13 +397,13 @@ fn opposite(p: u8) -> u8 {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: FxMap<V, bool>,
+    compares: FxMap<(u8, V, V), bool>,
 }
 
-/// The facts a block added, to forget when its part of the tree is done.
+/// Flat trails of facts added along the active dominator stack.
 #[derive(Default)]
-struct Learned {
+struct Trails {
     bits: Vec<V>,
     compares: Vec<(u8, V, V)>,
 }
@@ -231,28 +493,32 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        let run_merge = passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0;
+        let run_dead = passes & DEAD != 0;
+        if !run_merge && !run_dead {
+            return;
+        }
+        let info = FuncInfo::of(self);
+        if run_merge && !self.blocks.is_empty() {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            let mut tree = Some(self.dominator_tree());
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
+                let t = tree.get_or_insert_with(|| self.dominator_tree());
+                let mut changed = self.merge(passes, &info, t);
+                if passes & FOLD != 0 && self.prune() {
+                    changed = true;
+                    tree = None;
                 }
                 if !changed {
                     break;
                 }
             }
         }
-        if passes & DEAD != 0 {
-            self.drop_dead();
+        if run_dead {
+            self.drop_dead(&info.effects);
         }
-    }
-
-    /// Per function: what a call of it does.
-    pub(super) fn effects(&self) -> Vec<Effect> {
-        self.funcs.iter().map(effect).collect()
     }
 
     /// The blocks reached from the entry.
@@ -355,13 +621,13 @@ impl Module {
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
     /// follows from it for the values `v` was made of.
-    fn learn(&self, v: V, holds: bool, facts: &mut Facts, learned: &mut Learned, depth: u32) {
+    fn learn(&self, v: V, holds: bool, facts: &mut Facts, trails: &mut Trails, depth: u32) {
         let V::Inst(i) = v else { return };
         if facts.bits.contains_key(&v) {
             return;
         }
         facts.bits.insert(v, holds);
-        learned.bits.push(v);
+        trails.bits.push(v);
         if depth == 0 {
             return;
         }
@@ -369,12 +635,12 @@ impl Module {
             // Both terms of an `and` that holds hold; neither of an `or`
             // that does not.
             Op::Bin(Bin::And, a, b) if holds => {
-                self.learn(a, true, facts, learned, depth - 1);
-                self.learn(b, true, facts, learned, depth - 1);
+                self.learn(a, true, facts, trails, depth - 1);
+                self.learn(b, true, facts, trails, depth - 1);
             }
             Op::Bin(Bin::Or, a, b) if !holds => {
-                self.learn(a, false, facts, learned, depth - 1);
-                self.learn(b, false, facts, learned, depth - 1);
+                self.learn(a, false, facts, trails, depth - 1);
+                self.learn(b, false, facts, trails, depth - 1);
             }
             Op::Bin(Bin::Xor, a, b) => {
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
@@ -382,14 +648,14 @@ impl Module {
                     (Some((1, k)), None) => (b, k),
                     _ => return,
                 };
-                self.learn(x, holds != (k != 0), facts, learned, depth - 1);
+                self.learn(x, holds != (k != 0), facts, trails, depth - 1);
             }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
                 if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
                     e.insert(!holds);
-                    learned.compares.push(key);
+                    trails.compares.push(key);
                 }
             }
             _ => {}
@@ -651,14 +917,9 @@ impl Module {
 
     /// Whether the program holds a store to a buffer or an atomic (texture
     /// stores change no buffer).
-    fn stores_to_buffers(&self) -> bool {
+    fn stores_to_buffers(&self, buf_writes: &[bool]) -> bool {
         self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
-            let Op::Call(f, _) = &self.insts[i as usize].op else {
-                return false;
-            };
-            let name = self.funcs[*f as usize].name.as_str();
-            let name = name.strip_prefix("dx.op.").unwrap_or(name);
-            name.starts_with("bufferStore") || name.starts_with("rawBufferStore") || name.starts_with("atomic")
+            matches!(self.insts[i as usize].op, Op::Call(f, _) if buf_writes[f as usize])
         })
     }
 
@@ -666,29 +927,28 @@ impl Module {
     /// any buffer read where the program stores to none (`every`), else a
     /// read of one of the host's own tables, which no view of the title's
     /// lies in.
-    fn fixed_read(&self, i: u32, every: bool) -> bool {
-        let call = |v: V, name: &str| -> Option<&[V]> {
-            let V::Inst(a) = v else { return None };
-            let Op::Call(f, args) = &self.insts[a as usize].op else {
-                return None;
-            };
-            (self.funcs[*f as usize].name == name).then_some(&args[..])
-        };
+    fn fixed_read(&self, info: &FuncInfo, i: u32, every: bool) -> bool {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return false;
         };
-        let name = self.funcs[*f as usize].name.as_str();
-        let name = name.strip_prefix("dx.op.").unwrap_or(name);
-        if !(name.starts_with("rawBufferLoad") || name.starts_with("bufferLoad")) {
+        if !info.buf_loads[*f as usize] {
             return false;
         }
         if every {
             return true;
         }
+        let call = |v: V, want: Option<u32>| -> Option<&[V]> {
+            let want = want?;
+            let V::Inst(a) = v else { return None };
+            let Op::Call(f, args) = &self.insts[a as usize].op else {
+                return None;
+            };
+            (*f == want).then_some(&args[..])
+        };
         // The handle's binding: (first, last, space, class), class 0 an SRV.
         let binding = || -> Option<bool> {
-            let annotated = call(*args.get(1)?, "dx.op.annotateHandle")?;
-            let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+            let annotated = call(*args.get(1)?, info.annotate_fn)?;
+            let made = call(*annotated.get(1)?, info.binding_fn)?;
             let V::Const(bind) = *made.get(1)? else {
                 return None;
             };
@@ -705,42 +965,13 @@ impl Module {
         binding().unwrap_or(false)
     }
 
-    fn key(&self, i: u32) -> Option<Key> {
-        let inst = &self.insts[i as usize];
-        Some(match &inst.op {
-            Op::Bin(op, a, b) => {
-                // Integer sums, products and bit operations whichever way
-                // round; float ones as written (which NaN an operation of
-                // two NaNs gives is the hardware's choice by operand).
-                let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.int_bits(inst.ty).is_some();
-                let (a, b) = if commutes && b < a {
-                    (*b, *a)
-                } else {
-                    (*a, *b)
-                };
-                Key::Bin(*op as u8, a, b)
-            }
-            Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
-            Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
-            Op::Select(c, t, f) => Key::Select(*c, *t, *f),
-            Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
-            Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
-            Op::Load(p) => Key::Load(*p),
-            _ => return None,
-        })
-    }
-
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, info: &FuncInfo, tree: &Tree) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
-        let tree = self.dominator_tree();
-        let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
+        let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers(&info.buf_writes));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -781,42 +1012,47 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known = InstTable::new();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read = ReadTable::new();
         let mut facts = Facts::default();
+        let mut added_trail: Vec<(u32, u32)> = Vec::new();
+        let mut trails = Trails::default();
+        let mut joins: FxMap<Vec<(usize, V)>, V> = FxMap::default();
+        let mut phi_key: Vec<(usize, V)> = Vec::new();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
-                    for k in keys {
-                        known.remove(&k);
+                Step::Leave(added_mark, bits_mark, cmp_mark) => {
+                    for (i, h) in added_trail.drain(added_mark..).rev() {
+                        known.remove_exact(i, h);
                     }
-                    for v in learned.bits {
+                    for v in trails.bits.drain(bits_mark..) {
                         facts.bits.remove(&v);
                     }
-                    for k in learned.compares {
+                    for k in trails.compares.drain(cmp_mark..) {
                         facts.compares.remove(&k);
                     }
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let added_mark = added_trail.len();
+            let bits_mark = trails.bits.len();
+            let cmp_mark = trails.compares.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
-            let mut learned = Learned::default();
             if passes & FACTS != 0
                 && let [p] = tree.preds[b][..]
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
+                self.learn(resolve(&repl, c), b == t, &mut facts, &mut trails, 8);
             }
             let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
                 Some(true) => yes,
@@ -826,7 +1062,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                joins.clear();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -835,28 +1071,27 @@ impl Module {
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = incoming
-                        .iter()
-                        .map(|&(v, from)| (from, resolve(&repl, v)))
-                        .collect();
-                    key.sort();
+                    phi_key.clear();
+                    phi_key.extend(incoming.iter().map(|&(v, from)| (from, resolve(&repl, v))));
+                    phi_key.sort();
                     // The type too: an undefined value of one type is not
                     // that of another.
-                    key.push((ty.0 as usize, V::Global(u32::MAX)));
-                    match joins.get(&key) {
+                    phi_key.push((ty.0 as usize, V::Global(u32::MAX)));
+                    match joins.get(&phi_key) {
                         Some(&first) => {
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
                         None => {
-                            joins.insert(key, V::Inst(p));
+                            joins.insert(phi_key.clone(), V::Inst(p));
                         }
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut write = 0;
+            for read_idx in 0..body.len() {
+                let i = body[read_idx];
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
@@ -877,45 +1112,49 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class(&info.effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
-                    Effect::Reads => fixed.is_some_and(|every| self.fixed_read(i, every)),
+                    Effect::Reads => fixed.is_some_and(|every| self.fixed_read(info, i, every)),
                     _ => false,
                 };
-                if unchanging && let Some(key) = self.key(i) {
-                    if let Some(&first) = known.get(&key) {
-                        repl[i as usize] = Some(first);
+                let track_read =
+                    passes & LOADS != 0 && matches!(class, Effect::Reads | Effect::Lanes);
+                let hash = if unchanging || track_read {
+                    inst_hash(self, i)
+                } else {
+                    None
+                };
+                if unchanging && let Some(h) = hash {
+                    if let Some(first) = known.insert_or_get(self, i, h) {
+                        repl[i as usize] = Some(V::Inst(first));
                         changed = true;
                         continue;
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                    added_trail.push((i, h));
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
-                if passes & LOADS != 0
-                    && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Some(key) = self.key(i)
-                {
-                    if let Some(&first) = read.get(&key) {
-                        repl[i as usize] = Some(first);
+                if track_read && let Some(h) = hash {
+                    if let Some(first) = read.insert_or_get(self, i, h) {
+                        repl[i as usize] = Some(V::Inst(first));
                         changed = true;
                         continue;
                     }
-                    read.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
                     read.clear();
                 }
-                kept.push(i);
+                body[write] = i;
+                write += 1;
             }
-            self.blocks[b].body = kept;
+            body.truncate(write);
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(added_mark, bits_mark, cmp_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -994,8 +1233,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
-        let effects = self.effects();
+    fn drop_dead(&mut self, effects: &[Effect]) {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -1012,7 +1250,7 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(&effects, i) {
+                if self.has_effect(effects, i) {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }

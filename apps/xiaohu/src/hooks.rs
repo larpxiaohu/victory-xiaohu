@@ -2380,3 +2380,61 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
+/// Patches the early-return audio lock leak in `aud_mix_output_streams_q`
+/// (`title+0x5267747` -> `title+0x5267c7f`), preventing the frame-82
+/// `0x80000003` (`title+0x4dcbc9d`) audio crash. Strictly fail-closed: only
+/// writes when the build hash, unlocking epilogue bytes, and exact original
+/// `je rel32` bytes all match. Call before the title runs.
+pub fn audio_lock_fix(blake3_hex: &str, base: usize) {
+    let Some(fix) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_lock_fix) else {
+        tracing::debug!("hook: none for this build (audio lock-leak fix)");
+        return;
+    };
+    // SAFETY: mapped title image verified by BLAKE3 hash; no title code runs yet.
+    let epilogue_matches = unsafe {
+        std::slice::from_raw_parts(
+            (base + fix.epilogue_rva) as *const u8,
+            fix.epilogue_bytes.len(),
+        ) == fix.epilogue_bytes
+    };
+    if !epilogue_matches {
+        tracing::warn!(
+            epilogue = format_args!("{:#x}", fix.epilogue_rva),
+            "hook: audio lock-leak epilogue bytes mismatch; skipping patch"
+        );
+        return;
+    }
+    // SAFETY: `xiaohu_loader::patch` verifies `fix.old` byte-for-byte before writing.
+    match unsafe { xiaohu_loader::patch(base + fix.branch_rva, &fix.old, &fix.new) } {
+        Ok(()) => tracing::info!(
+            branch = format_args!("{:#x}", fix.branch_rva),
+            target = format_args!("{:#x}", fix.epilogue_rva),
+            "hook: patched aud_mix_output_streams_q early return to unlock audio mutex"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: audio lock-leak branch at title+{:#x} not patched: {e}",
+            fix.branch_rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod audio_lock_fix_tests {
+    #[test]
+    fn retail_audio_lock_fix_branch_targets_match_epilogue() {
+        const RETAIL_BUILD: &str =
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        let fix = xiaohu_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.audio_lock_fix)
+            .expect("retail build must carry audio_lock_fix");
+        assert_eq!(&fix.old[..2], &[0x0F, 0x84]);
+        assert_eq!(&fix.new[..2], &[0x0F, 0x84]);
+        let next_ip = fix.branch_rva + 6;
+        let old_rel = i32::from_le_bytes(fix.old[2..6].try_into().unwrap()) as isize;
+        let new_rel = i32::from_le_bytes(fix.new[2..6].try_into().unwrap()) as isize;
+        assert_eq!(next_ip.wrapping_add_signed(old_rel), 0x526_7CFB);
+        assert_eq!(next_ip.wrapping_add_signed(new_rel), fix.epilogue_rva);
+        assert_eq!(fix.epilogue_rva, 0x526_7C7F);
+    }
+}

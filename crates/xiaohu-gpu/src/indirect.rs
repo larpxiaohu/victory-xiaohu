@@ -115,12 +115,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         all_asked = 0;
     }
     if (active && rkind <= 1) {
-        // Draws: vertex or index count, then instances.
+        // Draws: vertex or index count, then instances. Reject unfilled
+        // 0xFFFFFFFF / garbage counts instead of clamping to 16M OOB vertices.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        uint count = min(want.x, 1u << 24);
-        uint instances = min(want.y, (1u << 26) / max(count, 1u));
-        cost = count * instances;
-        draw_counts = uint2(count, instances);
+        if (want.x >= (1u << 23)) {
+            draw_counts = uint2(0, 0);
+            cost = 0;
+        } else {
+            uint count = want.x;
+            uint instances = min(want.y, (1u << 26) / max(count, 1u));
+            cost = count * instances;
+            draw_counts = uint2(count, instances);
+        }
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
@@ -136,10 +142,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
+        // Mesh dispatches: the console's are one-dimensional. Reject empty or
+        // unfilled (> 65535, e.g. 0xFFFFFFFF) counts; promote valid 1D args
+        // (g.x, 0, 0) to (g.x, 1, 1) for D3D12 DispatchMesh.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        if (g.x == 0u || g.x > 65535u) {
+            g = uint3(0, 0, 0);
+        } else {
+            g = uint3(g.x, 1u, 1u);
+        }
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }

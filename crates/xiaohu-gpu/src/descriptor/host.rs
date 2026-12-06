@@ -3216,6 +3216,20 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// The host's constant buffer view description for `(address, size)` mapped
+/// to `gpu`: a null CBV (`BufferLocation == 0, SizeInBytes == 0`) when either
+/// `address` or `size` is zero so D3D12 never receives a non-null zero-size CBV.
+fn constant_view_desc(address: u64, size: u32, gpu: u64) -> D3D12_CONSTANT_BUFFER_VIEW_DESC {
+    if address == 0 || size == 0 {
+        D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+    } else {
+        D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: constant_bytes(size),
+        }
+    }
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, and for a raw buffer view the bytes by which it begins before
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
@@ -3226,6 +3240,13 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if address == 0 || size == 0 {
+                let desc = constant_view_desc(address, size, 0);
+                // SAFETY: a slot of our heap; a zero location and size make a null CBV.
+                unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+                crate::shows::wrote(at, None, "null");
+                return Some((None, 0));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
@@ -3235,10 +3256,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 );
                 return None;
             }
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                BufferLocation: gpu,
-                SizeInBytes: constant_bytes(size),
-            };
+            let desc = constant_view_desc(address, size, gpu);
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
@@ -4181,4 +4199,39 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_size_or_zero_address_cbv_is_null() {
+        let zero_size = constant_view_desc(0x1000_0000, 0, 0x2000_0000);
+        assert_eq!(zero_size.BufferLocation, 0);
+        assert_eq!(zero_size.SizeInBytes, 0);
+
+        let zero_addr = constant_view_desc(0, 512, 0x2000_0000);
+        assert_eq!(zero_addr.BufferLocation, 0);
+        assert_eq!(zero_addr.SizeInBytes, 0);
+
+        let both_zero = constant_view_desc(0, 0, 0);
+        assert_eq!(both_zero.BufferLocation, 0);
+        assert_eq!(both_zero.SizeInBytes, 0);
+    }
+
+    #[test]
+    fn valid_cbv_rounds_to_256_and_caps_at_64k() {
+        let small = constant_view_desc(0x1000_0000, 1, 0x2000_0100);
+        assert_eq!(small.BufferLocation, 0x2000_0100);
+        assert_eq!(small.SizeInBytes, 256);
+
+        let exact = constant_view_desc(0x1000_0000, 512, 0x2000_0200);
+        assert_eq!(exact.BufferLocation, 0x2000_0200);
+        assert_eq!(exact.SizeInBytes, 512);
+
+        let oversized = constant_view_desc(0x1000_0000, 128 << 10, 0x2000_0400);
+        assert_eq!(oversized.BufferLocation, 0x2000_0400);
+        assert_eq!(oversized.SizeInBytes, 64 << 10);
+    }
 }

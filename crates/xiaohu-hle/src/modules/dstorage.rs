@@ -1175,15 +1175,19 @@ impl Lane {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// the source and the destination. File reads (both plain bounce reads and
+/// compressed reads) hold `source_size`, and two-stage (`ZLIB` + `BCPACK`)
+/// requests additionally hold `intermediate_size`.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let mut bytes = if request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
+    };
+    if request.options & ZLIB != 0 && request.options & BCPACK != 0 {
+        bytes += u64::from(request.intermediate_size);
     }
+    bytes
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1478,15 +1482,24 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
         let bounce = options & MEMORY_SOURCE == 0;
+        if bounce {
+            // Read into our pooled bounce buffer BEFORE opening the title
+            // destination so title pages are not opened or marked dirty while
+            // waiting on disk I/O or on failed reads.
+            let mut data = buffer_pool::PooledBuf::take(size);
+            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the source"))?;
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out.copy_from_slice(&data);
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "copying"));
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if !bounce {
-                    return read_into(request, out).map(|()| size);
-                }
-                let mut data = buffer_pool::PooledBuf::take(size);
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
-                Ok(size)
+                read_into(request, out).map(|()| size)
             })
         })
         .map(|()| Served::Plain)
@@ -2035,5 +2048,38 @@ mod queue_tests {
 
         drop(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn staging_bytes_accounts_for_plain_bounce_and_two_stage_intermediate() {
+        let base = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 8192,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 4096,
+            intermediate_size: 6144,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        // Plain file read allocates a source_size bounce buffer.
+        assert_eq!(staging_bytes(&base), 4096);
+        // Plain memory read allocates nothing.
+        assert_eq!(staging_bytes(&Request { options: MEMORY_SOURCE, ..base }), 0);
+        // Single-stage compressed file reads buffer source_size.
+        assert_eq!(staging_bytes(&Request { options: ZLIB, ..base }), 4096);
+        assert_eq!(staging_bytes(&Request { options: 7u64 << 1, ..base }), 4096);
+        // Two-stage compressed file read buffers source_size + intermediate_size.
+        assert_eq!(
+            staging_bytes(&Request { options: ZLIB | (7u64 << 1), ..base }),
+            4096 + 6144
+        );
+        // Two-stage memory read still allocates intermediate_size.
+        assert_eq!(
+            staging_bytes(&Request { options: MEMORY_SOURCE | ZLIB | (7u64 << 1), ..base }),
+            6144
+        );
     }
 }

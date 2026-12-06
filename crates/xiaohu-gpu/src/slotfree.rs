@@ -59,8 +59,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// Frames the submit thread must have begun since a free before its stamp
-/// is taken (module comment).
-const FRAMES: u64 = 3;
+/// is taken (module comment). Four frames keeps a full-frame safety margin
+/// with 3-backbuffer triple buffering and frame generation lists in flight.
+const FRAMES: u64 = 4;
 
 /// Slots waiting at most. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.

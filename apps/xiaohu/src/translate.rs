@@ -475,7 +475,14 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                let unlifted = shader_replace::stage_name(p.stage)
+                    .is_some_and(|stage| shader_replace::has_active_replacement(hash, stage));
+                let emitted_res = if unlifted {
+                    emit::with_hw_rt_lift(false, || emit::emit(container, p, &program, &s, &i, &r))
+                } else {
+                    emit::emit(container, p, &program, &s, &i, &r)
+                };
+                match emitted_res {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;

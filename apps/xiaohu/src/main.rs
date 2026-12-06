@@ -113,15 +113,18 @@ enum Command {
     Preload {
         /// Optional game folder path (accepted for launcher compatibility).
         game_dir: Option<PathBuf>,
-        /// Worker threads (default: stock `XIAOHU_PIPELINE_WORKERS` / core count).
+        /// Worker threads (default: logical cores on >=24 GB hosts, or `XIAOHU_PIPELINE_WORKERS`).
         #[arg(long)]
         jobs: Option<usize>,
-        /// Re-verify and rebuild cached graphics pipeline blobs (e.g. after a GPU driver update).
+        /// Re-verify and rebuild cached pipeline blobs (e.g. after a GPU driver update).
         #[arg(long)]
         again: bool,
-        /// Accepted for v2.3 launcher compatibility.
+        /// Preload only Tier-1 active working-set pipelines (compute, early gameplay, quad variants, bake).
         #[arg(long)]
         used: bool,
+        /// Preload all recorded pipelines (~84k), overriding `--used` and `VICTORY_PRELOAD_USED=1`.
+        #[arg(long)]
+        all: bool,
         /// Accepted for v2.3 launcher compatibility.
         #[arg(long)]
         auto: bool,
@@ -731,7 +734,13 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Preload { jobs, again, .. } => preload::run(jobs, again),
+        Command::Preload {
+            jobs,
+            again,
+            used,
+            all,
+            ..
+        } => preload::run(jobs, again, used, all),
         Command::ShaderKey {
             settings,
             probe_cache,
@@ -959,6 +968,25 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_ok(), "failed to parse {args:?}");
         }
+
+        let preload_used = Cli::try_parse_from(["xiaohu", "preload", "--used"]).unwrap();
+        assert!(matches!(
+            preload_used.command,
+            Command::Preload {
+                used: true,
+                all: false,
+                ..
+            }
+        ));
+        let preload_all = Cli::try_parse_from(["xiaohu", "preload", "--all"]).unwrap();
+        assert!(matches!(
+            preload_all.command,
+            Command::Preload {
+                used: false,
+                all: true,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -24,10 +24,10 @@
 //! lane's condition for leaving is that no lane of its quad is live
 //! ([`Atom::QuadLive`]), not that its own bit is clear.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::HashSet;
 
 use crate::ShaderError;
+use crate::fx::{FxMap as Map, FxSet as Set};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 
@@ -94,38 +94,6 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
-}
-
-/// The tables below have small integer keys; SipHash dominated run time.
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
-type Set<K> = HashSet<K, BuildHasherDefault<Fx>>;
-
-/// FxHash's multiply-rotate step.
-#[derive(Default)]
-struct Fx(u64);
-
-impl Hasher for Fx {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(u64::from(n));
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
 }
 
 const TERMINAL: u32 = u32::MAX;
@@ -215,15 +183,34 @@ impl Bools {
         vars.into_iter().map(|v| self.atoms[v as usize]).collect()
     }
 
+    fn clear(&mut self) {
+        self.nodes.truncate(2);
+        self.unique.clear();
+        self.memo.clear();
+        self.atoms.clear();
+        self.born.clear();
+        self.ids.clear();
+        self.overflow = false;
+    }
+
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return Vec::new();
+        }
+        if self.nodes[lo.0 as usize].0 == TERMINAL && self.nodes[hi.0 as usize].0 == TERMINAL {
+            return vec![v];
+        }
+        let mut seen = Set::default();
+        let mut seen_vars = Set::default();
+        let mut vars = Vec::new();
+        let mut stack = vec![b];
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if seen_vars.insert(v) {
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -494,14 +481,19 @@ impl Bools {
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+    fn given(&mut self, mut b: Bool, known: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE {
+            return b;
+        }
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
             if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, true, memo);
             } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, false, memo);
             }
         }
         b
@@ -595,40 +587,40 @@ pub struct Structured {
     /// edges; a loop header forgets what its loop redefines).
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
-    pub masks: HashMap<Value, Bool>,
+    pub masks: Map<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
-    pub highs: HashMap<Value, Value>,
+    pub highs: Map<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
     /// they are written: every such lane reaches the writing block, so a
     /// ballot there gives the mask as data. No split low dword, as in
     /// `masks`.
-    pub active: HashSet<Value>,
+    pub active: Set<Value>,
     /// Incoming lane boolean per predecessor edge (in block predecessor order)
     /// for each [`Atom::Phi`] id.
-    pub phi_masks: HashMap<Value, Vec<Bool>>,
+    pub phi_masks: Map<Value, Vec<Bool>>,
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
-    pub wide: HashSet<usize>,
+    pub wide: Set<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
-    pub scc_some: HashMap<Value, Bool>,
+    pub scc_some: Map<Value, Bool>,
     /// Per block closed by an `s_cbranch_execz` a stripped form left out
     /// ([`crate::ir::left`]): the lane's own condition for it (its EXEC bit is clear there).
     /// The console's wave takes the branch when that holds in every lane.
-    pub left: HashMap<usize, Bool>,
+    pub left: Map<usize, Bool>,
     /// Instructions (block, index) inside the region of such a branch whose EXEC is not
     /// known to hold only lanes that were in EXEC at the branch: a wave the console takes
     /// past the region must be kept from them by more than their guard.
-    pub revived: HashSet<(usize, usize)>,
+    pub revived: Set<(usize, usize)>,
     /// Such branches (by block) whose region may hand on an EXEC with lanes that were not
     /// in EXEC at the branch: after the region a wave the console took past it would have
     /// lanes it does not have on the console.
-    pub leaks: HashSet<usize>,
+    pub leaks: Set<usize>,
 }
 
 impl Structured {
@@ -689,7 +681,7 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
     let _zone = xiaohu_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
-    l.wide = wide.clone();
+    l.wide = wide.iter().copied().collect();
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -717,15 +709,15 @@ struct Lanes<'a> {
     index: Vec<usize>,
     /// Per block, in predecessor order: (block, over its taken edge).
     incoming: Vec<Vec<(usize, bool)>>,
-    /// Block and instruction index writing each value.
-    defs: Map<Value, (usize, usize)>,
+    /// Block and instruction index writing each value (`(u32::MAX, 0)` when absent).
+    defs: Vec<(u32, u32)>,
     /// Block and index of each phi value.
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
-    unresolved: HashSet<Value>,
+    unresolved: Set<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
     /// back edges), carried across resets so their joins stay in `masks`.
-    derived_phis: HashSet<Value>,
+    derived_phis: Set<Value>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -742,24 +734,24 @@ struct Lanes<'a> {
     /// [`Atom::Phi`] joins created in the current pass, resolved in
     /// `check_joins` and exported in `finish`.
     phi_joins: Vec<PhiJoin>,
-    phi_join_ids: HashSet<Value>,
+    phi_join_ids: Set<Value>,
     /// Per block: what a lane knows on entry, over forward edges only.
     first: Vec<Bool>,
     /// Per block ending in a branch: when a lane takes it.
     when: Vec<Option<Bool>>,
     /// See [`Structured::active`].
-    active: HashSet<Value>,
+    active: Set<Value>,
     /// See [`Structured::wide`].
-    wide: HashSet<usize>,
+    wide: Set<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
-    scc_every: HashSet<Value>,
+    scc_every: Set<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
     /// See [`Structured::left`].
     left: Vec<Option<Bool>>,
     /// [`live_quad_sources`]; empty inside [`without_live_quads`].
-    quad_sources: HashSet<Value>,
+    quad_sources: Set<Value>,
     /// For branches: SCC of a kill ([`Atom::QuadLive`]), in place of [`Self::scc_lane`]'s.
     scc_quad: Map<Value, Bool>,
 }
@@ -804,8 +796,21 @@ impl<'a> Lanes<'a> {
             index[b] = i;
         }
         check_reducible(p, &order, &index)?;
+        let max_val = p
+            .inputs
+            .iter()
+            .map(|i| i.1.0 as usize + 1)
+            .chain(blocks.iter().flat_map(|b| {
+                b.phis
+                    .iter()
+                    .map(|phi| phi.value.0 as usize + 1)
+                    .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1.0 as usize + 1)))
+            }))
+            .max()
+            .unwrap_or(0);
         let mut incoming = vec![Vec::new(); blocks.len()];
-        let (mut defs, mut phis) = (Map::default(), Map::default());
+        let mut defs = vec![(u32::MAX, 0u32); max_val];
+        let mut phis = Map::default();
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
@@ -815,7 +820,7 @@ impl<'a> Lanes<'a> {
             }
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {
-                    defs.insert(v, (b, i));
+                    defs[v.0 as usize] = (b as u32, i as u32);
                 }
             }
         }
@@ -826,8 +831,8 @@ impl<'a> Lanes<'a> {
             incoming,
             defs,
             phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
+            unresolved: Set::default(),
+            derived_phis: Set::default(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -835,21 +840,36 @@ impl<'a> Lanes<'a> {
             scc_lane: Map::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
+            phi_join_ids: Set::default(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
-            active: HashSet::new(),
-            wide: HashSet::new(),
-            scc_every: HashSet::new(),
+            active: Set::default(),
+            wide: Set::default(),
+            scc_every: Set::default(),
             wave_any: vec![None; blocks.len()],
             left: vec![None; blocks.len()],
-            quad_sources: if LIVE_QUADS.get() { live_quad_sources(p) } else { HashSet::new() },
+            quad_sources: if LIVE_QUADS.get() {
+                live_quad_sources(p).into_iter().collect()
+            } else {
+                Set::default()
+            },
             scc_quad: Map::default(),
         })
     }
 
+    #[inline]
+    fn def(&self, v: Value) -> Option<(usize, usize)> {
+        let &(b, i) = self.defs.get(v.0 as usize)?;
+        (b != u32::MAX).then_some((b as usize, i as usize))
+    }
+
+    #[inline]
+    fn phi(&self, v: Value) -> Option<(usize, usize)> {
+        self.phis.get(&v).copied()
+    }
+
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b.clear();
         self.masks.clear();
         self.other.clear();
         self.seen.clear();
@@ -951,7 +971,7 @@ impl<'a> Lanes<'a> {
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
+        let mut seen_derived = Set::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
@@ -1009,7 +1029,8 @@ impl<'a> Lanes<'a> {
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
-        let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        let mut phi_masks = Map::with_capacity_and_hasher(phi_joins.len(), Default::default());
+        let mut memo = Map::default();
         // (per joined mask: its block, and what each edge brings where the edge is taken;
         // only where a stripped form left a branch out)
         let sites = crate::ir::left(self.p);
@@ -1027,7 +1048,7 @@ impl<'a> Lanes<'a> {
                     if !sites.is_empty() {
                         brought.push(self.b.and(m, e));
                     }
-                    self.b.given(m, e)
+                    self.b.given(m, e, &mut memo)
                 })
                 .collect();
             if !sites.is_empty() {
@@ -1051,7 +1072,7 @@ impl<'a> Lanes<'a> {
                             None
                         }
                         (&Some(e), _) if b.implies(cond[n], e) => None,
-                        (&Some(e), _) => Some(b.given(e, cond[n])),
+                        (&Some(e), _) => Some(b.given(e, cond[n], &mut memo)),
                     })
                     .collect()
             })
@@ -1064,7 +1085,7 @@ impl<'a> Lanes<'a> {
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
                 Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
+                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n], &mut memo),
                     taken,
                     not_taken,
                 },
@@ -1078,7 +1099,7 @@ impl<'a> Lanes<'a> {
         // lowering refuses what reads it instead of taking the other
         // pair's lanes 32-63. Not where the low dword holds a number: see
         // the shortcut in `mask`.
-        let (mut high, mut split) = (Map::default(), HashSet::new());
+        let (mut high, mut split) = (Map::default(), Set::default());
         let keys = self.masks.keys().chain(self.other.keys());
         for &(lo, hi) in keys.chain(&self.seen) {
             if *high.entry(lo).or_insert(hi) != hi {
@@ -1087,9 +1108,9 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
-        let mut left = HashMap::new();
-        let mut revived = HashSet::new();
-        let mut leaks = HashSet::new();
+        let mut left = Map::default();
+        let mut revived = Set::default();
+        let mut leaks = Set::default();
         for site in &sites {
             let Some(gone) = self.left[site.block] else { continue };
             let stayed = self.b.not(gone);
@@ -1149,7 +1170,7 @@ impl<'a> Lanes<'a> {
                 }
                 for inst in &block.insts {
                     let Some(k) = self.key(|r| inst.read(r), EXEC) else { continue };
-                    let made = self.defs.get(&k.0).or(self.phis.get(&k.0)).map(|d| d.0);
+                    let made = self.def(k.0).or_else(|| self.phi(k.0)).map(|d| d.0);
                     if made.is_some_and(|x| site.region[x]) {
                         handed.push((k, Bool::TRUE));
                     }
@@ -1163,7 +1184,7 @@ impl<'a> Lanes<'a> {
                     leaks.insert(site.block);
                 }
             }
-            left.insert(site.block, self.b.given(gone, cond[site.block]));
+            left.insert(site.block, self.b.given(gone, cond[site.block], &mut memo));
         }
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
@@ -1208,8 +1229,8 @@ impl<'a> Lanes<'a> {
     }
 
     fn born(&self, v: Value) -> usize {
-        match (self.defs.get(&v), self.phis.get(&v)) {
-            (Some(&(b, _)), _) | (_, Some(&(b, _))) => self.index[b],
+        match (self.def(v), self.phi(v)) {
+            (Some((b, _)), _) | (_, Some((b, _))) => self.index[b],
             _ => 0,
         }
     }
@@ -1234,7 +1255,7 @@ impl<'a> Lanes<'a> {
         let (m, derived) = match self.join(k) {
             Some(join) => join,
             None => {
-                let (lo, hi) = (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied());
+                let (lo, hi) = (self.def(k.0), self.def(k.1));
                 let def = |d: Option<(usize, usize)>| d.map(|(b, i)| &p.blocks[b].insts[i]);
                 let m = match (lo, hi) {
                     (Some(at), Some(hi)) if at == hi => def(lo)
@@ -1274,7 +1295,7 @@ impl<'a> Lanes<'a> {
     /// is that constant, for a lane can only read it after arriving.
     fn join(&mut self, k: Key) -> Option<(Bool, bool)> {
         let p = self.p;
-        let (lo, hi) = (self.phis.get(&k.0).copied(), self.phis.get(&k.1).copied());
+        let (lo, hi) = (self.phi(k.0), self.phi(k.1));
         let block = match (lo, hi) {
             (Some((a, _)), Some((b, _))) if a != b => return None,
             (Some((b, _)), _) | (_, Some((b, _))) => b,
@@ -1451,7 +1472,7 @@ impl<'a> Lanes<'a> {
     /// with EXEC empty. A read inside the loop or behind another way out of it sees a
     /// join of this value, not the value itself.
     fn clear_after_loop(&self, scc: Value) -> bool {
-        let Some(&(b, i)) = self.defs.get(&scc) else {
+        let Some((b, i)) = self.def(scc) else {
             return false;
         };
         let block = &self.p.blocks[b];
@@ -1519,7 +1540,7 @@ impl<'a> Lanes<'a> {
                         && code != NULL
                         && let Some(k) = self.key(|r| inst.read(r), code)
                     {
-                        let phi = self.phis.contains_key(&k.0) || self.phis.contains_key(&k.1);
+                        let phi = self.phi(k.0).is_some() || self.phi(k.1).is_some();
                         takes_mask |= self.masks.contains_key(&k) || phi && self.mask(k).1;
                     }
                 }
@@ -1584,7 +1605,7 @@ impl<'a> Lanes<'a> {
                     && let Some((m, true)) = self.operand(inst, a)
                 {
                     let e = exec.unwrap_or(Bool::TRUE);
-                    let own = self.b.given(m, e);
+                    let own = self.b.given(m, e, &mut Map::default());
                     if self.b.implies(m, e)
                         && self.b.support(own).iter().all(|a| matches!(a, Atom::Uniform(_)))
                     {
@@ -1707,6 +1728,7 @@ impl<'a> Lanes<'a> {
         if let Some(&entry) = self.order.first() {
             cond[entry] = Bool::TRUE;
         }
+        let mut forget_memo = Map::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
@@ -1716,7 +1738,8 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = self.b.forget(e, i, &mut Map::default());
+                        forget_memo.clear();
+                        e = self.b.forget(e, i, &mut forget_memo);
                     }
                     c = self.b.or(c, e);
                 }

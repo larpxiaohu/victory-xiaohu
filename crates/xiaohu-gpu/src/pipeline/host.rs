@@ -35,7 +35,7 @@ pub(crate) struct GraphicsState {
     samples: DXGI_SAMPLE_DESC,
     /// Cached text form from [`describe_str`] so `Pending::new` and
     /// `HostPipeline::new` do not format the same D3D12 structs twice.
-    described: std::sync::OnceLock<String>,
+    described: std::sync::OnceLock<Arc<str>>,
 }
 
 impl Default for GraphicsState {
@@ -239,13 +239,93 @@ impl GraphicsState {
         true
     }
 
+    /// Exact field-by-field BLAKE3 key covering every value formatted by
+    /// [`describe_str`] (including raw `BOOL.0` bits and float bits, with zero
+    /// uninitialized padding bytes), used to intern identical graphics state
+    /// descriptions across 83,909 pipelines into a few thousand `Arc<str>`s.
+    fn describe_intern_key(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(&self.blend.AlphaToCoverageEnable.0.to_le_bytes());
+        h.update(&self.blend.IndependentBlendEnable.0.to_le_bytes());
+        for rt in &self.blend.RenderTarget {
+            h.update(&rt.BlendEnable.0.to_le_bytes());
+            h.update(&rt.LogicOpEnable.0.to_le_bytes());
+            h.update(&rt.SrcBlend.0.to_le_bytes());
+            h.update(&rt.DestBlend.0.to_le_bytes());
+            h.update(&rt.BlendOp.0.to_le_bytes());
+            h.update(&rt.SrcBlendAlpha.0.to_le_bytes());
+            h.update(&rt.DestBlendAlpha.0.to_le_bytes());
+            h.update(&rt.BlendOpAlpha.0.to_le_bytes());
+            h.update(&rt.LogicOp.0.to_le_bytes());
+            h.update(&[rt.RenderTargetWriteMask]);
+        }
+        h.update(&self.sample_mask.to_le_bytes());
+        let r = &self.rasterizer;
+        h.update(&r.FillMode.0.to_le_bytes());
+        h.update(&r.CullMode.0.to_le_bytes());
+        h.update(&r.FrontCounterClockwise.0.to_le_bytes());
+        h.update(&r.DepthBias.to_le_bytes());
+        h.update(&r.DepthBiasClamp.to_bits().to_le_bytes());
+        h.update(&r.SlopeScaledDepthBias.to_bits().to_le_bytes());
+        h.update(&r.DepthClipEnable.0.to_le_bytes());
+        h.update(&r.MultisampleEnable.0.to_le_bytes());
+        h.update(&r.AntialiasedLineEnable.0.to_le_bytes());
+        h.update(&r.ForcedSampleCount.to_le_bytes());
+        h.update(&r.ConservativeRaster.0.to_le_bytes());
+        let d = &self.depth;
+        h.update(&d.DepthEnable.0.to_le_bytes());
+        h.update(&d.DepthWriteMask.0.to_le_bytes());
+        h.update(&d.DepthFunc.0.to_le_bytes());
+        h.update(&d.StencilEnable.0.to_le_bytes());
+        h.update(&[d.StencilReadMask, d.StencilWriteMask, u8::from(self.depth_bounds)]);
+        for face in [&d.FrontFace, &d.BackFace] {
+            h.update(&face.StencilFailOp.0.to_le_bytes());
+            h.update(&face.StencilDepthFailOp.0.to_le_bytes());
+            h.update(&face.StencilPassOp.0.to_le_bytes());
+            h.update(&face.StencilFunc.0.to_le_bytes());
+        }
+        h.update(&(self.inputs.len() as u32).to_le_bytes());
+        for (e, name) in self.inputs.iter().zip(&self.names) {
+            let nb = name.as_bytes();
+            h.update(&(nb.len() as u32).to_le_bytes());
+            h.update(nb);
+            h.update(&e.SemanticIndex.to_le_bytes());
+            h.update(&e.Format.0.to_le_bytes());
+            h.update(&e.InputSlot.to_le_bytes());
+            h.update(&e.AlignedByteOffset.to_le_bytes());
+            h.update(&e.InputSlotClass.0.to_le_bytes());
+            h.update(&e.InstanceDataStepRate.to_le_bytes());
+        }
+        h.update(&self.strip_cut.0.to_le_bytes());
+        h.update(&self.topology.0.to_le_bytes());
+        h.update(&self.targets.NumRenderTargets.to_le_bytes());
+        for f in &self.targets.RTFormats {
+            h.update(&f.0.to_le_bytes());
+        }
+        h.update(&self.depth_format.0.to_le_bytes());
+        h.update(&self.samples.Count.to_le_bytes());
+        h.update(&self.samples.Quality.to_le_bytes());
+        *h.finalize().as_bytes()
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
-    /// Cached on first call so `Pending::new` and `HostPipeline::new` do not
-    /// format the same D3D12 structs twice.
+    /// Interned by exact binary fields so tens of thousands of identical
+    /// graphics states share one `Arc<str>` with byte-identical output.
     pub(crate) fn describe_str(&self) -> &str {
         self.described
             .get_or_init(|| {
+                use std::collections::HashMap;
+                use std::sync::{OnceLock, RwLock};
+                const SHARDS: usize = 16;
+                static INTERN: OnceLock<[RwLock<HashMap<[u8; 32], Arc<str>>>; SHARDS]> =
+                    OnceLock::new();
+                let shards = INTERN.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())));
+                let key = self.describe_intern_key();
+                let shard = &shards[key[0] as usize & (SHARDS - 1)];
+                if let Some(existing) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                    return existing.clone();
+                }
                 let inputs: Vec<String> = self
                     .inputs
                     .iter()
@@ -267,7 +347,7 @@ impl GraphicsState {
                 } else {
                     ""
                 };
-                format!(
+                let formatted: Arc<str> = Arc::from(format!(
                     "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
                     self.blend,
                     self.sample_mask,
@@ -278,9 +358,11 @@ impl GraphicsState {
                     self.targets,
                     self.depth_format.0,
                     self.samples
-                )
+                ));
+                let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+                map.entry(key).or_insert_with(|| formatted.clone()).clone()
             })
-            .as_str()
+            .as_ref()
     }
 
     /// Owned form of [`describe_str`] kept for backwards-compatibility.
@@ -370,8 +452,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
-    /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    /// What a bind reads of the stage's program ([`Plan`]), shared via `Arc`
+    /// across every pipeline using this shader.
+    pub(crate) plan: Arc<Plan>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -427,7 +510,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(crate) fn of(t: &Translated, meta: &super::NativeMeta) -> Plan {
         use xiaohu_shader::RootType;
         use xiaohu_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -443,7 +526,7 @@ impl Plan {
                 .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
                 .map(|u| (u.slot, u.dword));
         }
-        let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let table_used: Vec<_> = meta.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -525,6 +608,51 @@ impl Stage {
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
     }
+
+    pub(crate) fn meta(&self) -> &super::NativeMeta {
+        self.shader.native_meta()
+    }
+}
+
+/// Raw graphics fields kept to format [`HostPipeline::state_str`] lazily on
+/// demand instead of allocating 3 `String`s on every compiled pipeline.
+#[derive(Clone, Copy)]
+struct StateSummary {
+    depth: D3D12_DEPTH_STENCIL_DESC,
+    rasterizer: D3D12_RASTERIZER_DESC,
+    blend0: D3D12_RENDER_TARGET_BLEND_DESC,
+    depth_bounds: bool,
+}
+
+impl StateSummary {
+    fn format(&self) -> String {
+        let (d, r, b) = (&self.depth, &self.rasterizer, &self.blend0);
+        let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            format!(
+                "fail {} depth-fail {} pass {} func {}",
+                f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+            )
+        };
+        let bounds = if self.depth_bounds { " bounds true" } else { "" };
+        format!(
+            "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+            d.DepthEnable.as_bool(),
+            d.DepthWriteMask.0,
+            d.DepthFunc.0,
+            d.StencilEnable.as_bool(),
+            d.StencilReadMask,
+            d.StencilWriteMask,
+            face(&d.FrontFace),
+            face(&d.BackFace),
+            r.CullMode.0,
+            r.FrontCounterClockwise.as_bool(),
+            b.BlendEnable.as_bool(),
+            b.SrcBlend.0,
+            b.DestBlend.0,
+            b.BlendOp.0,
+            b.RenderTargetWriteMask
+        )
+    }
 }
 
 pub(crate) struct HostPipeline {
@@ -545,10 +673,9 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: std::sync::Arc<str>,
-    /// Its depth, stencil, cull and blend state in short, for the frame
-    /// listing (empty for compute).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    pub(crate) state: String,
+    /// Lazily formatted depth, stencil, cull and blend summary (empty for compute/mesh).
+    state_info: Option<StateSummary>,
+    state_cache: std::sync::OnceLock<String>,
     /// The title's sample count and sample mask for it (1 and all enabled for
     /// compute): what the quad sample mask is compared with
     /// (`crate::draw::State::quad_class`).
@@ -562,6 +689,15 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
+impl HostPipeline {
+    pub(crate) fn state_str(&self) -> &str {
+        let Some(info) = self.state_info else {
+            return "";
+        };
+        self.state_cache.get_or_init(|| info.format()).as_str()
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -573,15 +709,287 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Per-stage root parameter indices derived deterministically from the
+/// stage's [`Translated`] bindings (cached alongside the root signature).
+#[derive(Clone)]
+struct StageBindings {
+    user_data: Option<(u32, u32)>,
+    root_cbvs: Vec<(u8, u32)>,
+    root_srvs: Vec<(u8, u32)>,
+    root_uavs: Vec<(u8, u32)>,
+}
+
+/// Cached root signature + serialized blob + stage bindings keyed by stage
+/// `Translated` pointers so repeated shader pairs across thousands of state
+/// permutations skip param/range/sampler building and root-signature hashing.
+#[derive(Clone)]
+struct CachedStageRoot {
+    sig: CachedRootSig,
+    blob: Arc<[u8]>,
+    bindings: Arc<[StageBindings]>,
+}
+
+fn root_for_stages(
+    device: &ID3D12Device,
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
+    compute: bool,
+) -> windows::core::Result<CachedStageRoot> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    use windows::core::Interface;
+
+    const SHARDS: usize = 16;
+    type StageKey = (usize, bool, usize, usize);
+    static STAGE_ROOTS: OnceLock<[RwLock<HashMap<StageKey, CachedStageRoot>>; SHARDS]> =
+        OnceLock::new();
+    let shards =
+        STAGE_ROOTS.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())));
+
+    let t0 = stages.first().map_or(0, |s| std::ptr::from_ref(s.3) as usize);
+    let t1 = stages.get(1).map_or(0, |s| std::ptr::from_ref(s.3) as usize);
+    let key: StageKey = (device.as_raw() as usize, compute, t0, t1);
+    let shard_idx = ((t0 >> 4) ^ (t1 >> 4) ^ usize::from(compute)) & (SHARDS - 1);
+    let shard = &shards[shard_idx];
+    if let Some(hit) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(hit.clone());
+    }
+
+    let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::with_capacity(16);
+    // Flat range storage + (param_idx, range_idx) fixups to avoid `Box::new` per range.
+    let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::with_capacity(8);
+    let mut range_fixups: Vec<(usize, usize)> = Vec::with_capacity(8);
+    let mut samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
+    let mut bindings: Vec<StageBindings> = Vec::with_capacity(stages.len());
+
+    for &(_, visibility, _, translated) in stages {
+        let t = &translated.host;
+        let mut stage_b = StageBindings {
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+        };
+        let dwords = t.user_data_dwords();
+        if dwords > 0 {
+            stage_b.user_data = Some((params.len() as u32, dwords));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: dwords,
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
+        for (slots, kind, out) in [
+            (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage_b.root_cbvs),
+            (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut stage_b.root_srvs),
+            (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut stage_b.root_uavs),
+        ] {
+            for &slot in slots {
+                let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                let tabled = if uav {
+                    !(slot == xiaohu_shader::emit::SLOT_FAULTS
+                        || slot == xiaohu_shader::emit::sites::SLOT_RT_COUNTS
+                        || crate::rt::is_positions_slot(slot))
+                } else {
+                    kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == xiaohu_shader::emit::SLOT_TABLES
+                };
+                if tabled {
+                    let range_idx = ranges.len();
+                    ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: if uav {
+                            D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                        } else {
+                            D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                        },
+                        NumDescriptors: 1,
+                        BaseShaderRegister: u32::from(slot),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    });
+                    let param_idx = params.len();
+                    out.push((slot, param_idx as u32));
+                    range_fixups.push((param_idx, range_idx));
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: 1,
+                                pDescriptorRanges: std::ptr::null(),
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                    continue;
+                }
+                out.push((slot, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: kind,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(slot),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+        }
+        for (n, s) in t.static_samplers.iter().enumerate() {
+            samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(s.filter as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                MipLODBias: s.mip_lod_bias,
+                MaxAnisotropy: s.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                MinLOD: s.min_lod,
+                MaxLOD: s.max_lod,
+                ShaderRegister: n as u32,
+                RegisterSpace: SAMPLER_SPACE,
+                ShaderVisibility: visibility,
+            });
+        }
+        bindings.push(stage_b);
+    }
+
+    // Bind descriptor range pointers now that `ranges` will no longer reallocate.
+    for (param_idx, range_idx) in range_fixups {
+        // SAFETY: `range_idx < ranges.len()` and `ranges` lives across `root_signature`.
+        params[param_idx].Anonymous.DescriptorTable.pDescriptorRanges =
+            unsafe { ranges.as_ptr().add(range_idx) };
+    }
+
+    let (sig, blob) = root_signature(device, &params, &samplers, compute)?;
+    let entry = CachedStageRoot {
+        sig: CachedRootSig(sig),
+        blob,
+        bindings: Arc::from(bindings),
+    };
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+    Ok(map.entry(key).or_insert_with(|| entry.clone()).clone())
+}
+
+/// Memoized rectangle-list geometry shader synthesis keyed by `(vs_ptr, ps_ptr)`.
+fn cached_rect_list_gs(
+    vs: &Translated,
+    ps: Option<&Translated>,
+    shaders: &[Arc<Shader>],
+) -> Option<Arc<[u8]>> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    static CACHE: OnceLock<RwLock<HashMap<(usize, usize), Option<Arc<[u8]>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (
+        std::ptr::from_ref(vs) as usize,
+        ps.map_or(0, |p| std::ptr::from_ref(p) as usize),
+    );
+    if let Some(hit) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let made = match xiaohu_shader::emit::rect_list_gs(
+        &vs.host.dxil,
+        ps.map(|t| &t.host.dxil[..]),
+    ) {
+        Ok(gs) => Some(Arc::<[u8]>::from(gs)),
+        Err(e) => {
+            tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back");
+            None
+        }
+    };
+    let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_insert_with(|| made.clone()).clone()
+}
+
+fn build_stages(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
+    bindings: &[StageBindings],
+) -> Vec<Stage> {
+    stages
+        .iter()
+        .zip(bindings)
+        .map(|(&(shader, _, quad, translated), b)| {
+            let t = &translated.host;
+            Stage {
+                shader: shader.clone(),
+                user_data: b.user_data,
+                root_cbvs: b.root_cbvs.clone(),
+                root_srvs: b.root_srvs.clone(),
+                root_uavs: b.root_uavs.clone(),
+                walks_listed: !t
+                    .root_srvs
+                    .iter()
+                    .any(|&s| xiaohu_shader::emit::sites::is_rtas_slot(s))
+                    && u64::from_str_radix(&shader.hash, 16)
+                        .is_ok_and(xiaohu_shader::emit::sites::listed),
+                heap_structures: crate::shader_replace::heap_structures(&shader.hash)
+                    || t.user_data.iter().any(|u| {
+                        u.root
+                            == xiaohu_shader::RootType::Other(
+                                xiaohu_shader::emit::sites::USER_RTAS_HEAP,
+                            )
+                    }),
+                quad,
+                plan: translated.plan(shader),
+            }
+        })
+        .collect()
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
+    #[allow(dead_code)]
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        Self::build(shaders, g, quad, None, false).0
+    }
+
+    /// Like [`Self::new`], also recording `pending_key -> blob_name` into the
+    /// warm-skip manifest when the blob exists or is compiled.
+    pub(crate) fn new_for_pending(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        pending_key: &str,
+    ) -> Option<HostPipeline> {
+        Self::build(shaders, g, quad, Some(pending_key), false).0
+    }
+
+    /// Offline preload fast-path: compiles/caches the driver PSO blob and drops
+    /// `ID3D12PipelineState` immediately without constructing CPU-side `Stage`,
+    /// `Plan`, `NativeMeta`, input elements, or diagnostic strings. Returns
+    /// `true` if the pipeline was compiled/loaded (or passed over on disk).
+    pub(crate) fn preload_one(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        pending_key: &str,
+    ) -> bool {
+        Self::build(shaders, g, quad, Some(pending_key), true).1
+    }
+
+    fn build(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        pending_key: Option<&str>,
+        preload_drop: bool,
+    ) -> (Option<HostPipeline>, bool) {
         let _zone = xiaohu_tracy::zone!("host pipeline", "{shaders:?}");
-        // For the report when the host device is removed: what this thread
-        // has on disk from here on.
-        super::blobs::label(format!("{shaders:?}"));
+        // Avoid formatting `shaders` on every warm-skipped / preload pipeline.
+        if !preload_drop && !super::blobs::is_warming() {
+            super::blobs::label(format!("{shaders:?}"));
+        }
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -592,205 +1000,91 @@ impl HostPipeline {
                 .iter()
                 .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
         {
-            return refuse(
-                "only vertex, mesh, pixel and compute stages are translated",
-                shaders,
+            return (
+                refuse("only vertex, mesh, pixel and compute stages are translated", shaders),
+                false,
             );
         }
         let mesh = find("mesh");
         if quad && compute.is_some() {
-            return refuse("a quad mask variant of a compute pipeline", shaders);
+            return (refuse("a quad mask variant of a compute pipeline", shaders), false);
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => match super::quad_mask_stage(first) {
+                Some(s) => Some(s),
+                None => return (None, false),
+            },
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
-        } else {
-            let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
-                (None, None) => return refuse("no vertex or mesh shader", shaders),
+        let stage_refs: Vec<(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)> =
+            if let Some(cs) = compute {
+                vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+            } else {
+                let first = match (mesh, find("vertex")) {
+                    (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
+                    (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                    (None, None) => return (refuse("no vertex or mesh shader", shaders), false),
+                };
+                let mut v = Vec::with_capacity(2);
+                v.push(first);
+                if let Some(ps) = find("pixel") {
+                    v.push((ps, D3D12_SHADER_VISIBILITY_PIXEL, quad));
+                }
+                if let Some(ps) = quad_stage.as_ref() {
+                    v.push((ps, D3D12_SHADER_VISIBILITY_PIXEL, false));
+                }
+                v
             };
-            let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
-            stages
+        let Some(host) = host() else {
+            return (None, false);
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        if mesh.is_some() && !host.mesh_shaders() {
+            return (
+                refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders),
+                false,
+            );
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
-        }
-        let host = host()?;
-
-        // The root signature the translated shaders' bindings define.
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
-        // The ranges table parameters point at, alive until the root
-        // signature is made.
-        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
-        let mut samplers = Vec::new();
-        let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
-            let t = &translated.host;
-            let mut stage = Stage {
-                shader: shader.clone(),
-                user_data: None,
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| xiaohu_shader::emit::sites::is_rtas_slot(s))
-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(xiaohu_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash)
-                    || t.user_data
-                        .iter()
-                        .any(|u| u.root == xiaohu_shader::RootType::Other(xiaohu_shader::emit::sites::USER_RTAS_HEAP)),
-                quad,
-                plan: Plan::of(translated),
+        let mut stages: Vec<(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)> =
+            Vec::with_capacity(stage_refs.len());
+        for (s, vis, q) in stage_refs {
+            let Some(t) = translation(s, q) else {
+                return (None, false);
             };
-            let dwords = t.user_data_dwords();
-            if dwords > 0 {
-                stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
-            }
-            for (slots, kind, out) in [
-                (
-                    &t.root_cbvs,
-                    D3D12_ROOT_PARAMETER_TYPE_CBV,
-                    &mut stage.root_cbvs,
-                ),
-                (
-                    &t.root_srvs,
-                    D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    &mut stage.root_srvs,
-                ),
-                (
-                    &t.root_uavs,
-                    D3D12_ROOT_PARAMETER_TYPE_UAV,
-                    &mut stage.root_uavs,
-                ),
-            ] {
-                for &slot in slots {
-                    let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    // A one-view table: the title's root UAVs, a view of
-                    // the buffer's host copy whose size bounds the shader's
-                    // writes, and our table lists (`SLOT_TABLES`), which the
-                    // view of the scratch chunk bounds. Everything else is a
-                    // root descriptor: the title's root SRVs and constant
-                    // views, at their bytes in the host copy
-                    // (`crate::draw`), and ours (the tables of strides and
-                    // of raw view shifts, the directory of title memory by
-                    // address and its fault notes, ray tracing's).
-                    let tabled = if uav {
-                        !(slot == xiaohu_shader::emit::SLOT_FAULTS
-                            || slot == xiaohu_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
-                    } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == xiaohu_shader::emit::SLOT_TABLES
-                    };
-                    if tabled {
-                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                            RangeType: if uav {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_UAV
-                            } else {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_SRV
-                            },
-                            NumDescriptors: 1,
-                            BaseShaderRegister: u32::from(slot),
-                            RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
-                            OffsetInDescriptorsFromTableStart: 0,
-                        }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                        out.push((slot, params.len() as u32));
-                        params.push(D3D12_ROOT_PARAMETER1 {
-                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                                    NumDescriptorRanges: 1,
-                                    pDescriptorRanges: range,
-                                },
-                            },
-                            ShaderVisibility: visibility,
-                        });
-                        continue;
-                    }
-                    out.push((slot, params.len() as u32));
-                    params.push(D3D12_ROOT_PARAMETER1 {
-                        ParameterType: kind,
-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                ShaderRegister: u32::from(slot),
-                                RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-                            },
-                        },
-                        ShaderVisibility: visibility,
-                    });
-                }
-            }
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                });
-            }
-            bound.push(stage);
+            stages.push((s, vis, q, t));
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+
+        let cached_root = match root_for_stages(&host.device, &stages, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                return None;
+                return (None, false);
             }
         };
+        let root = cached_root.sig.0;
+        let root_blob = cached_root.blob;
+        let bindings = cached_root.bindings;
+
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
+                |&(_, _, _, t)| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
                     BytecodeLength: t.host.dxil.len(),
                 },
             )
         };
         if compute.is_some() {
+            let c0 = code(0);
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
+                CS: c0,
                 ..Default::default()
             };
-            let c0 = code(0);
             let name = super::blobs::name("compute", &root_blob, &[code_slice(&c0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -809,33 +1103,51 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if super::blobs::passed_over() => {
+                    if let Some(pk) = pending_key {
+                        super::blobs::note_warm_map(pk, &name);
+                    }
+                    return (None, true);
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
-                    return None;
+                    return (None, false);
                 }
             };
+            if let Some(pk) = pending_key {
+                super::blobs::note_warm_map(pk, &name);
+            }
+            if preload_drop {
+                drop(pso);
+                return (None, true);
+            }
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            return Some(HostPipeline {
-                compute: true,
-                mesh: false,
-                pso,
-                root,
-                stages: bound,
-                name: std::sync::Arc::from(format!("{shaders:?}")),
-                slots: 0,
-                inputs: Vec::new(),
-                rects: false,
-                state: String::new(),
-                samples: 1,
-                sample_mask: u32::MAX,
-                quad_stage: false,
-                card_name: std::sync::OnceLock::new(),
-            });
+            let bound = build_stages(&stages, &bindings);
+            return (
+                Some(HostPipeline {
+                    compute: true,
+                    mesh: false,
+                    pso,
+                    root,
+                    stages: bound,
+                    name: std::sync::Arc::from(format!("{shaders:?}")),
+                    slots: 0,
+                    inputs: Vec::new(),
+                    rects: false,
+                    state_info: None,
+                    state_cache: std::sync::OnceLock::new(),
+                    samples: 1,
+                    sample_mask: u32::MAX,
+                    quad_stage: false,
+                    card_name: std::sync::OnceLock::new(),
+                }),
+                true,
+            );
         }
         let Some(g) = g else {
-            return refuse("graphics state not kept (plain description)", shaders);
+            return (refuse("graphics state not kept (plain description)", shaders), false);
         };
         let depth_bounds = if g.depth_bounds {
             if host.depth_bounds() {
@@ -872,54 +1184,69 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(host, &root, c0, c1, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                Err(_) if super::blobs::passed_over() => {
+                    if let Some(pk) = pending_key {
+                        super::blobs::note_warm_map(pk, &name);
+                    }
+                    return (None, true);
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
-                    return None;
+                    return (None, false);
                 }
             };
+            if let Some(pk) = pending_key {
+                super::blobs::note_warm_map(pk, &name);
+            }
+            if preload_drop {
+                drop(pso);
+                return (None, true);
+            }
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            return Some(HostPipeline {
-                compute: false,
-                mesh: true,
-                pso,
-                root,
-                stages: bound,
-                name: std::sync::Arc::from(format!("{shaders:?}")),
-                slots: 0,
-                inputs: Vec::new(),
-                rects: false,
-                state: String::new(),
-                samples: g.samples.Count.max(1),
-                sample_mask: g.sample_mask,
-                quad_stage: quad_stage.is_some(),
-                card_name: std::sync::OnceLock::new(),
-            });
+            let bound = build_stages(&stages, &bindings);
+            return (
+                Some(HostPipeline {
+                    compute: false,
+                    mesh: true,
+                    pso,
+                    root,
+                    stages: bound,
+                    name: std::sync::Arc::from(format!("{shaders:?}")),
+                    slots: 0,
+                    inputs: Vec::new(),
+                    rects: false,
+                    state_info: None,
+                    state_cache: std::sync::OnceLock::new(),
+                    samples: g.samples.Count.max(1),
+                    sample_mask: g.sample_mask,
+                    quad_stage: quad_stage.is_some(),
+                    card_name: std::sync::OnceLock::new(),
+                }),
+                true,
+            );
         }
 
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match xiaohu_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
-            }
-        }
+        let mut rect_gs = if g.topology.0 == RECTANGLES {
+            let ps = stages.get(1).map(|&(_, _, _, t)| t);
+            cached_rect_list_gs(stages[0].3, ps, shaders)
+        } else {
+            None
+        };
+        let (c0, c1) = (code(0), code(1));
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            VS: code(0),
-            PS: code(1),
+            VS: c0,
+            PS: c1,
             GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
@@ -949,8 +1276,7 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let (c0, c1) = (code(0), code(1));
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name_for = |gs: Option<&Arc<[u8]>>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
@@ -966,7 +1292,7 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(host, &root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
                 name,
@@ -984,10 +1310,14 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut blob_name = name_for(rect_gs.as_ref());
+        let mut made = make(&desc, &blob_name);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-            return None;
+            if let Some(pk) = pending_key {
+                super::blobs::note_warm_map(pk, &blob_name);
+            }
+            return (None, true);
         }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
@@ -995,16 +1325,30 @@ impl HostPipeline {
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            blob_name = name_for(None);
+            made = make(&desc, &blob_name);
+            if made.is_err() && super::blobs::passed_over() {
+                if let Some(pk) = pending_key {
+                    super::blobs::note_warm_map(pk, &blob_name);
+                }
+                return (None, true);
+            }
         }
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
-                return None;
+                return (None, false);
             }
         };
+        if let Some(pk) = pending_key {
+            super::blobs::note_warm_map(pk, &blob_name);
+        }
+        if preload_drop {
+            drop(pso);
+            return (None, true);
+        }
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::trace!(
@@ -1017,49 +1361,32 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        Some(HostPipeline {
-            compute: false,
-            mesh: false,
-            pso,
-            root,
-            stages: bound,
-            name: std::sync::Arc::from(format!("{shaders:?}")),
-            slots: g.slots(),
-            inputs: g.elements(),
-            rects: rect_gs.is_some(),
-            samples: g.samples.Count.max(1),
-            sample_mask: g.sample_mask,
-            quad_stage: quad_stage.is_some(),
-            card_name: std::sync::OnceLock::new(),
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                    format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-                    )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
-                format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
-            },
-        })
+        let bound = build_stages(&stages, &bindings);
+        (
+            Some(HostPipeline {
+                compute: false,
+                mesh: false,
+                pso,
+                root,
+                stages: bound,
+                name: std::sync::Arc::from(format!("{shaders:?}")),
+                slots: g.slots(),
+                inputs: g.elements(),
+                rects: rect_gs.is_some(),
+                samples: g.samples.Count.max(1),
+                sample_mask: g.sample_mask,
+                quad_stage: quad_stage.is_some(),
+                card_name: std::sync::OnceLock::new(),
+                state_info: Some(StateSummary {
+                    depth: g.depth,
+                    rasterizer: g.rasterizer,
+                    blend0: g.blend.RenderTarget[0],
+                    depth_bounds,
+                }),
+                state_cache: std::sync::OnceLock::new(),
+            }),
+            true,
+        )
     }
 }
 
@@ -1091,12 +1418,11 @@ fn with_cached<D>(
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 fn stream_pipeline<S>(
-    device: &ID3D12Device,
+    host: &crate::host::Host,
     stream: &mut S,
     name: &str,
     kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
     /// (`pipeline::blobs`).
     #[repr(C)]
@@ -1108,7 +1434,9 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
+    let device = host
+        .device2()
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?;
     super::blobs::pipeline(
         name,
         kind,
@@ -1139,7 +1467,7 @@ fn stream_pipeline<S>(
 /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
 /// pipeline-state stream with `DEPTH_STENCIL1`.
 fn graphics_depth_bounds_pipeline(
-    device: &ID3D12Device,
+    host: &crate::host::Host,
     root: &ID3D12RootSignature,
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
@@ -1188,13 +1516,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(host, &mut stream, name, "graphics")
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(host, &mut stream, name, "graphics")
     }
 }
 
@@ -1206,7 +1534,7 @@ fn graphics_depth_bounds_pipeline(
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
 /// refuses others).
 fn mesh_pipeline(
-    device: &ID3D12Device,
+    host: &crate::host::Host,
     root: &ID3D12RootSignature,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
@@ -1247,7 +1575,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(host, &mut stream, name, "mesh")
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1266,7 +1594,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(host, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }

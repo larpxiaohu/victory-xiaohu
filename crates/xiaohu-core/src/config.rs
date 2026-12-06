@@ -428,10 +428,14 @@ pub fn resolve_settings_updates(
     }
 
     // 5. Mouse & Keyboard (`VICTORY_MNK`).
+    // Preserve `VICTORY_MNK` (`foxhound`, `mapper`, `1`, `0`, `off`, etc.) so
+    // `gameinput::mouse` selects the exact backend without losing the mode name.
     if let Some(mnk) = effective.get("VICTORY_MNK") {
-        let lc = mnk.to_ascii_lowercase();
+        let lc = mnk.trim().to_ascii_lowercase();
         let mapped = match lc.as_str() {
-            "1" | "on" | "true" | "mnk" | "kbm" | "foxhound" | "mapper" => Some("mnk"),
+            "foxhound" => Some("foxhound"),
+            "mapper" => Some("mapper"),
+            "1" | "on" | "true" | "mnk" | "kbm" | "direct" => Some("mnk"),
             "0" | "off" | "false" | "pad" | "controller" => Some("pad"),
             "auto" => Some("auto"),
             _ => None,
@@ -442,8 +446,13 @@ pub fn resolve_settings_updates(
     }
 
     // 6. Hybrid CPU P-Core scheduling (`VICTORY_HYBRID_PCORE`).
+    // Map to `hybrid` so `placement::resolve_mode` activates `Mode::Hybrid` soft
+    // CPU-sets on hybrid Intel CPUs (and falls back cleanly to `Mode::Fast` on
+    // homogeneous CPUs) instead of pinning all title threads onto only the P-cores.
     if let Some(pcore) = effective.get("VICTORY_HYBRID_PCORE") {
-        if is_truthy(pcore) || pcore.eq_ignore_ascii_case("fast") {
+        if is_truthy(pcore) || pcore.eq_ignore_ascii_case("hybrid") {
+            set_mapped(&mut updates, "XIAOHU_CORES", "hybrid".to_owned());
+        } else if pcore.eq_ignore_ascii_case("fast") {
             set_mapped(&mut updates, "XIAOHU_CORES", "fast".to_owned());
         } else if is_falsy(pcore) || pcore.eq_ignore_ascii_case("free") {
             set_mapped(&mut updates, "XIAOHU_CORES", "free".to_owned());
@@ -705,7 +714,7 @@ mod tests {
         assert_eq!(updates.get("XIAOHU_FRAME_GENERATION").map(String::as_str), Some("2x"));
         assert_eq!(updates.get("XIAOHU_REFLEX").map(String::as_str), Some("boost"));
         assert_eq!(updates.get("XIAOHU_CONTROLS").map(String::as_str), Some("mnk"));
-        assert_eq!(updates.get("XIAOHU_CORES").map(String::as_str), Some("fast"));
+        assert_eq!(updates.get("XIAOHU_CORES").map(String::as_str), Some("hybrid"));
         assert_eq!(updates.get("XIAOHU_SHARPENING").map(String::as_str), Some("0.4"));
         assert_eq!(updates.get("XIAOHU_DS_TRIGGERS").map(String::as_str), Some("1"));
         assert_eq!(updates.get("XIAOHU_DS_LIGHTBAR").map(String::as_str), Some("amber"));
@@ -757,5 +766,30 @@ mod tests {
         assert_eq!(updates.get("XIAOHU_HW_RT_LIFT").map(String::as_str), Some("0"));
         // Explicit XIAOHU_HWRT_MIN_T in process_env must not be overwritten.
         assert_eq!(updates.get("XIAOHU_HWRT_MIN_T"), None);
+    }
+
+    #[test]
+    fn resolve_preserves_victory_mnk_backends_and_off_state() {
+        let empty = BTreeMap::new();
+        for (raw, want_controls) in [
+            ("foxhound", "foxhound"),
+            ("mapper", "mapper"),
+            ("1", "mnk"),
+            ("0", "pad"),
+            ("off", "pad"),
+        ] {
+            let entries = parse_settings_file(&format!("VICTORY_MNK={raw}\n"));
+            let updates = resolve_settings_updates(&empty, &entries);
+            assert_eq!(updates.get("VICTORY_MNK").map(String::as_str), Some(raw));
+            assert_eq!(
+                updates.get("XIAOHU_CONTROLS").map(String::as_str),
+                Some(want_controls)
+            );
+        }
+        // Empty VICTORY_MNK= in victory-settings.txt does not force mnk.
+        let cleared = parse_settings_file("VICTORY_MNK=\n");
+        let updates = resolve_settings_updates(&empty, &cleared);
+        assert_eq!(updates.get("VICTORY_MNK"), None);
+        assert_eq!(updates.get("XIAOHU_CONTROLS"), None);
     }
 }

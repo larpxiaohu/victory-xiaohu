@@ -52,8 +52,10 @@ pub(crate) struct Readback {
     /// In the coherent heap (else the write-combined heap).
     #[cfg(feature = "diagnostics")]
     coherent: bool,
-    /// False once released: copies in the air are not written.
-    alive: AtomicBool,
+    /// False once released: copies in the air are not written. Held across
+    /// [`land`]'s write into title memory so [`released`] cannot race with a
+    /// landing copying into freed memory.
+    alive: Mutex<bool>,
     /// Its copy on the card, once made (the check's compares).
     #[cfg(feature = "diagnostics")]
     copy: Mutex<Weak<Shadow>>,
@@ -220,7 +222,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         len,
         #[cfg(feature = "diagnostics")]
         coherent,
-        alive: AtomicBool::new(true),
+        alive: Mutex::new(true),
         #[cfg(feature = "diagnostics")]
         copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
@@ -249,17 +251,33 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     // is then judged against it, not taken for a CPU write.
     *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
     let end = start + len;
-    let mut map = objects_mut();
-    let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
-    for s in over {
-        if let Some(old) = map.remove(&s) {
-            old.alive.store(false, Relaxed);
-            add(OVER, 1);
+    let replaced = {
+        let mut map = objects_mut();
+        let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
+        let mut replaced = Vec::with_capacity(over.len());
+        for s in over {
+            if let Some(old) = map.remove(&s) {
+                replaced.push(old);
+                add(OVER, 1);
+            }
         }
+        if replaced.is_empty() {
+            map.insert(start, rb);
+            ANY.store(true, Relaxed);
+            None
+        } else {
+            Some((rb, replaced))
+        }
+    };
+    if let Some((rb, replaced)) = replaced {
+        for old in replaced {
+            *old.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+        *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+        let mut map = objects_mut();
+        map.insert(start, rb);
+        ANY.store(true, Relaxed);
     }
-    map.insert(start, rb);
-    ANY.store(true, Relaxed);
-    drop(map);
     add(MADE + usize::from(coherent), 1);
     add(MADE_BYTES + usize::from(coherent), len as u64);
     tracing::debug!(
@@ -291,21 +309,44 @@ pub(crate) fn released(start: usize) -> bool {
         return false;
     }
     let Some(rb) = objects_mut().remove(&start) else { return false };
-    rb.alive.store(false, Relaxed);
+    *rb.alive.lock().unwrap_or_else(|e| e.into_inner()) = false;
     add(RELEASED, 1);
     true
 }
 
 // ----- The copies -----
 
-/// A copy of a readback object's range, recorded behind a submission.
+/// Sorts and merges overlapping or adjacent half-open byte intervals
+/// `[from, to)`, dropping empty intervals (`from >= to`), while preserving
+/// gaps between disjoint GPU writes so readback landings never clobber
+/// CPU-written bytes in the gap.
+fn merge_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.retain(|&(from, to)| from < to);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(from, to)| (from, to));
+    let mut out = 0;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[out].1 {
+            ranges[out].1 = ranges[out].1.max(to);
+        } else {
+            out += 1;
+            ranges[out] = (from, to);
+        }
+    }
+    ranges.truncate(out + 1);
+}
+
+/// A copy of a readback object's written ranges, recorded behind a submission.
 pub(super) struct Span {
     rb: Arc<Readback>,
     shadow: Arc<Shadow>,
     buffer: ID3D12Resource,
-    /// The range copied, as offsets in the object.
-    from: usize,
-    to: usize,
+    /// Sorted, merged disjoint `[from, to)` byte ranges copied, as offsets in
+    /// the object.
+    ranges: Vec<(usize, usize)>,
     /// A copy that only compares (the check): title memory's hash at a
     /// read, with the object's `seq` and `sent` then.
     #[cfg(feature = "diagnostics")]
@@ -318,8 +359,9 @@ pub(crate) struct Back {
     /// Holds the card buffer until the copy has run.
     _shadow: Arc<Shadow>,
     buffer: ID3D12Resource,
-    from: usize,
-    to: usize,
+    /// Sorted, merged disjoint `[from, to)` byte ranges copied, as offsets in
+    /// the object.
+    ranges: Vec<(usize, usize)>,
     /// The frame it was sent in.
     frame: u64,
     #[cfg(feature = "diagnostics")]
@@ -327,15 +369,15 @@ pub(crate) struct Back {
 }
 
 /// The ranges of readback objects the lists of `runs` declared written
-/// (`HostList::readback_writes`), one span per object from the lowest to
-/// the highest byte declared, each with a read-back buffer; with the check,
-/// the compares asked for at reads of objects this submission does not
-/// write.
+/// (`HostList::readback_writes`), merged per object into sorted disjoint
+/// `[from, to)` spans so gaps between separate GPU writes are preserved,
+/// each with a read-back buffer; with the check, the compares asked for at
+/// reads of objects this submission does not write.
 pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Span> {
     if !ANY.load(Relaxed) {
         return Vec::new();
     }
-    let mut spans: Vec<(Arc<Shadow>, Arc<Readback>, usize, usize)> = Vec::new();
+    let mut spans: Vec<(Arc<Shadow>, Arc<Readback>, Vec<(usize, usize)>)> = Vec::new();
     for run in runs {
         for (shadow, a, b) in run.readback_writes() {
             let Some(rb) = shadow.readback().cloned() else { continue };
@@ -344,11 +386,8 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Span> 
                 continue;
             }
             match spans.iter_mut().find(|s| Arc::ptr_eq(&s.1, &rb)) {
-                Some(s) => {
-                    s.2 = s.2.min(from);
-                    s.3 = s.3.max(to);
-                }
-                None => spans.push((shadow, rb, from, to)),
+                Some(s) => s.2.push((from, to)),
+                None => spans.push((shadow, rb, vec![(from, to)])),
             }
         }
     }
@@ -356,8 +395,12 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Span> 
         add(WRITER_SUBMISSIONS, 1);
     }
     let mut out = Vec::with_capacity(spans.len());
-    for (shadow, rb, from, to) in spans {
-        if !rb.alive.load(Relaxed) {
+    for (shadow, rb, mut ranges) in spans {
+        merge_ranges(&mut ranges);
+        if ranges.is_empty() {
+            continue;
+        }
+        if !*rb.alive.lock().unwrap_or_else(|e| e.into_inner()) {
             continue;
         }
         let Some(buffer) = rb.buffer(host, number) else {
@@ -368,8 +411,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Span> 
             rb,
             shadow,
             buffer,
-            from,
-            to,
+            ranges,
             #[cfg(feature = "diagnostics")]
             verify: None,
         });
@@ -389,7 +431,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Span> 
                 continue;
             };
             let len = rb.len;
-            out.push(Span { rb, shadow, buffer, from: 0, to: len, verify: Some(v) });
+            out.push(Span { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
         }
     }
     out
@@ -406,7 +448,9 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Span]) {
     unsafe {
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
-            list.CopyBufferRegion(&c.buffer, c.from as u64, &c.shadow.buffer, c.from as u64, (c.to - c.from) as u64);
+            for &(from, to) in &c.ranges {
+                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+            }
         }
     }
 }
@@ -432,8 +476,9 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Span>, frame: u64) {
             #[cfg(feature = "diagnostics")]
             add(VERIFY_COPIES, 1);
         } else {
+            let bytes: u64 = c.ranges.iter().map(|&(from, to)| (to - from) as u64).sum();
             add(COPIES, 1);
-            add(COPY_BYTES, (c.to - c.from) as u64);
+            add(COPY_BYTES, bytes);
             c.rb.sent.fetch_add(1, Relaxed);
             c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
         }
@@ -441,8 +486,7 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Span>, frame: u64) {
             rb: c.rb,
             _shadow: c.shadow,
             buffer: c.buffer,
-            from: c.from,
-            to: c.to,
+            ranges: c.ranges,
             frame,
             #[cfg(feature = "diagnostics")]
             verify: c.verify,
@@ -463,8 +507,9 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     })
 }
 
-/// The copies of a submission that has run: each range written at the
-/// title's address as the layer's own write.
+/// The copies of a submission that has run: each disjoint range written at
+/// the title's address as the layer's own write, with `rb.alive` held across
+/// the landing so [`released`] cannot free title memory underneath it.
 pub(crate) fn land(backs: Vec<Back>) {
     let _zone = xiaohu_tracy::zone!("copies back: readback objects land");
     let frame = crate::frame::current();
@@ -479,26 +524,36 @@ pub(crate) fn land(backs: Vec<Back>) {
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
-        if !rb.alive.load(Relaxed) {
+        let alive = rb.alive.lock().unwrap_or_else(|e| e.into_inner());
+        if !*alive {
+            drop(alive);
             add(GONE, 1);
             continue;
         }
-        let len = back.to - back.from;
+        let (Some(&(first, _)), Some(&(_, last))) = (back.ranges.first(), back.ranges.last()) else {
+            continue;
+        };
         let mut data = std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: back.from, End: back.to };
+        let read = D3D12_RANGE { Begin: first, End: last };
         // SAFETY: our read-back buffer, written by the submission that has
-        // run; the range lies inside it.
+        // run; `[first, last)` bounds all sorted disjoint ranges inside it.
         if unsafe { back.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
+            drop(alive);
             add(NOT_MAPPED, 1);
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
-        let at = rb.start + back.from;
+        let mut total_bytes = 0u64;
         rb.seq.fetch_add(1, Relaxed);
-        crate::watch::our_write(at, len, || {
-            // SAFETY: the mapped range read above.
-            crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(back.from) }, len);
-        });
+        for &(from, to) in &back.ranges {
+            let len = to - from;
+            let at = rb.start + from;
+            crate::watch::our_write(at, len, || {
+                // SAFETY: `[from, to)` lies inside the mapped `[first, last)` range above.
+                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+            });
+            total_bytes += len as u64;
+        }
         // SAFETY: mapped above; nothing written.
         unsafe { back.buffer.Unmap(0, None) };
         // The whole object as the layer leaves it: what a lock's close and
@@ -506,10 +561,11 @@ pub(crate) fn land(backs: Vec<Back>) {
         *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(rb);
         rb.seq.fetch_add(1, Relaxed);
         rb.landed_sent.store(back.frame + 1, Relaxed);
+        drop(alive);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
-        add(LANDED_BYTES, len as u64);
+        add(LANDED_BYTES, total_bytes);
     }
 }
 
@@ -643,7 +699,10 @@ fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
 #[cfg(feature = "diagnostics")]
 fn verify(back: &Back, (hash, seq, sent): ([u8; 32], u64, u64)) {
     let rb = &back.rb;
-    if !rb.alive.load(Relaxed) || rb.seq.load(Relaxed) != seq || rb.sent.load(Relaxed) != sent {
+    if !*rb.alive.lock().unwrap_or_else(|e| e.into_inner())
+        || rb.seq.load(Relaxed) != seq
+        || rb.sent.load(Relaxed) != sent
+    {
         add(VERIFY_SKIPPED, 1);
         return;
     }
@@ -818,4 +877,34 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_ranges;
+
+    #[test]
+    fn merge_ranges_preserves_disjoint_gaps() {
+        let mut ranges = vec![(64, 96), (0, 16), (128, 160)];
+        merge_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(0, 16), (64, 96), (128, 160)]);
+    }
+
+    #[test]
+    fn merge_ranges_coalesces_adjacent_overlapping_and_contained() {
+        let mut ranges = vec![(32, 64), (0, 16), (16, 32), (48, 80), (10, 20), (128, 144), (132, 140)];
+        merge_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(0, 80), (128, 144)]);
+    }
+
+    #[test]
+    fn merge_ranges_discards_empty_and_inverted() {
+        let mut ranges = vec![(16, 16), (32, 12), (4, 8), (8, 8)];
+        merge_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(4, 8)]);
+
+        let mut only_empty = vec![(0, 0), (10, 5)];
+        merge_ranges(&mut only_empty);
+        assert!(only_empty.is_empty());
+    }
 }

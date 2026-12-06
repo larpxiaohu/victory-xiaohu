@@ -10,6 +10,8 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+#[doc(hidden)]
+pub mod fx;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -58,7 +60,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
         include_str!("emit/halves.rs"),
-        include_str!("emit/host.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
@@ -70,8 +71,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
-        include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
+        include_str!("fx.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),

@@ -58,7 +58,10 @@ fn why_enabled() -> bool {
 
 /// Whether level-2 diagnostic lifting logs are enabled (`=2`).
 fn why_verbose() -> bool {
-    crate::emit::env_var_os("XIAOHU_HW_RT_WHY", "VICTORY_HW_RT_WHY").is_some_and(|v| v == "2")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::emit::env_var_os("XIAOHU_HW_RT_WHY", "VICTORY_HW_RT_WHY").is_some_and(|v| v == "2")
+    })
 }
 
 /// Ray TMin operand.
@@ -395,44 +398,126 @@ impl Plan {
 // SSA & IR Analysis Helpers
 // ---------------------------------------------------------------------------
 
+struct DenseValMap<T>(Vec<Option<T>>);
+
+impl<T> DenseValMap<T> {
+    #[inline]
+    fn get(&self, v: &Value) -> Option<&T> {
+        self.0.get(v.0 as usize).and_then(Option::as_ref)
+    }
+}
+
+struct CsrUses {
+    off: Vec<u32>,
+    data: Vec<(usize, usize)>,
+}
+
+impl CsrUses {
+    #[inline]
+    fn get(&self, v: &Value) -> Option<&[(usize, usize)]> {
+        let idx = v.0 as usize;
+        if idx + 1 >= self.off.len() {
+            return None;
+        }
+        let s = self.off[idx] as usize;
+        let e = self.off[idx + 1] as usize;
+        (s < e).then(|| &self.data[s..e])
+    }
+
+    #[inline]
+    fn contains_key(&self, v: &Value) -> bool {
+        let idx = v.0 as usize;
+        idx + 1 < self.off.len() && self.off[idx] < self.off[idx + 1]
+    }
+}
+
 struct IrIndex<'a> {
     p: &'a Program,
     /// Defining instruction `(block, inst_idx)` for non-PHI SSA values.
-    def_inst: HashMap<Value, Site>,
+    def_inst: DenseValMap<Site>,
     /// Defining PHI `(block, phi_idx)` for PHI SSA values.
-    def_phi: HashMap<Value, (usize, usize)>,
+    def_phi: crate::fx::FxMap<Value, (usize, usize)>,
     /// Block defining each value (inst or PHI).
-    def_block: HashMap<Value, usize>,
+    def_block: DenseValMap<usize>,
     /// All instruction uses `(block, inst_idx)` of each SSA value.
-    inst_uses: HashMap<Value, Vec<Site>>,
+    inst_uses: CsrUses,
     /// All PHI uses `(block, phi_idx)` of each SSA value.
-    phi_uses: HashMap<Value, Vec<(usize, usize)>>,
+    phi_uses: CsrUses,
     rpo: Vec<usize>,
     idom: Vec<usize>,
+    natural_loops: std::cell::RefCell<Vec<Option<Option<HashSet<usize>>>>>,
 }
 
 impl<'a> IrIndex<'a> {
     fn build(p: &'a Program) -> Self {
-        let mut def_inst = HashMap::new();
-        let mut def_phi = HashMap::new();
-        let mut def_block = HashMap::new();
-        let mut inst_uses: HashMap<Value, Vec<Site>> = HashMap::new();
-        let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+        let mut max_val = 0usize;
+        for &(_, v) in &p.inputs {
+            max_val = max_val.max(v.0 as usize + 1);
+        }
+        for block in &p.blocks {
+            for phi in &block.phis {
+                max_val = max_val.max(phi.value.0 as usize + 1);
+            }
+            for inst in &block.insts {
+                for &(_, w) in &inst.writes {
+                    max_val = max_val.max(w.0 as usize + 1);
+                }
+            }
+        }
+        let mut def_inst = vec![None; max_val];
+        let mut def_phi = crate::fx::FxMap::default();
+        let mut def_block = vec![None; max_val];
+        let mut inst_off = vec![0u32; max_val + 1];
+        let mut phi_off = vec![0u32; max_val + 1];
         for (b, block) in p.blocks.iter().enumerate() {
             for (pi, phi) in block.phis.iter().enumerate() {
                 def_phi.insert(phi.value, (b, pi));
-                def_block.insert(phi.value, b);
+                def_block[phi.value.0 as usize] = Some(b);
                 for &arg in &phi.args {
-                    phi_uses.entry(arg).or_default().push((b, pi));
+                    if (arg.0 as usize) < max_val {
+                        phi_off[arg.0 as usize + 1] += 1;
+                    }
                 }
             }
             for (ii, inst) in block.insts.iter().enumerate() {
                 for &(_, w) in &inst.writes {
-                    def_inst.insert(w, (b, ii));
-                    def_block.insert(w, b);
+                    def_inst[w.0 as usize] = Some((b, ii));
+                    def_block[w.0 as usize] = Some(b);
                 }
                 for &(_, r) in &inst.reads {
-                    inst_uses.entry(r).or_default().push((b, ii));
+                    if (r.0 as usize) < max_val {
+                        inst_off[r.0 as usize + 1] += 1;
+                    }
+                }
+            }
+        }
+        for i in 1..=max_val {
+            inst_off[i] += inst_off[i - 1];
+            phi_off[i] += phi_off[i - 1];
+        }
+        let mut inst_data = vec![(0usize, 0usize); inst_off[max_val] as usize];
+        let mut phi_data = vec![(0usize, 0usize); phi_off[max_val] as usize];
+        let mut inst_cur = inst_off[..max_val].to_vec();
+        let mut phi_cur = phi_off[..max_val].to_vec();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (pi, phi) in block.phis.iter().enumerate() {
+                for &arg in &phi.args {
+                    let idx = arg.0 as usize;
+                    if idx < max_val {
+                        let pos = phi_cur[idx] as usize;
+                        phi_data[pos] = (b, pi);
+                        phi_cur[idx] += 1;
+                    }
+                }
+            }
+            for (ii, inst) in block.insts.iter().enumerate() {
+                for &(_, r) in &inst.reads {
+                    let idx = r.0 as usize;
+                    if idx < max_val {
+                        let pos = inst_cur[idx] as usize;
+                        inst_data[pos] = (b, ii);
+                        inst_cur[idx] += 1;
+                    }
                 }
             }
         }
@@ -444,13 +529,20 @@ impl<'a> IrIndex<'a> {
         let idom = crate::ir::idoms(&p.blocks, &order, &rpo);
         Self {
             p,
-            def_inst,
+            def_inst: DenseValMap(def_inst),
             def_phi,
-            def_block,
-            inst_uses,
-            phi_uses,
+            def_block: DenseValMap(def_block),
+            inst_uses: CsrUses {
+                off: inst_off,
+                data: inst_data,
+            },
+            phi_uses: CsrUses {
+                off: phi_off,
+                data: phi_data,
+            },
             rpo,
             idom,
+            natural_loops: std::cell::RefCell::new(vec![None; p.blocks.len()]),
         }
     }
 
@@ -506,23 +598,23 @@ impl<'a> IrIndex<'a> {
 
     /// Finds the innermost natural loop containing `target_block`.
     fn innermost_loop_containing(&self, target_block: usize) -> Option<(usize, HashSet<usize>)> {
-        let mut best: Option<(usize, HashSet<usize>)> = None;
+        let mut cache = self.natural_loops.borrow_mut();
+        let mut best: Option<(usize, usize)> = None;
         for h in 0..self.p.blocks.len() {
             if !self.dominates(h, target_block) {
                 continue;
             }
-            if let Some(body) = self.natural_loop(h)
+            let entry = cache[h].get_or_insert_with(|| self.natural_loop(h));
+            if let Some(body) = entry
                 && body.contains(&target_block)
             {
-                let better = best
-                    .as_ref()
-                    .is_none_or(|(_, prev)| body.len() < prev.len());
+                let better = best.is_none_or(|(_, prev_len)| body.len() < prev_len);
                 if better {
-                    best = Some((h, body));
+                    best = Some((h, body.len()));
                 }
             }
         }
-        best
+        best.map(|(h, _)| (h, cache[h].as_ref().unwrap().as_ref().unwrap().clone()))
     }
 
     /// Follows plain `v_mov_b32` / `s_mov_b32` copies backward (up to 16 hops).
@@ -859,12 +951,6 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             let mut other_skipped: HashSet<usize> = HashSet::new();
             let mut other_dead_sites: HashSet<Site> = HashSet::new();
             let mut other_seeds: Vec<(Value, usize)> = Vec::new();
-            let mut all_active_blocks: HashSet<usize> = HashSet::new();
-            for (j, other) in candidates.iter().enumerate() {
-                if active[j] {
-                    all_active_blocks.extend(other.loop_blocks.iter().copied());
-                }
-            }
             for (j, other) in candidates.iter().enumerate() {
                 if j == idx || !active[j] {
                     continue;
@@ -967,7 +1053,6 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                     }
                 }
             }
-            let _ = &all_active_blocks;
 
             match finalize_candidate(
                 parts,
@@ -3163,6 +3248,19 @@ fn find_triangle_hit_info(
     //     pre-filtered by `v_and_or_b32(..., tri_dw12, 1, ...) == 1`), and trace
     //     which header PHIs are updated!
     if nonop_idx.is_none() {
+        // Defense-in-depth: never classify a BVH loop as callback-less (`callback = None`)
+        // when a non-BVH image/texture instruction (e.g. an unrecognized non-opaque
+        // alpha-test texture sample) still exists inside `loop_blocks`. Dropping it
+        // would silently omit alpha testing and drop sampler bindings (e.g. `s3 space0`).
+        let has_candidate_image = loop_blocks.iter().any(|&b| {
+            p.blocks[b].insts.iter().any(|inst| {
+                matches!(inst.fields, Fields::Image { .. }) && !inst.name().starts_with("image_bvh")
+            })
+        });
+        if has_candidate_image {
+            return Err("unrecognized non-opaque candidate texture-sample/alpha-test body inside BVH loop".to_owned());
+        }
+
         let mut cull_non_opaque = false;
         let mut cull_opaque = false;
         let check_blks: Vec<usize> = std::iter::once(tri_block)
@@ -3195,6 +3293,30 @@ fn find_triangle_hit_info(
                         }
                     }
                 }
+            }
+        }
+        // Do not blindly classify an opacity comparison as static `cull_non_opaque` /
+        // `cull_opaque` without a callback when `RayFlags` is dynamic (where opacity
+        // culling is runtime per-lane) or a non-opaque buffer/alpha-test body remains
+        // inside `loop_blocks`.
+        if cull_non_opaque || cull_opaque {
+            if inst_info.dyn_ray_flags.is_some() {
+                return Err(
+                    "dynamic RayFlags opacity test cannot be statically classified as cull_non_opaque/cull_opaque \
+                     without a callback"
+                        .to_owned(),
+                );
+            }
+            let has_candidate_buffer = loop_blocks.iter().any(|&b| {
+                p.blocks[b]
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst.fields, Fields::Buffer { .. }))
+            });
+            if has_candidate_buffer {
+                return Err(
+                    "unrecognized non-opaque candidate buffer/alpha-test body inside BVH loop".to_owned(),
+                );
             }
         }
 
@@ -7311,7 +7433,7 @@ impl<'a> Lower<'a> {
                             self.inst(b, i)?;
                             self.mode16 = super::round16_after(&p.blocks[b].insts[i], self.mode16);
                             if let Some(end) =
-                                self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end)
+                                self.sections.get(b).and_then(|s| s.get(&i)).map(|s| s.end)
                             {
                                 self.close_span();
                                 for j in i + 1..end {

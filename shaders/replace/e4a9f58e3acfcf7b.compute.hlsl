@@ -65,18 +65,12 @@
 //   hardware's coarse derivatives over the quad, lane 1 - lane 0 and lane 2 - lane 0: not in the listing)
 //   when the loop is uniform, image_sample_l
 //   at level 0 when it is not (the level is `uniform ? -1 : 0`, and that path is taken only when the loop
-//   is not uniform). Here SampleGrad, with each quad lane's coordinate computed by this thread, as the
-//   console lane holds it in the sample's address registers:
-//   - a lane in the loop that passed the box test (0x1ef8): the coordinate it computed, a function of its
-//     position (published at barrier A) and of the decal's projection, which is the same for every lane;
-//   - a lane in the loop that failed it (inactive at the sample: EXEC is the passed lanes from 0x1ef8 to
-//     0x2c78, so this too rests on the derivatives reading an inactive lane's registers, below): the
-//     registers the pass's head wrote under the head's EXEC and the body did not write again: v43 = v44 = 0 (0x1d50, 0x1d54; the colour, both two-channel textures and
-//     the single channel), v53 = 0 and v54 = cz (0x1d28, 0x1ea4; the first mask), v54 = cz and v65 = the
-//     half at bits 16-31 of the decal's dword 0xd0 + P (0x1e2c; the second mask), v55 = cx and v56 = cy
-//     (0x1e98, 0x1e8c; the third mask). Each is the same for every lane and is computed here.
+//   is not uniform). Here SampleGrad, with each quad lane's coordinate projected from its own position
+//   (published at barrier A) through the decal's projection (matching c4183d3cbee28e8e): both lanes that
+//   passed and lanes that failed the box test project their own position so quad derivatives stay finite
+//   at decal box edges instead of sampling the 1x1 mip.
 //   In a uniform loop every pixel inside the target is in the loop, so the only other quad lanes are
-//   outside the target, which wrote none of these registers: below.
+//   outside the target, which fall back to the reading thread's own position (quad_pos).
 // - 0x2e74-0x2f68 (after the loop): ds_swizzle of the turned normal (v19, v20, v18), a result of the pixel's
 //   whole decal loop, from quad lanes 0, 1, 2, for its variance. No thread can make another's: each
 //   publishes its three values and a second barrier (C) is the exchange.
@@ -440,35 +434,21 @@ float box_d2(Box bx, float3 p)
     return d2;
 }
 
-// The quad's lanes 0, 1, 2 in a uniform loop, for one decal: how each holds a sample's coordinate.
-static const uint Q_OWN = 0u;     // outside the target: the reading thread's own coordinate
-static const uint Q_FAILED = 1u;  // in the loop, failed the box test: the registers the pass's head wrote
-static const uint Q_PASSED = 2u;  // in the loop, passed it: the coordinate at its u, v
-struct QuadUV { uint s0, s1, s2; float2 l0, l1, l2; };
-
-uint quad_state(Box bx, uint j)
-{
-    if ((lane_flags[j] & LIVE) == 0u) return Q_OWN;
-    return (1.0f > box_d2(bx, lane_pos[j])) ? Q_PASSED : Q_FAILED;
-}
-float2 quad_uv(Projection m, uint j, float2 own) { return (lane_flags[j] & LIVE) != 0u ? project(m, lane_pos[j]) : own; }
-
-float2 quad_coord(uint s, float2 uv, float2 own, float2 failed, float2 off, float2 scale)
-{
-    return s == Q_PASSED ? coord(uv, off, scale) : (s == Q_FAILED ? failed : own);
-}
+// The quad's u, v in a uniform loop: at quad lanes 0, 1, 2 (each lane projected at its
+// own position, matching c4183d3cbee28e8e, so failed-box neighbors do not inject huge
+// world-space coordinates into SampleGrad derivatives).
+struct QuadUV { float2 l0, l1, l2; };
 
 // A sample of a decal texture (descriptor word `w`, the console's heap byte w << 5) at the coordinate the
 // lane computed from (u, v): with the quad's coarse derivatives in a uniform loop, at level 0 in another.
-// `failed` is the coordinate a quad lane that failed the box test holds in the sample's registers.
-float4 decal_sample(uint w, float2 uv, float2 off, float2 scale, float2 failed, bool uniform_loop, QuadUV q)
+float4 decal_sample(uint w, float2 uv, float2 off, float2 scale, bool uniform_loop, QuadUV q)
 {
     Texture2D<float4> t = tex(heap_slot(w << 5u));
     precise float2 c = coord(uv, off, scale);
     [branch] if (uniform_loop) {
-        precise float2 c0 = quad_coord(q.s0, q.l0, c, failed, off, scale);
-        precise float2 gx = quad_coord(q.s1, q.l1, c, failed, off, scale) - c0;
-        precise float2 gy = quad_coord(q.s2, q.l2, c, failed, off, scale) - c0;
+        precise float2 c0 = coord(q.l0, off, scale);
+        precise float2 gx = coord(q.l1, off, scale) - c0;
+        precise float2 gy = coord(q.l2, off, scale) - c0;
         return t.SampleGrad(decal_sampler, c, gx, gy);
     }
     return t.SampleLevel(decal_sampler, c, 0.0f);
@@ -546,10 +526,11 @@ void apply_decal(Common g, Pixel p, uint d, inout Blend acc)
     precise float dvy = mad(-R.w, dby, -uv.y);   // v51
 
     QuadUV q;
-    q.s0 = Q_OWN; q.s1 = Q_OWN; q.s2 = Q_OWN; q.l0 = uv; q.l1 = uv; q.l2 = uv;
+    q.l0 = uv; q.l1 = uv; q.l2 = uv;
     [branch] if (g.all_in) {
-        q.s0 = quad_state(bxs, p.quad); q.s1 = quad_state(bxs, p.quad + 1u); q.s2 = quad_state(bxs, p.quad + 2u);
-        q.l0 = quad_uv(pr, p.quad, uv); q.l1 = quad_uv(pr, p.quad + 1u, uv); q.l2 = quad_uv(pr, p.quad + 2u, uv);
+        q.l0 = project(pr, quad_pos(p.quad, p.pos));
+        q.l1 = project(pr, quad_pos(p.quad + 1u, p.pos));
+        q.l2 = project(pr, quad_pos(p.quad + 2u, p.pos));
     }
 
     // 0x2048-0x2148, 0x2190-0x21a8: the colour.
@@ -557,8 +538,7 @@ void apply_decal(Common g, Pixel p, uint d, inout Blend acc)
     uint n93 = w93 & 0xffu, n24 = m24 & 31u;
     precise float2 off1 = float2(float(n93 & ((1u << n24) - 1u)), float(n93 >> n24));   // v46, v45
     precise float2 sc1 = float2(K255 * ubyte(m24, 2u), K255 * ubyte(m24, 3u));  // v48, v47
-    const float2 zero2 = float2(0.0f, 0.0f);   // v44, v43 of a lane that failed the box test (0x1d50)
-    precise float4 t1 = decal_sample(m0_.x, uv, off1, sc1, zero2, g.all_in, q);   // v45 .. v48
+    precise float4 t1 = decal_sample(m0_.x, uv, off1, sc1, g.all_in, q);   // v45 .. v48
 
     // 0x21bc-0x2500: two masks, from the material's second texture at three places of an atlas.
     bool atlas = (ld(s_decals, dr + 0x94u + P) & 1u) == 0u;     // s[56:57]
@@ -567,12 +547,11 @@ void apply_decal(Common g, Pixel p, uint d, inout Blend acc)
     precise float ma = t1.w;   // v53
     if (atlas) {
         uint b = (w93 >> 8u) & 0xffu;
-        ma = decal_sample(m16_.x, uv, float2(float(b & mask28), float(b >> n28)), sc2, float2(0.0f, cz),
-                          g.all_in, q).x;
+        ma = decal_sample(m16_.x, uv, float2(float(b & mask28), float(b >> n28)), sc2, g.all_in, q).x;
     }
     uint b2_ = (w93 >> 16u) & 0xffu;
     precise float t3 = decal_sample(m16_.x, uv, float2(float(b2_ & mask28), float(b2_ >> n28)), sc2,
-                                    float2(cz, f69h), g.all_in, q).x;   // v66
+                                    g.all_in, q).x;   // v66
     precise float h1 = f16hi(wb0.x), h2 = f16lo(wb0.y);   // s84; dword 0xb4 + P, read again at 0x2460
     ma = saturate(mul_legacy((-1.0f + h0) + ma, 1.0f / h0));
     ma = saturate(mul_legacy(ma - h1, 1.0f / (h2 - h1)));
@@ -586,8 +565,7 @@ void apply_decal(Common g, Pixel p, uint d, inout Blend acc)
     precise float mc = t1.w;                 // v54 from 0x24fc
     if (atlas) {
         uint b = w93 >> 24u;
-        mc = decal_sample(m16_.x, uv, float2(float(b & mask28), float(b >> n28)), sc2, float2(cx, cy),
-                          g.all_in, q).x;
+        mc = decal_sample(m16_.x, uv, float2(float(b & mask28), float(b >> n28)), sc2, g.all_in, q).x;
     }
 
     // 0x2648-0x270c.
@@ -604,10 +582,10 @@ void apply_decal(Common g, Pixel p, uint d, inout Blend acc)
         ww = mad(asfloat(ld(s_views, vr + g.mask_off)), f77l, 0.0f);   // dword 0xcc + P, read again
 
     // 0x2710-0x2814: two two-channel textures.
-    precise float2 t5 = decal_sample(m0_.z, uv, off1, sc1, zero2, g.all_in, q).xy;   // v56, v57
+    precise float2 t5 = decal_sample(m0_.z, uv, off1, sc1, g.all_in, q).xy;   // v56, v57
     precise float s77 = saturate(f16lo(wa0.z) + t5.x);
     precise float s73 = saturate(f16hi(wa0.z) + t5.y);
-    precise float2 t6 = decal_sample(m0_.y, uv, off1, sc1, zero2, g.all_in, q).xy;   // v58, v59
+    precise float2 t6 = decal_sample(m0_.y, uv, off1, sc1, g.all_in, q).xy;   // v58, v59
 
     // 0x2868-0x2ac0: the decal's normal in the tangent frame.
     precise float ny = mad(t6.y, 2.0f, -1.0f);   // v59
@@ -710,7 +688,7 @@ void apply_decal(Common g, Pixel p, uint d, inout Blend acc)
     precise float o87 = mul_legacy(l69, v96);    // v48
 
     // 0x2ac4-0x2b9c: a single channel and the weights it gives.
-    precise float t7 = decal_sample(m16_.y, uv, off1, sc1, zero2, g.all_in, q).x;   // v38
+    precise float t7 = decal_sample(m16_.y, uv, off1, sc1, g.all_in, q).x;   // v38
     precise float t7c = 1.0f - t7;
     precise float w52 = mad(asfloat(0x3f733333u), f70h, 0.0f);
     precise float w71 = mad(am, f16hi(wc0.y), 0.0f);

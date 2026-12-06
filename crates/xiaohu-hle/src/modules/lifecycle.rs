@@ -159,6 +159,9 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        if wm::GetParent(hwnd).is_null() {
+            super::gameinput::mouse::on_window_created(hwnd);
+        }
     }
     super::theme::apply(hwnd);
 }
@@ -191,10 +194,19 @@ extern "system" fn window_proc(
         super::theme::apply_for_setting(hwnd, lparam);
     }
     if xiaohu_gpu::alt_enter(hwnd, message, wparam, lparam) {
+        // SAFETY: plain parent check on this window thread.
+        if unsafe { wm::GetParent(hwnd) }.is_null() {
+            super::gameinput::mouse::on_alt_enter(hwnd);
+        }
         return 0;
     }
-    if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+    match super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
+        super::gameinput::mouse::WindowAction::PassThrough => {}
+        super::gameinput::mouse::WindowAction::Handled(res) => return res,
+        super::gameinput::mouse::WindowAction::DefProc => {
+            // SAFETY: default system processing for consumed key/mouse/raw-input messages.
+            return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
