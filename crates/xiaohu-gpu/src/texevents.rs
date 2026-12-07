@@ -808,12 +808,14 @@ impl Registry {
         {
             slots.remove(&slot);
         }
+        CREATION_SLOTS_COUNT.store(self.creation_slots.len(), Relaxed);
     }
 
     fn wait_for_mip(&mut self, handle: u64, slot: u64) {
         if let Some(slots) = self.mip_creations.get_mut(&handle) {
             slots.insert(slot);
             self.creation_slots.insert(slot, handle);
+            CREATION_SLOTS_COUNT.store(self.creation_slots.len(), Relaxed);
         }
     }
 
@@ -822,6 +824,7 @@ impl Registry {
         for slot in &slots {
             self.creation_slots.remove(slot);
         }
+        CREATION_SLOTS_COUNT.store(self.creation_slots.len(), Relaxed);
         slots
     }
 
@@ -1833,6 +1836,194 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
     with_registry(|r| r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| e.hosted.ready()))
 }
 
+/// `XIAOHU_TEX_HOLD_WAITING` / `VICTORY_TEX_HOLD_WAITING` (default OFF; `=1`
+/// enables): keeps a live title descriptor slot showing its previous texture
+/// when a streamed mip swap points it at a new handle still waiting for its
+/// first drain, protects creation-waiting slots from premature linger nulling,
+/// and lets staged table lookups use already-queued first-publication mip
+/// textures ahead of their upcoming submission drain.
+fn hold_waiting_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("XIAOHU_TEX_HOLD_WAITING")
+            .or_else(|_| std::env::var("VICTORY_TEX_HOLD_WAITING"))
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES"));
+        if on {
+            tracing::info!(
+                "textures: preserving live shown mip slots across waiting first-drain swaps \
+                 (XIAOHU_TEX_HOLD_WAITING=1)"
+            );
+        }
+        on
+    })
+}
+
+/// `XIAOHU_TEX_FLICKER_LOG` / `VICTORY_TEX_FLICKER_LOG` (default OFF; `=1`
+/// enables): logs a 5-second summary in release builds counting neutral
+/// stand-in writes split by reason and slot history (re-shown real within 300
+/// frames vs first-time vs freed-reused vs staged), live mip swaps wiped to
+/// stand-ins vs held, staged waiting misses/hits, linger nulls, kept-cache
+/// evictions, sparse unmaps, and card memory figures.
+pub(crate) fn flicker_log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("XIAOHU_TEX_FLICKER_LOG")
+            .or_else(|_| std::env::var("VICTORY_TEX_FLICKER_LOG"))
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES"));
+        if on {
+            tracing::info!(
+                "textures: 5s release flicker telemetry enabled (XIAOHU_TEX_FLICKER_LOG=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Slot history at the moment a neutral 0.5-grey stand-in is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StandinSlot {
+    /// Live title slot that showed a real texture within the last 300 frames
+    /// without being freed (genuine real -> grey -> real flicker).
+    ReshownReal,
+    /// Title slot that showed a real texture within the last 300 frames, was
+    /// freed/returned via `slotfree`, and was then reused.
+    FreedReuse,
+    /// Title slot never shown a real texture (or > 300 frames ago).
+    FirstTime,
+    /// Staged / dynamic draw slot (no persistent title slot identity).
+    Staged,
+}
+
+const FL_NEUTRAL_STANDIN: usize = 0;
+const FL_LIVE_WIPED_TO_STANDIN: usize = 1;
+const FL_LIVE_HELD_ON_WAITING: usize = 2;
+const FL_STAGED_WAITING_MISS: usize = 3;
+const FL_STAGED_WAITING_HIT: usize = 4;
+const FL_LINGER_NULLED: usize = 5;
+const FL_KEPT_EVICTED: usize = 6;
+const FL_SPARSE_UNMAPS: usize = 7;
+const FL_NS_ADDR0: usize = 8;
+const FL_NS_MIP_CREATION: usize = 9;
+const FL_NS_NO_ENTRY: usize = 10;
+const FL_NS_OTHER: usize = 11;
+const FL_NS_RESHOWN_REAL: usize = 12;
+const FL_NS_RESHOWN_LE256: usize = 13;
+const FL_NS_RESHOWN_LE1024: usize = 14;
+const FL_NS_RESHOWN_GT1024: usize = 15;
+const FL_NS_FREED_REUSE: usize = 16;
+const FL_NS_FIRST_TIME: usize = 17;
+const FL_NS_STAGED: usize = 18;
+const FL_COUNTS: usize = 19;
+
+static FLICKER: [AtomicU64; FL_COUNTS] = [const { AtomicU64::new(0) }; FL_COUNTS];
+static CREATION_SLOTS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn flicker_add(index: usize) {
+    if flicker_log_on() {
+        FLICKER[index].fetch_add(1, Relaxed);
+    }
+}
+
+/// Reason classification for a neutral 0.5-grey stand-in write.
+fn classify_standin_reason(addr: u64, has_entry: bool) -> usize {
+    if addr == 0 {
+        FL_NS_ADDR0
+    } else if crate::mips::is_handle(addr) {
+        if !has_entry { FL_NS_MIP_CREATION } else { FL_NS_OTHER }
+    } else if !has_entry {
+        FL_NS_NO_ENTRY
+    } else {
+        FL_NS_OTHER
+    }
+}
+
+/// Records a neutral 0.5-grey stand-in write with reason, slot history, and
+/// size class (no-op when `XIAOHU_TEX_FLICKER_LOG` is off).
+pub(crate) fn record_neutral_standin(resource: &[u32; 14], addr: u64, slot: StandinSlot) {
+    if !flicker_log_on() {
+        return;
+    }
+    FLICKER[FL_NEUTRAL_STANDIN].fetch_add(1, Relaxed);
+    let has_entry = if addr == 0 {
+        false
+    } else {
+        with_registry(|r| r.entries.contains_key(&addr))
+    };
+    FLICKER[classify_standin_reason(addr, has_entry)].fetch_add(1, Relaxed);
+    match slot {
+        StandinSlot::ReshownReal => {
+            FLICKER[FL_NS_RESHOWN_REAL].fetch_add(1, Relaxed);
+            let max_dim = resource[4].max(resource[6]);
+            let size_bucket = if max_dim <= 256 {
+                FL_NS_RESHOWN_LE256
+            } else if max_dim <= 1024 {
+                FL_NS_RESHOWN_LE1024
+            } else {
+                FL_NS_RESHOWN_GT1024
+            };
+            FLICKER[size_bucket].fetch_add(1, Relaxed);
+        }
+        StandinSlot::FreedReuse => {
+            FLICKER[FL_NS_FREED_REUSE].fetch_add(1, Relaxed);
+        }
+        StandinSlot::FirstTime => {
+            FLICKER[FL_NS_FIRST_TIME].fetch_add(1, Relaxed);
+        }
+        StandinSlot::Staged => {
+            FLICKER[FL_NS_STAGED].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn note_kept_evicted() {
+    flicker_add(FL_KEPT_EVICTED);
+}
+
+pub(crate) fn note_sparse_unmap() {
+    flicker_add(FL_SPARSE_UNMAPS);
+}
+
+/// Periodic 5-second release telemetry line when `XIAOHU_TEX_FLICKER_LOG=1`.
+pub(crate) fn flicker_log_line(frames: f64) {
+    if !flicker_log_on() {
+        return;
+    }
+    let c: [u64; FL_COUNTS] = std::array::from_fn(|i| FLICKER[i].swap(0, Relaxed));
+    let (vram_used_mb, vram_budget_mb, vram_target_mb) = crate::cardmem::figures().map_or((0, 0, 0), |f| {
+        (f.used >> 20, f.budget >> 20, f.target() >> 20)
+    });
+    let kept_mb = crate::mips::kept_bytes() >> 20;
+    tracing::info!(
+        frames = frames as u64,
+        hold_waiting = hold_waiting_on(),
+        neutral_standins = c[FL_NEUTRAL_STANDIN],
+        ns_addr0 = c[FL_NS_ADDR0],
+        ns_mip_creation = c[FL_NS_MIP_CREATION],
+        ns_no_entry = c[FL_NS_NO_ENTRY],
+        ns_other = c[FL_NS_OTHER],
+        ns_reshown_real = c[FL_NS_RESHOWN_REAL],
+        ns_reshown_le256 = c[FL_NS_RESHOWN_LE256],
+        ns_reshown_le1024 = c[FL_NS_RESHOWN_LE1024],
+        ns_reshown_gt1024 = c[FL_NS_RESHOWN_GT1024],
+        ns_freed_reuse = c[FL_NS_FREED_REUSE],
+        ns_first_time = c[FL_NS_FIRST_TIME],
+        ns_staged = c[FL_NS_STAGED],
+        live_wiped_to_standin = c[FL_LIVE_WIPED_TO_STANDIN],
+        live_held_on_waiting = c[FL_LIVE_HELD_ON_WAITING],
+        staged_waiting_miss = c[FL_STAGED_WAITING_MISS],
+        staged_waiting_hit = c[FL_STAGED_WAITING_HIT],
+        linger_nulled = c[FL_LINGER_NULLED],
+        kept_evicted = c[FL_KEPT_EVICTED],
+        sparse_unmaps = c[FL_SPARSE_UNMAPS],
+        vram_used_mb,
+        vram_budget_mb,
+        vram_target_mb,
+        kept_mb,
+        "textures: flicker telemetry (5s)"
+    );
+}
+
 /// The host texture and view description for a record of the registry's
 /// (`View::Placed`): the entry's at the view's address if it has the
 /// view's description, with the view's levels moved to the host texture's
@@ -1840,7 +2031,8 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
 /// of another description, no memory (address 0, not counted here), a mip
 /// handle with no texture yet.
 pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
-    with_registry(|r| find(r, view)).take()
+    let allow_waiting = hold_waiting_on();
+    with_registry(|r| find_with(r, view, allow_waiting, true)).take()
 }
 
 /// What the registry has for a record ([`find`]): the texture and the view
@@ -1873,6 +2065,10 @@ impl Found {
 
 /// [`lookup`], in the registry as it stands under its lock.
 fn find(r: &Registry, view: &View) -> Found {
+    find_with(r, view, false, false)
+}
+
+fn find_with(r: &Registry, view: &View, allow_waiting: bool, staged_lookup: bool) -> Found {
     let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other, None) };
     let address = address(desc);
     if address == 0 {
@@ -1882,7 +2078,28 @@ fn find(r: &Registry, view: &View) -> Found {
     let e = match r.entries.get(&address) {
         Some(e) if e.key == key => e,
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
-        None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
+        None if crate::mips::is_handle(address) => {
+            if let Some(waiting) = r
+                .waiting
+                .get(&address)
+                .and_then(|v| v.last())
+                .filter(|e| e.key == key)
+            {
+                if allow_waiting {
+                    if staged_lookup {
+                        flicker_add(FL_STAGED_WAITING_HIT);
+                    }
+                    waiting
+                } else {
+                    if staged_lookup {
+                        flicker_add(FL_STAGED_WAITING_MISS);
+                    }
+                    return Found::none(Miss::Creation, Some(CREATION_NULL));
+                }
+            } else {
+                return Found::none(Miss::Creation, Some(CREATION_NULL));
+            }
+        }
         None => return Found::none(Miss::NoEntry, Some(NO_TEXTURE_NONE)),
     };
     let clamped = e.first != crate::resource::first_mip(desc);
@@ -2241,6 +2458,30 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
+/// Whether `shown` (the live texture currently displayed by a title slot) is
+/// the same streamed mip texture as a newly allocated mip handle `address`
+/// awaiting its first publication in `r.mip_creations` / `r.waiting`.
+fn same_waiting_mip(
+    r: &Registry,
+    address: u64,
+    new_key: &[u32; 14],
+    desc: &[u32; 16],
+    shown: &Shown,
+) -> bool {
+    if !r.mip_creations.contains_key(&address) {
+        return false;
+    }
+    let waiting_match = r
+        .waiting
+        .get(&address)
+        .and_then(|v| v.last())
+        .filter(|e| e.key == *new_key)
+        .is_some_and(|e| is_same_mip_texture(address, e.mip_id, shown));
+    waiting_match
+        || same_texture(&shown.key, &shown.view, new_key, desc)
+        || same_but_place(&shown.key, &shown.view, new_key, desc)
+}
+
 pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
     if HOLDING.load(Relaxed) > 0
@@ -2273,8 +2514,22 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             .map(|e| (e.hosted.clone(), e.mip_id))
         else {
             let released = released && showing.is_some();
-            // (Kept on the released texture; else made null.)
-            if released {
+            let live_same_mip = !released
+                && matches!(texture.texture, Err(Miss::Creation))
+                && showing.is_some_and(|(s, _)| same_waiting_mip(r, address, &new_key, desc, s));
+            let keep_shown = if live_same_mip {
+                if hold_waiting_on() {
+                    flicker_add(FL_LIVE_HELD_ON_WAITING);
+                    true
+                } else {
+                    flicker_add(FL_LIVE_WIPED_TO_STANDIN);
+                    false
+                }
+            } else {
+                released
+            };
+            // (Kept on the released texture or live same-texture mip; else made null.)
+            if keep_shown {
                 r.forget_creation_slot(handle);
             } else {
                 r.show(handle, view, &texture);
@@ -2282,7 +2537,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             if matches!(texture.texture, Err(Miss::Creation)) {
                 r.wait_for_mip(address, handle);
             }
-            return (texture, Err(released));
+            return (texture, Err(keep_shown));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip texture the slot shows: either the same mip
@@ -2523,6 +2778,11 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
+    // Snapshot creation-waiting slots before taking HELD / LINGER / FREED so
+    // lock order stays REGISTRY -> (released) -> HELD -> LINGER -> FREED.
+    let creation_waiting: Option<BTreeSet<u64>> =
+        (hold_waiting_on() && CREATION_SLOTS_COUNT.load(Relaxed) > 0)
+            .then(|| with_registry(|r| r.creation_slots.keys().copied().collect()));
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -2537,6 +2797,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
                 && since + LINGER_FRAMES <= frame
                 && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
                 && !freed_held(handle)
+                && !creation_waiting.as_ref().is_some_and(|c| c.contains(handle))
             {
                 let (_, _, handle, hosted) = all.swap_remove(i);
                 over.push((handle, hosted));
@@ -2575,6 +2836,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
 pub(crate) fn linger_over(handle: u64) -> bool {
     with_registry(|r| {
         !r.by_handle.contains_key(&handle)
+            && !(hold_waiting_on() && r.creation_slots.contains_key(&handle))
             && !(HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
             && !(FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
     })
@@ -3281,14 +3543,14 @@ const KEPT_OPEN: u64 = 2;
 struct Objects {
     filled: BTreeMap<u64, Filled>,
     /// By resource.
-    fed: std::collections::HashMap<usize, Fed>,
+    fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
-    open: std::collections::HashMap<usize, Open>,
+    open: crate::host::FastMap<usize, Open>,
     /// Each video player's set at its last write-back.
-    last_set: std::collections::HashMap<usize, u32>,
+    last_set: crate::host::FastMap<usize, u32>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
-    seen: std::collections::HashMap<usize, Seen>,
+    seen: crate::host::FastMap<usize, Seen>,
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -4609,6 +4871,7 @@ fn add(i: usize, n: u64) {
 /// A slot showing a released texture was made null (`Host::texture_send`).
 pub(crate) fn nulled() {
     add(NULLED, 1);
+    flicker_add(FL_LINGER_NULLED);
 }
 
 /// Diagnostics: a slot showing a released texture is made null at the end
@@ -5493,5 +5756,97 @@ mod tests {
                 (0x90_0000, 0x1000),
             ]
         );
+    }
+
+    #[test]
+    fn waiting_mip_hold_and_staged_lookup_match_same_texture_only() {
+        let h_old = HANDLE | (1 << 24) | 10;
+        let h_new = HANDLE | (2 << 24) | 11;
+        let h_other = HANDLE | (3 << 24) | 12;
+
+        // 512x512 BC1_UNORM 2D texture with 10 mips (packed in key[7] high 16 bits, slices=1 in low 16).
+        let mut resource = [0u32; 14];
+        resource[0] = 3; // TEXTURE2D
+        resource[4] = 512;
+        resource[6] = 512;
+        resource[7] = (10 << 16) | 1;
+        resource[8] = 71; // BC1_UNORM
+        resource[9] = 1; // SampleDesc.Count = 1
+        let key = crate::resource::placed_desc_key(&resource);
+
+        let mut old_view = [0u32; 10];
+        old_view[0] = 71;
+        old_view[1] = 4; // SRV TEXTURE2D
+        old_view[4] = 2; // MostDetailedMip = 2
+        old_view[5] = 8; // MipLevels = 8
+
+        let mut new_desc = [0u32; 16];
+        new_desc[0] = 71;
+        new_desc[1] = 4;
+        new_desc[4] = 0; // MostDetailedMip = 0 (upgraded!)
+        new_desc[5] = 10;
+        new_desc[10] = h_new as u32;
+        new_desc[11] = (h_new >> 32) as u32;
+
+        let id_a = Some(MipIdentity::Content(0xABCD, 42));
+        let shown_old = Shown { address: h_old, key, view: old_view, mip_id: id_a };
+
+        let mut reg = Registry::default();
+        // Not in mip_creations yet: must not match.
+        assert!(!same_waiting_mip(&reg, h_new, &key, &new_desc, &shown_old));
+
+        // Registered in mip_creations (reads still in flight): same_texture matches.
+        reg.mip_creations.insert(h_new, BTreeSet::new());
+        assert!(same_waiting_mip(&reg, h_new, &key, &new_desc, &shown_old));
+
+        // Completely different texture (1024x1024 BC7) must NOT match.
+        let mut other_res = resource;
+        other_res[4] = 1024;
+        other_res[6] = 1024;
+        other_res[8] = 98; // BC7_UNORM
+        let other_key = crate::resource::placed_desc_key(&other_res);
+        let mut other_desc = new_desc;
+        other_desc[0] = 98;
+        other_desc[10] = h_other as u32;
+        other_desc[11] = (h_other >> 32) as u32;
+        reg.mip_creations.insert(h_other, BTreeSet::new());
+        assert!(!same_waiting_mip(&reg, h_other, &other_key, &other_desc, &shown_old));
+
+        // Put a waiting entry for h_new and verify `find_with` behavior.
+        let shape = handle_shape(&key, 0).expect("valid 512x512 BC1 shape");
+        let hosted = Hosted::for_handle(&shape).expect("valid hosted desc");
+        reg.waiting.entry(h_new).or_default().push(Entry {
+            key,
+            first: 0,
+            serial: 1,
+            kind: LEVELS,
+            shape,
+            hosted: hosted.clone(),
+            mip_id: id_a,
+            hash: None,
+            frame: 1,
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+        });
+
+        let view = View::Placed(false, resource, new_desc);
+        assert!(matches!(find_with(&reg, &view, false, false).texture, Err(Miss::Creation)));
+        let resolved = find_with(&reg, &view, true, false).texture.expect("waiting entry should resolve when allowed");
+        assert!(Arc::ptr_eq(&resolved.0, &hosted));
+
+        // wait_for_mip / take_creation_slots keep CREATION_SLOTS_COUNT synchronized.
+        let slot = 0x1000_0040u64;
+        reg.wait_for_mip(h_new, slot);
+        assert!(reg.creation_slots.contains_key(&slot));
+        let taken = reg.take_creation_slots(h_new);
+        assert!(taken.contains(&slot));
+        assert!(!reg.creation_slots.contains_key(&slot));
+
+        // Stand-in reason classification.
+        assert_eq!(classify_standin_reason(0, false), FL_NS_ADDR0);
+        assert_eq!(classify_standin_reason(h_new, false), FL_NS_MIP_CREATION);
+        assert_eq!(classify_standin_reason(h_new, true), FL_NS_OTHER);
+        assert_eq!(classify_standin_reason(0x1000_0000, false), FL_NS_NO_ENTRY);
+        assert_eq!(classify_standin_reason(0x1000_0000, true), FL_NS_OTHER);
     }
 }

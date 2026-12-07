@@ -102,6 +102,10 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
         "VICTORY_LEAVE_OUT",
         "XIAOHU_SKIP_PIPELINES",
         "VICTORY_SKIP_PIPELINES",
+        // Not here: XIAOHU_NVIDIA_SHADOW_REPLACE / XIAOHU_FORCE_191ECAED. Every name of this list is
+        // hashed even when unset, so a new name changes the key on every PC and the launcher would
+        // say "shaders changed" to everyone after an update. Which build of that replacement is used
+        // already reaches the key through the replacement digest below.
     ];
     let normalized_skip: &[&str] = &[
         "XIAOHU_HW_RT",
@@ -233,7 +237,22 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
 pub fn run(jobs: Option<usize>, again: bool, used: bool, all: bool) -> Result<()> {
     let cache_dir = resolve_cache_dir()?;
     let shaders_dir = cache_dir.join("shaders");
-    let pipelines_dir = cache_dir.join("pipelines");
+    let env_pipes = std::env::var_os("XIAOHU_PIPELINE_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("VICTORY_PIPELINE_CACHE_DIR"));
+    let pipelines_dir = if let Some((dir, _)) =
+        xiaohu_core::config::pipelines_override(env_pipes.as_deref(), None)
+    {
+        xiaohu_core::config::cache_dir_at(&dir).unwrap_or_else(|e| {
+            tracing::warn!(
+                "pipeline cache: {} cannot be used ({e:#}); the cache's pipelines folder is used",
+                dir.display()
+            );
+            cache_dir.join("pipelines")
+        })
+    } else {
+        cache_dir.join("pipelines")
+    };
     let listed_file = pipelines_dir.join("created-pipelines.bin");
 
     let used_only = if all {
@@ -267,7 +286,7 @@ pub fn run(jobs: Option<usize>, again: bool, used: bool, all: bool) -> Result<()
         }
     }
 
-    xiaohu_hle::modules::d3d12x::use_shader_cache(shaders_dir);
+    xiaohu_hle::modules::d3d12x::use_shader_cache(shaders_dir, pipelines_dir.clone());
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 
     if !listed_file.is_file() {

@@ -1224,13 +1224,14 @@ fn alike_tracks_rmw_accumulators_and_16bit_partial_writes() {
 }
 
 #[test]
-fn alike_branches_around_returns_none_for_divergent_scalar_branch() {
+fn alike_branches_around_widens_maker_of_divergent_scalar_branch() {
     let _hw = HostWave::set(32);
     // Divergent `s_cbranch_execz` writes `s16 = 1` on its then-arm; the post-join
     // `s_cmp_eq_u32 s16, 1; s_cbranch_scc0 L_end` is therefore a divergent scalar
     // branch (`!al.together[b]`, `st.wave_any[b].is_none()`) enclosing a cross-lane
-    // `v_readlane_b32` block. `Alike::branches_around` MUST return `None` instead of
-    // silently leaving the divergent scalar branch unwidened.
+    // `v_readlane_b32` block. Maker-aware `Alike::branches_around` traces `s16` back
+    // to its maker inside `exec_br_block` so widening `exec_br_block` makes the
+    // scalar branch wave-uniform.
     let mut w = load_srv_uav();
     w.push(vop2(0x1A, 10, CONST_0 + 2, 0)); // v10 = tid * 4
     w.extend(buffer_load_dword(1, 10, 8)); // v1 = srv[tid] (divergent)
@@ -1291,7 +1292,7 @@ fn alike_branches_around_returns_none_for_divergent_scalar_branch() {
     assert!(!al.together[exec_br_block], "execz branch on v1 must be divergent");
     assert!(st.wave_any[exec_br_block].is_some(), "s_cbranch_execz is a wave_any branch");
     assert_eq!(
-        al.branches_around(&st, &[then_block]),
+        al.branches_around(&p, &st, &[then_block]),
         Some(vec![exec_br_block]),
         "divergent wave_any branch enclosing needs must still be returned"
     );
@@ -1302,9 +1303,22 @@ fn alike_branches_around_returns_none_for_divergent_scalar_branch() {
         "s_cbranch_scc0 on s_cmp_eq_u32 is NOT a wave_any branch"
     );
     assert_eq!(
-        al.branches_around(&st, &[need_block]),
-        None,
-        "divergent non-wave_any scalar branch enclosing needs MUST return None"
+        al.branches_around(&p, &st, &[need_block]),
+        Some(vec![exec_br_block]),
+        "divergent scalar branch enclosing needs must trace its maker back to exec_br_block"
+    );
+
+    let wide: std::collections::HashSet<usize> = [exec_br_block].into_iter().collect();
+    let st_wide = structure::structure_wide(&p, &wide).expect("structure_wide");
+    let al_wide = super::alike::find(&p, &st_wide, &[]).expect("alike::find widened");
+    assert!(
+        al_wide.together[scalar_br_block],
+        "widening exec_br_block makes the joined s16 scalar branch wave-uniform"
+    );
+    assert_eq!(
+        al_wide.branches_around(&p, &st_wide, &[need_block]),
+        Some(vec![]),
+        "no further branches need widening once exec_br_block is widened"
     );
 }
 

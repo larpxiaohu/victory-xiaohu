@@ -31,6 +31,7 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod taps;
 
 /// Whether PlayStation button prompts should be shown: honors
 /// `VICTORY_DUALSENSE_ICONS` / `VICTORY_DS5_ICONS` (`1`/`on`/`playstation`
@@ -44,6 +45,23 @@ pub fn playstation_pad_present() -> bool {
 /// connected over native HID right now (ignores `VICTORY_DUALSENSE_ICONS`).
 pub fn playstation_connected() -> bool {
     playstation::present()
+}
+
+/// Whether an XInput pad is connected in any of the four slots right now.
+/// Asked once at start for auto prompt selection when needed.
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..4u32).any(|slot| {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: room for the state.
+        unsafe { XInputGetState(slot, &mut state) == 0 }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn xinput_pad_present() -> bool {
+    false
 }
 
 /// Installs the DualSense adaptive-trigger hook when `VICTORY_DUALSENSE_TRIGGERS`
@@ -200,8 +218,7 @@ impl Packets {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
-            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
-            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+            stats::host_packet(slot, steps);
         }
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
@@ -392,7 +409,12 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    let raw_vks: Vec<u8> = if menu::is_open() {
+        keys.iter().map(|k| k.virtual_key).collect()
+    } else {
+        Vec::new()
+    };
+    if menu::input_with_keys(held, anything, &raw_vks) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -599,6 +621,7 @@ struct Slot {
 
 struct State {
     slots: [Slot; DEVICES],
+    taps: [taps::Taps; FALLBACK + 1],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -664,6 +687,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
+                taps: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -824,21 +848,26 @@ impl State {
         } else {
             keys
         };
+        let capture = !muted && mouse::mnk_enabled() && mouse::mouse_captured();
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(typed, merged);
+            let typed_tapped = self.taps[FALLBACK].poll(typed, capture, now);
             for slot in 0..PADS {
+                let _ = self.taps[slot].poll(PadState::default(), false, now);
                 self.update(devices, slot, None, now, &mut events);
             }
+            let pad = pads.into_iter().flatten().fold(typed_tapped, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
-            let pad = pad.map(|p| merged(p, typed));
+            let tapped = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let pad = pad.map(|p| merged(p, tapped));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then_some(Value::Pad(typed));
+        let fb_tapped = self.taps[FALLBACK].poll(typed, capture && !any_pad, now);
+        let fallback = (!any_pad).then_some(Value::Pad(fb_tapped));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(title_keys)), now, &mut events);
         events
@@ -859,7 +888,8 @@ impl State {
         {
             return false;
         }
-        let fb = sample_fb();
+        let capture = mouse::mnk_enabled() && mouse::mouse_captured();
+        let fb = self.taps[FALLBACK].poll(sample_fb(), capture, ts);
         let pad = if one_pad {
             self.last_pads.into_iter().flatten().fold(fb, merged)
         } else {
@@ -1040,7 +1070,22 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
-    hand(out, found)
+    let seen = if mouse::mnk_enabled() {
+        found.and_then(|r| match r.value {
+            Value::Pad(p) => Some((hub.index(r.device)?, p)),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let result = hand(out, found);
+    if result == S_OK
+        && let Some((slot, pad)) = seen
+        && slot <= FALLBACK
+    {
+        state.taps[slot].read(pad);
+    }
+    result
 }
 
 /// Counts what a reading call on `device` answers (`stats`).

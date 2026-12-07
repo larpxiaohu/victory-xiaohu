@@ -72,7 +72,6 @@ pub struct FrameMeta {
     pub start: usize,
     pub next: Option<usize>,
 }
-
 /// One frame's bits gathered out of its packets.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -485,56 +484,6 @@ fn log2(v: usize) -> u32 {
 
 // The inverse transform.
 
-#[inline]
-fn imdct_half_inner(
-    input: &[f32],
-    out: &mut [f32],
-    scale: f32,
-    rotations: &Rotations,
-    re: &mut [f64],
-    im: &mut [f64],
-) {
-    let n = input.len();
-    // Pre-rotation, each point stored at its bit-reversed place, which is
-    // where the FFT's input permutation would move it.
-    let pre = rotations
-        .pre_re
-        .iter()
-        .zip(&rotations.pre_im)
-        .zip(&rotations.reversed);
-    for (k, ((&c, &s), &to)) in pre.enumerate() {
-        let (a, b) = (input[2 * k] as f64, input[n - 1 - 2 * k] as f64);
-        re[to as usize] = a * c - b * s;
-        im[to as usize] = a * s + b * c;
-    }
-    rotations.butterflies(re, im);
-    let post = rotations.post_re.iter().zip(&rotations.post_im);
-    for (k, ((&re, &im), (&c, &s))) in re.iter().zip(im.iter()).zip(post).enumerate() {
-        let (wr, wi) = (re * c - im * s, re * s + im * c);
-        // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
-        out[n - 1 - 2 * k] = (wr as f32) * scale;
-        out[2 * k] = -(wi as f32) * scale;
-    }
-}
-
-/// Cold fallback for synthetic transform sizes larger than [`FRAME_SAMPLES`].
-#[cold]
-#[inline(never)]
-fn imdct_half_large(input: &[f32], out: &mut [f32], scale: f32) {
-    let n = input.len();
-    let m = n / 2;
-    let built = Rotations::new(n);
-    if m <= 1024 {
-        let mut re = [0f64; 1024];
-        let mut im = [0f64; 1024];
-        imdct_half_inner(input, out, scale, &built, &mut re[..m], &mut im[..m]);
-    } else {
-        let mut re = vec![0f64; m];
-        let mut im = vec![0f64; m];
-        imdct_half_inner(input, out, scale, &built, &mut re, &mut im);
-    }
-}
-
 /// Half-length inverse MDCT as FFmpeg defines it (`av_tx` MDCT, inverse):
 /// `n` coefficients to the middle `n` samples of the 2n-sample window,
 /// negated and scaled by `scale`. Computed as a DCT-IV through an
@@ -544,20 +493,117 @@ fn imdct_half_large(input: &[f32], out: &mut [f32], scale: f32) {
 /// a subframe costs no sines or cosines and no allocation.
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
-    let m = n / 2;
-    if m > FRAME_SAMPLES / 2 {
-        imdct_half_large(input, out, scale);
+    if n < 2 {
         return;
     }
-    let mut re = [0f64; FRAME_SAMPLES / 2];
-    let mut im = [0f64; FRAME_SAMPLES / 2];
-    match rotations().get(log2(n).wrapping_sub(7) as usize) {
-        Some(r) if r.pre_re.len() == m => {
-            imdct_half_inner(input, out, scale, r, &mut re[..m], &mut im[..m]);
-        }
+    let m = n / 2;
+    let built;
+    let rotations = match rotations().get(log2(n).wrapping_sub(7) as usize) {
+        Some(r) if r.pre_re.len() == m => r,
         _ => {
-            let built = Rotations::new(n);
-            imdct_half_inner(input, out, scale, &built, &mut re[..m], &mut im[..m]);
+            built = Rotations::new(n);
+            &built
+        }
+    };
+    match m {
+        64 => {
+            let (mut re, mut im) = ([0f64; 64], [0f64; 64]);
+            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+        }
+        128 => {
+            let (mut re, mut im) = ([0f64; 128], [0f64; 128]);
+            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+        }
+        256 => {
+            let (mut re, mut im) = ([0f64; 256], [0f64; 256]);
+            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+        }
+        _ => imdct_half_heap(input, out, scale, rotations, m),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn imdct_half_heap(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    rotations: &Rotations,
+    m: usize,
+) {
+    let mut re = vec![0f64; m];
+    let mut im = vec![0f64; m];
+    imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+}
+
+#[inline(always)]
+fn imdct_half_inner(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    rotations: &Rotations,
+    re: &mut [f64],
+    im: &mut [f64],
+) {
+    let m = re.len();
+    let n = m * 2;
+    let input = &input[..n];
+    let out = &mut out[..n];
+    let im = &mut im[..m];
+    // Pre-rotation, each point stored at its bit-reversed place, which is
+    // where the FFT's input permutation would move it.
+    let pre = rotations
+        .pre_re
+        .iter()
+        .zip(&rotations.pre_im)
+        .zip(&rotations.reversed);
+    for ((front, back), ((&c, &s), &to)) in input
+        .chunks_exact(2)
+        .zip(input.chunks_exact(2).rev())
+        .zip(pre)
+    {
+        let (a, b) = (front[0] as f64, back[1] as f64);
+        let to = to as usize;
+        re[to] = a * c - b * s;
+        im[to] = a * s + b * c;
+    }
+    rotations.butterflies(re, im);
+    if m.is_multiple_of(2) {
+        let half = m / 2;
+        let (out_lo, out_hi) = out.split_at_mut(m);
+        let (re0, re1) = re.split_at(half);
+        let (im0, im1) = im.split_at(half);
+        let (pr0, pr1) = rotations.post_re[..m].split_at(half);
+        let (pi0, pi1) = rotations.post_im[..m].split_at(half);
+        for ((((lo, hi), (&re_k, &im_k)), &c), &s) in out_lo
+            .chunks_exact_mut(2)
+            .zip(out_hi.chunks_exact_mut(2).rev())
+            .zip(re0.iter().zip(im0))
+            .zip(pr0)
+            .zip(pi0)
+        {
+            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
+            // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
+            hi[1] = (wr as f32) * scale;
+            lo[0] = -(wi as f32) * scale;
+        }
+        for ((((hi, lo), (&re_k, &im_k)), &c), &s) in out_hi
+            .chunks_exact_mut(2)
+            .zip(out_lo.chunks_exact_mut(2).rev())
+            .zip(re1.iter().zip(im1))
+            .zip(pr1)
+            .zip(pi1)
+        {
+            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
+            lo[1] = (wr as f32) * scale;
+            hi[0] = -(wi as f32) * scale;
+        }
+    } else {
+        let post = rotations.post_re.iter().zip(&rotations.post_im);
+        for (k, ((&re_k, &im_k), (&c, &s))) in re.iter().zip(im.iter()).zip(post).enumerate() {
+            let (wr, wi) = (re_k * c - im_k * s, re_k * s + im_k * c);
+            out[n - 1 - 2 * k] = (wr as f32) * scale;
+            out[2 * k] = -(wi as f32) * scale;
         }
     }
 }
@@ -639,17 +685,48 @@ impl Rotations {
     /// (`exp(-2πi nk/N)`) on points already in bit-reversed order.
     fn butterflies(&self, re: &mut [f64], im: &mut [f64]) {
         let m = re.len().min(im.len());
-        let mut len = 2;
+        if m < 2 {
+            return;
+        }
+        let re = &mut re[..m];
+        let im = &mut im[..m];
+        // Stage len = 2 (half = 1): twiddle is (1.0, 0.0).
+        for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
+            let (ar, br) = (rc[0], rc[1]);
+            let (ai, bi) = (ic[0], ic[1]);
+            rc[0] = ar + br;
+            rc[1] = ar - br;
+            ic[0] = ai + bi;
+            ic[1] = ai - bi;
+        }
+        let mut len = 4;
+        if len <= m {
+            // Stage len = 4 (half = 2): two butterflies per block.
+            let (cr0, ci0) = (self.twiddle_re[1], self.twiddle_im[1]);
+            let (cr1, ci1) = (self.twiddle_re[2], self.twiddle_im[2]);
+            for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+                let (tr0, ti0) = (rc[2] * cr0 - ic[2] * ci0, rc[2] * ci0 + ic[2] * cr0);
+                let (tr1, ti1) = (rc[3] * cr1 - ic[3] * ci1, rc[3] * ci1 + ic[3] * cr1);
+                let (ar0, ai0) = (rc[0], ic[0]);
+                let (ar1, ai1) = (rc[1], ic[1]);
+                rc[0] = ar0 + tr0;
+                ic[0] = ai0 + ti0;
+                rc[2] = ar0 - tr0;
+                ic[2] = ai0 - ti0;
+                rc[1] = ar1 + tr1;
+                ic[1] = ai1 + ti1;
+                rc[3] = ar1 - tr1;
+                ic[3] = ai1 - ti1;
+            }
+            len = 8;
+        }
         while len <= m {
             let half = len / 2;
             let wr = &self.twiddle_re[half - 1..][..half];
             let wi = &self.twiddle_im[half - 1..][..half];
-            let blocks = re[..m]
-                .chunks_exact_mut(len)
-                .zip(im[..m].chunks_exact_mut(len));
-            for (re, im) in blocks {
-                let (are, bre) = re.split_at_mut(half);
-                let (aim, bim) = im.split_at_mut(half);
+            for (rc, ic) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (are, bre) = rc.split_at_mut(half);
+                let (aim, bim) = ic.split_at_mut(half);
                 butterfly_block(are, aim, bre, bim, wr, wi);
             }
             len <<= 1;
@@ -667,15 +744,28 @@ fn butterfly_block(
     wr: &[f64],
     wi: &[f64],
 ) {
-    let lanes = are
-        .iter_mut()
-        .zip(aim)
-        .zip(bre.iter_mut().zip(bim))
-        .zip(wr.iter().zip(wi));
-    for (((ar, ai), (br, bi)), (&cr, &ci)) in lanes {
-        let (tr, ti) = (*br * cr - *bi * ci, *br * ci + *bi * cr);
-        (*br, *bi) = (*ar - tr, *ai - ti);
-        (*ar, *ai) = (*ar + tr, *ai + ti);
+    let len = are
+        .len()
+        .min(aim.len())
+        .min(bre.len())
+        .min(bim.len())
+        .min(wr.len())
+        .min(wi.len());
+    let are = &mut are[..len];
+    let aim = &mut aim[..len];
+    let bre = &mut bre[..len];
+    let bim = &mut bim[..len];
+    let wr = &wr[..len];
+    let wi = &wi[..len];
+    for k in 0..len {
+        let (ar, ai) = (are[k], aim[k]);
+        let (br, bi) = (bre[k], bim[k]);
+        let (cr, ci) = (wr[k], wi[k]);
+        let (tr, ti) = (br * cr - bi * ci, br * ci + bi * cr);
+        bre[k] = ar - tr;
+        bim[k] = ai - ti;
+        are[k] = ar + tr;
+        aim[k] = ai + ti;
     }
 }
 
@@ -1433,12 +1523,17 @@ fn windows() -> &'static [Vec<f32>; 3] {
 /// the previous block's tail, the second half the current block's head.
 fn window_overlap(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
-    for k in 0..len {
-        let (i, j) = (k, 2 * len - 1 - k);
-        let (s0, s1) = (block[i], block[2 * len - 1 - k]);
-        let (wi, wj) = (window[i], window[j]);
-        block[i] = s0 * wj - s1 * wi;
-        block[j] = s0 * wi + s1 * wj;
+    let (b0, b1) = block[..len * 2].split_at_mut(len);
+    let (w0, w1) = window[..len * 2].split_at(len);
+    for (((s0, s1), &wi), &wj) in b0
+        .iter_mut()
+        .zip(b1.iter_mut().rev())
+        .zip(w0.iter())
+        .zip(w1.iter().rev())
+    {
+        let (a, b) = (*s0, *s1);
+        *s0 = a * wj - b * wi;
+        *s1 = a * wi + b * wj;
     }
 }
 
@@ -2314,7 +2409,6 @@ mod tests {
             assert!(errors == 0 && snr > 40.0);
         }
     }
-
     #[test]
     fn read_frame_into_reuses_buffer_and_matches_read_frame() {
         let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
@@ -2348,5 +2442,97 @@ mod tests {
         assert!(read_frame_into(&stream, stream.len() * 8, &mut scratch).is_none());
         assert!(scratch.is_empty());
         assert_eq!(scratch.capacity(), initial_cap);
+    }
+
+    #[test]
+    fn read_frame_into_reserves_need_before_reading_bytes() {
+        // Truncated buffer with a valid 512-bit (64-byte) frame header at bit 32:
+        // byte reading fails before pushing all 64 bytes, so `scratch.capacity() >= 64`
+        // proves `read_frame_into` reserved `need` up front rather than `need - cap`.
+        let mut truncated = vec![0u8; 8];
+        put_bits(&mut truncated, HEADER_BITS, LENGTH_BITS, 512);
+        let need = 512usize.div_ceil(8);
+        let mut scratch = vec![0x5Au8; 40];
+        let cap = scratch.capacity();
+        assert!(cap > 0 && cap < need && need - cap < cap);
+        assert!(read_frame_into(&truncated, HEADER_BITS, &mut scratch).is_none());
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= need);
+
+        // Verify a valid 512-bit (64-byte) frame starting from cap=40 < need=64.
+        let mut data = vec![0u8; PACKET_BYTES];
+        put_bits(&mut data, 0, 32, 1 << 26);
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 512);
+        data[6..68].fill(0x5A);
+        let mut scratch = Vec::with_capacity(40);
+        let cap = scratch.capacity();
+        assert!(cap > 0 && cap < need && need - cap < cap);
+        let meta = read_frame_into(&data, HEADER_BITS, &mut scratch).unwrap();
+        let frame = read_frame(&data, HEADER_BITS).unwrap();
+        assert_eq!((meta.bits, meta.start, meta.next), (frame.bits, frame.start, frame.next));
+        assert_eq!(scratch, frame.data);
+        assert!(scratch.capacity() >= need);
+    }
+
+    #[test]
+    fn bad_frame_in_later_subframe_outputs_silence() {
+        let c = codes();
+        let mut frame = vec![0u8; 64];
+        let mut bw = 0usize;
+        let put_at = |buf: &mut [u8], pos: &mut usize, bits: u32, n: u32| {
+            set_bits(buf, *pos, n, bits);
+            *pos += n as usize;
+        };
+        put_at(&mut frame, &mut bw, 0, LENGTH_BITS);
+        put_at(&mut frame, &mut bw, 1, 1); // fixed
+        put_at(&mut frame, &mut bw, 1, 1);
+        put_at(&mut frame, &mut bw, 0, 1); // subframe 0 = 256 samples
+        put_at(&mut frame, &mut bw, 1, 1);
+        put_at(&mut frame, &mut bw, 0, 1); // subframe 1 = 256 samples
+        put_at(&mut frame, &mut bw, 0, 8); // drc
+        put_at(&mut frame, &mut bw, 0, 1); // trim
+        // Subframe 0: valid 256-sample subframe with a non-zero coefficient so
+        // `window_overlap` writes non-zero samples into `ch[0].out[..FRAME_SAMPLES / 2]`.
+        put_at(&mut frame, &mut bw, 0, 1); // ext fill
+        put_at(&mut frame, &mut bw, 0, 1); // reserved = 0
+        put_at(&mut frame, &mut bw, 1, 1); // transmit_coefs = true
+        put_at(&mut frame, &mut bw, 1, 1); // transmit_num_vec_coeffs = true
+        let vec_bits = log2(256usize.div_ceil(4)) + 1;
+        put_at(&mut frame, &mut bw, 0, vec_bits); // num_vec_coeffs = 0
+        put_at(&mut frame, &mut bw, 20, 6); // quant_step delta = +20
+        let mut dec = Decoder::new(1, 48_000);
+        let bands = dec.num_sfb[1];
+        put_at(&mut frame, &mut bw, 0, 2); // sf step = 1
+        put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32); // all deltas = 0
+        let &(c0_nz, c0_nz_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 2).unwrap();
+        let &(c0_end, c0_end_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 1).unwrap();
+        put_at(&mut frame, &mut bw, 0, 1); // table = 0
+        put_at(&mut frame, &mut bw, c0_nz >> (32 - c0_nz_len), c0_nz_len as u32);
+        put_at(&mut frame, &mut bw, 1, 1); // positive sign
+        put_at(&mut frame, &mut bw, c0_end >> (32 - c0_end_len), c0_end_len as u32);
+        // Subframe 1: fail on the reserved bit after subframe 0 already ran.
+        put_at(&mut frame, &mut bw, 0, 1); // ext fill
+        put_at(&mut frame, &mut bw, 1, 1); // reserved = 1 -> Err("reserved bit")
+        let total_bits = bw + 8;
+        set_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);
+
+        let mut out = Vec::new();
+        assert!(dec.decode(&frame, total_bits, &mut out).is_err());
+        assert_eq!((dec.ch[0].cur_subframe, dec.ch[0].prev_block_len), (1, 256));
+        assert_eq!(out.len(), FRAME_SAMPLES);
+        assert!(out.iter().all(|&s| s == 0));
+
+        out.clear();
+        dec.flush(&mut out);
+        assert_eq!(out.len(), FRAME_SAMPLES / 2);
+        assert!(out.iter().all(|&s| s == 0));
+
+        // Even with non-zero prior overlap, a failing frame clears the whole channel output.
+        let mut dec = Decoder::new(1, 48_000);
+        dec.ch[0].out[..FRAME_SAMPLES / 2].fill(0.25);
+        out.clear();
+        assert!(dec.decode(&frame, total_bits, &mut out).is_err());
+        assert_eq!(out.len(), FRAME_SAMPLES);
+        assert!(out.iter().all(|&s| s == 0));
     }
 }

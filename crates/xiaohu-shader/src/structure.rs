@@ -87,8 +87,12 @@ impl Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// Intrusive hash-chain next pointer per node (`u32::MAX` = end).
+    next: Vec<u32>,
+    /// Power-of-two bucket heads into [`Self::nodes`] (`u32::MAX` = empty).
+    buckets: Vec<u32>,
+    /// Direct-mapped CUDD-style `ite(f, g, h) -> r` cache (power-of-two length).
+    ite_cache: Vec<(Bool, Bool, Bool, Bool)>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -110,6 +114,26 @@ pub struct Meets {
     none: Set<Box<[u32]>>,
 }
 
+const ITE_EMPTY: (Bool, Bool, Bool, Bool) = (Bool(u32::MAX), Bool(0), Bool(0), Bool(0));
+const ITE_INIT_LEN: usize = 1 << 11; // 2048 slots (32 KiB)
+const ITE_MAX_LEN: usize = 1 << 19;  // 524288 slots (8 MiB)
+
+#[inline]
+fn hash_node(v: u32, lo: Bool, hi: Bool) -> usize {
+    let mut h = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (lo.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (hi.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (h ^ (h >> 31)) as usize
+}
+
+#[inline]
+fn hash_ite(f: Bool, g: Bool, h: Bool) -> usize {
+    let mut x = (f.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= (g.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= (h.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as usize
+}
+
 impl Bools {
     fn new() -> Self {
         Bools {
@@ -117,13 +141,29 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
-            memo: Map::default(),
+            next: vec![u32::MAX, u32::MAX],
+            buckets: vec![u32::MAX; 256],
+            ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
         }
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.nodes.push((TERMINAL, Bool::FALSE, Bool::FALSE));
+        self.nodes.push((TERMINAL, Bool::TRUE, Bool::TRUE));
+        self.next.clear();
+        self.next.push(u32::MAX);
+        self.next.push(u32::MAX);
+        self.buckets.fill(u32::MAX);
+        self.ite_cache.fill(ITE_EMPTY);
+        self.atoms.clear();
+        self.born.clear();
+        self.ids.clear();
+        self.overflow = false;
     }
 
     /// An empty table that has a variable for each atom of `self`, a later atom nearer
@@ -140,8 +180,9 @@ impl Bools {
     fn same_nodes(&self) -> Self {
         Bools {
             nodes: self.nodes.clone(),
-            unique: self.unique.clone(),
-            memo: Map::default(),
+            next: self.next.clone(),
+            buckets: self.buckets.clone(),
+            ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
@@ -183,16 +224,6 @@ impl Bools {
         vars.into_iter().map(|v| self.atoms[v as usize]).collect()
     }
 
-    fn clear(&mut self) {
-        self.nodes.truncate(2);
-        self.unique.clear();
-        self.memo.clear();
-        self.atoms.clear();
-        self.born.clear();
-        self.ids.clear();
-        self.overflow = false;
-    }
-
     fn vars(&self, b: Bool) -> Vec<u32> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
@@ -227,22 +258,52 @@ impl Bools {
         self.mk(v, Bool::FALSE, Bool::TRUE)
     }
 
+    fn grow_buckets(&mut self) {
+        let new_len = self.buckets.len() * 2;
+        self.buckets.clear();
+        self.buckets.resize(new_len, u32::MAX);
+        let mask = new_len - 1;
+        for idx in 2..self.nodes.len() {
+            let (v, lo, hi) = self.nodes[idx];
+            let b = hash_node(v, lo, hi) & mask;
+            self.next[idx] = self.buckets[b];
+            self.buckets[b] = idx as u32;
+        }
+        if self.ite_cache.len() < ITE_MAX_LEN && self.nodes.len() > self.ite_cache.len() / 2 {
+            let new_ite = (self.ite_cache.len() * 2).min(ITE_MAX_LEN);
+            self.ite_cache.clear();
+            self.ite_cache.resize(new_ite, ITE_EMPTY);
+        }
+    }
+
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+        let h = hash_node(v, lo, hi);
+        let mask = self.buckets.len() - 1;
+        let mut cur = self.buckets[h & mask];
+        while cur != u32::MAX {
+            let entry = self.nodes[cur as usize];
+            if entry.0 == v && entry.1 == lo && entry.2 == hi {
+                return Bool(cur);
+            }
+            cur = self.next[cur as usize];
         }
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
         }
-        let b = Bool(self.nodes.len() as u32);
+        if self.nodes.len() > self.buckets.len() {
+            self.grow_buckets();
+        }
+        let idx = self.nodes.len() as u32;
+        let b = h & (self.buckets.len() - 1);
         self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
-        b
+        self.next.push(self.buckets[b]);
+        self.buckets[b] = idx;
+        Bool(idx)
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -263,8 +324,10 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+        let slot_idx = hash_ite(f, g, h) & (self.ite_cache.len() - 1);
+        let cached = self.ite_cache[slot_idx];
+        if cached.0 == f && cached.1 == g && cached.2 == h {
+            return cached.3;
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
@@ -272,7 +335,8 @@ impl Bools {
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
-        self.memo.insert((f, g, h), r);
+        let idx = hash_ite(f, g, h) & (self.ite_cache.len() - 1);
+        self.ite_cache[idx] = (f, g, h, r);
         r
     }
 
@@ -682,6 +746,11 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
     let _zone = xiaohu_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
     l.wide = wide.iter().copied().collect();
+    for &b in wide {
+        if let Some(slot) = l.wide_bits.get_mut(b) {
+            *slot = true;
+        }
+    }
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -743,6 +812,8 @@ struct Lanes<'a> {
     active: Set<Value>,
     /// See [`Structured::wide`].
     wide: Set<usize>,
+    /// Dense O(1) lookup mirror of [`Self::wide`] for [`Self::edge`].
+    wide_bits: Vec<bool>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: Set<Value>,
@@ -845,6 +916,7 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: Set::default(),
             wide: Set::default(),
+            wide_bits: vec![false; blocks.len()],
             scc_every: Set::default(),
             wave_any: vec![None; blocks.len()],
             left: vec![None; blocks.len()],
@@ -952,7 +1024,7 @@ impl<'a> Lanes<'a> {
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
-        if self.wide.contains(&q) {
+        if self.wide_bits.get(q).copied().unwrap_or(false) {
             // the wave's decision: it says nothing about this lane's own bit
             return c;
         }
@@ -1058,10 +1130,12 @@ impl<'a> Lanes<'a> {
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
+        let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
         let guards = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| {
+                let cn = cond[n];
                 block
                     .insts
                     .iter()
@@ -1071,12 +1145,18 @@ impl<'a> Lanes<'a> {
                         | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
                             None
                         }
-                        (&Some(e), _) if b.implies(cond[n], e) => None,
-                        (&Some(e), _) => Some(b.given(e, cond[n], &mut memo)),
+                        (&Some(e), _) => *gcache.entry((e, cn)).or_insert_with(|| {
+                            if b.implies(cn, e) {
+                                None
+                            } else {
+                                Some(b.given(e, cn, &mut memo))
+                            }
+                        }),
                     })
                     .collect()
             })
             .collect();
+        let mut when_cache: Map<(Bool, Bool), Bool> = Map::default();
         let exits = blocks
             .iter()
             .enumerate()
@@ -1084,11 +1164,18 @@ impl<'a> Lanes<'a> {
                 Exit::Jump(t) => LaneExit::Jump(t),
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
-                Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n], &mut memo),
-                    taken,
-                    not_taken,
-                },
+                Exit::Branch { taken, not_taken } => {
+                    let w = self.when[n].unwrap_or(Bool::FALSE);
+                    let cn = cond[n];
+                    let when = *when_cache
+                        .entry((w, cn))
+                        .or_insert_with(|| b.given(w, cn, &mut memo));
+                    LaneExit::Branch {
+                        when,
+                        taken,
+                        not_taken,
+                    }
+                }
             })
             .collect();
         if self.b.overflow {
@@ -1725,27 +1812,42 @@ impl<'a> Lanes<'a> {
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
         let n = self.p.blocks.len();
         let mut cond = vec![Bool::FALSE; n];
+        let mut changed_at = vec![0u32; n];
+        let mut done_at = vec![0u32; n];
+        let mut stamp = 1u32;
         if let Some(&entry) = self.order.first() {
             cond[entry] = Bool::TRUE;
+            changed_at[entry] = stamp;
         }
-        let mut forget_memo = Map::default();
+        let mut forget_cache: Map<(Bool, usize), Bool> = Map::default();
+        let mut forget_memo: Map<Bool, Bool> = Map::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
                 let s = self.order[i];
+                let d = done_at[s];
+                if d != 0 && self.incoming[s].iter().all(|&(q, _)| changed_at[q] < d) {
+                    continue;
+                }
                 let mut c = Bool::FALSE;
                 for k in 0..self.incoming[s].len() {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        forget_memo.clear();
-                        e = self.b.forget(e, i, &mut forget_memo);
+                        e = *forget_cache.entry((e, i)).or_insert_with(|| {
+                            forget_memo.clear();
+                            self.b.forget(e, i, &mut forget_memo)
+                        });
                     }
                     c = self.b.or(c, e);
                 }
+                stamp = stamp.wrapping_add(1);
+                done_at[s] = stamp;
                 if c != cond[s] {
                     cond[s] = c;
                     changed = true;
+                    stamp = stamp.wrapping_add(1);
+                    changed_at[s] = stamp;
                 }
             }
             if self.b.overflow {

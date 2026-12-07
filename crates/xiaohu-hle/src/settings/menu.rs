@@ -7,6 +7,7 @@
 //! Rendered by `xiaohu_gpu::overlay` as a translucent obsidian + warm amber
 //! glass panel with glowing toggle switches and crisp GDI typography.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use xiaohu_game::settings::{Page, Target, When};
@@ -39,6 +40,8 @@ const PAGE_COUNT: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
+    PerformancePreset,
+    ControlsEditor,
     SaveAndRestart,
     ExitGame,
     PreloadShaders,
@@ -70,6 +73,20 @@ struct ImportPicker {
 }
 
 #[derive(Default)]
+struct ControlsEditor {
+    cursor: usize,
+    top: usize,
+    /// When `Some(ctrl_idx)`, waiting for next key/mouse press to rebind `CONTROLS[ctrl_idx]`.
+    capturing: Option<usize>,
+    /// VKs held when capture began (ignored until released so Enter doesn't immediately rebind).
+    capture_ignore: Vec<u8>,
+    confirm_reset: bool,
+}
+
+/// Number of top-level option rows in [`ControlsEditor`] before `mouse::CONTROLS`.
+const CTRL_OPT_ROWS: usize = 8;
+
+#[derive(Default)]
 pub(super) struct Menu {
     open: bool,
     /// 0 = Xiaohu curated F1 page, 1 = Picture (all Xiaohu Picture opts), 2 = Untested.
@@ -82,6 +99,10 @@ pub(super) struct Menu {
     confirm_action: Option<Action>,
     /// Active Save Import picker sub-screen, if opened.
     import_picker: Option<ImportPicker>,
+    /// Active live M&K Controls editor sub-screen, if opened.
+    controls_editor: Option<ControlsEditor>,
+    /// Raw virtual keys held on the previous poll (for edge detection in ControlsEditor).
+    prev_vks: Vec<u8>,
     held: u32,
     repeat: Option<(u32, Instant)>,
     swallow: bool,
@@ -121,6 +142,7 @@ fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
             push_extra(&mut out, "ray_tracing");
             push_opt(&mut out, "exposure");
             push_opt(&mut out, "texture_detail");
+            out.push(Entry::Action(Action::PerformancePreset));
 
             out.push(Entry::Section("menu.section.framegen"));
             push_opt(&mut out, "frame_generation");
@@ -129,6 +151,7 @@ fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
             push_opt(&mut out, "frame_rate");
 
             out.push(Entry::Section("menu.section.display"));
+            push_extra(&mut out, "display_mode");
             push_extra(&mut out, "fps_pill");
             push_extra(&mut out, "perf_panel");
             push_opt(&mut out, "first_person");
@@ -136,6 +159,7 @@ fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
 
             out.push(Entry::Section("menu.section.controls"));
             push_extra(&mut out, "mnk_mode");
+            out.push(Entry::Action(Action::ControlsEditor));
             push_extra(&mut out, "ds5_icons");
             push_extra(&mut out, "ds5_triggers");
 
@@ -177,18 +201,27 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
+/// Lock-free mirror of `State.menu.open` so high-rate raw-input, window-proc,
+/// `GetCurrentReading`, and camera-hook threads never contend on `STATE`.
+static OPEN: AtomicBool = AtomicBool::new(false);
+
 /// Whether the menu is currently shown.
 pub fn is_open() -> bool {
-    state().as_ref().is_some_and(|s| s.menu.open)
+    OPEN.load(Ordering::Relaxed)
 }
 
 pub fn input(held: u32, anything: bool) -> bool {
+    input_with_keys(held, anything, &[])
+}
+
+pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -202,18 +235,60 @@ pub fn input(held: u32, anything: bool) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            OPEN.store(true, Ordering::Release);
             s.menu.swallow = false;
             show(s);
         }
         return true;
     }
     if !s.menu.open {
+        if !s.menu.prev_vks.is_empty() {
+            s.menu.prev_vks.clear();
+        }
         if s.menu.swallow && anything {
             return true;
         }
         s.menu.swallow = false;
         return false;
     }
+
+    let newly_pressed_vks: Vec<u8> = if s.menu.controls_editor.is_some() {
+        let newly = raw_vks
+            .iter()
+            .copied()
+            .filter(|vk| !s.menu.prev_vks.contains(vk))
+            .collect();
+        s.menu.prev_vks.clear();
+        s.menu.prev_vks.extend_from_slice(raw_vks);
+        newly
+    } else {
+        if !s.menu.prev_vks.is_empty() {
+            s.menu.prev_vks.clear();
+        }
+        Vec::new()
+    };
+
+    // Handle live key/mouse rebind capture before normal navigation.
+    if s.menu
+        .controls_editor
+        .as_ref()
+        .is_some_and(|e| e.capturing.is_some())
+    {
+        if poll_controls_capture(s, raw_vks, &newly_pressed_vks) {
+            show(s);
+        }
+        return true;
+    }
+
+    // Backspace/Delete on a binding row inside ControlsEditor clears that binding.
+    if s.menu.controls_editor.is_some()
+        && newly_pressed_vks.iter().any(|&vk| vk == 0x2E /* Del */ || vk == 0x08 /* Backspace */)
+        && try_clear_selected_control(s)
+    {
+        show(s);
+        return true;
+    }
+
     let now = Instant::now();
     let mut act = pressed;
     match s.menu.repeat {
@@ -238,9 +313,13 @@ pub fn input(held: u32, anything: bool) -> bool {
 }
 
 fn close(s: &mut State) {
+    crate::modules::gameinput::mouse::set_capturing_rebind(false);
     s.menu.open = false;
+    OPEN.store(false, Ordering::Release);
     s.menu.confirm_action = None;
     s.menu.import_picker = None;
+    s.menu.controls_editor = None;
+    s.menu.prev_vks.clear();
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = true;
@@ -258,6 +337,265 @@ fn keep_in_view(entries: &[Entry], flat_idx: usize, top: &mut usize) {
         *top = anchor;
     } else if flat_idx >= *top + VISIBLE {
         *top = flat_idx + 1 - VISIBLE;
+    }
+}
+
+fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]) -> bool {
+    use crate::modules::gameinput::mouse;
+    let Some(ed) = s.menu.controls_editor.as_mut() else {
+        return false;
+    };
+    let Some(ctrl_idx) = ed.capturing else {
+        return false;
+    };
+    // Drop ignored keys once released.
+    ed.capture_ignore.retain(|vk| raw_vks.contains(vk));
+
+    if let Some(mouse_vk) = mouse::take_rebind_mouse_vk() {
+        mouse::set_capturing_rebind(false);
+        ed.capturing = None;
+        let meta = &mouse::CONTROLS[ctrl_idx];
+        match mouse::rebind_control(meta.key, mouse_vk) {
+            Ok((name, path)) => {
+                s.menu.note = Some(format!(
+                    "{} -> {} (saved to {})",
+                    meta.label,
+                    name,
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini")
+                ));
+            }
+            Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+        }
+        return true;
+    }
+
+    for &vk in newly_pressed_vks {
+        if ed.capture_ignore.contains(&vk)
+            || matches!(vk, 0x70 /* F1 */ | 0x76 /* F7 */ | 0x78 /* F9 */ | 0x79 /* F10 */)
+        {
+            continue;
+        }
+        mouse::set_capturing_rebind(false);
+        ed.capturing = None;
+        if vk == 0x1B /* Esc */ {
+            s.menu.note = Some("Rebind cancelled.".to_owned());
+            return true;
+        }
+        let meta = &mouse::CONTROLS[ctrl_idx];
+        match mouse::rebind_control(meta.key, vk) {
+            Ok((name, path)) => {
+                s.menu.note = Some(format!(
+                    "{} -> {} (saved to {})",
+                    meta.label,
+                    name,
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini")
+                ));
+            }
+            Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+        }
+        return true;
+    }
+    false
+}
+
+fn try_clear_selected_control(s: &mut State) -> bool {
+    use crate::modules::gameinput::mouse;
+    let Some(ed) = s.menu.controls_editor.as_ref() else {
+        return false;
+    };
+    let ctrl_start = CTRL_OPT_ROWS;
+    let ctrl_end = ctrl_start + mouse::CONTROLS.len();
+    if !(ctrl_start..ctrl_end).contains(&ed.cursor) {
+        return false;
+    }
+    let meta = &mouse::CONTROLS[ed.cursor - ctrl_start];
+    match mouse::clear_control(meta.key) {
+        Ok(path) => {
+            s.menu.note = Some(format!(
+                "{} cleared (saved to {})",
+                meta.label,
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini")
+            ));
+        }
+        Err(e) => s.menu.note = Some(format!("Clear failed: {e}")),
+    }
+    true
+}
+
+fn act_on_controls_editor(s: &mut State, act: u32) {
+    use crate::modules::gameinput::mouse::{self, AutoCenterMode, Profile};
+    let Some(ed) = s.menu.controls_editor.as_mut() else {
+        return;
+    };
+    let ctrl_count = mouse::CONTROLS.len();
+    let reset_row = CTRL_OPT_ROWS + ctrl_count;
+    let back_row = reset_row + 1;
+    let total = back_row + 1;
+    let slots = VISIBLE.saturating_sub(1);
+
+    if act & BACK != 0 {
+        if ed.confirm_reset {
+            ed.confirm_reset = false;
+            s.menu.note = None;
+            return;
+        }
+        mouse::set_capturing_rebind(false);
+        s.menu.controls_editor = None;
+        s.menu.note = None;
+        return;
+    }
+    if act & UP != 0 {
+        ed.confirm_reset = false;
+        s.menu.note = None;
+        ed.cursor = (ed.cursor + total - 1) % total;
+    } else if act & DOWN != 0 {
+        ed.confirm_reset = false;
+        s.menu.note = None;
+        ed.cursor = (ed.cursor + 1) % total;
+    } else if act & (LEFT | RIGHT | CONFIRM) != 0 {
+        let dir: isize = if act & LEFT != 0 { -1 } else { 1 };
+        let row = ed.cursor;
+        if row != reset_row {
+            ed.confirm_reset = false;
+        }
+        match row {
+            0 => {
+                // Profile: Modern PC / Classic PC / Custom
+                let cur = mouse::profile();
+                let idx = Profile::ALL.iter().position(|&p| p == cur).unwrap_or(0);
+                let next_idx = (idx as isize + dir).rem_euclid(Profile::ALL.len() as isize) as usize;
+                let next = Profile::ALL[next_idx];
+                match mouse::set_profile(next) {
+                    Ok(_) => s.menu.note = Some(format!("Profile -> {} (live)", next.label())),
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            1 => {
+                // Mouse sensitivity (+/- 15% per step; Enter does +15%)
+                let factor = if dir < 0 { 1.0 / 1.15 } else { 1.15 };
+                let next = mouse::adjust_sensitivity(factor);
+                s.menu.note = Some(format!("Sensitivity -> {next:.3} (live)"));
+            }
+            2 => {
+                // Invert Y
+                let next = !mouse::look_invert_y();
+                match mouse::set_invert_y(next) {
+                    Ok(_) => s.menu.note = Some(format!("Invert Y -> {} (live)", if next { "ON" } else { "OFF" })),
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            3 => {
+                // Invert wheel
+                let next = !mouse::wheel_invert();
+                match mouse::set_wheel_invert(next) {
+                    Ok(_) => s.menu.note = Some(format!("Invert wheel -> {} (live)", if next { "ON" } else { "OFF" })),
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            4 => {
+                // Vehicle camera auto-center: On / Auto (1.5s) / Off
+                let modes = [AutoCenterMode::On, AutoCenterMode::Auto, AutoCenterMode::Off];
+                let cur = mouse::vehicle_auto_center_mode();
+                let idx = modes.iter().position(|&m| m == cur).unwrap_or(0);
+                let next = modes[(idx as isize + dir).rem_euclid(modes.len() as isize) as usize];
+                match mouse::set_vehicle_auto_center_mode(next) {
+                    Ok(_) => s.menu.note = Some(format!("Vehicle auto-center -> {} (live; F8 cycles)", next.as_str())),
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            5 => {
+                // Keyboard driving (W/S throttle/brake)
+                let next = !mouse::keyboard_driving_wanted();
+                match mouse::set_keyboard_driving(next) {
+                    Ok(_) => {
+                        let live = crate::vehicle::keyboard_driving() == next;
+                        let suffix = if live { "(live)" } else { "(applies at next start)" };
+                        s.menu.note = Some(format!(
+                            "Keyboard driving -> {} {suffix}",
+                            if next { "ON" } else { "OFF" }
+                        ));
+                    }
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            6 => {
+                // Unarmed LMB melee
+                let next = !mouse::lmb_melee();
+                match mouse::set_lmb_melee(next) {
+                    Ok(_) => {
+                        let suffix = if crate::vehicle::active() || !next {
+                            "(live)"
+                        } else {
+                            "(applies at next start)"
+                        };
+                        s.menu.note = Some(format!(
+                            "Unarmed LMB melee -> {} {suffix}",
+                            if next { "ON" } else { "OFF" }
+                        ));
+                    }
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            7 => {
+                // ADS sensitivity (0.25 .. 1.50 in 0.05 steps)
+                let cur = mouse::ads_sensitivity();
+                let next = ((cur * 20.0).round() + dir as f32).clamp(5.0, 30.0) / 20.0;
+                match mouse::set_ads_sensitivity(next) {
+                    Ok(_) => {
+                        let suffix = if crate::vehicle::active() || (next - 1.0).abs() < 1e-3 {
+                            "(live)"
+                        } else {
+                            "(applies at next start)"
+                        };
+                        s.menu.note = Some(format!("ADS sensitivity -> {next:.2}x {suffix}"));
+                    }
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            r if r >= CTRL_OPT_ROWS && r < reset_row => {
+                if act & CONFIRM != 0 {
+                    let ctrl_idx = r - CTRL_OPT_ROWS;
+                    ed.capturing = Some(ctrl_idx);
+                    ed.capture_ignore = s.menu.prev_vks.clone();
+                    mouse::set_capturing_rebind(true);
+                    s.menu.note = Some(format!(
+                        "Press any key or mouse button for {} (Esc cancels)...",
+                        mouse::CONTROLS[ctrl_idx].label
+                    ));
+                }
+            }
+            r if r == reset_row => {
+                if act & CONFIRM != 0 {
+                    if ed.confirm_reset {
+                        ed.confirm_reset = false;
+                        match mouse::reset_defaults() {
+                            Ok(_) => s.menu.note = Some("M&K controls reset to Modern PC defaults.".to_owned()),
+                            Err(e) => s.menu.note = Some(format!("Reset failed: {e}")),
+                        }
+                    } else {
+                        ed.confirm_reset = true;
+                        s.menu.note = Some("Press Enter again to reset all M&K bindings to defaults.".to_owned());
+                    }
+                }
+            }
+            r if r == back_row => {
+                if act & CONFIRM != 0 {
+                    mouse::set_capturing_rebind(false);
+                    s.menu.controls_editor = None;
+                    s.menu.note = None;
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(ed) = s.menu.controls_editor.as_mut() {
+        if ed.cursor < ed.top {
+            ed.top = ed.cursor;
+        } else if ed.cursor >= ed.top + slots {
+            ed.top = ed.cursor + 1 - slots;
+        }
     }
 }
 
@@ -459,6 +797,10 @@ fn reset_all_settings(s: &mut State) {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.controls_editor.is_some() {
+        act_on_controls_editor(s, act);
+        return;
+    }
     if s.menu.import_picker.is_some() {
         act_on_import_picker(s, act);
         return;
@@ -530,6 +872,26 @@ fn act_on(s: &mut State, act: u32) {
                 } else {
                     step_entry(s, current, 1);
                 }
+            }
+            Entry::Action(Action::PerformancePreset) => {
+                s.menu.confirm_action = None;
+                toggle_performance_preset(s);
+                return;
+            }
+            Entry::Action(Action::ControlsEditor) => {
+                s.menu.confirm_action = None;
+                s.menu.note = None;
+                if crate::modules::gameinput::mouse::foxhound_active() {
+                    let path = crate::modules::gameinput::foxhound::file()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| "controls.txt".to_owned());
+                    s.menu.note = Some(format!(
+                        "FoxHound mode hot-reloads {path} automatically every 500 ms."
+                    ));
+                    return;
+                }
+                s.menu.controls_editor = Some(ControlsEditor::default());
+                return;
             }
             Entry::Action(Action::SaveAndRestart) => {
                 s.menu.confirm_action = None;
@@ -612,6 +974,95 @@ fn act_on(s: &mut State, act: u32) {
         let idx = s.menu.cursor[page].min(sel.len() - 1);
         s.menu.cursor[page] = idx;
         keep_in_view(&entries, sel[idx], &mut s.menu.top[page]);
+    }
+}
+
+const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
+    ("upscaler_mode", "ultra performance"),
+    ("texture_detail", "2 levels down"),
+];
+const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
+
+fn performance_backup_key(key: &str) -> String {
+    format!("{PERFORMANCE_BACKUP_MARKER}_{key}")
+}
+
+fn performance_backup_available(s: &State) -> bool {
+    s.file.get(PERFORMANCE_BACKUP_MARKER) == Some("1")
+}
+
+/// Apply only the two graphics options with a documented, direct performance
+/// trade-off. Save their previous values in settings.ini for later restore.
+fn apply_performance_preset(s: &mut State) {
+    let had_backup = performance_backup_available(s);
+    let targets: Vec<(usize, &str, Pick)> = PERFORMANCE_SETTINGS
+        .iter()
+        .filter_map(|&(key, value)| {
+            let index = s.opts.iter().position(|o| o.def.key == key)?;
+            let opt = &s.opts[index];
+            if opt.env.is_some() {
+                return None;
+            }
+            Some((index, key, super::parse(opt.def, value)?))
+        })
+        .collect();
+
+    if targets.is_empty() {
+        s.menu.note = Some(xiaohu_core::i18n::text("look.preset.performance.fixed").to_owned());
+        return;
+    }
+
+    if !had_backup {
+        for &(index, key, _) in &targets {
+            let opt = &s.opts[index];
+            let previous = opt.wanted.map_or_else(
+                || "default".to_owned(),
+                |i| opt.def.choices[i].text.to_owned(),
+            );
+            s.file.set_in_section(&performance_backup_key(key), &previous, "xiaohu");
+        }
+        s.file.set_in_section(PERFORMANCE_BACKUP_MARKER, "1", "xiaohu");
+        let _ = save(&s.path, &s.file.text());
+    }
+
+    for (index, _, value) in targets {
+        change_opt(s, index, value);
+    }
+    s.menu.note = Some(xiaohu_core::i18n::text("look.preset.performance.applied").to_owned());
+}
+
+/// Restore the exact values captured before the first preset application.
+fn restore_performance_preset(s: &mut State) {
+    if !performance_backup_available(s) {
+        s.menu.note = Some(xiaohu_core::i18n::text("look.preset.performance.no_backup").to_owned());
+        return;
+    }
+
+    let previous: Vec<(usize, Pick)> = PERFORMANCE_SETTINGS
+        .iter()
+        .filter_map(|&(key, _)| {
+            let value = s.file.get(&performance_backup_key(key))?.to_owned();
+            let index = s.opts.iter().position(|o| o.def.key == key)?;
+            Some((index, super::parse(s.opts[index].def, &value)?))
+        })
+        .collect();
+
+    for (index, value) in previous {
+        change_opt(s, index, value);
+    }
+    for &(key, _) in PERFORMANCE_SETTINGS {
+        s.file.remove(&performance_backup_key(key));
+    }
+    s.file.remove(PERFORMANCE_BACKUP_MARKER);
+    let _ = save(&s.path, &s.file.text());
+    s.menu.note = Some(xiaohu_core::i18n::text("look.preset.performance.restored").to_owned());
+}
+
+fn toggle_performance_preset(s: &mut State) {
+    if performance_backup_available(s) {
+        restore_performance_preset(s);
+    } else {
+        apply_performance_preset(s);
     }
 }
 
@@ -782,6 +1233,7 @@ fn extra_icon(key: &str) -> MenuIcon {
     match key {
         "dlss_preset" => MenuIcon::Cube,
         "ray_tracing" => MenuIcon::Sun,
+        "display_mode" => MenuIcon::Fullscreen,
         "fps_pill" => MenuIcon::FpsBadge,
         "perf_panel" => MenuIcon::Bars,
         "mnk_mode" => MenuIcon::Keyboard,
@@ -792,6 +1244,8 @@ fn extra_icon(key: &str) -> MenuIcon {
 
 fn action_icon(a: Action) -> MenuIcon {
     match a {
+        Action::PerformancePreset => MenuIcon::Gauge,
+        Action::ControlsEditor => MenuIcon::Keyboard,
         Action::SaveAndRestart => MenuIcon::Restart,
         Action::ExitGame => MenuIcon::Power,
         Action::PreloadShaders => MenuIcon::Bolt,
@@ -804,6 +1258,9 @@ fn action_icon(a: Action) -> MenuIcon {
 
 fn action_label(a: Action) -> &'static str {
     match a {
+        Action::PerformancePreset => xiaohu_core::i18n::lookup("look.start.graphics_preset.label")
+            .unwrap_or("Performance preset"),
+        Action::ControlsEditor => "Keybinds & M&K Controls",
         Action::SaveAndRestart => "Save & Restart",
         Action::ExitGame => "Exit Game",
         Action::PreloadShaders => "Preload Shaders",
@@ -821,6 +1278,8 @@ fn action_badge(a: Action, confirming: bool) -> &'static str {
         return "Press Again";
     }
     match a {
+        Action::PerformancePreset => "Enter Toggles",
+        Action::ControlsEditor => "Enter Opens",
         Action::SaveAndRestart => "Enter Restarts",
         Action::ExitGame => "Enter Exits",
         Action::PreloadShaders => "Enter Runs",
@@ -833,6 +1292,9 @@ fn action_badge(a: Action, confirming: bool) -> &'static str {
 
 fn action_about(a: Action) -> &'static str {
     match a {
+        Action::PerformancePreset => xiaohu_core::i18n::lookup("look.start.graphics_preset.about")
+            .unwrap_or("Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values."),
+        Action::ControlsEditor => "Live M&K controls editor: profile (Modern/Classic/Custom), sensitivity, keyboard driving, vehicle auto-center, ADS sens, and press-a-key rebinding.",
         Action::SaveAndRestart => "Saves all changes, closes cleanly (flushing saves & shader blobs), and relaunches Xiaohu.",
         Action::ExitGame => "Closes the game cleanly to desktop without restarting (flushes saves & pipeline cache). Press Enter/A twice.",
         Action::PreloadShaders => "Saves, closes cleanly, and runs Xiaohu v3.0 shader/pipeline preload before restarting the game. Press Enter/A twice.",
@@ -1035,7 +1497,227 @@ fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
     }
 }
 
+fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
+    use crate::modules::gameinput::mouse;
+
+    let ctrl_count = mouse::CONTROLS.len();
+    let reset_row = CTRL_OPT_ROWS + ctrl_count;
+    let back_row = reset_row + 1;
+    let total = back_row + 1;
+    let slots = VISIBLE.saturating_sub(1);
+
+    let mut rows = Vec::with_capacity(VISIBLE);
+    let controls_file_label = mouse::controls_path()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "controls.ini".to_owned());
+    rows.push(MenuRow::Section {
+        icon: MenuIcon::Keyboard,
+        title: format!("MOUSE & KEYBOARD CONTROLS ({controls_file_label})"),
+    });
+
+    for slot in 0..slots {
+        let idx = ed.top + slot;
+        if idx >= total {
+            break;
+        }
+        let selected = idx == ed.cursor;
+        let (icon, label, control) = match idx {
+            0 => (
+                MenuIcon::Keyboard,
+                "Controls profile".to_owned(),
+                RowControl::Choice {
+                    value: mouse::profile().label().to_owned(),
+                    live: true,
+                    amber_dot: false,
+                },
+            ),
+            1 => (
+                MenuIcon::Mouse,
+                "Mouse sensitivity".to_owned(),
+                RowControl::Choice {
+                    value: format!("{:.3}", mouse::saved_sensitivity()),
+                    live: true,
+                    amber_dot: false,
+                },
+            ),
+            2 => {
+                let on = mouse::look_invert_y();
+                (
+                    MenuIcon::Mouse,
+                    "Invert Y axis".to_owned(),
+                    RowControl::Toggle {
+                        on,
+                        state_label: if on { "On" } else { "Off" }.to_owned(),
+                        live: true,
+                        amber_dot: false,
+                    },
+                )
+            }
+            3 => {
+                let on = mouse::wheel_invert();
+                (
+                    MenuIcon::Mouse,
+                    "Invert mouse wheel".to_owned(),
+                    RowControl::Toggle {
+                        on,
+                        state_label: if on { "On" } else { "Off" }.to_owned(),
+                        live: true,
+                        amber_dot: false,
+                    },
+                )
+            }
+            4 => (
+                MenuIcon::Eye,
+                "Vehicle camera auto-center".to_owned(),
+                RowControl::Choice {
+                    value: match mouse::vehicle_auto_center_mode() {
+                        mouse::AutoCenterMode::On => "On (stock)".to_owned(),
+                        mouse::AutoCenterMode::Auto => "Auto (1.5 s)".to_owned(),
+                        mouse::AutoCenterMode::Off => "Off (free)".to_owned(),
+                    },
+                    live: true,
+                    amber_dot: false,
+                },
+            ),
+            5 => {
+                let on = mouse::keyboard_driving_wanted();
+                (
+                    MenuIcon::Keyboard,
+                    "Keyboard driving (W/S)".to_owned(),
+                    RowControl::Toggle {
+                        on,
+                        state_label: if on { "On" } else { "Off" }.to_owned(),
+                        live: crate::vehicle::keyboard_driving() == on,
+                        amber_dot: crate::vehicle::keyboard_driving() != on,
+                    },
+                )
+            }
+            6 => {
+                let on = mouse::lmb_melee();
+                (
+                    MenuIcon::Mouse,
+                    "Unarmed LMB melee".to_owned(),
+                    RowControl::Toggle {
+                        on,
+                        state_label: if on { "On" } else { "Off" }.to_owned(),
+                        live: true,
+                        amber_dot: false,
+                    },
+                )
+            }
+            7 => (
+                MenuIcon::Mouse,
+                "ADS sensitivity scale".to_owned(),
+                RowControl::Choice {
+                    value: format!("{:.2}x", mouse::ads_sensitivity()),
+                    live: true,
+                    amber_dot: false,
+                },
+            ),
+            r if r >= CTRL_OPT_ROWS && r < reset_row => {
+                let ctrl_idx = r - CTRL_OPT_ROWS;
+                let meta = &mouse::CONTROLS[ctrl_idx];
+                let val = if ed.capturing == Some(ctrl_idx) {
+                    "Press key...".to_owned()
+                } else {
+                    mouse::format_binding(meta.key)
+                };
+                (
+                    MenuIcon::KeyList,
+                    meta.label.to_owned(),
+                    RowControl::Choice {
+                        value: val,
+                        live: true,
+                        amber_dot: ed.capturing == Some(ctrl_idx),
+                    },
+                )
+            }
+            r if r == reset_row => (
+                MenuIcon::Reset,
+                "Reset M&K Defaults".to_owned(),
+                RowControl::Action {
+                    badge: if ed.confirm_reset {
+                        "Press Again".to_owned()
+                    } else {
+                        "Enter Resets".to_owned()
+                    },
+                    confirming: ed.confirm_reset,
+                },
+            ),
+            _ => (
+                MenuIcon::Close,
+                "Back to Settings".to_owned(),
+                RowControl::Action {
+                    badge: "Enter Returns".to_owned(),
+                    confirming: false,
+                },
+            ),
+        };
+        rows.push(MenuRow::Item {
+            icon,
+            label,
+            selected,
+            control,
+        });
+    }
+
+    let info_text = s.menu.note.clone().unwrap_or_else(|| match ed.cursor {
+        0 => "Switch between Modern PC (default), Classic PC (Space jump, Shift run, Ctrl crouch, G horn, Q radio, H headlights), or Custom.".to_owned(),
+        1 => "Adjust mouse look sensitivity live (also '[' / ']' in-game). Saved atomically.".to_owned(),
+        2 => "Invert vertical mouse look on both direct 1:1 camera and right-stick fallback.".to_owned(),
+        3 => "Reverse scroll wheel direction for weapon / radio cycling.".to_owned(),
+        4 => "Vehicle follow camera auto-center: On (stock), Auto (1.5 s hold after mouse move), or Off. F8 cycles live.".to_owned(),
+        5 => "Driver seat: W/S gas & brake, Shift/Ctrl lean, Space handbrake (yields to Auto Drive in cinematic cam), LMB car fire. F5 overrides.".to_owned(),
+        6 => "On foot and unarmed, Left Mouse Button also presses X (melee).".to_owned(),
+        7 => "Sensitivity multiplier while aiming a weapon on foot (1.00x = unchanged).".to_owned(),
+        r if r >= CTRL_OPT_ROWS && r < reset_row => {
+            let meta = &mouse::CONTROLS[r - CTRL_OPT_ROWS];
+            format!("{} Enter: rebind key/mouse button. Del/Backspace: unbind.", meta.about)
+        }
+        r if r == reset_row => "Reset all M&K keybinds and options back to Modern PC defaults.".to_owned(),
+        _ => "Return to main Xiaohu settings menu.".to_owned(),
+    });
+    let info_amber = ed.capturing.is_some() || ed.confirm_reset || s.menu.note.is_some();
+
+    MenuView {
+        brand: "XIAOHU".to_owned(),
+        title: "CONTROLS".to_owned(),
+        close_keys: "ESC / B".to_owned(),
+        close_label: "BACK".to_owned(),
+        page_badge: Some("M&K".to_owned()),
+        current_index: ed.cursor + 1,
+        total_items: total,
+        tabs: vec![
+            SidebarTab {
+                icon: MenuIcon::Keyboard,
+                line1: "Controls".to_owned(),
+                line2: Some("Editor".to_owned()),
+                active: true,
+            },
+            SidebarTab {
+                icon: MenuIcon::Close,
+                line1: "Back".to_owned(),
+                line2: Some("Settings".to_owned()),
+                active: false,
+            },
+        ],
+        rows,
+        scroll_top: ed.top,
+        visible_rows: slots.max(1),
+        total_rows: total,
+        info_text,
+        info_amber,
+        footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
+        footer_change: ("L/R / DEL".to_owned(), "CHANGE / CLEAR".to_owned()),
+        footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "REBIND".to_owned()),
+        footer_close: ("ESC".to_owned(), "BACK".to_owned()),
+    }
+}
+
 fn build_menu_view(s: &State) -> MenuView {
+    if let Some(ed) = s.menu.controls_editor.as_ref() {
+        return build_controls_editor_view(s, ed);
+    }
     if let Some(picker) = s.menu.import_picker.as_ref() {
         return build_import_picker_view(s, picker);
     }
@@ -1130,7 +1812,7 @@ fn build_menu_view(s: &State) -> MenuView {
                     }
                 } else {
                     RowControl::Choice {
-                        value: ex.display_idx(ex.wanted),
+                        value: ex.display_idx(if live { ex.current_live_idx() } else { ex.wanted }),
                         live,
                         amber_dot: pending_restart || ex.env_fixed.is_some(),
                     }
@@ -1145,12 +1827,26 @@ fn build_menu_view(s: &State) -> MenuView {
             }
             Entry::Action(action) => {
                 let confirming = s.menu.confirm_action == Some(action);
+                let badge = if action == Action::PerformancePreset {
+                    if performance_backup_available(s) {
+                        xiaohu_core::i18n::lookup("look.preset.performance.restore")
+                            .unwrap_or("Restore previous")
+                            .to_owned()
+                    } else {
+                        super::title_case_choice(
+                            xiaohu_core::i18n::lookup("menu.choice.performance")
+                                .unwrap_or("performance"),
+                        )
+                    }
+                } else {
+                    action_badge(action, confirming).to_owned()
+                };
                 rows.push(MenuRow::Item {
                     icon: action_icon(action),
                     label: action_label(action).to_owned(),
                     selected,
                     control: RowControl::Action {
-                        badge: action_badge(action, confirming).to_owned(),
+                        badge,
                         confirming,
                     },
                 });
@@ -1530,6 +2226,15 @@ mod tests {
         assert!(imp.info_amber);
         assert!(overlay::render_menu_rgba(&imp, 1920, 1080).0 > 0);
 
+        // Verify live Controls editor sub-screen builds & rasterizes cleanly.
+        s.menu.import_picker = None;
+        s.menu.controls_editor = Some(ControlsEditor::default());
+        let ctrl_view = build_menu_view(&s);
+        assert_eq!(ctrl_view.title, "CONTROLS");
+        assert!(ctrl_view.total_items > 30);
+        assert!(overlay::render_menu_rgba(&ctrl_view, 1920, 1080).0 > 0);
+        s.menu.controls_editor = None;
+
         // Verify CJK locale fallback rasterizes cleanly without panics.
         s.menu.import_picker = None;
         s.menu.page = 0;
@@ -1537,5 +2242,24 @@ mod tests {
         let zh = build_menu_view(&s);
         assert!(overlay::render_menu_rgba(&zh, 1920, 1080).0 > 0);
         xiaohu_core::i18n::set_language(Some("en"));
+    }
+
+    #[test]
+    fn performance_preset_only_uses_known_picture_settings() {
+        for &(key, value) in PERFORMANCE_SETTINGS {
+            let setting = xiaohu_game::settings::SETTINGS
+                .iter()
+                .find(|setting| setting.key == key)
+                .unwrap();
+            assert_eq!(
+                setting.page,
+                xiaohu_game::settings::Page::Picture,
+                "{key} must remain a tested picture setting"
+            );
+            assert!(
+                super::super::parse(setting, value).is_some(),
+                "{key} must offer {value}"
+            );
+        }
     }
 }

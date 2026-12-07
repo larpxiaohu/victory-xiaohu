@@ -34,20 +34,28 @@ fn host_gpu_failed(what: &str) -> ! {
 }
 
 /// Keeps the host's translations of the title's shaders in `dir` (a
-/// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
-pub fn use_shader_cache(dir: std::path::PathBuf) {
-    xiaohu_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+/// folder of the cache) across runs, and its compiled pipelines in
+/// `pipelines` (beside it, `<cache>/pipelines`, unless the user names
+/// another folder: `XIAOHU_PIPELINE_CACHE_DIR`).
+pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
+    xiaohu_gpu::pipeline::use_pipeline_cache(pipelines);
     xiaohu_gpu::shader_cache::use_shader_cache(dir);
 }
 
 pub use xiaohu_gpu::pipeline::{
-    PreloadOptions, PreloadReport, count_blobs_in_cache, holding_input,
-    preload as preload_pipelines, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
+    PreloadOptions, PreloadReport, configure_graphics_pipeline_residency, count_blobs_in_cache,
+    holding_input, preload as preload_pipelines, save_pipeline_cache, stacks_at_stall,
+    wait_until_all_made,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use xiaohu_gpu::shader_replace;
+
+/// Caps implicit swapchain sizing (used when no explicit resolution was requested)
+/// so a high-res UI overlay plane does not inflate a default Series S swapchain to 4K.
+pub fn set_default_present_cap(width: u32, height: u32) {
+    xiaohu_gpu::set_default_present_cap(width, height);
+}
 
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
 /// threads wait for pipelines.

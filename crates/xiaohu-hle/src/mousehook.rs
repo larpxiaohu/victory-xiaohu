@@ -1,10 +1,8 @@
-//! Direct 1:1 mouse camera (`VICTORY_MOUSE_CAMERA=direct` /
-//! `XIAOHU_MOUSE_CAMERA=direct` / `VICTORY_MNK=direct`), for build 1.0.2.1
-//! (RVAs from the preferred base `0x140000000`). Off by default: the mouse
-//! then keeps turning the right stick (`gameinput::mouse`).
-//!
-//! Ported from Darner contributors (`mousehook.rs`, GPL-3.0-or-later):
-//! the look hook and the radial wheel check.
+//! Direct 1:1 mouse camera (`XIAOHU_MOUSE_CAMERA=direct` /
+//! `VICTORY_MOUSE_CAMERA=direct`, default ON when M&K is enabled), for build
+//! 1.0.2.1 (RVAs from the preferred base `0x140000000`). Set
+//! `XIAOHU_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
+//! camera control (`gameinput::mouse`).
 //!
 //! Hooks `look_pull` (`0x140e4e3d0`), the one consumer that fills the
 //! `LookInputBlock` `(dHeading, dPitch)` radian deltas for both of the
@@ -12,13 +10,14 @@
 //! call, times the sensitivity and the title's own zoom scale (`[block +
 //! 0x30]`, `[block + 0x34]`), is added to the deltas `[block + 0x00]`
 //! (heading) and `[block + 0x04]` (pitch): no stick, no dead zone, no
-//! smoothing, no acceleration. While the weapon / radio wheel is open, or
-//! the title has not asked for the camera lately (menus, the map), the mouse
-//! goes to the right stick as before. Nothing is hooked unless the hook's
-//! prologue matches that build's bytes.
+//! smoothing, no acceleration. While the weapon / radio wheel is open, while
+//! holding `right_stick_mouse` (default Alt), or while the title has not asked
+//! for the camera lately (menus, the map), the mouse goes to the right stick
+//! as before. Nothing is hooked unless M&K is enabled and the hook's prologue
+//! matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -26,6 +25,8 @@ use xiaohu_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
 
+/// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
+const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
@@ -43,16 +44,22 @@ const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon 
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
-/// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
+/// Radians per mouse count at `sensitivity = 1.0`.
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
+/// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
+const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
+/// Cached radial-wheel flag refreshed on the input poll so `look_returned`
+/// avoids walking the HUD table on the camera thread.
+static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
+static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
 /// Mouse counts not yet given to the camera.
 static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
@@ -62,15 +69,27 @@ static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// `VICTORY_MOUSE_CAMERA=direct` / `XIAOHU_MOUSE_CAMERA=direct` / `VICTORY_MNK=direct`,
-/// with mouse and keyboard on.
+fn parse_direct_camera(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => !matches!(
+            v.as_str(),
+            "0" | "off" | "false" | "no" | "stick" | "emulated"
+        ),
+    }
+}
+
+/// Direct 1:1 mouse camera is ON by default whenever M&K is enabled, unless
+/// opted out via `VICTORY_MOUSE_CAMERA=stick|0|off` or `XIAOHU_MOUSE_CAMERA=stick|0|off`.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
     mouse::mnk_enabled()
-        && (std::env::var("VICTORY_MOUSE_CAMERA")
-            .or_else(|_| std::env::var("XIAOHU_MOUSE_CAMERA"))
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "native"))
-            || std::env::var("VICTORY_MNK")
-                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("direct")))
+        && parse_direct_camera(
+            std::env::var("VICTORY_MOUSE_CAMERA")
+                .or_else(|_| std::env::var("XIAOHU_MOUSE_CAMERA"))
+                .ok()
+                .as_deref(),
+        )
 });
 /// Radians per count at `sensitivity = 1.0` (`VICTORY_MOUSE_CAMERA_SENS` / `XIAOHU_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -113,6 +132,28 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec()
 }
 
+/// Whether the direct 1:1 mouse camera hook is installed.
+pub fn active() -> bool {
+    BASE.load(Ordering::Acquire) != 0
+}
+
+/// Refreshes the cached radial-wheel state from the input poll thread.
+pub fn refresh_radial_wheel_cache() -> bool {
+    let open = is_radial_wheel_active();
+    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    open
+}
+
+fn cached_radial_wheel_active() -> bool {
+    let last = RADIAL_WHEEL_CACHED_US.load(Ordering::Acquire);
+    if last != 0 && now_us().saturating_sub(last) <= RADIAL_HINT_MAX_AGE_US {
+        RADIAL_WHEEL_CACHED.load(Ordering::Relaxed)
+    } else {
+        is_radial_wheel_active()
+    }
+}
+
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
@@ -128,14 +169,15 @@ pub fn clear_motion() {
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
-/// title asked for the camera lately, and no weapon / radio wheel is open.
+/// title asked for the camera lately, no weapon / radio wheel is open, and
+/// `right_stick_mouse` (default Alt) is not held.
 /// Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0 {
+    if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !is_radial_wheel_active()
+    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
@@ -179,7 +221,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
-    if is_radial_wheel_active() {
+    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
         return;
     }
@@ -189,7 +231,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * mouse::look_sensitivity();
+        let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
@@ -301,13 +343,23 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+fn build_matches(blake3_hex: &str) -> bool {
+    blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1)
+}
+
 /// Places the look hook when `XIAOHU_MOUSE_CAMERA=direct` and the image is
-/// build 1.0.2.1 (its hook's prologue matches).
+/// build 1.0.2.1 (both its BLAKE3 hash and its hook's prologue match).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
-pub unsafe fn install(base: usize) {
+pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !*WANTED {
+        return;
+    }
+    if !build_matches(blake3_hex) {
+        tracing::warn!(
+            "mouse camera: not for this build; direct 1:1 camera stays off and the mouse stays on the right stick"
+        );
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
@@ -326,17 +378,46 @@ pub unsafe fn install(base: usize) {
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
-    BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-            radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (XIAOHU_MOUSE_CAMERA=direct)"
-        ),
+        Ok(()) => {
+            BASE.store(base, Ordering::Release);
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                radians_per_count = *CAMERA_SENS,
+                "mouse camera: direct 1:1 camera hook installed (XIAOHU_MOUSE_CAMERA=direct)"
+            );
+        }
         Err(e) => {
-            BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUILD_1_0_2_1, build_matches, parse_direct_camera};
+
+    #[test]
+    fn direct_camera_defaults_on_with_stick_opt_out() {
+        assert!(parse_direct_camera(None));
+        assert!(parse_direct_camera(Some("")));
+        assert!(parse_direct_camera(Some("direct")));
+        assert!(parse_direct_camera(Some("1")));
+        assert!(parse_direct_camera(Some("native")));
+        assert!(!parse_direct_camera(Some("stick")));
+        assert!(!parse_direct_camera(Some("emulated")));
+        assert!(!parse_direct_camera(Some("0")));
+        assert!(!parse_direct_camera(Some("off")));
+        assert!(!parse_direct_camera(Some("false")));
+        assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn direct_camera_requires_matching_build_hash() {
+        assert!(build_matches(BUILD_1_0_2_1));
+        assert!(build_matches("B99F876B74D4A77Fdeadbeef"));
+        assert!(!build_matches("0000000000000000"));
+        assert!(!build_matches(""));
     }
 }

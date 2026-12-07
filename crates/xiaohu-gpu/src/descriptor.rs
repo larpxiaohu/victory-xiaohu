@@ -11,6 +11,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+#[cfg(test)]
+mod read_tests;
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -133,6 +135,13 @@ impl Heap {
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
+
+#[cfg(test)]
+pub(crate) fn test_view_heap() -> Box<Heap> {
+    Box::new(Heap { object: Object::new(&FUNCTIONS),
+        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+}
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
@@ -346,6 +355,12 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 
@@ -528,6 +543,10 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// Table entries of views with no resource, oldest first
+    /// ([`Views::entry`]). A placed view that no longer fits in a record
+    /// becomes one of these, and nothing else ever frees it.
+    ownerless: std::collections::VecDeque<(u32, u32)>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -538,6 +557,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -620,7 +640,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 }
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 12;
+const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -788,6 +808,17 @@ fn normalize_placed_view_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 10] {
     w
 }
 
+/// Zeroes struct padding, unused union tail words, and unread console
+/// trailing words (`12..16`) in a 16-word placed view description while
+/// preserving its address (`10..12`).
+fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
+    let mut out = [0u32; 16];
+    out[..10].copy_from_slice(&normalize_placed_view_desc(unordered, desc));
+    out[10] = desc[10];
+    out[11] = desc[11];
+    out
+}
+
 /// A placed view's normalized shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let key = crate::resource::placed_desc_key(resource);
@@ -825,6 +856,27 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
     kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
 }
 
+/// How many table entries of views without a resource are kept
+/// ([`Views::ownerless`]). Once the shapes of placed views are full (the
+/// title makes far more of them than it has kinds of textures when their
+/// padding is left as the stack held it: 4,194,304 after half an hour),
+/// every placed view it writes becomes such an entry, some 15,000 a second.
+/// Kept for the run they took 16.7 GB after 70 minutes and the frame time
+/// doubled, which is the slowdown and the stuttering sound after long play.
+/// A descriptor names the view it was written with for a frame or a few, so
+/// the oldest of a million are long out of use. `XIAOHU_OWNERLESS_VIEWS=<n>`
+/// (or `VICTORY_OWNERLESS_VIEWS=<n>`) keeps `n` (0: all, as before).
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        ["XIAOHU_OWNERLESS_VIEWS", "VICTORY_OWNERLESS_VIEWS"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1 << 20)
+    })
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -848,6 +900,45 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_kept(view, ownerless_cap())
+    }
+
+    /// [`entry`](Self::entry), keeping at most `cap` entries of views
+    /// without a resource (0: all).
+    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if ownerless && fresh {
+            self.ownerless.push_back((words[0], words[1]));
+            while cap != 0 && self.ownerless.len() > cap {
+                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    /// Frees entry `i` if it still holds the view it had at `generation`
+    /// (it may have been freed and made again for another view since).
+    /// A slot still naming that generation reads as no view. The host
+    /// descriptor stays until the title writes the slot again: these are
+    /// the oldest of a million, and a placed view is rewritten within a
+    /// frame, so telling the heap pass to remake them would null a slot
+    /// the title has not replaced yet.
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1214,12 +1305,26 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Spin iterations in [`read_record`] before sleeping 1 ms.
+///
+/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
+/// on ordinary, unpreempted writes to other slots in the same stripe, producing
+/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
+/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
+/// still backing off to 1 ms when a writer is genuinely preempted.
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(test)]
+    use read_tests::{read_words, sleep, spin_loop};
+    #[cfg(not(test))]
+    use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
+    let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1240,7 +1345,14 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        // A preempted lower-priority writer needs a runnable CPU to finish.
+        // Yielding only to other runnable peers can keep all cores busy.
+        if spins_left > 0 {
+            spins_left -= 1;
+            spin_loop();
+        } else {
+            sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
@@ -1523,6 +1635,8 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = xiaohu_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let resource = crate::resource::placed_desc_key(&resource);
+        let desc = normalize_placed_desc(false, &desc);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
@@ -1591,12 +1705,12 @@ fn event_record(handle: u64, view: View) {
 /// `f` may take the texture registry's lock (after those, as every making
 /// does) and no lock of this module's.
 fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
-    let Some((heap, _)) = shader_slot(handle) else {
+    let Some((heap, index)) = shader_slot(handle) else {
         return f();
     };
     if let Some(host) = heap.host.get() {
         return match host {
-            Some(host) => host.apart(f),
+            Some(host) => host.apart(index, f),
             None => f(),
         };
     }
@@ -1604,7 +1718,7 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(f)
+            host.apart(index, f)
         }
         _ => f(),
     }
@@ -1618,6 +1732,8 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = xiaohu_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let resource = crate::resource::placed_desc_key(&resource);
+        let desc = normalize_placed_desc(true, &desc);
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }

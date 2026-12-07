@@ -13,10 +13,11 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use xiaohu_pipeline::{Cache, CacheKey};
@@ -313,18 +314,80 @@ fn cached(
             cache.remove(&key);
         }
     }
-    // Miss path: translate once, return the in-memory `HostShader` directly, and
-    // dispatch the encoded bytes to a background writer (no synchronous disk
-    // re-read or decode, and no blocking worker threads on NTFS create/rename).
+    // Miss path: coalesce concurrent misses for the same shader cache path so
+    // only one thread translates and enqueues the background write; waiters
+    // decode the shared encoded bytes directly without blocking on NTFS writes.
+    let path = cache.path_for(&key);
+    let flight = ShaderFlight::new(&path);
+    let mut slot = flight.slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = slot.as_deref()
+        && let Some(shader) = decode(bytes)
+    {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(key = %key.to_hex(), "shader cache: coalesced miss");
+        return Ok(shader);
+    }
+    if let Some(bytes) = cache.read_bytes(&key)
+        && let Some(shader) = decode(&bytes)
+    {
+        *slot = Some(bytes);
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(key = %key.to_hex(), "shader cache: from the cache");
+        return Ok(shader);
+    }
     let shader = translate(container)?;
     let encoded = {
         let _zone = xiaohu_tracy::zone!("shader cache: encode");
         encode(&shader)
     };
+    *slot = Some(encoded.clone());
     enqueue_write(cache, key, encoded);
     MISSES.fetch_add(1, Ordering::Relaxed);
     tracing::trace!(key = %key.to_hex(), "shader cache: translated and cached");
     Ok(shader)
+}
+
+type ShaderFlightMap = HashMap<PathBuf, Arc<Mutex<Option<Vec<u8>>>>>;
+
+fn shader_flights() -> &'static Mutex<ShaderFlightMap> {
+    static FLIGHTS: OnceLock<Mutex<ShaderFlightMap>> = OnceLock::new();
+    FLIGHTS.get_or_init(Mutex::default)
+}
+
+struct ShaderFlight<'a> {
+    path: &'a Path,
+    slot: Option<Arc<Mutex<Option<Vec<u8>>>>>,
+}
+
+impl<'a> ShaderFlight<'a> {
+    fn new(path: &'a Path) -> Self {
+        let mut active = shader_flights().lock().unwrap_or_else(|e| e.into_inner());
+        let slot = match active.get(path) {
+            Some(slot) => Arc::clone(slot),
+            None => Arc::clone(active.entry(path.to_path_buf()).or_default()),
+        };
+        Self {
+            path,
+            slot: Some(slot),
+        }
+    }
+
+    fn slot(&self) -> &Mutex<Option<Vec<u8>>> {
+        self.slot.as_deref().expect("live shader flight")
+    }
+}
+
+impl Drop for ShaderFlight<'_> {
+    fn drop(&mut self) {
+        let mut active = shader_flights().lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.slot.take());
+        if active
+            .get(self.path)
+            .is_some_and(|slot| Arc::strong_count(slot) == 1)
+        {
+            active.remove(self.path);
+        }
+    }
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -546,7 +609,6 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         slot_views,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,4 +624,158 @@ mod tests {
         assert_eq!(resolve_shader_writer_channel_bound(None), 256);
         assert_eq!(resolve_shader_writer_channel_bound(Some(0)), 256);
     }
+
+    fn dummy_host_shader(dxil: Vec<u8>) -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cached_coalesces_concurrent_misses_and_retries_errors() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Barrier;
+
+        const WORKERS: usize = 8;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-shader-coalesce-{}-{unique}",
+            std::process::id()
+        ));
+        let cache = Cache::open(&dir).unwrap();
+        let build = [0x11u8; 32];
+        let rules = [0x22u8; 32];
+        let start = Barrier::new(WORKERS);
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                let (cache, start, calls) = (&cache, &start, &calls);
+                scope.spawn(move || {
+                    start.wait();
+                    let shader = cached(
+                        cache,
+                        "test.shader",
+                        &build,
+                        true,
+                        false,
+                        &rules,
+                        b"same-container",
+                        |c| {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(Duration::from_millis(40));
+                            Ok(dummy_host_shader(c.to_vec()))
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(shader.dxil, b"same-container");
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Failed translation must not poison the flight map and can be retried.
+        let attempts = AtomicUsize::new(0);
+        let err = cached(
+            &cache,
+            "test.shader",
+            &build,
+            true,
+            false,
+            &rules,
+            b"retry-container",
+            |_| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err("transient".to_owned())
+            },
+        );
+        assert!(err.is_err());
+        let ok = cached(
+            &cache,
+            "test.shader",
+            &build,
+            true,
+            false,
+            &rules,
+            b"retry-container",
+            |c| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Ok(dummy_host_shader(c.to_vec()))
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.dxil, b"retry-container");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+        flush_writer();
+        let key = CacheKey::from_parts(
+            "test.shader",
+            SHADER_CACHE_VERSION,
+            &[&build[..], &[1], &[0], &rules[..], b"same-container"],
+        );
+        assert!(!shader_flights().lock().unwrap().contains_key(&cache.path_for(&key)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../xiaohu-shader/tests/page_boundaries/dispatch.rs"]
+mod page_boundary;
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 with shader model 6.6"]
+fn page_boundary_shader_cache_replays_dispatch() {
+    use xiaohu_shader::emit::{self, host::Host};
+
+    let host = Host::new().expect("D3D12 host");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("xiaohu-shader-boundary-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("create empty shader cache");
+    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+        let build = build();
+        cached(
+            cache,
+            "shader.dxil",
+            build,
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics(container),
+            &emit::rules_for(container),
+            container,
+            translate,
+        )
+        .expect("load shader translation")
+    };
+
+    let before = counts();
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+    });
+    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+    flush_writer();
+
+    let cache = Cache::open(&dir).expect("reopen populated shader cache");
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
+    });
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }

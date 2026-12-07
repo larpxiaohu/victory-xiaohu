@@ -46,6 +46,9 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    /// All BLASes built by `xiaohu-gpu::rt` contain triangle geometry only (no
+    /// procedural AABBs), letting RT cores take the triangle-only fast path.
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 }
 
 /// Whether diagnostic lifting logs are enabled (`XIAOHU_HW_RT_WHY` / `VICTORY_HW_RT_WHY`).
@@ -7062,7 +7065,10 @@ impl<'a> Lower<'a> {
 
         // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        let rq = self.s.allocate_ray_query(
+            self.s.entry,
+            q.const_ray_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES,
+        );
         self.rq_handles.insert(qidx, rq);
         let tlas_handle = match q.tlas {
             TlasSource::RootTable {

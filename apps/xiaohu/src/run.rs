@@ -39,8 +39,23 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    // A missing manifest leaves id 0 and no storage quota.
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = xiaohu_hle::runtime::Title::from_manifest(&manifest);
+    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let keep = xiaohu_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
+    let keep_env = std::env::var_os("XIAOHU_KEEP_GRAPHICS_PIPELINES")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("VICTORY_KEEP_GRAPHICS_PIPELINES"));
+    xiaohu_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
+        keep_env.as_deref(),
+        keep.as_deref(),
+    ));
     let images = cfg.cache_subdir("images")?;
-    xiaohu_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let pipelines = pipelines_dir(&cfg, &settings)?;
+    xiaohu_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);
     // Our replacement shaders, before warmup key stamping or the title starts.
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     if execute {
@@ -54,6 +69,7 @@ pub fn run(
     if let Some(heartbeat) = xiaohu_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         xiaohu_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
+    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -74,11 +90,6 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = xiaohu_hle::runtime::Title::from_manifest(&manifest);
     let title_id = format!("{:08X}", title.id);
     let storage = cfg.data_subdir(&format!("{title_id}/storage"))?;
     println!(
@@ -124,6 +135,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when
+    // XIAOHU_SKIP_BINK / XIAOHU_SKIP_INTRO ask for it (bound as before otherwise).
+    let with_dlls = xiaohu_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -147,7 +161,10 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   XIAOHU_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
+    //   XIAOHU_PROMPTS=auto (default), chosen once at start:
+    //     M&K enabled (VICTORY_MNK=1|foxhound|mapper / XIAOHU_CONTROLS=mnk) -> keyboard key caps
+    //     a DualSense/DS4 pad is connected                                  -> PlayStation prompts
+    //     controller mode (default) or an XInput pad                        -> stock Xbox prompts
     //   XIAOHU_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   XIAOHU_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   XIAOHU_PROMPTS=xbox: keep stock Xbox prompts
@@ -161,10 +178,7 @@ pub fn run(
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(xiaohu_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(xiaohu_game::prompts::Style::KeyCaps),
-            _ if xiaohu_hle::modules::gameinput::playstation_pad_present() => {
-                Some(xiaohu_game::prompts::Style::PlayStation)
-            }
-            _ => None,
+            _ => auto_prompt_style(),
         };
         if let Some(style) = style {
             let label = match style {
@@ -197,12 +211,20 @@ pub fn run(
     // The settings file before the hooks that read it.
     xiaohu_hle::settings::load(xiaohu_hle::runtime::title().settings_file());
     if let Some(res) = xiaohu_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(
-            &hash,
-            image.base(),
-            matches!(console, Console::SeriesS),
-            res,
-        );
+        let series_s = matches!(console, Console::SeriesS);
+        if matches!(res, (3440, 1440) | (5120, 1440)) {
+            // SAFETY: the mapped image is live and no title thread has started.
+            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res)? };
+            let _ = xiaohu_core::NATIVE_OUTPUT.set(res);
+            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+        } else {
+            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+        }
+    } else if matches!(console, Console::SeriesS) && series_s_output_cap() {
+        // Opt-in: without it the display takes the size of the title's largest
+        // plane (its 4K interface) as before, so the interface stays sharp.
+        xiaohu_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
+        println!("resolution     small-console display capped at 1920x1080 (XIAOHU_SERIES_S_OUTPUT_CAP=1)");
     }
     xiaohu_loader::report_crashes();
     xiaohu_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -244,9 +266,12 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Direct 1:1 mouse camera (`XIAOHU_MOUSE_CAMERA=direct`), before the title runs.
+    // Direct 1:1 mouse camera (default ON when M&K is enabled; opt-out XIAOHU_MOUSE_CAMERA=stick).
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { xiaohu_hle::mousehook::install(image.base()) };
+    unsafe { xiaohu_hle::mousehook::install(&hash, image.base()) };
+    // Vehicle keyboard driving, auto-center camera hook, and weapon-state helper (M&K only, build 1.0.2.1).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::vehicle::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -266,6 +291,62 @@ pub fn run(
     println!("title exited with {code}");
     xiaohu_core::logging::flush();
     Ok(())
+}
+
+/// The folder compiled pipelines are kept in: `XIAOHU_PIPELINE_CACHE_DIR`,
+/// else `pipeline_cache_dir` of the title's settings file (read here, before
+/// the title starts), else the cache's `pipelines`. A folder asked for that
+/// is inside the source tree or cannot be made is said once, and the
+/// cache's is used.
+fn pipelines_dir(cfg: &xiaohu_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+    use xiaohu_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
+    let setting = xiaohu_hle::settings::layer_value(settings, "pipeline_cache_dir");
+    let env = std::env::var_os("XIAOHU_PIPELINE_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("VICTORY_PIPELINE_CACHE_DIR"));
+    if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
+        let by = match from {
+            PipelinesFrom::Env => "XIAOHU_PIPELINE_CACHE_DIR".to_owned(),
+            PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
+        };
+        match cache_dir_at(&dir) {
+            Ok(dir) => {
+                let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
+                println!(
+                    "pipelines      kept in {} (from {by}){}",
+                    dir.display(),
+                    if fixed { "; fixed by the environment: pipeline_cache_dir (XIAOHU_PIPELINE_CACHE_DIR)" } else { "" }
+                );
+                return Ok(dir);
+            }
+            Err(e) => tracing::warn!(
+                "pipeline cache: {} (from {by}) cannot be used ({e:#}); the cache's pipelines folder is used",
+                dir.display()
+            ),
+        }
+    }
+    cfg.cache_subdir("pipelines")
+}
+
+fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
+    env.map_or(setting == Some("on"), |value| value == "1")
+}
+
+#[cfg(test)]
+mod pipeline_residency_tests {
+    use super::keep_graphics_pipelines;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn residency_is_opt_in_and_environment_overrides_the_settings_file() {
+        assert!(!keep_graphics_pipelines(None, None));
+        assert!(!keep_graphics_pipelines(None, Some("default")));
+        assert!(!keep_graphics_pipelines(None, Some("off")));
+        assert!(keep_graphics_pipelines(None, Some("on")));
+        assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
+    }
 }
 
 /// The title's calls into the console's ray-tracing structure builder
@@ -314,7 +395,7 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
-/// Unless `XIAOHU_UPSCALER=off`: the title's FidelityFX upscaler is answered
+/// Unless `XIAOHU_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
 /// by DLSS or FSR (`xiaohu_gpu::dlss`, `xiaohu_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
@@ -322,16 +403,24 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
 /// the two missing is said, and with neither the title is left as it is.
 fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
     use xiaohu_hle::dlss;
+    const DLL: &str = "amd_fidelityfx_loader_xbox";
+    let mode = xiaohu_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
+        if let Some(mode) = mode {
+            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
+        }
         return Ok(());
     }
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
+        if let Some(mode) = mode {
+            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
+        }
     };
-    const DLL: &str = "amd_fidelityfx_loader_xbox";
-    let Some(mode) = xiaohu_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
-        not_used("no hooks for this build (the upscaler's pick)");
+    let Some(mode) = mode else {
+        println!("dlss           not used: no hooks for this build (the upscaler's pick)");
+        dlss::not_used("no hooks for this build (the upscaler's pick)");
         return Ok(());
     };
     let imports = [
@@ -440,6 +529,8 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports of DLLs loaded later too.
+                let resolver = xiaohu_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
@@ -511,4 +602,133 @@ impl LoaderLock {
         }
         result
     }
+}
+
+/// The prompt style `XIAOHU_PROMPTS=auto` picks once at start: key caps when
+/// M&K is enabled (`ControlsMode::Mnk`), PlayStation symbols for a connected
+/// DualSense/DS4, else stock Xbox prompts (`None`) in controller mode.
+fn auto_prompt_style() -> Option<xiaohu_game::prompts::Style> {
+    use xiaohu_hle::modules::gameinput::{self, mouse::ControlsMode};
+    let mode = gameinput::mouse::controls_mode();
+    let style = pick_prompt_style(
+        mode,
+        gameinput::playstation_pad_present,
+        gameinput::xinput_pad_present,
+    );
+    tracing::info!(
+        controls = match mode {
+            ControlsMode::Mnk => "mnk",
+            ControlsMode::Pad => "pad",
+            ControlsMode::Auto => "auto",
+        },
+        style = match style {
+            Some(xiaohu_game::prompts::Style::KeyCaps) => "key caps",
+            Some(xiaohu_game::prompts::Style::PlayStation) => "PlayStation",
+            None => "Xbox",
+        },
+        "prompts: auto picked button style"
+    );
+    style
+}
+
+fn pick_prompt_style(
+    mode: xiaohu_hle::modules::gameinput::mouse::ControlsMode,
+    playstation_pad: impl FnOnce() -> bool,
+    xinput_pad: impl FnOnce() -> bool,
+) -> Option<xiaohu_game::prompts::Style> {
+    use xiaohu_game::prompts::Style;
+    use xiaohu_hle::modules::gameinput::mouse::ControlsMode;
+    if mode == ControlsMode::Mnk {
+        Some(Style::KeyCaps)
+    } else if playstation_pad() {
+        Some(Style::PlayStation)
+    } else if mode == ControlsMode::Pad || xinput_pad() {
+        None
+    } else {
+        Some(Style::KeyCaps)
+    }
+}
+
+/// `XIAOHU_TITLE_WATCHDOG=0` (or `VICTORY_TITLE_WATCHDOG=0`): the title's
+/// watchdog is told to quit. It ends the process when its heartbeat has not
+/// changed for 30 one-second ticks, by writing to address 0 (`+0x23cf683`,
+/// which reads as a crash); xiaohu feeds the heartbeat while a draw waits for
+/// its pipeline, but a stall elsewhere (stream-in, a long driver call) still
+/// trips it. The flag is set again every half second, as the title may clear
+/// it while it starts. Off by default: with it a real hang stays a hang
+/// instead of ending.
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+    if !std::env::var("XIAOHU_TITLE_WATCHDOG")
+        .or_else(|_| std::env::var("VICTORY_TITLE_WATCHDOG"))
+        .is_ok_and(|v| v.trim() == "0")
+    {
+        return;
+    }
+    let Some(flag) = xiaohu_loader::watchdog_quit_flag(base, hash) else {
+        eprintln!("XIAOHU_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
+        return;
+    };
+    eprintln!("XIAOHU_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    let started = std::thread::Builder::new().name("xiaohu-watchdog-off".to_owned()).spawn(move || loop {
+        // SAFETY: a byte of the image's writable data (the flag the
+        // watchdog reads), found by `watchdog_quit_flag`.
+        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+        byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        eprintln!("XIAOHU_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+#[cfg(test)]
+mod prompt_style_tests {
+    use super::pick_prompt_style;
+    use xiaohu_game::prompts::Style;
+    use xiaohu_hle::modules::gameinput::mouse::ControlsMode;
+
+    #[test]
+    fn mnk_enabled_shows_key_caps_even_with_pads() {
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Mnk, || true, || true),
+            Some(Style::KeyCaps)
+        );
+    }
+
+    #[test]
+    fn playstation_pad_shows_playstation_symbols() {
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Pad, || true, || false),
+            Some(Style::PlayStation)
+        );
+    }
+
+    #[test]
+    fn pad_mode_without_ps_keeps_xbox_prompts() {
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Pad, || false, || false),
+            None
+        );
+    }
+
+    #[test]
+    fn mnk_never_queries_pads() {
+        let style = pick_prompt_style(
+            ControlsMode::Mnk,
+            || panic!("PlayStation check asked"),
+            || panic!("XInput check asked"),
+        );
+        assert_eq!(style, Some(Style::KeyCaps));
+    }
+}
+
+/// Whether the small-console profile's display is capped at 1920x1080 when the
+/// user asked for no resolution (`XIAOHU_SERIES_S_OUTPUT_CAP=1` /
+/// `VICTORY_SERIES_S_OUTPUT_CAP=1`). Off by default: the display then takes the
+/// size of the title's largest plane (its 4K interface), as it always did, so
+/// the interface is not drawn at a quarter of its pixels.
+fn series_s_output_cap() -> bool {
+    ["XIAOHU_SERIES_S_OUTPUT_CAP", "VICTORY_SERIES_S_OUTPUT_CAP"]
+        .into_iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")))
 }

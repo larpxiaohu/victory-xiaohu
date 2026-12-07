@@ -115,6 +115,9 @@ enum Kind {
 }
 
 struct Api {
+    /// Through Streamline (`crate::slfg`, whose frame generation needs its
+    /// Reflex): the NVAPI fields are not used.
+    streamline: bool,
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
@@ -193,8 +196,15 @@ fn frame_limit_interval_us(fps: Option<u32>, fg_generated_each: u32) -> u32 {
     (1_000_000u64 * mult / u64::from(fps)) as u32
 }
 
+/// The mode asked for; at least on while Streamline generates frames,
+/// which needs Reflex.
+fn wanted_now() -> u8 {
+    let wanted = WANTED.load(Relaxed);
+    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+}
+
 fn wanted_effective() -> (u8, u32) {
-    let mode = effective_mode(WANTED.load(Relaxed), env_boost());
+    let mode = effective_mode(wanted_now(), env_boost());
     let interval_us = if mode == Mode::Off as u8 {
         0
     } else {
@@ -269,7 +279,11 @@ fn give(wanted: u8, interval_us: u32) {
             // SAFETY: the host device and a structure of the version it
             // names. The mode is the device's: a swap chain made later
             // takes it.
-            let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            let status = if api.streamline {
+                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
+            } else {
+                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+            };
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
@@ -296,6 +310,19 @@ fn load() -> Result<Api, String> {
     let host = crate::host::host().ok_or("no host device")?;
     if !crate::device::is_discrete_nvidia() {
         return Err("the active card is not a discrete NVIDIA GPU".into());
+    }
+    if crate::slfg::reflex_ready() {
+        unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
+            -1
+        }
+        tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
+        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
@@ -335,7 +362,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -389,6 +416,12 @@ static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
+    if api.streamline {
+        if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
+            REFUSED.fetch_add(1, Relaxed);
+        }
+        return;
+    }
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
@@ -396,25 +429,56 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
+fn parse_sleep_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`XIAOHU_REFLEX_SLEEP`,
+/// default `1`). Setting `XIAOHU_REFLEX_SLEEP=0` keeps Reflex initialized and all
+/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
+/// allowing one queued frame ahead so copy-queue work can overlap with graphics
+/// work instead of waiting behind the pre-tick sleep.
+fn sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sleep_enabled(env_var("VICTORY_REFLEX_SLEEP", "XIAOHU_REFLEX_SLEEP").as_deref());
+        if !on {
+            tracing::info!(
+                "Reflex: pre-tick CPU sleep disabled (XIAOHU_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
+            );
+        }
+        on
+    })
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
-    {
+    let frame = number();
+    if sleep_enabled() {
         let _zone = xiaohu_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        // SAFETY: the host device.
-        if unsafe { (api.sleep)(api.device as *mut c_void) } != 0 {
+        let refused = if api.streamline {
+            crate::slfg::reflex_sleep(frame) != 0
+        } else {
+            // SAFETY: the host device.
+            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
+        };
+        if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        let slept = before.elapsed().as_micros() as u64;
-        SLEEPS.fetch_add(1, Relaxed);
-        SLEPT_US.fetch_add(slept, Relaxed);
-        LONGEST_US.fetch_max(slept, Relaxed);
+        slept(before.elapsed().as_micros() as u64);
     }
-    let frame = number();
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+}
+
+/// Counts a sleep before a game tick of `us` microseconds, for [`line`].
+fn slept(us: u64) {
+    SLEEPS.fetch_add(1, Relaxed);
+    SLEPT_US.fetch_add(us, Relaxed);
+    LONGEST_US.fetch_max(us, Relaxed);
 }
 
 /// The game tick [`tick_begin`] opened has returned.
@@ -480,7 +544,16 @@ pub(crate) fn present_begin() -> u64 {
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
+    PRESENTING.store(frame, Relaxed);
     frame
+}
+
+/// The number of the frame being presented (0: none, Reflex inactive), for
+/// Streamline's tags of it (`crate::slfg`).
+static PRESENTING: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn presenting() -> u64 {
+    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
 }
 
 /// The present [`present_begin`] opened has been made.
@@ -492,24 +565,71 @@ pub(crate) fn present_end(frame: u64) {
     }
 }
 
-/// The log's line of what was counted since the last, while the mode is on.
+/// The log's lines of what was counted since the last, while the mode is
+/// on, right after the frame line (`crate::host`'s meter): the sleeps for a
+/// release build too, indented as that line's continuation, where there
+/// were any (none with `XIAOHU_REFLEX_SLEEP=0` or without a game tick).
 pub(crate) fn line() {
+    // Taken while the mode is off too: sleeps from before it went off are
+    // not of the time since the last line once it is on again.
+    let sleeps = SLEEPS.swap(0, Relaxed);
+    let slept = SLEPT_US.swap(0, Relaxed);
+    let longest = LONGEST_US.swap(0, Relaxed);
     if !ACTIVE.load(Relaxed) {
         return;
     }
-    let sleeps = SLEEPS.swap(0, Relaxed);
-    let slept = SLEPT_US.swap(0, Relaxed);
+    if sleeps != 0 {
+        tracing::info!(
+            "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
+            sleeps,
+            slept as f64 / 1e3 / sleeps as f64,
+            longest as f64 / 1e3,
+        );
+    }
     tracing::debug!(
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
         sleeps,
         slept as f64 / 1e3 / sleeps.max(1) as f64,
-        LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
+        longest as f64 / 1e3,
         OF_A_TICK.swap(0, Relaxed),
         OF_THEIR_OWN.swap(0, Relaxed),
         NOT_BEGUN.swap(0, Relaxed),
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+/// For tests of [`line`] through the frame meter (`crate::host`'s
+/// `meter_tests`, under their lock: the mode and the counts are
+/// process-wide).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{ACTIVE, LONGEST_US, Relaxed, SLEEPS, SLEPT_US};
+
+    /// The mode on, as if the driver had taken it, until dropped; then off
+    /// with no sleeps counted.
+    pub(crate) struct On;
+
+    impl On {
+        pub(crate) fn new() -> Self {
+            ACTIVE.store(true, Relaxed);
+            On
+        }
+    }
+
+    impl Drop for On {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Relaxed);
+            for count in [&SLEEPS, &SLEPT_US, &LONGEST_US] {
+                count.store(0, Relaxed);
+            }
+        }
+    }
+
+    /// A sleep before a game tick of `us` microseconds, counted as
+    /// `tick_begin` counts the driver's.
+    pub(crate) fn slept(us: u64) {
+        super::slept(us);
+    }
 }
 
 #[cfg(test)]
@@ -542,5 +662,17 @@ mod tests {
         assert_eq!(frame_limit_interval_us(Some(60), 0), 16_666);
         assert_eq!(frame_limit_interval_us(Some(60), 1), 33_333);
         assert_eq!(frame_limit_interval_us(Some(60), 5), 100_000);
+    }
+
+    #[test]
+    fn reflex_sleep_defaults_on_and_honors_disable_values() {
+        assert!(parse_sleep_enabled(None));
+        assert!(parse_sleep_enabled(Some("")));
+        assert!(parse_sleep_enabled(Some("1")));
+        assert!(parse_sleep_enabled(Some("true")));
+        assert!(!parse_sleep_enabled(Some("0")));
+        assert!(!parse_sleep_enabled(Some("off")));
+        assert!(!parse_sleep_enabled(Some("FALSE")));
+        assert!(!parse_sleep_enabled(Some(" no ")));
     }
 }

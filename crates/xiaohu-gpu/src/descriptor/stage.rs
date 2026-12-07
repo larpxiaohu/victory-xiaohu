@@ -504,8 +504,22 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
         }
         ready
     };
-    drop(ready);
+    let_go(ready);
 }
+
+/// Lets go the ended views and sets no live list can find any more: a
+/// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
+/// not on the thread that records or submits.
+fn let_go(ready: Vec<Ended>) {
+    if ready.len() >= REAPED_FROM {
+        crate::host::drop_later(ready);
+    } else {
+        drop(ready);
+    }
+}
+
+/// From this many at once the ended are released by the reaper ([`let_go`]).
+const REAPED_FROM: usize = 32;
 
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
@@ -550,7 +564,7 @@ impl Live {
             order.ready()
         };
         self.0 = 0;
-        drop(ready);
+        let_go(ready);
     }
 }
 

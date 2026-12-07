@@ -51,11 +51,98 @@ pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     total.next_multiple_of(2 << 20) as u32
 }
 
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// The settings collection's copy (`0x1D70750`), which every settings store
+/// goes through (the init's apply, the runtime updates, the backups): its
+/// last store of the video block and the `vzeroupper` after it (11 bytes).
+/// The video settings start at collection `+0x450`, so the legacy UI flag is
+/// at `+0x638` (settings `+0x1E8`, byte), the legacy UI size at
+/// `+0x63C/+0x640` (`+0x1EC/+0x1F0`) and the output size at `+0x654/+0x658`
+/// (`+0x204/+0x208`).
+const SETTINGS_COPY: u32 = 0x01d7_0b98;
+const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+const SETTINGS_COPY_LEN: usize = 11;
+/// Padding (`int3`, 60 bytes from `0x55FF284`) between two functions, inside
+/// the mapped code.
+const SETTINGS_CAVE: u32 = 0x055f_f285;
+const SETTINGS_CAVE_LEN: usize = 59;
+
+/// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
+/// then the three settings as Series S has them, with `output` as the output,
+/// and the jump back after the patched site.
+fn settings_cave_bytes(output: (u32, u32)) -> anyhow::Result<Vec<u8>> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
+    cave.extend_from_slice(&pair(3840, 2160));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
+    cave.extend_from_slice(&pair(output.0, output.1));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
+    cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
+    cave.push(0xe9); // jmp back
+    cave.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
+    anyhow::ensure!(cave.len() <= SETTINGS_CAVE_LEN, "settings cave code too long");
+    Ok(cave)
+}
+
+/// `jmp cave` and NOPs over the copy's last store.
+fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
+    let mut site = [0x90; SETTINGS_COPY_LEN];
+    site[0] = 0xe9;
+    let to = i64::from(SETTINGS_CAVE) - (i64::from(SETTINGS_COPY) + 5);
+    site[1..5].copy_from_slice(&i32::try_from(to)?.to_le_bytes());
+    Ok(site)
+}
+
+/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
+/// and pool together before changing the mapped image or starting title threads.
+pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32)) -> anyhow::Result<()> {
+    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+    let mode = base + 0x0615_c100;
+    let scale = base + 0x028f_1e7e;
+    let (pool, stock_pool) = if series_s {
+        (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
+    } else {
+        (base + 0x0247_ad4a, [0xb9, 0, 0, 0, 4])
+    };
+    // SAFETY: the caller holds the mapped retail image, identified above.
+    unsafe {
+        let stock_mode = (mode as *const [u8; 16]).read_unaligned();
+        anyhow::ensure!(blake3::hash(&stock_mode).to_hex().as_str() ==
+            "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf", "unexpected SDR mode");
+        let stock_scale = (2.0f32 / 3.0).to_le_bytes();
+        anyhow::ensure!((scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
+        anyhow::ensure!((pool as *const [u8; 5]).read_unaligned() == stock_pool, "unexpected UI pool");
+        let copy = base + SETTINGS_COPY as usize;
+        let cave = base + SETTINGS_CAVE as usize;
+        let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
+        anyhow::ensure!(blake3::hash(&stock_copy).to_hex().as_str() == STOCK_SETTINGS_COPY, "unexpected settings copy");
+        let code = settings_cave_bytes(output)?;
+        let jump = settings_copy_bytes()?;
+        anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
+        let mut new_mode = stock_mode;
+        new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
+        new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+        let mut new_pool = stock_pool;
+        new_pool[1..].copy_from_slice(&ui_pool_bytes_for(output.0, output.1).to_le_bytes());
+        xiaohu_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
+        xiaohu_loader::patch(copy, &stock_copy, &jump)?;
+        xiaohu_loader::patch(mode, &stock_mode, &new_mode)?;
+        xiaohu_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        xiaohu_loader::patch(pool, &stock_pool, &new_pool)?;
+    }
+    Ok(())
+}
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
@@ -111,6 +198,8 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        assert_eq!(ui_pool_bytes_for(3440, 1440), 106 << 20);
+        assert_eq!(ui_pool_bytes_for(5120, 1440), 124 << 20);
     }
 }
 
@@ -1392,12 +1481,27 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
 static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 
+/// Maps the title's native upscaler mode pick using its capability byte and whether
+/// a PC upscaler (DLSS/FSR) is answering in this run.
+fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
+    if pc_upscaler_answers {
+        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
+    } else if picked == 7 {
+        6
+    } else {
+        picked
+    }
+}
+
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
 /// then where it picked the title's own upscaler (6) on a device that is
 /// not a Series S, FidelityFX (7) under the same condition on the caps as
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`xiaohu_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// When no PC upscaler answers (or the settings chose the title's own),
+/// a native Series S FidelityFX pick (7) falls back to the title's own
+/// TAA2 (6) so the console's un-translatable FSR4 shaders are not invoked.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1405,7 +1509,7 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && xiaohu_hle::dlss::answers() { 7 } else { picked };
+    let answered = map_upscaler_mode(picked, caps, xiaohu_hle::dlss::answers());
     xiaohu_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -1518,6 +1622,33 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
+}
+
+/// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
+/// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
+/// when no PC upscaler is active (`XIAOHU_UPSCALER=off` or none ready).
+pub fn upscaler_mode_pick_only(base: usize, mode: &xiaohu_game::hooks::UpscalerMode) -> bool {
+    if PICK_MODE.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { xiaohu_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => {
+            tracing::debug!(
+                "hook: frame_upscaler_pick_mode at title+{:#x}: fallback to the title's own upscaler when PC upscalers are off",
+                f.rva
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+            false
+        }
+    }
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
@@ -2436,5 +2567,30 @@ mod audio_lock_fix_tests {
         assert_eq!(next_ip.wrapping_add_signed(old_rel), 0x526_7CFB);
         assert_eq!(next_ip.wrapping_add_signed(new_rel), fix.epilogue_rva);
         assert_eq!(fix.epilogue_rva, 0x526_7C7F);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_upscaler_mode;
+
+    #[test]
+    fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
+        // Without a PC upscaler answering, Series S native mode 7 falls back to TAA2 (6).
+        assert_eq!(map_upscaler_mode(7, 0x40, false), 6);
+        assert_eq!(map_upscaler_mode(7, 0x00, false), 6);
+        assert_eq!(map_upscaler_mode(6, 0x40, false), 6);
+
+        // With a ready PC upscaler answering, mode 6 with cap bit 0x40 maps to 7,
+        // mode 6 without cap bit stays 6, and native mode 7 stays 7.
+        assert_eq!(map_upscaler_mode(6, 0x40, true), 7);
+        assert_eq!(map_upscaler_mode(6, 0x00, true), 6);
+        assert_eq!(map_upscaler_mode(7, 0x40, true), 7);
+
+        // Unrelated modes remain unchanged in both directions.
+        for mode in [0, 1, 5, 8] {
+            assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
+            assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
+        }
     }
 }

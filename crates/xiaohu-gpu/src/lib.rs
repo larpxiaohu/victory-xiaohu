@@ -51,6 +51,8 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod mfg;
+pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -67,6 +69,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod perf_flags;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -85,6 +88,7 @@ pub mod list;
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod output_mode;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -115,6 +119,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
@@ -128,7 +133,11 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{
+    alt_enter, is_borderless, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_report, set_borderless, set_startup_borderless,
+};
+pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`xiaohu-hle` xmem): `f`, a call

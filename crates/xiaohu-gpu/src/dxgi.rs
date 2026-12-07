@@ -248,10 +248,18 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: `VICTORY_DISPLAY_MODE=WxH`
-/// (or `XIAOHU_DISPLAY_SIZE=WxH`) if set (as a console reports the television it
-/// is plugged into: a Series X on a 1080p set lists a 1080p mode), else 3840x2160.
+/// The size of the display the console reports: the verified native output if
+/// set, else `VICTORY_DISPLAY_MODE=WxH` (or `XIAOHU_DISPLAY_SIZE=WxH`) if set
+/// (as a console reports the television it is plugged into: a Series X on a
+/// 1080p set lists a 1080p mode), else 3840x2160.
 fn display_size() -> (u32, u32) {
+    if let Some(native) = xiaohu_core::NATIVE_OUTPUT.get().copied() {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(width = native.0, height = native.1, "display: the mode reported to the title");
+        });
+        return native;
+    }
     static SIZE: OnceLock<(u32, u32)> = OnceLock::new();
     *SIZE.get_or_init(|| {
         let asked = std::env::var("VICTORY_DISPLAY_MODE")
@@ -295,7 +303,7 @@ fn refresh_rates() -> &'static [u32] {
 }
 
 /// The console's mode list: the display size at each rate of [`refresh_rates`]
-/// (by default one 4K mode at 60 Hz).
+/// (by default one 4K mode at 60 Hz, or the native mode selected at startup).
 extern "system" fn modes(
     _: This,
     _format: u32,

@@ -40,9 +40,9 @@
 //!     `AMBIENT_FILTER=0`, `AMBIENT_ALPHA=0.0`, `AMBIENT_REFLECT=0.0`,
 //!     `AMBIENT_FAST=1`).
 //! - `XIAOHU_RAYMISS_KEEP` / `VICTORY_RAYMISS_KEEP`:
-//!   - unset / `0` / `off` / `rt`: skips opaque `CS_RayMiss` when
-//!     `!hw_rt()`, keeps when `hw_rt()`.
-//!   - `1` / `true` / `on`: keeps `CS_RayMiss` always.
+//!   - unset / `1` / `true` / `on`: keeps `CS_RayMiss` always (default).
+//!   - `0` / `off` / `rt`: skips opaque `CS_RayMiss` when `!hw_rt()`,
+//!     keeps when `hw_rt()`.
 //! - `XIAOHU_RT_SHADOW_SKIP` / `VICTORY_RT_SHADOW_SKIP`:
 //!   - default `0` (`false`; opt-in via `1` / `true` / `on` when `!hw_rt()`,
 //!     strictly off when `hw_rt()` is true).
@@ -53,6 +53,8 @@
 //! - `XIAOHU_PROBE_NEUTRAL` / `VICTORY_PROBE_NEUTRAL=<level>`:
 //!   - replaces diffuse screen-probe light with neutral irradiance (capped at 2).
 //! - `XIAOHU_AMBIENT_SHADE` / `VICTORY_AMBIENT_SHADE=<strength>,<radius>`
+//!   - default `0,0.6` (crease AO off, avoiding noisy dark blotches under
+//!     vehicles and depth edges; set e.g. `1.0,0.6` or `1.0` to re-enable).
 //! - `XIAOHU_AMBIENT_SPECULAR` / `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>[,<cap>]]`
 //! - `XIAOHU_AMBIENT_SPECULAR_ALPHA` / `VICTORY_AMBIENT_SPECULAR_ALPHA`
 //! - `XIAOHU_AMBIENT_SPECULAR_BOUND` / `VICTORY_AMBIENT_SPECULAR_BOUND`
@@ -400,9 +402,10 @@ fn rt_shadow_skip_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
 /// Whether `CS_RayMiss` for opaque surfaces is kept rather than skipped
 /// (`XIAOHU_RAYMISS_KEEP` / `VICTORY_RAYMISS_KEEP`):
 /// - Always `true` when `xiaohu_shader::emit::hw_rt()` is true (real RT rays).
-/// - When RT is off: `=rt`, unset, `0`, `off`, `false` skip opaque `CS_RayMiss`
-///   (while transparent `MISS_ALPHA` and water layers always run); `1` / `true`
-///   / `on` keeps `CS_RayMiss`.
+/// - When RT is off: unset, `1`, `true`, `on` keep `CS_RayMiss` (the default
+///   since v2.6: skipping it left some cars black); `0` / `off` / `false` /
+///   `rt` skip opaque `CS_RayMiss` (transparent `MISS_ALPHA` and water layers
+///   always run).
 pub(crate) fn raymiss_keep() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     *KEEP.get_or_init(|| {
@@ -419,14 +422,15 @@ fn raymiss_keep_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
     }
     match raw.and_then(|v| v.to_str()).map(str::trim) {
         Some(v)
-            if v == "1"
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("on")
-                || v.eq_ignore_ascii_case("yes") =>
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no")
+                || v.eq_ignore_ascii_case("rt") =>
         {
-            true
+            false
         }
-        _ => false,
+        _ => true,
     }
 }
 
@@ -702,19 +706,26 @@ fn probe_filter_flags(chroma: bool, filter: u32) -> u32 {
 }
 
 /// Strength and radius of the creases' shade (`XIAOHU_AMBIENT_SHADE` /
-/// `VICTORY_AMBIENT_SHADE=<strength>,<radius>`).
-fn shade() -> [f32; 2] {
-    static SET: OnceLock<[f32; 2]> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let mut shade = [1.0, 0.6];
-        let set = env_str("XIAOHU_AMBIENT_SHADE", "VICTORY_AMBIENT_SHADE").unwrap_or_default();
+/// `VICTORY_AMBIENT_SHADE=<strength>,<radius>`; default `0.0,0.6`, opt-in to
+/// avoid noisy dark blotches under vehicles and depth edges).
+fn shade_from(raw: Option<&str>) -> [f32; 2] {
+    let mut shade = [0.0, 0.6];
+    if let Some(set) = raw {
         for (to, v) in shade.iter_mut().zip(set.split(',')) {
-            if let Ok(v) = v.trim().parse() {
+            if let Ok(v) = v.trim().parse::<f32>()
+                && v.is_finite()
+                && v >= 0.0
+            {
                 *to = v;
             }
         }
-        shade
-    })
+    }
+    shade
+}
+
+fn shade() -> [f32; 2] {
+    static SET: OnceLock<[f32; 2]> = OnceLock::new();
+    *SET.get_or_init(|| shade_from(env_str("XIAOHU_AMBIENT_SHADE", "VICTORY_AMBIENT_SHADE").as_deref()))
 }
 
 /// Whether `Role::Miss` also covers the alpha layer (`XIAOHU_AMBIENT_SPECULAR_ALPHA` /
@@ -2051,7 +2062,8 @@ mod tests {
         assert_eq!(alpha_from(Some("32"), false), 16.0);
         assert_eq!(alpha_from(Some("1.5"), true), 0.0);
 
-        assert!(!raymiss_keep_from(None, false));
+        assert!(raymiss_keep_from(None, false));
+        assert!(!raymiss_keep_from(Some(s("off")), false));
         assert!(!raymiss_keep_from(Some(s("rt")), false));
         assert!(!raymiss_keep_from(Some(s("0")), false));
         assert!(raymiss_keep_from(Some(s("1")), false));
@@ -2085,6 +2097,12 @@ mod tests {
         assert_eq!(gather_dispatch(true), (20, 12, 1));
         assert!(!chroma_scrub_for(None));
         assert!(chroma_scrub_for(Some(s("1"))));
+
+        assert_eq!(shade_from(None), [0.0, 0.6]);
+        assert_eq!(shade_from(Some("1.0,0.6")), [1.0, 0.6]);
+        assert_eq!(shade_from(Some("1.0")), [1.0, 0.6]);
+        assert_eq!(shade_from(Some("0,0")), [0.0, 0.0]);
+        assert_eq!(shade_from(Some("-1,nan")), [0.0, 0.6]);
     }
 
     #[test]

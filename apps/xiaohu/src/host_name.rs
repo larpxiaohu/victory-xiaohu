@@ -76,8 +76,9 @@ fn rename_main_module(_name: &str) -> Option<()> {
 
 /// Keeps the main module under `XIAOHU_HOST_NAME` / `VICTORY_HOST_NAME` until dropped (see `apply`).
 pub struct Guard {
+    /// Held for its drop, which restores the main module's name.
     #[cfg(windows)]
-    renamed: Option<imp::Renamed>,
+    _renamed: Option<imp::Renamed>,
     name: Option<String>,
 }
 
@@ -91,14 +92,14 @@ impl Guard {
 /// Shows the main module as `XIAOHU_HOST_NAME` (or `VICTORY_HOST_NAME`) when set and usable.
 ///
 /// Call this before anything that can load a mod: a library loaded early (the
-/// NVIDIA API in `advisor::check`, for one) can pull in a `winmm.dll` proxy
-/// beside the executable as its own dependency, and the proxy reads the host's
-/// name once, when it loads.
+/// NVIDIA API, queried by `advisor::check` or any early menu/hardware query,
+/// for one) can pull in a `winmm.dll` proxy beside the executable as its own
+/// dependency, and the proxy reads the host's name once, when it loads.
 pub fn apply() -> Guard {
     let Some(name) = configured() else {
         return Guard {
             #[cfg(windows)]
-            renamed: None,
+            _renamed: None,
             name: None,
         };
     };
@@ -117,7 +118,7 @@ pub fn apply() -> Guard {
     Guard {
         name: renamed.is_some().then_some(name),
         #[cfg(windows)]
-        renamed,
+        _renamed: renamed,
     }
 }
 

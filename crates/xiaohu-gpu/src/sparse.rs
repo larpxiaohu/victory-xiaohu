@@ -591,6 +591,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+            crate::texevents::note_sparse_unmap();
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             idle_unmapped += 1;
         }

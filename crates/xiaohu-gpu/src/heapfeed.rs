@@ -186,12 +186,12 @@ pub struct Region {
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
-struct Queued {
-    buffer: ID3D12Resource,
-    offset: u64,
-    arena: Option<usize>,
-    at: u64,
-    len: u64,
+pub(crate) struct Queued {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) arena: Option<usize>,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
 }
 
 /// The card buffer and what it is of.
@@ -265,6 +265,16 @@ pub(crate) fn check_on() -> bool {
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match FEED.try_lock() {
+        Ok(mut feed) => feed.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+    }
 }
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
@@ -1602,11 +1612,9 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Takes every copy queued so far for submission `number`, returning the
-/// `CopyUp` descriptors for `Host::copy_send` and any standalone upload buffers
-/// that must be retired once `number` finishes (an arena's piece is kept by its
-/// arena). Returns `None` when nothing is queued or the fed heap is absent.
-pub(crate) fn take_queued(number: u64) -> Option<(Vec<CopyUp>, Vec<ID3D12Resource>)> {
+/// Drains queued fed-heap copies for submission `number` so `Host::submit`
+/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
@@ -1623,35 +1631,32 @@ pub(crate) fn take_queued(number: u64) -> Option<(Vec<CopyUp>, Vec<ID3D12Resourc
     if crate::cardzones::times() {
         lie(&queued);
     }
-    let mut copies = Vec::with_capacity(queued.len());
-    let mut to_retire = Vec::new();
-    for q in queued {
-        copies.push(CopyUp {
-            class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        });
-        if q.arena.is_none() {
-            to_retire.push(q.buffer);
-        }
-    }
-    Some((copies, to_retire))
+    Some((queued, buffer))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
-#[allow(dead_code)]
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((copies, to_retire)) = take_queued(number) else {
+    let Some((queued, buffer)) = take_for_send(number) else {
         return;
     };
+    let copies: Vec<CopyUp> = queued
+        .iter()
+        .map(|q| CopyUp {
+            class: CopyClass::Heap,
+            to: buffer.clone(),
+            from: q.buffer.clone(),
+            offset: q.offset,
+            at: q.at,
+            len: q.len,
+        })
+        .collect();
     host.copy_send(number, &copies);
-    for buf in to_retire {
-        crate::host::retire(buf);
+    for q in queued {
+        if q.arena.is_none() {
+            crate::host::retire(q.buffer);
+        }
     }
 }

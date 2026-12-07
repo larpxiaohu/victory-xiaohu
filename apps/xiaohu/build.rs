@@ -1,10 +1,12 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders
-//! (`shaders/replace/`) into `target/shader-replace/` using `dxc`.
+//! (`shaders/replace/`) into `target/shader-replace/` using `dxc` (with
+//! `-Qstrip_reflect` and defensive `-Qstrip_debug`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 fn main() {
@@ -12,6 +14,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
+        // its first use, after `agility::choose` set it in `main`.
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
 }
@@ -74,20 +80,34 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    opt_flag: &str,
+    heap_size: Option<u32>,
+) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args([
-            "-nologo",
-            "-T",
-            profile,
-            "-E",
-            "main",
-            "-HV",
-            "2021",
-            "-O3",
-            "-Qstrip_reflect",
-        ])
+    let mut command = Command::new(dxc);
+    command.args([
+        "-nologo",
+        "-T",
+        profile,
+        "-E",
+        "main",
+        "-HV",
+        "2021",
+        opt_flag,
+        "-Qstrip_reflect",
+        "-Qstrip_debug",
+    ]);
+    if let Some(size) = heap_size {
+        // No -validator-version pin: Windows SDK dxc (1.8) rejects 1.9, and
+        // the DXIL it emits matches every existing replacement shader.
+        command.arg(format!("-DXIAOHU_VIEW_HEAP_SIZE={size}u"));
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -109,14 +129,31 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+fn parallel_jobs() -> usize {
+    if let Ok(val) = std::env::var("XIAOHU_DXC_JOBS").or_else(|_| std::env::var("VICTORY_DXC_JOBS"))
+        && let Ok(n) = val.trim().parse::<usize>()
+    {
+        return n.clamp(1, 16);
+    }
+    std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+}
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    let nvidia_od_out = out.join("nvidia-od");
+    let wide_out = out.join("heap-2097152");
+    let wide_nvidia_od_out = wide_out.join("nvidia-od");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-changed={}", nvidia_od_out.display());
+    println!("cargo:rerun-if-changed={}", wide_out.display());
+    println!("cargo:rerun-if-changed={}", wide_nvidia_od_out.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=XIAOHU_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=VICTORY_DXC_JOBS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
@@ -125,10 +162,8 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
-
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
-
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, &'static str, Option<u32>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) = (
             path.file_stem().and_then(|s| s.to_str()),
@@ -156,35 +191,64 @@ fn replacements() {
             }
             continue;
         }
-        let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let mut variants: Vec<(PathBuf, &'static str, Option<u32>)> =
+            vec![(out.clone(), "-O3", uses_layout.then_some(1_000_000))];
+        if name == "191ecaed66eea3b1.compute" {
+            variants.push((nvidia_od_out.clone(), "-Od", uses_layout.then_some(1_000_000)));
         }
-        jobs.push((path.clone(), to, profile));
+        if uses_layout {
+            variants.push((wide_out.clone(), "-O3", Some(2_097_152)));
+            if name == "191ecaed66eea3b1.compute" {
+                variants.push((wide_nvidia_od_out.clone(), "-Od", Some(2_097_152)));
+            }
+        }
+        for (dir, opt_flag, heap_size) in variants {
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            jobs.push((path.as_path(), to, profile, opt_flag, heap_size));
+        }
     }
-
     if !jobs.is_empty() {
         let compiler = dxc();
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 16))
-            .unwrap_or(4);
-        let queue = Mutex::new(jobs.into_iter());
-        let errors = Mutex::new(Vec::<String>::new());
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    while let Some((from, to, prof)) = {
-                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        q.next()
-                    } {
-                        if let Err(e) = compile(&compiler, &from, &to, prof) {
-                            errors.lock().unwrap_or_else(|e| e.into_inner()).push(e);
-                        }
-                    }
-                });
+        // Keep large compute shaders (e.g. >150 KiB such as 191ecaed66eea3b1)
+        // serialized so peak compiler RAM never stacks across parallel workers (#249).
+        const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
+        let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
+            .into_iter()
+            .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+        for (from, to, profile, opt_flag, heap_size) in serial_jobs {
+            if let Err(e) = compile(&compiler, from, &to, profile, opt_flag, heap_size) {
+                failed.push(e);
             }
-        });
-        failed.extend(errors.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        if !parallel_jobs_list.is_empty() {
+            let workers = parallel_jobs().min(parallel_jobs_list.len());
+            let next = AtomicUsize::new(0);
+            let compile_failed = Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(from, ref to, profile, opt_flag, heap_size)) = parallel_jobs_list.get(index) else {
+                                break;
+                            };
+                            if let Err(e) = compile(&compiler, from, to, profile, opt_flag, heap_size) {
+                                compile_failed.lock().unwrap().push((index, e));
+                            }
+                        }
+                    });
+                }
+            });
+            let mut compile_failed = compile_failed.into_inner().unwrap();
+            compile_failed.sort_by_key(|(index, _)| *index);
+            failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+        }
     }
 
     assert!(

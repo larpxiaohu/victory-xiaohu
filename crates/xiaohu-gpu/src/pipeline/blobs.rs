@@ -63,23 +63,131 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
-/// The entries' folder: one of its own with the GPU capture library in
-/// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]).
+/// The persistent properties of the device used to create native Windows blobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsIdentity {
+    pub(crate) adapter: [u8; 32],
+    pub(crate) driver: u64,
+    pub(crate) pix: bool,
+}
+
+static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
+
+/// Called once the native Windows device and its capture mode have been selected.
+pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
+    let _ = WINDOWS_IDENTITY.set(identity);
+}
+
+fn native_windows_dir(root: &Path, identity: WindowsIdentity) -> PathBuf {
+    let adapter = blake3::Hash::from_bytes(identity.adapter);
+    let mode = if identity.pix { "pix" } else { "plain" };
+    root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver))
+}
+
+/// Adopts an existing pre-scoped `blobs/` (or `blobs-pix/`) directory once into
+/// the scoped native Windows `target` folder when its driver stamp matches (or
+/// is absent), so users updating never recompile their existing cache. If the
+/// legacy folder belongs to a different driver/adapter it is left untouched for
+/// rollbacks; if Windows refuses the rename, the legacy folder is used in place.
+fn adopt_legacy_entries_dir(
+    root: &Path,
+    target: &Path,
+    pix: bool,
+    current_stamp: Option<[u8; 32]>,
+) -> PathBuf {
+    if target.exists() {
+        return target.to_path_buf();
+    }
+    let legacy = root.join(if pix { "blobs-pix" } else { "blobs" });
+    if !legacy.is_dir() {
+        return target.to_path_buf();
+    }
+    if let Some(stamp) = current_stamp
+        && let Ok(existing) = std::fs::read(legacy.join(DRIVER_STAMP_FILE))
+        && existing.len() == DRIVER_STAMP_LEN
+        && existing.as_slice() != stamp
+    {
+        tracing::info!(
+            legacy = %legacy.display(),
+            target = %target.display(),
+            "pipeline blobs: legacy blob folder belongs to another adapter or driver; leaving it intact and using scoped folder"
+        );
+        return target.to_path_buf();
+    }
+    match std::fs::rename(&legacy, target) {
+        Ok(()) => {
+            tracing::info!(
+                from = %legacy.display(),
+                to = %target.display(),
+                "pipeline blobs: adopted existing blob folder for current adapter and driver"
+            );
+            target.to_path_buf()
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                from = %legacy.display(),
+                to = %target.display(),
+                "pipeline blobs: could not rename existing blob folder; continuing to use it in place"
+            );
+            legacy
+        }
+    }
+}
+
+/// Whether compiled pipelines are kept on disk and loaded from there
+/// (`XIAOHU_PIPELINE_BLOBS=0` / `VICTORY_PIPELINE_BLOBS=0` turns that off).
+/// Off, every pipeline is made without a blob and none is kept, while the
+/// lists of the title's creations are still read and written.
+fn blobs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_PIPELINE_BLOBS")
+            .or_else(|_| std::env::var("VICTORY_PIPELINE_BLOBS"))
+            .ok();
+        let on = blobs_switch(raw.as_deref());
+        if !on {
+            tracing::info!("pipeline blobs: off (XIAOHU_PIPELINE_BLOBS=0), every pipeline is made anew");
+        }
+        on
+    })
+}
+
+/// `XIAOHU_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
+/// other value keeps them.
+fn blobs_switch(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// The entries' folder: on native Windows scoped by adapter, driver, and PIX
+/// mode (adopting a matching legacy `blobs/` folder on first start; `None` if
+/// the native identity could not be established); under Wine, `blobs-pix`,
+/// `blobs-<vkd3d_host>`, or `blobs`.
 fn entries() -> Option<PathBuf> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
+    if crate::host::on_wine() {
+        return Some(
+            ENTRIES
+                .get_or_init(|| {
+                    if crate::pix::capturing() {
+                        dir.join("blobs-pix")
+                    } else if let Some(host) = vkd3d_host() {
+                        dir.join(format!("blobs-{host}"))
+                    } else {
+                        dir.join("blobs")
+                    }
+                })
+                .clone(),
+        );
+    }
+    let identity = (*WINDOWS_IDENTITY.get()?)?;
     Some(
         ENTRIES
             .get_or_init(|| {
-                if crate::pix::capturing() {
-                    dir.join("blobs-pix")
-                } else if let Some(host) = vkd3d_host() {
-                    dir.join(format!("blobs-{host}"))
-                } else {
-                    dir.join("blobs")
-                }
+                let target = native_windows_dir(dir, identity);
+                let stamp = crate::host::host().map(crate::host::Host::driver_stamp);
+                adopt_legacy_entries_dir(dir, &target, identity.pix, stamp)
             })
             .clone(),
     )
@@ -227,10 +335,13 @@ fn init_driver_state() -> bool {
         DRIVER_STATE.store(1, Release);
         return false;
     }
-    let Some(dir) = entries() else {
+    let Some(host) = crate::host::host() else {
         return false;
     };
-    let Some(host) = crate::host::host() else {
+    let Some(dir) = entries() else {
+        if WINDOWS_IDENTITY.get() == Some(&None) {
+            DRIVER_STATE.store(1, Release);
+        }
         return false;
     };
     let current = host.driver_stamp();
@@ -391,11 +502,17 @@ fn warm_map_fingerprint() -> [u8; 32] {
     h.update(&crate::shader_replace::digest());
     let stamp = crate::host::host().map_or([0u8; 32], crate::host::Host::driver_stamp);
     h.update(&stamp);
+    super::samplers::mix_fingerprint(&mut h);
     h.update(&xiaohu_shader::emit::view_heap_limit().to_le_bytes());
     h.update(&xiaohu_shader::emit::view_title_limit().to_le_bytes());
+    let pix = crate::pix::capturing()
+        || WINDOWS_IDENTITY
+            .get()
+            .and_then(|id| *id)
+            .is_some_and(|id| id.pix);
     h.update(&[
         u8::from(xiaohu_shader::emit::host_uses_wave32()),
-        u8::from(crate::pix::capturing()),
+        u8::from(pix),
     ]);
     if let Some(vkd3d) = vkd3d_host() {
         h.update(vkd3d.as_bytes());
@@ -428,7 +545,10 @@ fn warm_map_dirty() -> bool {
 /// currently present in the queue or on disk.
 #[allow(dead_code)]
 pub(crate) fn warm_map_hit(pending_key: &str) -> bool {
-    if driver_changed() {
+    if !blobs_on() || driver_changed() {
+        return false;
+    }
+    if entries().is_none() {
         return false;
     }
     let Some(pk) = parse_hex16(pending_key) else {
@@ -1169,8 +1289,12 @@ impl PackStore {
 }
 
 fn store() -> Option<&'static PackStore> {
-    static STORE: OnceLock<Option<PackStore>> = OnceLock::new();
-    STORE.get_or_init(|| entries().map(PackStore::open)).as_ref()
+    if !blobs_on() {
+        return None;
+    }
+    static STORE: OnceLock<PackStore> = OnceLock::new();
+    let dir = entries()?;
+    Some(STORE.get_or_init(|| PackStore::open(dir)))
 }
 
 struct PendingEntry {
@@ -1372,6 +1496,9 @@ thread_local! {
         skip_compute: false,
         passed: false,
     }) };
+    /// This thread is making a pipeline a title thread waited for
+    /// ([`in_play`]).
+    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether this thread is currently inside [`unless_on_disk`] / [`unless_on_disk_all`]
@@ -1435,6 +1562,9 @@ fn read_queued(key: &[u8; 16]) -> Option<Arc<[u8]>> {
 }
 
 fn on_disk_key(key: &[u8; 16]) -> bool {
+    if !blobs_on() {
+        return false;
+    }
     if queued_shard(key)
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1448,6 +1578,35 @@ fn on_disk_key(key: &[u8; 16]) -> bool {
 /// Whether the entry named `name` is queued for the writer or on disk.
 fn on_disk(name: &str) -> bool {
     parse_hex16(name).is_some_and(|key| on_disk_key(&key))
+}
+
+/// Runs `f` counting the pipelines it creates as in play: made by a title
+/// thread that waited for them ([`super::make::wait_for`]).
+pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the thread's earlier state back, also if `f` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_PLAY_NOW.with(|now| now.set(self.0));
+        }
+    }
+    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
+    f()
+}
+
+/// Counts a creation towards the in-play split when this thread is in
+/// [`in_play`]: with its blob or compiled without one, and the time in the
+/// driver's creation call.
+fn note_in_play(from_blob: bool, driver: Duration) {
+    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
+        return;
+    }
+    let counts = if from_blob {
+        &COUNTS.in_play_from_blob
+    } else {
+        &COUNTS.in_play_compiled
+    };
+    counts.add(driver);
 }
 
 /// What [`read`] found for a pipeline.
@@ -1475,6 +1634,9 @@ impl Found {
 /// The entry for `key`/`name`: still in the writer's queue, in a pack file, or
 /// in a legacy loose file. No lock is ever held across disk I/O.
 fn read_key(key: &[u8; 16], name: &str) -> Found {
+    if !blobs_on() {
+        return Found::Absent;
+    }
     if let Some(rec) = read_queued(key) {
         return Found::Queued(rec);
     }
@@ -1564,6 +1726,10 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
+    /// Creation by a title thread that waited for it ([`in_play`]): with its
+    /// blob, and compiled without one.
+    in_play_from_blob: Timed,
+    in_play_compiled: Timed,
     /// The bytes of the blobs pipelines were created with, by kind: what a
     /// pipeline kept alive holds on the host's side is about its blob.
     blob_bytes: [AtomicU64; 3],
@@ -1583,8 +1749,29 @@ static COUNTS: Counts = Counts {
     read: Timed::new(),
     with_blob: [const { Timed::new() }; 3],
     without: [const { Timed::new() }; 3],
+    in_play_from_blob: Timed::new(),
+    in_play_compiled: Timed::new(),
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
+
+/// In-play creations of one kind (with a blob or compiled without one), with
+/// the time in the driver's creation call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InPlay {
+    pub(crate) n: u64,
+    pub(crate) total_ms: f64,
+    pub(crate) longest_ms: f64,
+}
+
+/// In-play creations from their blob and compiled without one ([`in_play`]).
+pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
+    let one = |timed: &Timed| InPlay {
+        n: timed.n(),
+        total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
+        longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
+    };
+    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
+}
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
@@ -1636,7 +1823,9 @@ pub(crate) fn pipeline(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind_idx].add(created.elapsed());
+                    let driver = created.elapsed();
+                    COUNTS.with_blob[kind_idx].add(driver);
+                    note_in_play(true, driver);
                     COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     if !is_warming() {
@@ -1721,7 +1910,9 @@ pub(crate) fn pipeline(
                             };
                             if let Ok(pso) = made {
                                 drop(guard);
-                                COUNTS.with_blob[kind_idx].add(created.elapsed());
+                                let driver = created.elapsed();
+                                COUNTS.with_blob[kind_idx].add(driver);
+                                note_in_play(true, driver);
                                 COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
                                 LOADED.fetch_add(1, Relaxed);
                                 if !is_warming() {
@@ -1759,7 +1950,9 @@ pub(crate) fn pipeline(
                             create(Some(blob))
                         };
                         if let Ok(pso) = made {
-                            COUNTS.with_blob[kind_idx].add(created.elapsed());
+                            let driver = created.elapsed();
+                            COUNTS.with_blob[kind_idx].add(driver);
+                            note_in_play(true, driver);
                             COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
                             LOADED.fetch_add(1, Relaxed);
                             if !is_warming() {
@@ -1803,7 +1996,9 @@ pub(crate) fn pipeline(
         let _call = call(CALL_MAKE, &call_key);
         create(None)?
     };
-    COUNTS.without[kind_idx].add(created.elapsed());
+    let driver = created.elapsed();
+    COUNTS.without[kind_idx].add(driver);
+    note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
     if !is_warming() {
         crate::host::trail(|| {
@@ -1814,7 +2009,7 @@ pub(crate) fn pipeline(
             )
         });
     }
-    if DIR.get().is_none() {
+    if !blobs_on() || DIR.get().is_none() {
         return Ok(pso);
     }
     let Some(key) = key_opt else {
@@ -1917,7 +2112,8 @@ enum Job {
 
 static WRITERS: OnceLock<[Option<SyncSender<Job>>; WRITER_SHARDS]> = OnceLock::new();
 
-/// Inserts `record` into `queued_map` and hands it to its bounded writer shard.
+/// Inserts `record` into `queued_map` and hands it to its bounded writer shard
+/// when a scoped disk folder is active (otherwise retains it in-process only).
 fn queue(key: [u8; 16], record: Arc<[u8]>, replace: bool) {
     {
         let mut map = queued_shard(&key).write().unwrap_or_else(|e| e.into_inner());
@@ -1927,6 +2123,9 @@ fn queue(key: [u8; 16], record: Arc<[u8]>, replace: bool) {
                 *count += 1;
             })
             .or_insert_with(|| (Arc::clone(&record), 1));
+    }
+    if entries().is_none() {
+        return;
     }
     COUNTS
         .queue_peak
@@ -2167,8 +2366,7 @@ pub(crate) fn report() {
     say("the diagnostics report");
 }
 
-fn count_blobs_in_dir(dir: &Path) -> usize {
-    let mut keys: HashSet<[u8; 16]> = HashSet::new();
+fn scan_blobs_into(dir: &Path, keys: &mut HashSet<[u8; 16]>) {
     for shard in 0..WRITER_SHARDS {
         let (entries, _) = load_pack_shard(dir, shard, false);
         for (k, _) in entries {
@@ -2178,18 +2376,35 @@ fn count_blobs_in_dir(dir: &Path) -> usize {
     for k in scan_loose_blob_dir(dir) {
         keys.insert(k);
     }
+}
+
+#[cfg(test)]
+fn count_blobs_in_dir(dir: &Path) -> usize {
+    let mut keys: HashSet<[u8; 16]> = HashSet::new();
+    scan_blobs_into(dir, &mut keys);
     keys.len()
 }
 
 /// Counts valid cached pipeline blobs (union of pack `.idx` entries and legacy
-/// loose files) under `pipelines_dir/blobs` without touching global state.
-/// Used only by offline `victory shader-key`.
+/// loose files) under `pipelines_dir/blobs` and any scoped `blobs-windows-v1-*`
+/// folders without touching global state. Used only by offline `victory shader-key`.
 pub fn count_blobs_in_cache(pipelines_dir: &Path) -> usize {
-    let dir = pipelines_dir.join("blobs");
-    if !dir.is_dir() {
-        return 0;
+    let mut keys: HashSet<[u8; 16]> = HashSet::new();
+    let legacy = pipelines_dir.join("blobs");
+    if legacy.is_dir() {
+        scan_blobs_into(&legacy, &mut keys);
     }
-    count_blobs_in_dir(&dir)
+    if let Ok(read_dir) = std::fs::read_dir(pipelines_dir) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| s.starts_with("blobs-windows-v1-"))
+                && entry.path().is_dir()
+            {
+                scan_blobs_into(&entry.path(), &mut keys);
+            }
+        }
+    }
+    keys.len()
 }
 
 /// Number of compiled pipeline blobs currently queued for background `.pak`
@@ -2254,6 +2469,32 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    #[test]
+    fn scratch_folders_made_at_once_on_many_threads_are_all_different() {
+        const THREADS: usize = 16;
+        for _ in 0..50 {
+            let start = std::sync::Barrier::new(THREADS);
+            let paths: Vec<PathBuf> = std::thread::scope(|s| {
+                let made: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            unique_temp_dir("concurrent")
+                        })
+                    })
+                    .collect();
+                made.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let mut unique = paths.clone();
+            unique.sort();
+            unique.dedup();
+            for path in &unique {
+                let _ = std::fs::remove_dir_all(path);
+            }
+            assert_eq!(unique.len(), paths.len(), "two scratch folders got one name");
+        }
     }
 
     fn key_for(seed: u32) -> [u8; 16] {
@@ -2570,5 +2811,103 @@ mod tests {
         assert_eq!(resolve_writer_channel_bound(Some(0)), 256);
         assert_eq!(resolve_writer_channel_bound(Some(44 * gib)), 512);
         assert_eq!(resolve_writer_channel_bound(Some(64 * gib)), 512);
+    }
+
+    #[test]
+    fn native_windows_scope_dir_isolates_adapter_driver_and_pix() {
+        let root = Path::new("cache-root");
+        let base = WindowsIdentity {
+            adapter: [0xA1; 32],
+            driver: 0x0001_0002_0003_0004,
+            pix: false,
+        };
+        let d_base = native_windows_dir(root, base);
+        let d_adapter = native_windows_dir(root, WindowsIdentity { adapter: [0xB2; 32], ..base });
+        let d_driver = native_windows_dir(root, WindowsIdentity { driver: base.driver + 1, ..base });
+        let d_pix = native_windows_dir(root, WindowsIdentity { pix: true, ..base });
+        assert_ne!(d_base, d_adapter);
+        assert_ne!(d_base, d_driver);
+        assert_ne!(d_base, d_pix);
+        assert!(d_base.file_name().unwrap().to_str().unwrap().ends_with("-0001000200030004-plain"));
+        assert!(d_pix.file_name().unwrap().to_str().unwrap().ends_with("-0001000200030004-pix"));
+    }
+
+    #[test]
+    fn adopt_legacy_blobs_renames_matching_or_unstamped_and_preserves_mismatched() {
+        // 1) Matching driver-stamp.bin: legacy `blobs/` is renamed to scoped target.
+        let root = unique_temp_dir("adopt-match");
+        let stamp_a = [0x11u8; DRIVER_STAMP_LEN];
+        let stamp_b = [0x22u8; DRIVER_STAMP_LEN];
+        let legacy = root.join("blobs");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join(DRIVER_STAMP_FILE), stamp_a).unwrap();
+        let key = key_for(7);
+        let hex = format_hex16(&key);
+        let loose = path_of(&legacy, &hex);
+        std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        std::fs::write(&loose, build_record(&payload_for(7, 256)).as_ref()).unwrap();
+
+        let id_a = WindowsIdentity { adapter: [0xA1; 32], driver: 10, pix: false };
+        let target_a = native_windows_dir(&root, id_a);
+        let chosen = adopt_legacy_entries_dir(&root, &target_a, false, Some(stamp_a));
+        assert_eq!(chosen, target_a);
+        assert!(!legacy.exists());
+        assert!(path_of(&target_a, &hex).is_file());
+        assert_eq!(count_blobs_in_cache(&root), 1);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 2) Mismatched driver-stamp.bin: legacy `blobs/` is left intact for rollbacks.
+        let root2 = unique_temp_dir("adopt-mismatch");
+        let legacy2 = root2.join("blobs");
+        std::fs::create_dir_all(&legacy2).unwrap();
+        std::fs::write(legacy2.join(DRIVER_STAMP_FILE), stamp_a).unwrap();
+        let target_b = native_windows_dir(&root2, WindowsIdentity { driver: 20, ..id_a });
+        let chosen2 = adopt_legacy_entries_dir(&root2, &target_b, false, Some(stamp_b));
+        assert_eq!(chosen2, target_b);
+        assert!(legacy2.is_dir(), "mismatched legacy folder must stay intact");
+        assert!(!target_b.exists());
+        let _ = std::fs::remove_dir_all(&root2);
+
+        // 3) Unstamped legacy `blobs/` (pre-stamp cache): adopted cleanly.
+        let root3 = unique_temp_dir("adopt-unstamped");
+        let legacy3 = root3.join("blobs");
+        std::fs::create_dir_all(&legacy3).unwrap();
+        let target_c = native_windows_dir(&root3, id_a);
+        let chosen3 = adopt_legacy_entries_dir(&root3, &target_c, false, Some(stamp_a));
+        assert_eq!(chosen3, target_c);
+        assert!(target_c.is_dir());
+        assert!(!legacy3.exists());
+        let _ = std::fs::remove_dir_all(&root3);
+    }
+
+    #[test]
+    fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
+        assert!(blobs_switch(None));
+        assert!(blobs_switch(Some("1")));
+        assert!(blobs_switch(Some("")));
+        assert!(!blobs_switch(Some("0")));
+        assert!(!blobs_switch(Some(" 0 ")));
+        assert!(!blobs_switch(Some("OFF")));
+    }
+
+    /// The only user of [`in_play`] among the tests, so no other test writes
+    /// these counters.
+    #[test]
+    fn in_play_splits_creations_from_their_blob_and_compiled() {
+        let (before_from_blob, before_compiled) = in_play_counts();
+
+        in_play(|| note_in_play(false, Duration::from_millis(3)));
+        in_play(|| note_in_play(true, Duration::from_millis(2)));
+
+        let (from_blob, compiled) = in_play_counts();
+        assert_eq!(compiled.n, before_compiled.n + 1);
+        assert_eq!(from_blob.n, before_from_blob.n + 1);
+        assert!(compiled.total_ms >= before_compiled.total_ms + 3.0);
+        assert!(from_blob.total_ms >= before_from_blob.total_ms + 2.0);
+
+        // Outside `in_play` a creation is not counted.
+        note_in_play(true, Duration::from_millis(5));
+        note_in_play(false, Duration::from_millis(5));
+        assert_eq!(in_play_counts(), (from_blob, compiled));
     }
 }

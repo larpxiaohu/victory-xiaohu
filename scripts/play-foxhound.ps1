@@ -551,9 +551,9 @@ $settings = @{
     # (VICTORY_SEND_MOST_MB=128 stays restricted to $ram16Auto / $ram16Settings to prevent 16-29 ms
     # relay landing stutters on >=24 GB PCs; VICTORY_UPLOAD_GUARD / VICTORY_PLACED_COPIED /
     # VICTORY_THIN_UPLOAD_ORDER stay opt-in via victory-settings.txt / -More so RT-ON avoids
-    # SetPredication / batch-stall / twin-copy overhead; VICTORY_RAYMISS_KEEP=rt keeps
-    # CS_RayMiss skipped on RT-OFF (bit-identical to 0) while restoring sky/horizon/glass miss
-    # rays when VICTORY_HW_RT=1 is active; VICTORY_INDIRECT_POOL=1 cuts
+    # SetPredication / batch-stall / twin-copy overhead; VICTORY_RAYMISS_KEEP=1 (v2.6; was rt, which kept
+    # CS_RayMiss skipped on RT-OFF and left some cars black) runs it always: sky/horizon/glass miss
+    # rays with or without VICTORY_HW_RT=1; VICTORY_INDIRECT_POOL=1 cuts
     # indirect batch buffer allocs across Mode 3 and RT-ON; VICTORY_HW_RT /
     # VICTORY_PLACED_WAIT / VICTORY_PRESENT_OVERLAP stay unset.)
     VICTORY_DLSSG_FIX_CONSTANTS = '1'
@@ -604,7 +604,7 @@ $settings = @{
     VICTORY_X3D_CCD_PIN = '1'
     VICTORY_SLOT_EVICT_ON_FULL = '1'
     VICTORY_INDIRECT_POOL = '1'
-    VICTORY_RAYMISS_KEEP = 'rt'
+    VICTORY_RAYMISS_KEEP = '1'
     # v2.3: verified RT-ON-only switches (zero effect when VICTORY_HW_RT is unset/0).
     VICTORY_RT_SHADOW_FIX = '1'
     VICTORY_HWRT_MIN_T = '1'

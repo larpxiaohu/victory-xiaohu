@@ -1397,14 +1397,22 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        // Whole reads already use the full layout. Borrow it instead of
+        // cloning its mip metadata once per array/cube slice.
+        let relocated_layout;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
+            (&relocated_layout, 0)
+        };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1653,7 +1661,9 @@ struct Store {
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: u64,
+    looked: Option<u64>,
+    /// The kept-side ceiling at that look (zero without a budget).
+    limit: u64,
 }
 
 impl Store {
@@ -1730,11 +1740,13 @@ impl Store {
         true
     }
 
-    /// Evicts kept textures, least recently kept first, until the host
-    /// textures' heaps have the free space the card's budget asks for
-    /// (module comment, "The limit"; the bytes dropped whose textures may
-    /// not have gone yet count as free), returning the evicted [`Stored`]
-    /// entries so the caller drops their [`Hosted`] textures OUTSIDE `MIPS`.
+    /// Evicts kept textures, least recently kept first, until the kept store is
+    /// within its ceiling and the host textures' heaps have the free space the
+    /// card's budget asks for (module comment, "The limit"; the bytes dropped
+    /// whose textures may not have gone yet count as free), returning the
+    /// evicted [`Stored`] entries so the caller drops their [`Hosted`] textures
+    /// OUTSIDE `MIPS`. The card is queried once a frame; the ceiling is
+    /// enforced at every keep because a frame can release tens of textures.
     /// Capped at [`MAX_TRIM_EVICTIONS`] textures per call unless critically
     /// close to or over the card's hard budget.
     fn trim(
@@ -1744,39 +1756,48 @@ impl Store {
         texheap: Option<[u64; 2]>,
         finished: u64,
     ) -> Vec<Stored> {
-        if self.kept.is_empty() || self.looked == frame {
+        if self.kept.is_empty() {
             return Vec::new();
         }
-        self.looked = frame;
+        if self.looked == Some(frame) {
+            return self.trim_to_limit(frame, MAX_TRIM_EVICTIONS);
+        }
+        self.looked = Some(frame);
+        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            let mut evicted = Vec::new();
-            while let Some((s, _)) = self.drop_oldest(frame) {
-                evicted.push(s);
-            }
-            return evicted;
+            self.limit = 0;
+            return self.trim_to_limit(frame, usize::MAX);
         };
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
-        let max_kept = kept_bytes_cap_for(total_physical_ram());
-        if asked == 0 && self.kept_bytes <= max_kept {
-            return Vec::new();
-        }
-        let mut free = match texheap {
-            Some([heaps, taken]) => heaps.saturating_sub(taken) + going,
-            None => u64::MAX,
-        };
+        self.limit = effective_kept_bytes_cap();
         let critical = f.used.saturating_add(CRITICAL_BUDGET_HEADROOM) >= f.budget;
         let cap = if critical {
             emergency_trim_cap_for(f.budget)
         } else {
             MAX_TRIM_EVICTIONS
         };
-        let mut evicted = Vec::new();
-        while (free < asked || self.kept_bytes > max_kept) && evicted.len() < cap {
+        let mut evicted = self.trim_to_limit(frame, cap);
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        if asked == 0 {
+            return evicted;
+        }
+        let mut free = match texheap {
+            Some([heaps, taken]) => heaps.saturating_sub(taken) + going,
+            None => u64::MAX,
+        };
+        while free < asked && evicted.len() < cap {
             let Some((s, bytes)) = self.drop_oldest(frame) else { break };
             free = free.saturating_add(bytes);
+            evicted.push(s);
+        }
+        evicted
+    }
+
+    fn trim_to_limit(&mut self, frame: u64, cap: usize) -> Vec<Stored> {
+        let mut evicted = Vec::new();
+        while (self.limit == 0 || self.kept_bytes > self.limit) && evicted.len() < cap {
+            let Some((s, _)) = self.drop_oldest(frame) else { break };
             evicted.push(s);
         }
         evicted
@@ -1793,6 +1814,7 @@ impl Store {
         self.going.push_back((crate::host::started(), frame, bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, bytes);
+        crate::texevents::note_kept_evicted();
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
         Some((s, bytes))
@@ -1841,6 +1863,50 @@ fn kept_bytes_cap_for(total_phys: u64) -> u64 {
     }
 }
 
+/// Resolves the effective kept-texture cache cap in bytes from an optional
+/// `XIAOHU_KEPT_CAP_MB` / `VICTORY_KEPT_CAP_MB` override and total physical
+/// RAM: `0` disables the RAM-scaled cap (`u64::MAX`, card DXGI budget trims
+/// only); positive `n` sets `n MiB`; unset/invalid falls back to
+/// [`kept_bytes_cap_for`]. Returns `(bytes, override_active)`.
+fn resolve_kept_bytes_cap(env_val: Option<&str>, total_phys: u64) -> (u64, bool) {
+    if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(mb) = raw.parse::<u64>()
+    {
+        return if mb == 0 {
+            (u64::MAX, true)
+        } else {
+            (mb.saturating_mul(1 << 20), true)
+        };
+    }
+    (kept_bytes_cap_for(total_phys), false)
+}
+
+/// Effective kept-texture cache cap in bytes, logged once at `INFO`.
+fn effective_kept_bytes_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_KEPT_CAP_MB")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_KEPT_CAP_MB")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let total_phys = total_physical_ram();
+        let (cap, override_env) = resolve_kept_bytes_cap(raw.as_deref(), total_phys);
+        let unlimited = cap == u64::MAX;
+        tracing::info!(
+            cap_mb = if unlimited { 0 } else { cap >> 20 },
+            unlimited,
+            ram_mb = total_phys >> 20,
+            override_env,
+            "mips: kept texture cache cap configured (XIAOHU_KEPT_CAP_MB / VICTORY_KEPT_CAP_MB)"
+        );
+        cap
+    })
+}
+
 /// Bounded emergency eviction cap per frame when VRAM usage is critically
 /// close to or over the hard budget (`96` on `<= 10 GiB` VRAM, `128` above).
 fn emergency_trim_cap_for(vram_budget: u64) -> usize {
@@ -1859,8 +1925,17 @@ fn emergency_trim_cap_for(vram_budget: u64) -> usize {
 /// performed OUTSIDE the `MIPS` mutex.
 fn trim_store() {
     let frame = crate::frame::current();
-    let should_look = with_mips(|m| !m.store.kept.is_empty() && m.store.looked != frame);
-    if !should_look {
+    let (need_query, evicted) = with_mips(|m| {
+        if m.store.kept.is_empty() {
+            return (false, Vec::new());
+        }
+        if m.store.looked == Some(frame) {
+            return (false, m.store.trim_to_limit(frame, MAX_TRIM_EVICTIONS));
+        }
+        (true, Vec::new())
+    });
+    drop(evicted);
+    if !need_query {
         return;
     }
     let _zone = xiaohu_tracy::zone!("mips: Store::trim");
@@ -1947,6 +2022,8 @@ pub struct Loaded {
     /// chunks are read before its place), and their size.
     pub memory: usize,
     pub size: u64,
+    /// Maximum prefix the title's CPU row reader can address for this width.
+    pub row_prefix_len: usize,
 }
 
 /// A loaded handle's own part of its record.
@@ -1959,6 +2036,9 @@ struct Loading {
     /// The layer's resource objects at the handle that live
     /// (`crate::resource` `at_handle`).
     objects: u32,
+    /// Original bytes, including tile padding that no GPU readback can supply.
+    /// Discarded when a resource object can start changing the texture.
+    row_prefix: Option<Arc<[u8]>>,
     /// Its upload while the drain has not sent it ([`sent`]): where
     /// [`level_image`] reads its levels; and whether the drain has sent its
     /// upload and exchange (its texture is in its resting state from then).
@@ -2000,6 +2080,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
     let texture = l.texture;
+    let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
+        &[]
+    } else {
+        // SAFETY: the title's storage read filled this range before placement.
+        unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
+    };
+    let prefix_len = l.row_prefix_len.min(bytes.len());
+    let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
     let range = Range {
         kind: Kind::Whole,
         texinfo: l.texture,
@@ -2020,15 +2108,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         changes: VecDeque::new(),
         next_change: 0,
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
-        (Some(shape), Some(hosted)) if l.memory != 0 && l.size != 0 => {
-            // SAFETY: the texture's bytes, which the title's own constructor
-            // gave the card as its memory: committed and readable, written
-            // by the storage read before the place.
-            let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+        (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
@@ -2194,6 +2278,15 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
     // so it lives meanwhile).
     match hosted.texture(crate::texevents::Maker::Slot) {
         Some(texture) => {
+            // The reference acquired above pins the record. Invalidate before
+            // publishing the object, even if it starts in a read-only layout.
+            with_mips(|m| {
+                if let Ok(r) = record(m, handle)
+                    && let Some(l) = r.loaded.as_mut()
+                {
+                    l.row_prefix = None;
+                }
+            });
             add(OBJECTS_MADE, 1);
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
@@ -2399,6 +2492,17 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     // SAFETY: the read-back buffer's bytes hold each footprint.
     let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Some(plan.image(bytes))
+}
+
+/// Share the original row prefix if it covers the request (or the entire
+/// placement, for a short texture). A resource object permanently invalidates
+/// this snapshot even after its last Release. Readers keep their own reference.
+pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
+    with_mips(|m| {
+        let r = record(m, handle).ok()?;
+        let bytes = r.loaded.as_ref()?.row_prefix.as_ref()?;
+        (bytes.len() >= len.min(r.range.size as usize)).then(|| bytes.clone())
+    })
 }
 
 /// The first `len` bytes of loaded handle `handle`'s memory as the title
@@ -2882,6 +2986,11 @@ mod tests {
         assert_eq!(kept_bytes_cap_for(32 * GIB), 1024 << 20);
         assert_eq!(kept_bytes_cap_for(64 * GIB), 2048 << 20);
         assert_eq!(kept_bytes_cap_for(0), 1024 << 20);
+
+        assert_eq!(resolve_kept_bytes_cap(None, 32 * GIB), (1024 << 20, false));
+        assert_eq!(resolve_kept_bytes_cap(Some("0"), 32 * GIB), (u64::MAX, true));
+        assert_eq!(resolve_kept_bytes_cap(Some("4096"), 32 * GIB), (4096 << 20, true));
+        assert_eq!(resolve_kept_bytes_cap(Some("bad"), 16 * GIB), (512 << 20, false));
 
         assert_eq!(emergency_trim_cap_for(8 * GIB), 96);
         assert_eq!(emergency_trim_cap_for(10 * GIB), 96);

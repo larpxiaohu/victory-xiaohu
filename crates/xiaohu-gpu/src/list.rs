@@ -133,6 +133,12 @@ struct List {
     syncs: std::sync::atomic::AtomicU32,
 }
 
+impl Drop for List {
+    fn drop(&mut self) {
+        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -326,14 +332,74 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    let mut cleared_states = Vec::new();
-    let mut ready_hosts = Vec::new();
+    if crate::perf_flags::opt_list_reuse() {
+        let mut states = Vec::with_capacity(lists.len());
+        let mut to_idle = Vec::with_capacity(lists.len());
+        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let mut projected = idle_len;
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            if let Some(mut state) = _state {
+                state.clear();
+                states.push(state);
+            }
+            drop(_uploads);
+            if !ran.contains(&i) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                crate::host::drop_later(host);
+                continue;
+            }
+            if projected >= IDLE_MOST.0 {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                crate::host::drop_later(host);
+                continue;
+            }
+            host.release();
+            let bytes = host.scratch_kept();
+            to_idle.push((host, bytes));
+            projected += 1;
+        }
+        if !states.is_empty() {
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            for state in states {
+                if spare.len() < IDLE_MOST.0 {
+                    spare.push(state);
+                } else {
+                    break;
+                }
+            }
+        }
+        if !to_idle.is_empty() {
+            let mut overflow = Vec::new();
+            {
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                for (host, bytes) in to_idle {
+                    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                        idle.0.push(Idle(host, bytes));
+                        idle.1 += bytes;
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                        overflow.push(host);
+                    }
+                }
+            }
+            for host in overflow {
+                crate::host::drop_later(host);
+            }
+        }
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            cleared_states.push(state);
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            if spare.len() < IDLE_MOST.0 {
+                spare.push(state);
+            }
         }
         drop(_uploads);
         if !ran.contains(&i) {
@@ -342,36 +408,29 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::host::drop_later(host);
             continue;
         }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            crate::host::drop_later(host);
+            continue;
+        }
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        ready_hosts.push(Idle(host, bytes));
-    }
-    if !cleared_states.is_empty() {
-        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        for state in cleared_states {
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
-        }
-    }
-    if !ready_hosts.is_empty() {
-        let mut overflow = Vec::new();
-        {
+        let overflow = {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for item in ready_hosts {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + item.1 <= IDLE_MOST.1 {
-                    idle.1 += item.1;
-                    idle.0.push(item);
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                    overflow.push(item.0);
-                }
+            if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                idle.0.push(Idle(host, bytes));
+                idle.1 += bytes;
+                None
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                Some(host)
             }
-        }
-        for host in overflow {
+        };
+        if let Some(host) = overflow {
             crate::host::drop_later(host);
         }
     }
@@ -859,6 +918,7 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = xiaohu_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
     S_OK
@@ -869,6 +929,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     xiaohu_tracy::title_thread_name("title: records lists");
     let _zone = xiaohu_tracy::zone!("list: reset");
+    crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -886,6 +947,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     with_state(this, |host, state| {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);

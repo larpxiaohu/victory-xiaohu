@@ -34,6 +34,9 @@
 //! - `VICTORY_X3D_CCD_PIN=1`: ensures dual-CCD Ryzen X3D placement selects
 //!   CCD0 (largest L3 cache, or first LLC group when VBS/HVCI reports uniform
 //!   L3 cache sizes).
+//! - `XIAOHU_SYMMETRIC_CCD_PIN=0` / `VICTORY_SYMMETRIC_CCD_PIN=0`: kill switch
+//!   disabling single-L3 CCD pinning on symmetric multi-CCD CPUs (restores
+//!   union placement; ON by default).
 //! - `VICTORY_DENORMALS=keep` / `XIAOHU_DENORMALS=keep`: disables x86-64
 //!   MXCSR `FTZ|DAZ` (`0x8040`) denormal flushing on title and audio threads
 //!   (enabled by default to match console float behavior and avoid 10–100x
@@ -537,6 +540,45 @@ pub fn x3d_ccd_pin_enabled() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_X3D_CCD_PIN").is_some_and(|v| v == "1")
             || std::env::var_os("XIAOHU_X3D_CCD_PIN").is_some_and(|v| v == "1")
+    })
+}
+
+fn parse_symmetric_ccd_pin_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Whether symmetric multi-CCD CPUs with equal L3 caches pin title/frame
+/// threads to one console-sized L3 domain in `Mode::Fast`: ON by default,
+/// disabled with `XIAOHU_SYMMETRIC_CCD_PIN=0` or `VICTORY_SYMMETRIC_CCD_PIN=0`
+/// to restore union placement.
+pub fn symmetric_ccd_pin_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_SYMMETRIC_CCD_PIN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_SYMMETRIC_CCD_PIN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let on = parse_symmetric_ccd_pin_enabled(raw.as_deref());
+        tracing::info!(
+            enabled = on,
+            "thread placement: symmetric dual-CCD single-L3 pinning \
+             (XIAOHU_SYMMETRIC_CCD_PIN=0 / VICTORY_SYMMETRIC_CCD_PIN=0 restores union placement)"
+        );
+        on
     })
 }
 
@@ -1255,36 +1297,77 @@ fn l3_caches() -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The processors under the largest L3 cache(s), restricted to the fastest core class.
+///
+/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
+/// unioned and disable `fast` placement. When `pin_symmetric_ccd` is true, pick
+/// the lowest-numbered domain only when it can provide all console processors;
+/// otherwise preserve the union.
+fn largest_cache_mask_with(caches: &[(u64, u64)], fast: u64, pin_symmetric_ccd: bool) -> u64 {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return 0;
+    };
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
+        .map(|(_, mask)| *mask & fast)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if pin_symmetric_ccd
+        && masks.len() > 1
+        && let Some(mask) = masks
+            .iter()
+            .copied()
+            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+    {
+        return mask;
+    }
+    masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
+#[cfg(test)]
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    largest_cache_mask_with(caches, fast, true)
+}
+
 /// Pure selector for [`better`] given `(efficiency_class, lp_mask)` cores and
 /// L3 `(size_bytes, lp_mask)` caches.
-fn select_better_mask(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<u64> {
+fn select_better_mask_with(
+    cores: &[(u8, u64)],
+    caches: &[(u64, u64)],
+    pin_symmetric_ccd: bool,
+) -> Option<u64> {
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores
         .iter()
         .filter(|core| core.0 == fastest)
         .fold(0u64, |all, core| all | core.1);
-    let over_fast: Vec<(u64, u64)> = caches
-        .iter()
-        .copied()
-        .filter(|cache| cache.1 & fast != 0)
-        .collect();
-    let largest = over_fast.iter().map(|cache| cache.0).max();
-    let under = over_fast
-        .iter()
-        .filter(|cache| Some(cache.0) == largest)
-        .fold(0u64, |all, cache| all | cache.1);
+    let under = largest_cache_mask_with(caches, fast, pin_symmetric_ccd);
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
+#[cfg(test)]
+fn select_better_mask(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<u64> {
+    select_better_mask_with(cores, caches, true)
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where the
-/// sizes of those caches differ (a processor with the stacked cache on one
-/// half of its cores), else all of that class. `None` where the host does
-/// not describe its cores or has several processor groups.
+/// the fastest class, those under the largest third-level cache where cache
+/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
+/// span multiple CCDs (unless `XIAOHU_SYMMETRIC_CCD_PIN=0`); otherwise all of
+/// that class. `None` where the host does not describe its cores or has several
+/// processor groups.
 fn better() -> Option<u64> {
     let cores = classed_cores().ok()?;
     let caches = l3_caches();
-    select_better_mask(&cores, &caches)
+    select_better_mask_with(&cores, &caches, symmetric_ccd_pin_enabled())
 }
 
 /// What `XIAOHU_CORES` / `VICTORY_CORES` / `VICTORY_HYBRID_PCORE` /
@@ -1403,6 +1486,7 @@ pub fn start() {
             asymmetric_l3 = ccd.asymmetric_l3,
             hybrid_pcore = hybrid_pcore_enabled(),
             x3d_ccd_pin = x3d_ccd_pin_enabled(),
+            symmetric_ccd_pin = symmetric_ccd_pin_enabled(),
             e_core_offload = offload_enabled,
             offload_sets = offload_sets.map_or(0, |s| s.len()),
             "Xiaohu thread placement initialized"
@@ -2386,5 +2470,140 @@ mod tests {
         assert!(!should_offload_runtime_thread(None, Some("nvwgf2umx.dll"), 15));
         assert!(!should_offload_runtime_thread(None, Some("nvwgf2umx.dll"), i32::MAX));
         assert!(!should_offload_runtime_thread(None, Some("kernel32.dll"), 0));
+    }
+}
+
+#[cfg(test)]
+mod symmetric_l3_tests {
+    use super::{
+        CONSOLE_PROCESSORS, largest_cache_mask, largest_cache_mask_with,
+        parse_symmetric_ccd_pin_enabled, select_better_mask_with,
+    };
+
+    #[test]
+    fn symmetric_l3_domains_choose_one_console_sized_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, second), (32, first)], first | second),
+            first
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_domains_smaller_than_console_keep_the_union() {
+        let first = 0x0fff;
+        let second = 0x0fff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (32, second)], first | second),
+            first | second
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_tie_uses_the_exact_console_processor_threshold() {
+        let fourteen = (1u64 << CONSOLE_PROCESSORS) - 1;
+        let second_fourteen = fourteen << 16;
+        assert_eq!(
+            largest_cache_mask(
+                &[(32, second_fourteen), (32, fourteen)],
+                fourteen | second_fourteen
+            ),
+            fourteen
+        );
+
+        let thirteen = (1u64 << (CONSOLE_PROCESSORS - 1)) - 1;
+        let second_thirteen = thirteen << 16;
+        assert_eq!(
+            largest_cache_mask(
+                &[(32, second_thirteen), (32, thirteen)],
+                thirteen | second_thirteen
+            ),
+            thirteen | second_thirteen
+        );
+    }
+
+    #[test]
+    fn unequal_l3_sizes_keep_the_largest_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (96, second)], first | second),
+            second
+        );
+    }
+
+    #[test]
+    fn a_single_largest_l3_domain_keeps_existing_selection() {
+        let larger_cache = 0x0fff;
+        let smaller_cache = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(
+                &[(96, larger_cache), (32, smaller_cache)],
+                larger_cache | smaller_cache
+            ),
+            larger_cache
+        );
+    }
+
+    #[test]
+    fn selected_l3_mask_is_limited_to_the_fastest_class() {
+        let first = 0xffff;
+        let fastest = 0x00ff;
+        assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+    }
+
+    #[test]
+    fn no_l3_cache_data_returns_an_empty_mask() {
+        assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn kill_switch_restores_union_placement_and_preserves_other_topologies() {
+        assert!(parse_symmetric_ccd_pin_enabled(None));
+        assert!(parse_symmetric_ccd_pin_enabled(Some("")));
+        assert!(parse_symmetric_ccd_pin_enabled(Some("1")));
+        for off in ["0", "false", "OFF", " no "] {
+            assert!(!parse_symmetric_ccd_pin_enabled(Some(off)), "{off}");
+        }
+
+        // 8-core single-CCD Ryzen: unchanged either way (all 16 LPs).
+        let cores_8c: Vec<(u8, u64)> = (0..8).map(|c| (0u8, 0b11u64 << (2 * c))).collect();
+        let l3_8c = [(32 << 20, 0xFFFFu64)];
+        assert_eq!(select_better_mask_with(&cores_8c, &l3_8c, true), Some(0xFFFF));
+        assert_eq!(select_better_mask_with(&cores_8c, &l3_8c, false), Some(0xFFFF));
+
+        // 12-core symmetric dual-CCD Ryzen (12 LPs per CCD < 14): union either way.
+        let cores_12c: Vec<(u8, u64)> = (0..12).map(|c| (0u8, 0b11u64 << (2 * c))).collect();
+        let l3_12c = [(32 << 20, 0x0000_0FFFu64), (32 << 20, 0x00FF_F000u64)];
+        assert_eq!(select_better_mask_with(&cores_12c, &l3_12c, true), Some(0x00FF_FFFF));
+        assert_eq!(select_better_mask_with(&cores_12c, &l3_12c, false), Some(0x00FF_FFFF));
+
+        // 16-core symmetric dual-CCD Ryzen (16 LPs per CCD >= 14): pins CCD0 when on, union when off.
+        let cores_16c: Vec<(u8, u64)> = (0..16).map(|c| (0u8, 0b11u64 << (2 * c))).collect();
+        let l3_16c_sym = [(32 << 20, 0x0000_FFFFu64), (32 << 20, 0xFFFF_0000u64)];
+        assert_eq!(select_better_mask_with(&cores_16c, &l3_16c_sym, true), Some(0x0000_FFFF));
+        assert_eq!(select_better_mask_with(&cores_16c, &l3_16c_sym, false), Some(0xFFFF_FFFF));
+        assert_eq!(
+            largest_cache_mask_with(&l3_16c_sym, 0xFFFF_FFFF, false),
+            0xFFFF_FFFF
+        );
+
+        // Dual-CCD X3D with unequal L3 (96 MiB + 32 MiB): picks V-Cache CCD either way.
+        let l3_16c_x3d = [(32 << 20, 0x0000_FFFFu64), (96 << 20, 0xFFFF_0000u64)];
+        assert_eq!(select_better_mask_with(&cores_16c, &l3_16c_x3d, true), Some(0xFFFF_0000));
+        assert_eq!(select_better_mask_with(&cores_16c, &l3_16c_x3d, false), Some(0xFFFF_0000));
+
+        // Intel hybrid (8P+16E sharing one L3): selects P-cores only, unchanged either way.
+        let mut cores_hybrid = Vec::new();
+        for p in 0..8 {
+            cores_hybrid.push((1u8, 0b11u64 << (2 * p)));
+        }
+        for e in 0..16 {
+            cores_hybrid.push((0u8, 1u64 << (16 + e)));
+        }
+        let l3_hybrid = [(36 << 20, 0xFFFF_FFFFu64)];
+        assert_eq!(select_better_mask_with(&cores_hybrid, &l3_hybrid, true), Some(0x0000_FFFF));
+        assert_eq!(select_better_mask_with(&cores_hybrid, &l3_hybrid, false), Some(0x0000_FFFF));
     }
 }

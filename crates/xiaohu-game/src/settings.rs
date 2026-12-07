@@ -42,7 +42,7 @@ pub enum Target {
     /// Live exposure brightness offset in EV (`xiaohu_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// The pictures frame generation makes to each of the title's frames
-    /// (`xiaohu_gpu::dlssfg`): 0 none, 1 to 3.
+    /// (`xiaohu_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
     /// What generates them (`xiaohu_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
@@ -225,6 +225,7 @@ pub const SETTINGS: &[Setting] = &[
             c("zh-TW", 6.0),
             c("es", 7.0),
             c("pt-BR", 8.0),
+            c("ru", 9.0),
         ],
         when: When::Now,
         env: Some("XIAOHU_LANGUAGE"),
@@ -244,6 +245,8 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
+            c("5120x1440", size(5120, 1440)),
+            c("3440x1440", size(3440, 1440)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
@@ -351,7 +354,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or MVFG, the layer's own (any card, up to 4x). Each works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or MVFG, the layer's own (any card, up to 6x). Each works with either upscaler.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0)],
         when: When::Now,
@@ -424,7 +427,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default).",
+        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on. Under DLSS and FSR the title already runs its FidelityFX path instead of its own TAA2 pass, so leave it at default (the title's own value).",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],

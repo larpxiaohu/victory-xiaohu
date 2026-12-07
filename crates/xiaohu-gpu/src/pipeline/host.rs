@@ -759,6 +759,8 @@ fn root_for_stages(
     let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::with_capacity(8);
     let mut range_fixups: Vec<(usize, usize)> = Vec::with_capacity(8);
     let mut samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
+    // Where the driver keeps the static samplers (`super::samplers`).
+    let mut places: Vec<u8> = Vec::new();
     let mut bindings: Vec<StageBindings> = Vec::with_capacity(stages.len());
 
     for &(_, visibility, _, translated) in stages {
@@ -842,6 +844,7 @@ fn root_for_stages(
                 });
             }
         }
+        places.extend(super::samplers::places(device, &t.static_samplers));
         for (n, s) in t.static_samplers.iter().enumerate() {
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
                 Filter: D3D12_FILTER(s.filter as i32),
@@ -870,6 +873,15 @@ fn root_for_stages(
     }
 
     let (sig, blob) = root_signature(device, &params, &samplers, compute)?;
+    // Only names the cached blobs from here on.
+    let blob: Arc<[u8]> = if places.is_empty() {
+        blob
+    } else {
+        let mut combined = Vec::with_capacity(blob.len() + places.len());
+        combined.extend_from_slice(&blob);
+        combined.extend_from_slice(&places);
+        Arc::from(combined)
+    };
     let entry = CachedStageRoot {
         sig: CachedRootSig(sig),
         blob,

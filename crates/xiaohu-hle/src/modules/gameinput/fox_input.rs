@@ -6,7 +6,7 @@
 //! - Maps velocity through [`foxhound::mouse_stick`] (`deadzone`, `curve`, `full_at`, `sensitivity`, `invert_y`)
 //! - Reads live mouse buttons (`0x01`, `0x02`, `0x04`, `0x05`, `0x06`) via `GetAsyncKeyState` ORed with WndProc latches
 
-use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,6 +17,25 @@ use super::{
 };
 
 static MOUSE_MOVED: [AtomicI32; 2] = [const { AtomicI32::new(0) }; 2];
+/// Lock-free snapshots updated by `current_controls()` so `mousehook::look_returned`
+/// never locks `CACHE` or performs 500 ms disk reloads on the title's camera thread.
+static FOX_INIT: AtomicBool = AtomicBool::new(false);
+static FOX_SENS_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static FOX_INVERT_Y: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn look_sensitivity() -> f32 {
+    if !FOX_INIT.load(Ordering::Acquire) {
+        let _ = current_controls();
+    }
+    f32::from_bits(FOX_SENS_BITS.load(Relaxed)).max(0.05)
+}
+
+pub(crate) fn look_invert_y() -> bool {
+    if !FOX_INIT.load(Ordering::Acquire) {
+        let _ = current_controls();
+    }
+    FOX_INVERT_Y.load(Relaxed)
+}
 
 pub(crate) fn mouse_moved(dx: i32, dy: i32) {
     MOUSE_MOVED[0].fetch_add(dx, Relaxed);
@@ -62,8 +81,9 @@ pub(crate) fn current_controls() -> Controls {
         if let Ok(path) = fox::file() {
             let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
             if (cache.reads == 0 || stamp != cache.stamp)
-                && let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(bytes) = std::fs::read(&path)
             {
+                let text = super::mouse::decode_controls(&bytes);
                 cache.controls = Controls::parse(&text);
                 cache.stamp = stamp;
                 cache.reads += 1;
@@ -80,6 +100,9 @@ pub(crate) fn current_controls() -> Controls {
             }
         }
     }
+    FOX_SENS_BITS.store(cache.controls.sensitivity.max(0.05).to_bits(), Relaxed);
+    FOX_INVERT_Y.store(cache.controls.invert_y, Relaxed);
+    FOX_INIT.store(true, Ordering::Release);
     cache.controls.clone()
 }
 
@@ -174,6 +197,7 @@ pub(super) fn sample(keys: &[KeyState]) -> PadState {
         return PadState::default();
     }
     let on_map = crate::mapmouse::is_map_active();
+    let _ = crate::mousehook::refresh_radial_wheel_cache();
     let now = Instant::now();
     let dt = m
         .last

@@ -26,10 +26,17 @@ static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("XIAOHU_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_HDR").is_some_and(|v| v == "1")
+        std::env::var("VICTORY_HDR").is_ok_and(|v| asked_on(&v))
+            || std::env::var("XIAOHU_HDR").is_ok_and(|v| asked_on(&v))
+            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
     })
+}
+
+/// Whether a `XIAOHU_HDR` value asks for HDR10: `1`, the spaces around it
+/// left out (a cmd line's `set XIAOHU_HDR=1 && ...` leaves `1 `, which kept
+/// HDR off with nothing said), as `XIAOHU_HDR_PAPER_WHITE` is read.
+fn asked_on(value: &str) -> bool {
+    value.trim() == "1"
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -179,7 +186,18 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 
 #[cfg(test)]
 mod tests {
-    use super::pick_output;
+    use super::{asked_on, pick_output};
+
+    #[test]
+    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+        // `set XIAOHU_HDR=1 && victory.exe ...` in cmd leaves `1 `.
+        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+            assert!(asked_on(v), "{v:?} asks for HDR");
+        }
+        for v in ["", "0", " 0 ", "10", "on"] {
+            assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
 
     #[test]
     fn hdr_multi_adapter_output_pick_prefers_hdr_display() {

@@ -344,11 +344,9 @@ fn range_effect(mode: u8, start_pos: f32, end_pos: f32, strength: f32, frequency
     let end = param_to_zone(end_pos).max(start);
     let force = param_to_strength(strength);
     if force == 0 {
-        return if mode == 0x26 {
-            zone_effect(0x26, 0, frequency)
-        } else {
-            effect_off()
-        };
+        // Sending mode 0x26 with all 10 zone bits set and packed force=0 leaves
+        // DualSense R2 latched at resistance level 1; always release cleanly.
+        return effect_off();
     }
     let mut strengths = [0u8; 10];
     for s in &mut strengths[start..=end] {
@@ -2089,7 +2087,8 @@ mod tests {
     #[test]
     fn trigger_modes_map_the_title_effect_types() {
         assert_eq!(effect(3, [0.0, 1.0, 0.5])[0], 0x21); // slope -> 10-zone ramp
-        assert_eq!(effect(4, [0.5, 0.0, 0.0])[0], 0x26); // vibration
+        assert_eq!(effect(4, [0.5, 40.0, 0.5])[0], 0x26); // vibration (non-zero strength)
+        assert_eq!(effect(4, [0.5, 0.0, 0.0])[0], 0x05); // vibration (zero strength -> off)
         assert_eq!(effect(6, [0.2, 0.8, 1.0])[0], 0x25); // weapon
         assert_eq!(effect(7, [0.2, 0.8, 1.0])[0], 0x21);
         assert_eq!(effect(59, [0.0, 0.0, 0.0])[0], 0x05); // zero strength -> off

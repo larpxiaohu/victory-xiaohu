@@ -106,18 +106,54 @@ pub(crate) fn presented() {
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
-/// the first): the card's busy share in percent, and the megabytes of title
-/// memory a frame copied.
+/// the first): the card's busy share in percent (NaN too while it is not
+/// known), and the megabytes of title memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
-    BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
+pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
+    BUSY.store(
+        (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
+        Ordering::Relaxed,
+    );
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
 pub(crate) use sampler::frame;
+
+/// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
+/// panels use the mean duration of the slowest fraction of title frames.
+pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+    let count = times.len();
+    if count < 100 {
+        return None;
+    }
+    let mut samples: Vec<_> = times.collect();
+    let one = count.div_ceil(100);
+    let tenth = count.div_ceil(1000);
+    let descending = |a: &f32, b: &f32| b.total_cmp(a);
+    samples.select_nth_unstable_by(one - 1, descending);
+    let tail = &mut samples[..one];
+    tail.sort_unstable_by(descending);
+    Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
+}
+
+#[cfg(test)]
+#[test]
+fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
+    for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
+        let mut times: Vec<_> = (0..n).map(|i| (i * 37 % 53 + 5) as f32).collect();
+        let got = frame_lows(times.iter().copied());
+        if n < 100 {
+            assert_eq!(got, None);
+            continue;
+        }
+        times.sort_by(|a, b| b.total_cmp(a));
+        let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
+        assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
+    }
+}
 
 mod sampler {
     use std::collections::VecDeque;
@@ -138,7 +174,8 @@ mod sampler {
     const PILL_REFRESH_MS: u64 = 1000;
     const RATE_OVER_MS: f32 = 1000.0;
     const LOWS_OVER_MS: f32 = 60_000.0;
-    const LOWS_LEAST: usize = 100;
+    /// The samples of the presents' count the presented rate is over (the
+    /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
 
     /// Available OS commit floor (`GlobalMemoryStatusEx::ullAvailPageFile < 2 GiB`)
@@ -639,29 +676,39 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
-
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
-            };
-            if slowest.len() >= LOWS_LEAST {
-                rows.push(line(xiaohu_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
-                rows.push(line(xiaohu_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
-                rows.push(line(xiaohu_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
+            // The last minute's frames: the slowest hundredth and the
+            // slowest thousandth of them, each as the mean of those
+            // frames' times (at least one frame), and the longest.
+            if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
+                rows.push(line(xiaohu_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
+                rows.push(line(xiaohu_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
+                rows.push(line(xiaohu_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
                     rows.push(line(xiaohu_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
-
-            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+            // The card's last second, from the frame line.
+            let [busy, copied] =
+                [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            if !copied.is_nan() {
+                let busy = if busy.is_nan() {
+                    "-".to_owned()
+                } else {
+                    format!("{busy:.0}%")
+                };
+                rows.push(line(
+                    "GPU",
+                    format!("{busy}  {copied:.0} MB/frame"),
+                    Tone::Value,
+                ));
             }
-
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            // Memory: the process's committed private memory, labelled
+            // Commit, not RAM: it counts pages committed whether in the PC's
+            // physical memory or not, so it reads above the resident figure
+            // (`crate::host::private_bytes`: one counter, no walk of the
+            // working set on the present thread).
+            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             let warn = sample_memory_warning(groups.map(|g| (g[1][1], g[1][0])));
             if let Some(g) = groups {

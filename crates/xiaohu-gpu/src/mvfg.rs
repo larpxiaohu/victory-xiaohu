@@ -1,6 +1,6 @@
 //! The layer's own frame generation from the title's motion vectors and depth: the third of [`crate::dlssfg`]'s
 //! generators, beside NVIDIA's and AMD's. It needs neither vendor's runtime, so it runs on any card, and it generates
-//! one, two or three frames to each of the title's (2x to 4x).
+//! one to five frames to each of the title's (2x to 6x).
 //!
 //! Ported from the frame generator written for the PS5 version of the same title (`mvfg.hlsl` says where from). Its
 //! rules were tuned there against real frames: B's texels are carried to the time being generated (the nearest wins a
@@ -28,7 +28,7 @@ use crate::host::transition;
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
 /// The most frames generated to one of the title's.
-pub(crate) const MOST: u32 = 3;
+pub(crate) const MOST: u32 = 5;
 
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
@@ -104,10 +104,11 @@ fn switches() -> u32 {
 }
 
 /// Parses `VICTORY_MVFG` or `VICTORY_VFG_X` into generated frames per title frame
-/// (`0` = off, `1` = 2x, `2` = 3x, `3` = 4x max [`MOST`]).
+/// (`0` = off, `1` = 2x, `2` = 3x, `3` = 4x, `4` = 5x, `5` = 6x max [`MOST`]).
 ///
 /// Accepts `"0"` / `"off"` / `"false"` / `"no"`, `"1"` / `"on"` / `"true"` / `"yes"` /
-/// `"2"` / `"2x"` (2x), `"3"` / `"3x"` (3x), and `"4"` / `"4x"`..`"6"` / `"6x"` (4x max).
+/// `"2"` / `"2x"` (2x), `"3"` / `"3x"` (3x), `"4"` / `"4x"` (4x), `"5"` / `"5x"` (5x),
+/// and `"6"` / `"6x"` (6x max).
 pub(crate) fn parse_multiplier(value: Option<&str>) -> Option<u32> {
     let raw = value?.trim();
     if raw.is_empty() {
@@ -118,7 +119,9 @@ pub(crate) fn parse_multiplier(value: Option<&str>) -> Option<u32> {
         "0" | "off" | "false" | "no" => Some(0),
         "1" | "on" | "true" | "yes" | "2" | "2x" => Some(1),
         "3" | "3x" => Some(2),
-        "4" | "4x" | "5" | "5x" | "6" | "6x" => Some(MOST),
+        "4" | "4x" => Some(3),
+        "5" | "5x" => Some(4),
+        "6" | "6x" => Some(MOST),
         _ => {
             let trimmed = lc.strip_suffix('x').unwrap_or(&lc);
             let n = trimmed.parse::<u32>().ok()?;
@@ -647,7 +650,11 @@ mod tests {
         assert_eq!(parse_multiplier(Some("3X")), Some(2));
         assert_eq!(parse_multiplier(Some("4")), Some(3));
         assert_eq!(parse_multiplier(Some("4x")), Some(3));
-        assert_eq!(parse_multiplier(Some("6")), Some(3));
+        assert_eq!(parse_multiplier(Some("5")), Some(4));
+        assert_eq!(parse_multiplier(Some("5x")), Some(4));
+        assert_eq!(parse_multiplier(Some("6")), Some(5));
+        assert_eq!(parse_multiplier(Some("6x")), Some(5));
+        assert_eq!(parse_multiplier(Some("8")), Some(5));
         assert_eq!(parse_multiplier(Some("bogus")), None);
     }
 

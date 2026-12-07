@@ -9,7 +9,7 @@
 //!    - `logs_dir`  -> `<home>\logs` (`xiaohu-v3-*.log`)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -85,6 +85,46 @@ impl Config {
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     let dir = root.join(sub);
+    ensure_outside_repo(&dir)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// What asked for a pipelines folder other than `<cache>/pipelines`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelinesFrom {
+    /// `XIAOHU_PIPELINE_CACHE_DIR` / `VICTORY_PIPELINE_CACHE_DIR`.
+    Env,
+    /// `pipeline_cache_dir` in the title's settings file.
+    Settings,
+}
+
+/// The pipelines folder asked for and what asked: the environment's
+/// (`XIAOHU_PIPELINE_CACHE_DIR` / `VICTORY_PIPELINE_CACHE_DIR`) before the
+/// settings file's (`pipeline_cache_dir`). An empty value, or `default` in
+/// the file, asks for none: `<cache>/pipelines` is then the folder.
+pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
+    // Surrounding spaces and quotes go, as cmd keeps them (`set X="D:\a b"`);
+    // a value that is no Unicode is taken as it is.
+    let env = env.map(|v| v.to_str().map_or(v, |s| OsStr::new(unquoted(s))));
+    if let Some(dir) = env.filter(|v| !v.is_empty()) {
+        return Some((PathBuf::from(dir), PipelinesFrom::Env));
+    }
+    let dir = setting
+        .map(unquoted)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))?;
+    Some((PathBuf::from(dir), PipelinesFrom::Settings))
+}
+
+fn unquoted(value: &str) -> &str {
+    value.trim().trim_matches('"').trim()
+}
+
+/// Returns `dir` as an absolute path, creating it, after checking that it is
+/// outside the source tree: a cache folder kept elsewhere than under the
+/// cache's root.
+pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
+    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
@@ -313,6 +353,8 @@ pub fn resolve_settings_updates(
         ("VICTORY_FSR_DIR", "XIAOHU_FSR_PATH"),
         ("VICTORY_LEAVE_OUT", "XIAOHU_LEAVE_OUT"),
         ("VICTORY_AMD_GLASS_PREPASS", "XIAOHU_AMD_GLASS_PREPASS"),
+        ("VICTORY_NVIDIA_SHADOW_REPLACE", "XIAOHU_NVIDIA_SHADOW_REPLACE"),
+        ("VICTORY_FORCE_191ECAED", "XIAOHU_FORCE_191ECAED"),
         ("VICTORY_CONTROLS", "XIAOHU_CONTROLS"),
         ("VICTORY_MNK_BINDINGS", "XIAOHU_CONTROLS_INI"),
         ("VICTORY_CORES", "XIAOHU_CORES"),
@@ -588,11 +630,13 @@ pub fn resolve_settings_updates(
     // default Series X `VICTORY_MENU_RES=1440` silently force Series S up to 1440p.
     let map_res = |raw: &str| -> Option<&'static str> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "4k" | "2160" | "3840x2160" => Some("3840x2160"),
-            "1440" | "1080to1440" | "2560x1440" => Some("2560x1440"),
-            "1080" | "1920x1080" => Some("1920x1080"),
-            "936" | "1664x936" => Some("1664x936"),
-            "720" | "1280x720" => Some("1280x720"),
+            "4k" | "2160" | "2160p" | "3840x2160" => Some("3840x2160"),
+            "5120x1440" => Some("5120x1440"),
+            "3440x1440" => Some("3440x1440"),
+            "1440" | "1440p" | "1080to1440" | "2560x1440" => Some("2560x1440"),
+            "1080" | "1080p" | "1920x1080" => Some("1920x1080"),
+            "936" | "936p" | "1664x936" => Some("1664x936"),
+            "720" | "720p" | "1280x720" => Some("1280x720"),
             _ => None,
         }
     };
@@ -935,5 +979,119 @@ mod tests {
         let updates = resolve_settings_updates(&empty, &cleared);
         assert_eq!(updates.get("VICTORY_MNK"), None);
         assert_eq!(updates.get("XIAOHU_CONTROLS"), None);
+    }
+}
+
+#[cfg(test)]
+mod pipeline_dir_tests {
+    use super::*;
+
+    fn env(v: &str) -> Option<&OsStr> {
+        Some(OsStr::new(v))
+    }
+
+    #[test]
+    fn neither_asks_for_no_pipelines_folder() {
+        assert_eq!(pipelines_override(None, None), None);
+    }
+
+    #[test]
+    fn the_environment_names_the_pipelines_folder() {
+        assert_eq!(
+            pipelines_override(env(r"D:\pso"), None),
+            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+        );
+    }
+
+    #[test]
+    fn the_settings_file_names_the_pipelines_folder() {
+        assert_eq!(
+            pipelines_override(None, Some(r"E:\xiaohu\pipelines")),
+            Some((PathBuf::from(r"E:\xiaohu\pipelines"), PipelinesFrom::Settings))
+        );
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_settings_file() {
+        assert_eq!(
+            pipelines_override(env(r"D:\pso"), Some(r"E:\xiaohu\pipelines")),
+            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+        );
+    }
+
+    #[test]
+    fn an_empty_environment_value_is_as_unset() {
+        assert_eq!(pipelines_override(env(""), None), None);
+        assert_eq!(
+            pipelines_override(env(""), Some(r"E:\xiaohu\pipelines")),
+            Some((PathBuf::from(r"E:\xiaohu\pipelines"), PipelinesFrom::Settings))
+        );
+    }
+
+    #[test]
+    fn default_or_nothing_in_the_settings_file_is_as_unset() {
+        for nothing in ["", "   ", "default", "Default", " default ", "\"\""] {
+            assert_eq!(pipelines_override(None, Some(nothing)), None, "{nothing:?}");
+        }
+        assert_eq!(
+            pipelines_override(env(r"D:\pso"), Some("default")),
+            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+        );
+    }
+
+    #[test]
+    fn the_settings_file_value_is_trimmed_and_unquoted() {
+        assert_eq!(
+            pipelines_override(None, Some("  \"E:\\my cache\\pipelines\" ")),
+            Some((PathBuf::from(r"E:\my cache\pipelines"), PipelinesFrom::Settings))
+        );
+    }
+
+    /// cmd keeps the quotes of `set XIAOHU_PIPELINE_CACHE_DIR="D:\my pso"` and
+    /// the space before `&&`; the variable is read as the file's value is.
+    #[test]
+    fn the_environment_value_is_trimmed_and_unquoted() {
+        for value in ["\"D:\\my pso\"", "D:\\my pso ", " \"D:\\my pso\" "] {
+            assert_eq!(
+                pipelines_override(env(value), None),
+                Some((PathBuf::from(r"D:\my pso"), PipelinesFrom::Env)),
+                "{value:?}"
+            );
+        }
+        // Quotes alone are as unset.
+        assert_eq!(pipelines_override(env("\"\""), None), None);
+    }
+
+    /// A folder of this test's own under the system's temporary folder.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xiaohu-core-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_cache_folder_elsewhere_is_created_and_absolute() {
+        let root = scratch("made");
+        let made = cache_dir_at(&root.join("a").join("pipelines")).expect("a folder under the temporary folder");
+        assert!(made.is_absolute());
+        assert!(made.is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cache_folder_that_cannot_be_made_is_refused() {
+        let root = scratch("refused");
+        std::fs::create_dir_all(&root).expect("the scratch folder");
+        let file = root.join("a-file");
+        std::fs::write(&file, b"").expect("the scratch file");
+        assert!(cache_dir_at(&file.join("pipelines")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cache_folder_inside_the_source_tree_is_refused() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
+        assert!(cache_dir_at(&inside).is_err());
+        assert!(!inside.exists());
     }
 }

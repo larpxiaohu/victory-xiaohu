@@ -25,9 +25,13 @@
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
 //! garbage records cannot run for seconds either.
 //!
-//! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
-//! groups per dimension and 2^20 per dispatch, one-dimensional mesh
-//! dispatches, the budget) cut legitimate work beyond them; raise them if
+//! A draw record of 2^23 or more vertices or indices an instance, and a
+//! mesh record over 65,535 groups, is a slot the title has not filled (it
+//! leaves all ones there): such a record runs empty and charges nothing.
+//!
+//! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex
+//! instances, 65,535 groups per dimension and 2^20 per dispatch,
+//! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -61,6 +65,8 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// The vertices or indices an instance from which a draw record runs empty.
+static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2;
@@ -118,15 +124,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Draws: vertex or index count, then instances. Reject unfilled
         // 0xFFFFFFFF / garbage counts instead of clamping to 16M OOB vertices.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        if (want.x >= (1u << 23)) {
-            draw_counts = uint2(0, 0);
-            cost = 0;
-        } else {
-            uint count = want.x;
-            uint instances = min(want.y, (1u << 26) / max(count, 1u));
-            cost = count * instances;
-            draw_counts = uint2(count, instances);
+        // A record of MOST_DRAW vertices or indices an instance, or more, is
+        // no draw of the title's (a slot it has not filled): it runs empty
+        // and charges nothing (a window checker found 90 records of 2^24
+        // vertices in one list).
+        if (want.x >= MOST_DRAW) {
+            want = uint2(0, 0);
         }
+        uint count = want.x;
+        uint instances = min(want.y, (1u << 26) / max(count, 1u));
+        cost = count * instances;
+        draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
@@ -146,8 +154,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // unfilled (> 65535, e.g. 0xFFFFFFFF) counts; promote valid 1D args
         // (g.x, 0, 0) to (g.x, 1, 1) for D3D12 DispatchMesh.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        // A record over the most a dispatch runs is a slot the title has
+        // not filled (all ones): empty, and not counted as asked either.
+        // As 65,535 groups, its meshlets would read through the garbage
+        // beside it, past every buffer.
+        if (g.x > 65535u) {
+            g = uint3(0, 0, 0);
+        }
         asked = g.x;
-        if (g.x == 0u || g.x > 65535u) {
+        if (g.x == 0u) {
             g = uint3(0, 0, 0);
         } else {
             g = uint3(g.x, 1u, 1u);

@@ -406,8 +406,8 @@ fn resolve_loader_in_dir(base: &Path) -> Option<PathBuf> {
 }
 
 /// Searches env vars (`XIAOHU_FSR_PATH`, `VICTORY_AMD_SDK_DIR`, `VICTORY_FSR_DIR`,
-/// `VICTORY_FIDELITYFX_DIR`) and default Xiaohu/Xiaohu SDK folders (`amd-sdk\FidelityFX\bin`,
-/// `amd-sdk`, `fidelityfx`) for AMD FidelityFX SDK v2.4.0 DLLs.
+/// `VICTORY_FIDELITYFX_DIR`) and default SDK folders (`amd-sdk\FidelityFX\bin`,
+/// `amd-sdk`, `fidelityfx`, `fsr`) for AMD FidelityFX SDK v2.4.0 DLLs.
 fn find_loader_dir() -> Result<(PathBuf, &'static str), String> {
     const ENV_VARS: [&str; 4] = [
         "XIAOHU_FSR_PATH",
@@ -431,7 +431,7 @@ fn find_loader_dir() -> Result<(PathBuf, &'static str), String> {
         }
     }
 
-    // Auto-discover in Xiaohu's `amd-sdk\` and `fidelityfx\` folders beside the exe,
+    // Auto-discover in Xiaohu's `amd-sdk\`, `fidelityfx\`, and `fsr\` folders beside the exe,
     // up to two parent directories (e.g. `target\release\<exe>` inside repo), and CWD.
     let mut roots: Vec<(PathBuf, &'static str)> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
@@ -462,6 +462,7 @@ fn find_loader_dir() -> Result<(PathBuf, &'static str), String> {
             PathBuf::from("amd-sdk"),
             Path::new("fidelityfx").join("bin"),
             PathBuf::from("fidelityfx"),
+            PathBuf::from("fsr"),
         ] {
             let candidate = root.join(&sub);
             if let Some(found) = resolve_loader_in_dir(&candidate) {

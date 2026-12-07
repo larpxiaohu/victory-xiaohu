@@ -110,7 +110,7 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
@@ -302,9 +302,9 @@ struct State {
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
-    by_system: HashMap<usize, Vec<u64>>,
+    by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
-    by_object: HashMap<usize, u64>,
+    by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
@@ -328,14 +328,26 @@ static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 /// empty): updated under [`STATE`], checked by [`take`] before locking `STATE`.
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// D3D12 buffers and host-copy wrappers settled by [`State::settle`], dropped
-/// *outside* the [`STATE`] mutex guard so COM release never blocks piece work.
+/// D3D12 buffers, sparse spans, and host-copy wrappers settled by
+/// [`State::settle`], dropped *outside* the [`STATE`] mutex guard (and
+/// offloaded via [`crate::host::reap_now`]) so COM release never blocks piece
+/// or submit work.
 #[derive(Default)]
 struct SettledDrops {
+    #[allow(dead_code)]
+    spans: Vec<crate::sparse::Span>,
     #[allow(dead_code)]
     buffers: Vec<Buffer>,
     #[allow(dead_code)]
     shadows: Vec<Arc<Shadow>>,
+}
+// SAFETY: `ID3D12Resource`, `Sparse`, `Span`, and `Shadow` are free-threaded / Send.
+unsafe impl Send for SettledDrops {}
+
+impl SettledDrops {
+    fn is_empty(&self) -> bool {
+        self.spans.is_empty() && self.buffers.is_empty() && self.shadows.is_empty()
+    }
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -373,7 +385,7 @@ impl State {
     }
 
     /// What waited for submissions that have now finished is free again.
-    /// Returns settled buffers/shadows to be dropped *outside* [`STATE`].
+    /// Returns settled buffers/spans/shadows to be dropped *outside* [`STATE`].
     fn settle(&mut self) -> SettledDrops {
         let finished = crate::host::submissions().1;
         let mut dropped = SettledDrops::default();
@@ -385,7 +397,9 @@ impl State {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
                     }
-                    drop(span);
+                    if let Some(span) = span {
+                        dropped.spans.push(span);
+                    }
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
@@ -559,9 +573,7 @@ impl State {
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
-        if let Some(&(front, _)) = self.resting.front() {
-            NEXT_REST.store(front, Release);
-        }
+        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Release);
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -744,7 +756,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let Some((slot, offset, span)) = s.room(plen) else {
             add(REFUSED, 1);
             drop(g);
-            drop(dropped);
+            if !dropped.is_empty() {
+                crate::host::reap_now(0, dropped);
+            }
             return None;
         };
         let address = slot_address(slot) + offset;
@@ -774,7 +788,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id, dropped)
     };
-    drop(dropped);
+    if !dropped.is_empty() {
+        crate::host::reap_now(0, dropped);
+    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -903,7 +919,9 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
         s.bytes = 0;
         (copies, had, dropped)
     };
-    drop(dropped);
+    if !dropped.is_empty() {
+        crate::host::reap_now(0, dropped);
+    }
     if had != 0 {
         DRAINED.notify_all();
     }

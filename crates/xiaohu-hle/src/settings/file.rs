@@ -32,6 +32,14 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
+/// A `key = value` line's inline comment, from its `;` or `#` on (what
+/// [`entry`] leaves out of the value), trailing spaces left out.
+fn inline_comment(line: &str) -> Option<&str> {
+    let (_, value) = line.split_once('=')?;
+    let at = value.find([';', '#'])?;
+    Some(value[at..].trim_end())
+}
+
 /// The ini section name for a `xiaohu_game::settings::Page`.
 pub(super) fn section(page: Page) -> &'static str {
     match page {
@@ -67,6 +75,10 @@ impl File {
         })
     }
 
+    /// `key = value` in place of the key's last line; a key the file does
+    /// not have goes at the end of its section, a section it does not have
+    /// at the end of the file. The replaced line's inline comment stays
+    /// after the new value.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
         self.set_in_section(key, value, section(page));
     }
@@ -80,7 +92,10 @@ impl File {
             .iter()
             .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
         {
-            self.lines[i] = line;
+            self.lines[i] = match inline_comment(&self.lines[i]) {
+                Some(comment) => format!("{line} {comment}"),
+                None => line,
+            };
             return;
         }
         let header = format!("[{section_name}]");
@@ -102,6 +117,18 @@ impl File {
                 self.lines.push(line);
             }
         }
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&str> {
+        self.lines
+            .iter()
+            .rev()
+            .find_map(|l| entry(l).and_then(|(k, v)| (k == key).then_some(v)))
+    }
+
+    pub(super) fn remove(&mut self, key: &str) {
+        self.lines
+            .retain(|l| entry(l).is_none_or(|(k, _)| k != key));
     }
 
     pub(super) fn text(&self) -> String {
@@ -195,6 +222,22 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
+    // The layer's own keys (`super::LAYER_KEYS`), not in the menu.
+    out.push_str(
+        "\n; Layer settings read at startup.\n\
+         [layer]\n\
+         \n\
+         ; Pipeline cache folder. Where compiled pipelines (the driver's blobs) and the lists of the title's\n\
+         ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
+         ; cannot be written here (the variable takes any).\n\
+         ; Values: default, a folder's path. Takes effect at the next start. XIAOHU_PIPELINE_CACHE_DIR wins over it.\n\
+         pipeline_cache_dir = default\n\
+         \n\
+         ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
+         ; or more of installed system RAM and sufficient commit headroom.\n\
+         ; Values: default (off), off, on. Takes effect at the next start. XIAOHU_KEEP_GRAPHICS_PIPELINES wins.\n\
+         keep_graphics_pipelines = default\n",
+    );
     out
 }
 
@@ -262,5 +305,24 @@ pub(super) mod victory_txt {
         std::fs::write(&tmp, &text)?;
         std::fs::rename(&tmp, &p)?;
         Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_changed_from_the_menu_keeps_its_lines_comment() {
+        let mut file = File::parse("[picture]\nupscaler = fsr ; best on my card\nreflex = on # boost stutters\nsharpening = 0.5\n");
+        file.set("upscaler", "dlss", Page::Picture);
+        file.set("reflex", "off", Page::Picture);
+        file.set("sharpening", "0.2", Page::Picture);
+        assert_eq!(
+            file.text(),
+            "[picture]\nupscaler = dlss ; best on my card\nreflex = off # boost stutters\nsharpening = 0.2\n"
+        );
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
     }
 }

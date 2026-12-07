@@ -119,6 +119,19 @@ impl std::fmt::Display for Binding {
     }
 }
 
+/// A compact key for the replacement filename's 16 hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ReplacementHash(u64);
+
+impl ReplacementHash {
+    fn parse(hash: &str) -> Option<Self> {
+        if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        u64::from_str_radix(hash, 16).ok().map(Self)
+    }
+}
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -134,6 +147,10 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Optional unoptimized (`-Od`) sidecar in `nvidia-od/<file>`.
+    od: Option<Box<File>>,
+    /// Same program and interface compiled for the 2M-slot descriptor heap.
+    wide: Option<Box<File>>,
 }
 
 impl File {
@@ -144,8 +161,9 @@ impl File {
 }
 
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
-static EMPTY: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
+static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
+    OnceLock::new();
+static EMPTY: OnceLock<HashMap<(ReplacementHash, &'static str), File>> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -156,7 +174,7 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 /// Lock-free fast-path: false until at least one heap-structure replacement is applied.
 static HAS_HEAP: AtomicBool = AtomicBool::new(false);
 
@@ -177,19 +195,69 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// Selects the descriptor-heap variant matching the active host view heap size.
+fn select_heap_variant(file: &File) -> Option<&File> {
+    if xiaohu_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+        return file.wide.as_deref();
+    }
+    Some(file)
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let hash = ReplacementHash::parse(hash)?;
+    let file = files().get(&(hash, stage))?;
+    select_heap_variant(file)
 }
 
 /// NVIDIA PCI vendor ID (`0x10DE`).
 const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
-/// Replacement hash skipped on native Windows NVIDIA 616.x–621.x drivers due to
-/// a driver DXIL compiler OOM crash/hang during compute PSO creation.
+/// Replacement hash affected by a native Windows NVIDIA RTX 50 (Blackwell)
+/// driver DXIL compiler OOM during compute PSO creation, on drivers `616.00`
+/// and newer.
 const NVIDIA_616_OOM_HASH: &str = "191ecaed66eea3b1";
 const NVIDIA_616_OOM_STAGE: &str = "compute";
+
+/// Subfolder under `shader-replace/` holding the `-Od` sidecar DXIL.
+const NVIDIA_OD_SUBDIR: &str = "nvidia-od";
+
+/// Selected build for `191ecaed66eea3b1.compute`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShadowReplaceBuild {
+    /// Optimized (`-O3`) replacement DXIL.
+    O3,
+    /// Unoptimized (`-Od`) sidecar DXIL (`nvidia-od/191ecaed66eea3b1.compute.dxil`).
+    Od,
+    /// No replacement: fall back to generic shader translation.
+    None,
+}
+
+impl ShadowReplaceBuild {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::O3 => "o3",
+            Self::Od => "od",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShadowReplaceDecision {
+    build: ShadowReplaceBuild,
+    reason: &'static str,
+    missing_od_sidecar: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AdapterInfo {
+    vendor_id: u32,
+    device_id: u32,
+    description: String,
+    nvidia_driver: Option<u32>,
+}
 
 /// Extracts the 5-digit NVIDIA Windows driver version (e.g. `61742` for `617.42`,
 /// `56636` for `566.36`) from the 64-bit WDDM UMD version returned by
@@ -208,59 +276,224 @@ fn parse_nvidia_umd_version(umd_version: u64) -> Option<u32> {
     Some((hi_word - 10) * 10_000 + lo_word)
 }
 
-/// Whether a 5-digit NVIDIA Windows driver version falls in the `616.00..621.00`
-/// range known to OOM/hang in the driver shader compiler on `191ecaed66eea3b1.compute`.
+/// Whether a 5-digit NVIDIA Windows driver version is in `616.00..621.00`: the
+/// drivers whose RTX 50 shader compiler was reported to run out of memory or
+/// hang on the `-O3` build of `191ecaed66eea3b1.compute`. The same range as
+/// the release before: nothing measured says where it ends.
+/// `XIAOHU_NVIDIA_SHADOW_REPLACE=o3` takes the optimised build regardless.
 fn is_nvidia_616_oom_driver(version: u32) -> bool {
     (61_600..62_100).contains(&version)
 }
 
-/// Queries the native Windows NVIDIA driver version (5-digit integer, e.g.
-/// `61742` for `617.42`) for the active hardware adapter, or `None` when not on
-/// native Windows NVIDIA (including Wine/Proton or non-NVIDIA GPUs).
-fn native_nvidia_driver_version() -> Option<u32> {
-    static VERSION: OnceLock<Option<u32>> = OnceLock::new();
-    *VERSION.get_or_init(|| {
-        if crate::host::on_wine() {
-            return None;
+/// Identifies NVIDIA Blackwell (RTX 50 / RTX PRO Blackwell) GPUs from the DXGI
+/// adapter description, excluding Quadro RTX 5000 and Ada workstation SKUs.
+fn is_nvidia_blackwell_description(description: &str) -> bool {
+    let upper = description.to_ascii_uppercase();
+    if upper.contains("BLACKWELL") {
+        return true;
+    }
+    if upper.contains("QUADRO")
+        || upper.contains("RTX 5000")
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "ADA")
+    {
+        return false;
+    }
+    upper.contains("RTX 50")
+}
+
+/// Identifies NVIDIA Blackwell GeForce/workstation GPUs (`GB202`/`GB203`/
+/// `GB205`/`GB206`/`GB207`: `0x2B00..=0x2FFF`) by PCI vendor and device ID,
+/// excluding Turing (`0x1E00..=0x21FF`), Ampere (`0x2200..=0x25FF`), and
+/// Ada Lovelace (`0x2600..=0x28FF`).
+fn is_nvidia_blackwell_device_id(vendor_id: u32, device_id: u32) -> bool {
+    vendor_id == NVIDIA_VENDOR_ID && (0x2B00..=0x2FFF).contains(&device_id)
+}
+
+/// Whether an adapter is an NVIDIA Blackwell (RTX 50) GPU by PCI ID or adapter name.
+fn is_nvidia_blackwell(vendor_id: u32, device_id: u32, description: Option<&str>) -> bool {
+    if vendor_id != NVIDIA_VENDOR_ID {
+        return false;
+    }
+    is_nvidia_blackwell_device_id(vendor_id, device_id)
+        || description.is_some_and(is_nvidia_blackwell_description)
+}
+
+/// Pure decision function selecting which build of `191ecaed66eea3b1.compute`
+/// (`CS_ShadowRenderTiledCascades`) to use.
+///
+/// Switch values (`XIAOHU_NVIDIA_SHADOW_REPLACE` / `VICTORY_NVIDIA_SHADOW_REPLACE`):
+/// - `1` | `o3` | `on` -> optimized `-O3` replacement
+/// - `od` -> unoptimized `-Od` sidecar (falls back to `None` + warning if missing)
+/// - `0` | `off` | `skip` -> `None` (generic translation)
+/// - `auto` / unset -> `force_191ecaed` selects `O3`; otherwise NVIDIA RTX 50
+///   (Blackwell) on driver `616.00..621.00` uses `None` (generic translation, as
+///   the release before did for every NVIDIA card on those drivers), while every
+///   other GPU/driver (including RTX 20/30/40 on those drivers) uses `O3`.
+///
+/// The unoptimised sidecar is never chosen by `auto`: forced on an RTX 4070 /
+/// 610.88 it gave the posterised picture in 8 shots of 8 where the optimised
+/// build gave none in 9 (6 Dec 2026). It stays reachable with `od` for tests.
+fn decide_nvidia_shadow_replace(
+    vendor_id: Option<u32>,
+    device_id: Option<u32>,
+    adapter_name: Option<&str>,
+    driver_version: Option<u32>,
+    switch: Option<&str>,
+    force_191ecaed: bool,
+    has_od_sidecar: bool,
+) -> ShadowReplaceDecision {
+    let normalized = switch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match normalized.as_deref() {
+        Some("1" | "o3" | "on") => {
+            return ShadowReplaceDecision {
+                build: ShadowReplaceBuild::O3,
+                reason: "switch override (o3)",
+                missing_od_sidecar: false,
+            };
         }
+        Some("0" | "off" | "skip") => {
+            return ShadowReplaceDecision {
+                build: ShadowReplaceBuild::None,
+                reason: "switch override (0)",
+                missing_od_sidecar: false,
+            };
+        }
+        Some("od") => {
+            return if has_od_sidecar {
+                ShadowReplaceDecision {
+                    build: ShadowReplaceBuild::Od,
+                    reason: "switch override (od)",
+                    missing_od_sidecar: false,
+                }
+            } else {
+                ShadowReplaceDecision {
+                    build: ShadowReplaceBuild::None,
+                    reason: "switch override (od) requested but nvidia-od sidecar missing; falling back to generic translation",
+                    missing_od_sidecar: true,
+                }
+            };
+        }
+        _ => {}
+    }
+
+    if force_191ecaed {
+        return ShadowReplaceDecision {
+            build: ShadowReplaceBuild::O3,
+            reason: "XIAOHU_FORCE_191ECAED=1 override",
+            missing_od_sidecar: false,
+        };
+    }
+
+    let blackwell = vendor_id
+        .is_some_and(|v| is_nvidia_blackwell(v, device_id.unwrap_or(0), adapter_name));
+    if blackwell && driver_version.is_some_and(is_nvidia_616_oom_driver) {
+        ShadowReplaceDecision {
+            build: ShadowReplaceBuild::None,
+            reason: "auto: NVIDIA RTX 50 (Blackwell) on driver 616.00-620.99: the optimised build is left out (driver compiler fault), generic translation; XIAOHU_NVIDIA_SHADOW_REPLACE=o3 or od tries a build",
+            missing_od_sidecar: false,
+        }
+    } else {
+        ShadowReplaceDecision {
+            build: ShadowReplaceBuild::O3,
+            reason: "auto: optimized build",
+            missing_od_sidecar: false,
+        }
+    }
+}
+
+/// Queries the active hardware adapter's PCI IDs, description, and native
+/// Windows NVIDIA driver version (5-digit integer, e.g. `61742` for `617.42`;
+/// `None` on Wine/Proton or non-NVIDIA GPUs).
+fn native_adapter_info() -> Option<&'static AdapterInfo> {
+    static INFO: OnceLock<Option<AdapterInfo>> = OnceLock::new();
+    INFO.get_or_init(|| {
         use windows::Win32::Graphics::Dxgi::{
             CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
         };
         use windows::core::Interface;
 
-        let check_adapter = |adapter: &IDXGIAdapter1| -> Option<u32> {
+        let on_wine = crate::host::on_wine();
+        let read_adapter = |adapter: &IDXGIAdapter1| -> Option<AdapterInfo> {
             // SAFETY: plain DXGI descriptor and UMD version queries on a live adapter.
             let desc = unsafe { adapter.GetDesc1() }.ok()?;
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.VendorId != NVIDIA_VENDOR_ID {
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                 return None;
             }
-            // SAFETY: `CheckInterfaceSupport` returns the 64-bit UMD driver version.
-            let ver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()?;
-            parse_nvidia_umd_version(ver as u64)
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let description = String::from_utf16_lossy(&desc.Description[..len]);
+            let nvidia_driver = if !on_wine && desc.VendorId == NVIDIA_VENDOR_ID {
+                // SAFETY: `CheckInterfaceSupport` returns the 64-bit UMD driver version.
+                unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+                    .ok()
+                    .and_then(|v| parse_nvidia_umd_version(v as u64))
+            } else {
+                None
+            };
+            Some(AdapterInfo {
+                vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                description,
+                nvidia_driver,
+            })
         };
 
         if let Some((adapter, _, _, _)) = crate::dxgi::hardware_adapter_with_luid() {
-            return check_adapter(&adapter);
+            return read_adapter(&adapter);
         }
 
-        // Fallback: enumerate adapters directly via `CreateDXGIFactory1`.
+        // Fallback: enumerate adapters directly via `CreateDXGIFactory1`,
+        // preferring an NVIDIA hardware adapter if one is present.
         // SAFETY: plain DXGI factory enumeration.
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        let mut first_hw: Option<AdapterInfo> = None;
         for i in 0.. {
             // SAFETY: plain DXGI adapter enumeration.
             let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
                 break;
             };
-            if let Some(ver) = check_adapter(&adapter) {
-                return Some(ver);
+            let Some(info) = read_adapter(&adapter) else {
+                continue;
+            };
+            if info.vendor_id == NVIDIA_VENDOR_ID {
+                return Some(info);
+            }
+            if first_hw.is_none() {
+                first_hw = Some(info);
             }
         }
-        None
+        first_hw
     })
+    .as_ref()
+}
+
+/// Reads `XIAOHU_NVIDIA_SHADOW_REPLACE` / `VICTORY_NVIDIA_SHADOW_REPLACE` once.
+fn nvidia_shadow_switch() -> Option<&'static str> {
+    static SWITCH: OnceLock<Option<String>> = OnceLock::new();
+    SWITCH
+        .get_or_init(|| {
+            ["XIAOHU_NVIDIA_SHADOW_REPLACE", "VICTORY_NVIDIA_SHADOW_REPLACE"]
+                .into_iter()
+                .find_map(|k| {
+                    std::env::var(k)
+                        .ok()
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty())
+                })
+        })
+        .as_deref()
 }
 
 /// Whether `XIAOHU_FORCE_191ECAED=1` / `VICTORY_FORCE_191ECAED=1` explicitly
-/// overrides the NVIDIA 616.x–621.x driver OOM skip.
+/// forces the optimized `-O3` build of `191ecaed66eea3b1.compute`.
 fn force_191ecaed() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
     *FORCE.get_or_init(|| {
@@ -270,75 +503,176 @@ fn force_191ecaed() -> bool {
     })
 }
 
-/// Returns `Some(driver_version)` when the `(hash, stage)` replacement must be
-/// skipped on the current host driver (currently `191ecaed66eea3b1.compute` on
-/// native Windows NVIDIA `616.00..621.00`, unless forced on).
-fn skipped_driver_version(hash: &str, stage: &str) -> Option<u32> {
-    if hash != NVIDIA_616_OOM_HASH || stage != NVIDIA_616_OOM_STAGE {
-        return None;
-    }
-    if force_191ecaed() {
-        return None;
-    }
-    let ver = native_nvidia_driver_version()?;
-    is_nvidia_616_oom_driver(ver).then_some(ver)
+/// Expected path of the `-Od` sidecar for a loaded replacement file.
+fn od_sidecar_path(base_path: &Path) -> PathBuf {
+    let dir = base_path.parent().unwrap_or(Path::new("."));
+    let fname = base_path.file_name().unwrap_or_default();
+    dir.join(NVIDIA_OD_SUBDIR).join(fname)
 }
 
-/// Like [`skipped_driver_version`], logging a one-time explanation when the
-/// replacement is skipped.
-fn skip_for_driver(hash: &str, stage: &str) -> bool {
-    let Some(ver) = skipped_driver_version(hash, stage) else {
-        return false;
-    };
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    if !LOGGED.swap(true, Relaxed) {
-        tracing::info!(
-            hash,
-            stage,
-            nvidia_driver = format_args!("{}.{:02}", ver / 100, ver % 100),
-            "shader replacement skipped: avoiding NVIDIA 616.x-621.x driver compiler OOM; \
-             falling back to generic translation (set XIAOHU_FORCE_191ECAED=1 to force)"
-        );
+/// Resolves the active `File` variant for `(hash, stage)`, applying the
+/// `191ecaed66eea3b1.compute` policy and logging the decision once when
+/// `log_decision` is `true`.
+fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
+    if hash != NVIDIA_616_OOM_HASH || stage != NVIDIA_616_OOM_STAGE {
+        return Some(base);
     }
-    true
+    let info = native_adapter_info();
+    let vendor_id = info.map(|a| a.vendor_id);
+    let device_id = info.map(|a| a.device_id);
+    let adapter_name = info.map(|a| a.description.as_str());
+    let driver_version = info.and_then(|a| a.nvidia_driver);
+    let switch = nvidia_shadow_switch();
+    let force = force_191ecaed();
+    let decision = decide_nvidia_shadow_replace(
+        vendor_id,
+        device_id,
+        adapter_name,
+        driver_version,
+        switch,
+        force,
+        base.od.is_some(),
+    );
+
+    if log_decision {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            let vendor = vendor_id.map_or_else(|| "none".to_owned(), |v| format!("0x{v:04x}"));
+            let device = device_id.map_or_else(|| "none".to_owned(), |d| format!("0x{d:04x}"));
+            let driver = driver_version
+                .map_or_else(|| "none".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
+            let switch_label = match switch {
+                Some(s) => s.to_owned(),
+                None if force => "auto (XIAOHU_FORCE_191ECAED=1)".to_owned(),
+                None => "auto".to_owned(),
+            };
+            if decision.missing_od_sidecar {
+                let sidecar = od_sidecar_path(&base.path);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    file = %sidecar.display(),
+                    "nvidia-od sidecar missing or unreadable; falling back to generic translation"
+                );
+            } else if decision.build == ShadowReplaceBuild::None
+                && decision.reason == "switch override (0)"
+            {
+                tracing::warn!(
+                    hash,
+                    stage,
+                    "shader replacement skipped by XIAOHU_NVIDIA_SHADOW_REPLACE override"
+                );
+            }
+            tracing::info!(
+                hash,
+                stage,
+                build = decision.build.as_str(),
+                reason = decision.reason,
+                vendor = %vendor,
+                device = %device,
+                driver = %driver,
+                switch = %switch_label,
+                "shader replacement build selected for 191ecaed66eea3b1"
+            );
+        }
+    }
+
+    match decision.build {
+        ShadowReplaceBuild::O3 => Some(base),
+        ShadowReplaceBuild::Od => base.od.as_deref(),
+        ShadowReplaceBuild::None => None,
+    }
+}
+
+/// The active replacement file for `(hash, stage)`, after driver/policy selection.
+fn active_file(hash: &str, stage: &str, log_decision: bool) -> Option<&'static File> {
+    let base = file(hash, stage)?;
+    resolve_file(hash, stage, base, log_decision)
 }
 
 /// Whether an active replacement shader will be applied for `(hash, stage)`
 /// under the current runtime settings (including `hw_rt()` and driver workarounds).
 pub fn has_active_replacement(hash: &str, stage: &str) -> bool {
-    let Some(f) = file(hash, stage) else {
+    let Some(f) = active_file(hash, stage, true) else {
         return false;
     };
-    if f.is_rt() && !xiaohu_shader::emit::hw_rt() {
-        return false;
-    }
-    !skip_for_driver(hash, stage)
+    !(f.is_rt() && !xiaohu_shader::emit::hw_rt())
 }
 
 /// Reads the folder, once. Called at the start of `xiaohu run`, `preload`, and
 /// `translate`, before any program is translated.
 pub fn open() -> Result<(), String> {
     FOLDER
-        .get_or_init(|| match folder()? {
-            Some(dir) => read(&dir),
-            None => Ok(HashMap::new()),
+        .get_or_init(|| {
+            if switched_off() {
+                tracing::info!(
+                    "shader replacements: off (XIAOHU_SHADER_REPLACE=0), every shader is the translation's"
+                );
+                return Ok(HashMap::new());
+            }
+            match folder()? {
+                Some(dir) => read(&dir).map(compact),
+                None => Ok(HashMap::new()),
+            }
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
 }
 
+/// `XIAOHU_SHADER_REPLACE=0` (or `off` / `none`; also `VICTORY_SHADER_REPLACE`):
+/// no replacement is read and every shader is the translation's, to tell a fault
+/// that goes with a replacement from one that does not without moving the folder.
+fn switched_off() -> bool {
+    for var in ["XIAOHU_SHADER_REPLACE", "VICTORY_SHADER_REPLACE"] {
+        if let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty()
+        {
+            return off_value(&v);
+        }
+    }
+    false
+}
+
+/// Whether a `XIAOHU_SHADER_REPLACE` value is an off value: `0`, `off` or
+/// `none`, in any case, the spaces around it left out. (`OFF` was taken
+/// for a folder of that name, and `xiaohu run` stopped at the start.)
+fn off_value(value: &str) -> bool {
+    let value = value.trim();
+    ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
+}
+
+/// The folder a `XIAOHU_SHADER_REPLACE` value names, the spaces around it
+/// left out: a cmd line's `set X=<folder> && ...` keeps the one before
+/// `&&`, no Windows name ends in a space, and the folder with it could not
+/// be read, which stopped `xiaohu run` at the start. Spaces alone name none
+/// (the default folders are looked for, as when it is unset).
+fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    match value.to_str() {
+        Some(text) => Some(text.trim()).filter(|t| !t.is_empty()).map(PathBuf::from),
+        None => Some(PathBuf::from(value)),
+    }
+}
+
 /// The usable files, read by [`open`] at the start (empty if [`open`] was not called
 /// or no replacement folder was present).
-fn files() -> &'static HashMap<(String, &'static str), File> {
+fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER
         .get()
         .and_then(|f| f.as_ref().ok())
         .unwrap_or_else(|| EMPTY.get_or_init(HashMap::new))
 }
 
+/// Active replacements that cannot be used with the wide descriptor heap.
+pub(super) fn missing_wide_variants() -> usize {
+    FOLDER
+        .get()
+        .and_then(|folder| folder.as_ref().ok())
+        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+}
+
 /// The replacements' folder: `XIAOHU_SHADER_REPLACE` (or `VICTORY_SHADER_REPLACE`)
-/// when explicitly set, else the first that exists of:
+/// when explicitly set (and not [`switched_off`]), else the first that exists of:
 /// - `<exe_dir>\shader-replace`
 /// - `<exe_dir>\..\shader-replace`
 /// - `<exe_dir>\..\..\shader-replace`
@@ -346,8 +680,7 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
 /// Returns `Ok(None)` when no env var is set and none of those folders exists.
 fn folder() -> Result<Option<PathBuf>, String> {
     for var in ["XIAOHU_SHADER_REPLACE", "VICTORY_SHADER_REPLACE"] {
-        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            let p = PathBuf::from(dir);
+        if let Some(p) = std::env::var_os(var).as_deref().and_then(named_folder) {
             if p.is_dir() {
                 return Ok(Some(p));
             }
@@ -387,6 +720,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    // The names as this pass saw them, for the warning below (no second listing).
+    let names = file_names(&paths);
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -456,25 +791,181 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    // Attach optional `-Od` sidecars from `nvidia-od/<file>` (inheriting the base
+    // file's views and interface). A corrupt sidecar warns and is ignored without
+    // refusing the base `-O3` replacement.
+    let od_dir = dir.join(NVIDIA_OD_SUBDIR);
+    if od_dir.is_dir() {
+        for base in files.values_mut() {
+            let Some(fname) = base.path.file_name() else {
+                continue;
+            };
+            let od_path = od_dir.join(fname);
+            if !od_path.is_file() {
+                continue;
+            }
+            match load(&od_path) {
+                Ok((_, mut od_file)) => {
+                    od_file.views.clone_from(&base.views);
+                    od_file.interface.clone_from(&base.interface);
+                    od_file.heap = base.heap;
+                    base.od = Some(Box::new(od_file));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(
+                        file = %od_path.display(),
+                        "nvidia-od shader replacement refused: {why}"
+                    );
+                }
+            }
+        }
+    }
+    // A wide variant inherits the portable file's interface and structure views.
+    // Only installed replacements qualify, so removing one also removes its variant.
+    // If a matching wide `-Od` sidecar exists under `heap-2097152/nvidia-od/`, attach
+    // it to `wide.od`; if absent, `decide_nvidia_shadow_replace` safely falls back to
+    // generic translation when `od` is explicitly requested.
+    let wide_dir = dir.join("heap-2097152");
+    let wide_od_dir = wide_dir.join(NVIDIA_OD_SUBDIR);
+    for file in files.values_mut() {
+        let fname = file.path.file_name().expect("loaded from the folder");
+        let path = wide_dir.join(fname);
+        if path.is_file() {
+            match load(&path) {
+                Ok((_, mut wide)) => {
+                    wide.views.clone_from(&file.views);
+                    wide.interface.clone_from(&file.interface);
+                    wide.heap = file.heap;
+                    if wide_od_dir.is_dir() {
+                        let wide_od_path = wide_od_dir.join(fname);
+                        if wide_od_path.is_file() {
+                            match load(&wide_od_path) {
+                                Ok((_, mut od_file)) => {
+                                    od_file.views.clone_from(&file.views);
+                                    od_file.interface.clone_from(&file.interface);
+                                    od_file.heap = file.heap;
+                                    wide.od = Some(Box::new(od_file));
+                                }
+                                Err(why) => {
+                                    refused += 1;
+                                    tracing::warn!(
+                                        file = %wide_od_path.display(),
+                                        "wide nvidia-od shader replacement refused: {why}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    file.wide = Some(Box::new(wide));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(file = %path.display(), "wide shader replacement refused: {why}");
+                }
+            }
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_od = files.values().filter(|f| f.od.is_some()).count(),
+        with_wide = files.values().filter(|f| f.wide.is_some()).count(),
         hw_rt = xiaohu_shader::emit::hw_rt(),
         refused,
         "shader replacements: folder read"
     );
+    if let Some(why) = nothing_usable(files.len(), &names) {
+        tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+    }
     Ok(files)
 }
 
+fn compact(
+    files: HashMap<(String, &'static str), File>,
+) -> HashMap<(ReplacementHash, &'static str), File> {
+    files
+        .into_iter()
+        .map(|((hash, stage), file)| {
+            let hash =
+                ReplacementHash::parse(&hash).expect("key() validated the replacement hash");
+            ((hash, stage), file)
+        })
+        .collect()
+}
+/// The file names of `paths` (those that are not valid Unicode left out).
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
+}
+
+/// Whether `name` is an HLSL source, by its extension in any case.
+fn is_hlsl(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
+}
+
+/// Why a folder that gave no usable replacement deserves a warning: every
+/// program then runs as translated, and the ray tracing programs among them
+/// (the distant shadow traces, the shadow rays, the VBuffer trace) walk the
+/// console's own structures, which nothing builds under host ray tracing, so
+/// their effects silently miss (`rt::walks_unbuilt`). The usual cause is
+/// naming the HLSL sources (`shaders\replace`) in place of the compiled
+/// folder the build writes (`target\shader-replace`). `None` when something
+/// is usable.
+fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
+    if usable > 0 {
+        return None;
+    }
+    let sources = names.iter().filter(|n| is_hlsl(n)).count();
+    Some(if sources > 0 {
+        format!(
+            "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
+             name the compiled folder the build writes (target\\shader-replace, or bin\\shader-replace in the \
+             package). Without them ray traced shadows and reflections are missing"
+        )
+    } else {
+        "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
+         reflections are missing (XIAOHU_SHADER_REPLACE=0 is the way to run without them on purpose)"
+            .to_owned()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
+    assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
+    assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
+    assert_eq!(nothing_usable(85, &sources), None);
+    // Any case of the extension.
+    assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint() {
+    let dir = std::env::temp_dir().join(format!("xiaohu-shader-replace-sources-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
+        std::fs::write(dir.join(name), b"// source, not a container").unwrap();
+    }
+    let files = read(&dir).expect("a readable folder");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let warning = nothing_usable(files.len(), &file_names(&paths));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(files.is_empty());
+    assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
+}
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
 /// `<16 lower-case hex digits>.<stage><suffix>`.
 fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
     name.strip_suffix(suffix)
         .and_then(|stem| stem.split_once('.'))
-        .filter(|(hash, _)| hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .filter(|(hash, _)| ReplacementHash::parse(hash).is_some())
         .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
 }
 
@@ -612,6 +1103,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        od: None,
+        wide: None,
     };
     Ok(((hash, stage), file))
 }
@@ -789,11 +1282,8 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// RT replacements (`.views` / `heap` / `RaytracingAccelerationStructure`) are
 /// applied only when hardware ray tracing is enabled (`xiaohu_shader::emit::hw_rt()`).
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let file = file(hash, stage)?;
+    let file = active_file(hash, stage, true)?;
     if file.is_rt() && !xiaohu_shader::emit::hw_rt() {
-        return None;
-    }
-    if skip_for_driver(hash, stage) {
         return None;
     }
     let with = match with_views(host, &file.views) {
@@ -846,8 +1336,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
-        if !heap.iter().any(|h| h == hash) {
-            heap.push(hash.to_owned());
+        let hash = ReplacementHash::parse(hash).expect("entry validated the replacement hash");
+        if !heap.contains(&hash) {
+            heap.push(hash);
         }
         HAS_HEAP.store(true, Release);
     }
@@ -871,13 +1362,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {
-    let Some(file) = file(hash, stage) else {
+    let Some(file) = active_file(hash, stage, true) else {
         return;
     };
     if file.is_rt() && !xiaohu_shader::emit::hw_rt() {
-        return;
-    }
-    if skip_for_driver(hash, stage) {
         return;
     }
     if file.interface.is_some() {
@@ -910,11 +1398,8 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
-    let file = file(hash, stage)?;
+    let file = active_file(hash, stage, true)?;
     if file.is_rt() && !xiaohu_shader::emit::hw_rt() {
-        return None;
-    }
-    if skip_for_driver(hash, stage) {
         return None;
     }
     let f = file.interface.as_ref()?;
@@ -1016,23 +1501,32 @@ pub fn heap_structures(hash: &str) -> bool {
     if !HAS_HEAP.load(Acquire) {
         return false;
     }
-    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+    ReplacementHash::parse(hash).is_some_and(|hash| {
+        HEAP.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&hash)
+    })
 }
 
-fn hash_files(map: &HashMap<(String, &'static str), File>, hw_rt: bool) -> [u8; 32] {
+fn hash_files_with_resolver<'a>(
+    map: &'a HashMap<(ReplacementHash, &'static str), File>,
+    hw_rt: bool,
+    mut resolve: impl FnMut(&str, &str, &'a File) -> Option<&'a File>,
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"xiaohu-shader-replace-digest-v2\0");
     h.update(&[u8::from(hw_rt)]);
-    let mut entries: Vec<(&(String, &'static str), &File)> = map.iter().collect();
+    let mut entries: Vec<(&(ReplacementHash, &'static str), &File)> = map.iter().collect();
     entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    for ((hash, stage), file) in entries {
+    for ((hash, stage), base) in entries {
+        let hex = format!("{:016x}", hash.0);
+        let Some(file) = resolve(&hex, stage, base) else {
+            continue;
+        };
         if file.is_rt() && !hw_rt {
             continue;
         }
-        if skipped_driver_version(hash, stage).is_some() {
-            continue;
-        }
-        h.update(hash.as_bytes());
+        h.update(hex.as_bytes());
         h.update(b":");
         h.update(stage.as_bytes());
         h.update(b"\0");
@@ -1061,12 +1555,20 @@ fn hash_files(map: &HashMap<(String, &'static str), File>, hw_rt: bool) -> [u8; 
     *h.finalize().as_bytes()
 }
 
+fn hash_files(map: &HashMap<(ReplacementHash, &'static str), File>, hw_rt: bool) -> [u8; 32] {
+    hash_files_with_resolver(map, hw_rt, |hash, stage, base| {
+        let variant = select_heap_variant(base)?;
+        resolve_file(hash, stage, variant, false)
+    })
+}
+
 /// Deterministic 32-byte digest of all active replacement shaders for a given
 /// `hw_rt` mode (bytecode, `.views` / `.interface` metadata, and driver skips).
 /// Ensures [`open`] has run so callers querying a settings-file `hw_rt` value
 /// (e.g. `shader-key --settings`) never hash an uninitialized empty table.
 pub fn digest_for_hw_rt(hw_rt: bool) -> [u8; 32] {
     let _ = open();
+    crate::descriptor::host::probe_view_limit();
     hash_files(files(), hw_rt)
 }
 
@@ -1079,6 +1581,7 @@ pub fn digest() -> [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     *DIGEST.get_or_init(|| {
         let _ = open();
+        crate::descriptor::host::probe_view_limit();
         hash_files(files(), xiaohu_shader::emit::hw_rt())
     })
 }
@@ -1108,6 +1611,24 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
+        assert_eq!(
+            std::mem::size_of::<super::ReplacementHash>(),
+            std::mem::size_of::<u64>()
+        );
+        let hash = super::ReplacementHash::parse("191ecaed66eea3b1").unwrap();
+        assert_eq!(hash.0, 0x191ecaed66eea3b1);
+
+        assert!(super::ReplacementHash::parse("191ECAED66EEA3B1").is_none());
+        assert!(super::ReplacementHash::parse("191ecaed66eea3").is_none());
+        assert!(super::ReplacementHash::parse("191ecaed66eea3bZ").is_none());
+        let (parsed, stage, _) = super::key("191ecaed66eea3b1.compute.dxil", ".dxil").unwrap();
+        assert_eq!(super::ReplacementHash::parse(&parsed), Some(hash));
+        assert_eq!(stage, "compute");
+        assert!(super::key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
+    }
 
     #[test]
     fn with_views_replaces_generic_rtas_ordering_without_conflict() {
@@ -1209,7 +1730,7 @@ mod tests {
         let loaded = read(&dir).expect("shader-replace folder should read cleanly");
         let added_refused = REFUSED.load(Relaxed) - before_refused;
         assert_eq!(added_refused, 0, "expected 0 refused replacement shader files");
-        assert_eq!(loaded.len(), 85, "expected all 85 compiled replacement shaders");
+        assert_eq!(loaded.len(), 86, "expected all 86 compiled replacement shaders");
         assert_eq!(loaded.values().filter(|f| !f.views.is_empty()).count(), 64);
         assert_eq!(loaded.values().filter(|f| f.interface.is_some()).count(), 5);
         for ((hash, stage), f) in &loaded {
@@ -1234,10 +1755,12 @@ mod tests {
             views: Vec::new(),
             heap: false,
             interface: iface,
+            od: None,
+            wide: None,
         };
         let digest_with = |iface: Option<Interface>, hw_rt: bool| {
             let mut m = HashMap::new();
-            m.insert(("0123456789abcdef".to_owned(), "compute"), make_file(iface));
+            m.insert((ReplacementHash::parse("0123456789abcdef").unwrap(), "compute"), make_file(iface));
             hash_files(&m, hw_rt)
         };
 
@@ -1287,5 +1810,243 @@ mod tests {
                 assert_ne!(all[i], all[j], "digest pair ({i}, {j}) should differ");
             }
         }
+    }
+
+    #[test]
+    fn nvidia_blackwell_detection_distinguishes_rtx50_from_earlier_gens() {
+        for (dev, name) in [
+            (0x2B85, "NVIDIA GeForce RTX 5090"),
+            (0x2C02, "NVIDIA GeForce RTX 5080"),
+            (0x2C05, "NVIDIA GeForce RTX 5070 Ti"),
+            (0x2F04, "NVIDIA GeForce RTX 5070"),
+            (0x2D19, "NVIDIA GeForce RTX 5060 Laptop GPU"),
+            (0x2BB1, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"),
+        ] {
+            assert!(is_nvidia_blackwell_description(name), "{name}");
+            assert!(is_nvidia_blackwell_device_id(NVIDIA_VENDOR_ID, dev), "0x{dev:04x}");
+            assert!(is_nvidia_blackwell(NVIDIA_VENDOR_ID, dev, Some(name)), "{name}");
+            assert!(is_nvidia_blackwell(NVIDIA_VENDOR_ID, dev, None), "id only 0x{dev:04x}");
+        }
+        for (dev, name) in [
+            (0x2786, "NVIDIA GeForce RTX 4070"),
+            (0x2684, "NVIDIA GeForce RTX 4090"),
+            (0x2705, "NVIDIA GeForce RTX 4070 Ti SUPER"),
+            (0x2206, "NVIDIA GeForce RTX 3080"),
+            (0x1E82, "NVIDIA GeForce RTX 2080"),
+            (0x1EB0, "Quadro RTX 5000"),
+            (0x26B2, "NVIDIA RTX 5000 Ada Generation"),
+        ] {
+            assert!(!is_nvidia_blackwell_description(name), "{name}");
+            assert!(!is_nvidia_blackwell_device_id(NVIDIA_VENDOR_ID, dev), "0x{dev:04x}");
+            assert!(!is_nvidia_blackwell(NVIDIA_VENDOR_ID, dev, Some(name)), "{name}");
+        }
+        // Non-NVIDIA vendor is never Blackwell even with matching device ID
+        assert!(!is_nvidia_blackwell(0x1002, 0x2B85, Some("AMD Radeon RX 9070 XT")));
+        assert!(!is_nvidia_blackwell(0x8086, 0x2B85, Some("Intel Arc B580")));
+    }
+
+    #[test]
+    fn nvidia_shadow_replace_decision_table() {
+        const NV: Option<u32> = Some(NVIDIA_VENDOR_ID);
+        const RTX5090: Option<u32> = Some(0x2B85);
+        const RTX4070: Option<u32> = Some(0x2786);
+        const RTX3080: Option<u32> = Some(0x2206);
+        const RTX2080: Option<u32> = Some(0x1E82);
+
+        // auto: RTX 50 + 616.00..620.99 -> None (generic), with or without the sidecar; never Od
+        for drv in [61_600, 61_664, 61_742, 62_099] {
+            let d_od = decide_nvidia_shadow_replace(
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(drv), None, false, true,
+            );
+            assert_eq!(d_od.build, ShadowReplaceBuild::None);
+            assert!(!d_od.missing_od_sidecar);
+
+            let d_miss = decide_nvidia_shadow_replace(
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(drv), Some("auto"), false, false,
+            );
+            assert_eq!(d_miss.build, ShadowReplaceBuild::None);
+            assert!(!d_miss.missing_od_sidecar);
+        }
+
+        // auto: RTX 50 outside 616.00..620.99 (or driver unknown) -> O3
+        for drv in [Some(61_599), Some(57_216), Some(62_100), Some(62_140), None] {
+            let d = decide_nvidia_shadow_replace(
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), drv, None, false, true,
+            );
+            assert_eq!(d.build, ShadowReplaceBuild::O3);
+            assert!(!d.missing_od_sidecar);
+        }
+
+        // auto: RTX 20/30/40 on 617.42 -> O3 (restored; the compiler fault only hits RTX 50)
+        for (dev, name) in [
+            (RTX4070, "NVIDIA GeForce RTX 4070"),
+            (RTX3080, "NVIDIA GeForce RTX 3080"),
+            (RTX2080, "NVIDIA GeForce RTX 2080"),
+        ] {
+            let d = decide_nvidia_shadow_replace(NV, dev, Some(name), Some(61_742), None, false, false);
+            assert_eq!(d.build, ShadowReplaceBuild::O3);
+            assert!(!d.missing_od_sidecar);
+        }
+
+        // Non-NVIDIA -> O3
+        let d_amd = decide_nvidia_shadow_replace(Some(0x1002), Some(0x7550), None, None, None, false, true);
+        assert_eq!(d_amd.build, ShadowReplaceBuild::O3);
+
+        // Explicit switch overrides: 1 / o3 / od / 0
+        for sw in ["1", "o3", "O3", "on"] {
+            let d = decide_nvidia_shadow_replace(
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(61_742), Some(sw), false, true,
+            );
+            assert_eq!(d.build, ShadowReplaceBuild::O3);
+            assert!(!d.missing_od_sidecar);
+        }
+        let d_force_od = decide_nvidia_shadow_replace(
+            NV, RTX4070, Some("NVIDIA GeForce RTX 4070"), Some(61_088), Some("od"), false, true,
+        );
+        assert_eq!(d_force_od.build, ShadowReplaceBuild::Od);
+        assert!(!d_force_od.missing_od_sidecar);
+
+        let d_force_od_missing = decide_nvidia_shadow_replace(
+            NV, RTX4070, Some("NVIDIA GeForce RTX 4070"), Some(61_088), Some("od"), false, false,
+        );
+        assert_eq!(d_force_od_missing.build, ShadowReplaceBuild::None);
+        assert!(d_force_od_missing.missing_od_sidecar);
+
+        for sw in ["0", "off", "skip"] {
+            let d = decide_nvidia_shadow_replace(
+                NV, RTX4070, Some("NVIDIA GeForce RTX 4070"), Some(61_088), Some(sw), true, true,
+            );
+            assert_eq!(d.build, ShadowReplaceBuild::None);
+            assert!(!d.missing_od_sidecar);
+            assert_eq!(d.reason, "switch override (0)");
+
+            // Explicit skip on Blackwell 616-620 is still distinguished from auto / missing-od.
+            let d_bw = decide_nvidia_shadow_replace(
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(61_742), Some(sw), false, false,
+            );
+            assert_eq!(d_bw.build, ShadowReplaceBuild::None);
+            assert!(!d_bw.missing_od_sidecar);
+            assert_eq!(d_bw.reason, "switch override (0)");
+        }
+
+        // Legacy XIAOHU_FORCE_191ECAED=1 forces O3 when switch is unset/auto
+        let d_legacy = decide_nvidia_shadow_replace(
+            NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(61_742), None, true, true,
+        );
+        assert_eq!(d_legacy.build, ShadowReplaceBuild::O3);
+    }
+
+    #[test]
+    fn digest_distinguishes_o3_od_and_skip_builds() {
+        let od = File {
+            path: PathBuf::from("nvidia-od/191ecaed66eea3b1.compute.dxil"),
+            bytes: vec![9, 8, 7, 6, 5],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: None,
+            wide: None,
+        };
+        let o3 = File {
+            path: PathBuf::from("191ecaed66eea3b1.compute.dxil"),
+            bytes: vec![1, 2, 3, 4],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: Some(Box::new(od)),
+            wide: None,
+        };
+        let mut m = HashMap::new();
+        m.insert((ReplacementHash::parse(NVIDIA_616_OOM_HASH).unwrap(), NVIDIA_616_OOM_STAGE), o3);
+
+        let d_o3 = hash_files_with_resolver(&m, false, |_, _, f| Some(f));
+        let d_od = hash_files_with_resolver(&m, false, |_, _, f| f.od.as_deref());
+        let d_skip = hash_files_with_resolver(&m, false, |_, _, _| None);
+        assert_ne!(d_o3, d_od);
+        assert_ne!(d_o3, d_skip);
+        assert_ne!(d_od, d_skip);
+    }
+
+    #[test]
+    fn wide_variant_and_wide_od_sidecar_paths_and_digests() {
+        let wide_od = File {
+            path: PathBuf::from("heap-2097152/nvidia-od/191ecaed66eea3b1.compute.dxil"),
+            bytes: vec![20, 21, 22, 23],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: None,
+            wide: None,
+        };
+        let wide = File {
+            path: PathBuf::from("heap-2097152/191ecaed66eea3b1.compute.dxil"),
+            bytes: vec![10, 11, 12, 13],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: Some(Box::new(wide_od)),
+            wide: None,
+        };
+        assert_eq!(
+            od_sidecar_path(&wide.path),
+            PathBuf::from("heap-2097152").join(NVIDIA_OD_SUBDIR).join("191ecaed66eea3b1.compute.dxil")
+        );
+        let portable = File {
+            path: PathBuf::from("191ecaed66eea3b1.compute.dxil"),
+            bytes: vec![1, 2, 3, 4],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: None,
+            wide: Some(Box::new(wide)),
+        };
+        let mut m = HashMap::new();
+        m.insert((ReplacementHash::parse(NVIDIA_616_OOM_HASH).unwrap(), NVIDIA_616_OOM_STAGE), portable);
+
+        let d_portable = hash_files_with_resolver(&m, false, |_, _, f| Some(f));
+        let d_wide = hash_files_with_resolver(&m, false, |_, _, f| f.wide.as_deref());
+        let d_wide_od = hash_files_with_resolver(&m, false, |_, _, f| {
+            f.wide.as_deref().and_then(|w| w.od.as_deref())
+        });
+        assert_ne!(d_portable, d_wide);
+        assert_ne!(d_wide, d_wide_od);
+        assert_ne!(d_portable, d_wide_od);
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::{named_folder, off_value};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_off_values_are_read_whatever_their_case_and_spaces() {
+        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+            assert!(off_value(v), "{v:?} turns the replacements off");
+        }
+        for v in ["1", r"D:\shaders", "offline"] {
+            assert!(!off_value(v), "{v:?} is not an off value");
+        }
+    }
+
+    #[test]
+    fn a_named_folder_is_taken_without_the_spaces_around_it() {
+        // `set XIAOHU_SHADER_REPLACE=D:\x && xiaohu ...` in cmd keeps the space
+        // before `&&`; Windows names never end in a space.
+        assert_eq!(named_folder(OsStr::new(r"D:\xiaohu\shader-replace ")), Some(PathBuf::from(r"D:\xiaohu\shader-replace")));
+        assert_eq!(named_folder(OsStr::new(r"D:\xiaohu\shader-replace")), Some(PathBuf::from(r"D:\xiaohu\shader-replace")));
+        // Only spaces: as if unset, the default folders are looked for.
+        assert_eq!(named_folder(OsStr::new("  ")), None);
     }
 }

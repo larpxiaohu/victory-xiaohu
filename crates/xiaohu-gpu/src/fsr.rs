@@ -98,6 +98,48 @@ const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 
+/// FSR's optional automatic exposure adjustment.
+const AUTO_EXPOSURE: u32 = 1 << 5;
+
+static WITHOUT_AUTO_EXPOSURE: OnceLock<bool> = OnceLock::new();
+static PRE_EXPOSURE: OnceLock<Option<f32>> = OnceLock::new();
+
+fn env_var(victory: &str, xiaohu: &str) -> Option<String> {
+    std::env::var(victory)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var(xiaohu).ok().filter(|v| !v.trim().is_empty()))
+}
+
+fn parse_without_auto_exposure(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn without_auto_exposure() -> bool {
+    *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
+        parse_without_auto_exposure(env_var("VICTORY_FSR_AUTO_EXPOSURE", "XIAOHU_FSR_AUTO_EXPOSURE").as_deref())
+    })
+}
+
+fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
+    value?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+fn pre_exposure_override() -> Option<f32> {
+    *PRE_EXPOSURE.get_or_init(|| {
+        parse_pre_exposure(env_var("VICTORY_FSR_PRE_EXPOSURE", "XIAOHU_FSR_PRE_EXPOSURE").as_deref())
+    })
+}
+
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
 
@@ -354,6 +396,11 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     if ffx::backend().is_none() {
         return refused("no host device", ffx::ERROR);
     }
+    let create_flags = if without_auto_exposure() {
+        title.flags & !AUTO_EXPOSURE
+    } else {
+        title.flags
+    };
     let version = title_version(desc);
     let offered = ffx::versions(ffx::CREATE_UPSCALE);
     let picked = ffx::pick_provider(&offered, None);
@@ -375,7 +422,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         let next = if override_id.is_some() { &mut override_desc.header } else { &mut backend.header };
         let mut create = CreateUpscale {
             header: Header { kind: ffx::CREATE_UPSCALE, next },
-            flags: title.flags,
+            flags: create_flags,
             max_render: title.max_render,
             max_upscale: title.max_upscale,
             message: Some(message as Message),
@@ -417,7 +464,10 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
+        flags = format_args!("{:#x}", create_flags),
+        title_flags = format_args!("{:#x}", title.flags),
+        auto_exposure = create_flags & AUTO_EXPOSURE != 0,
+        pre_exposure = pre_exposure_override(),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
@@ -483,6 +533,10 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// What the card's time in an FSR upscaler dispatch goes under
+/// (`crate::cardzones`).
+pub(crate) const CARD_UPSCALING: &str = "layer: FSR upscaling";
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -501,6 +555,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // Time the dispatch as its own zone in the `XIAOHU_CARD_TIMES` sums.
+        crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
@@ -540,9 +596,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             if !d.pre_exposure.is_finite() || d.pre_exposure <= 0.0 {
                 d.pre_exposure = 1.0;
             }
+            crate::cardzones::own(list, CARD_UPSCALING);
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            if let Some(pre_exposure) = pre_exposure_override() {
+                d.pre_exposure = pre_exposure;
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
@@ -568,6 +628,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
             once_failed("dispatching", result);
+            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
@@ -592,6 +653,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },
         );
+        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
@@ -614,7 +676,6 @@ pub(crate) fn report(frames: f64) -> String {
         REFUSED.load(Relaxed),
     )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,5 +764,29 @@ mod tests {
         // Stale VICTORY_VFG_X does not hijack VICTORY_FRAMEGEN=1 or VICTORY_FRAMEGEN=3.
         assert_eq!(plan_victory_fg_env(false, None, None, Some("4"), Some("1"), None), None);
         assert_eq!(plan_victory_fg_env(false, None, None, Some("4"), Some("3"), None), None);
+    }
+
+    #[test]
+    fn auto_exposure_override_only_disables_explicitly() {
+        assert!(!parse_without_auto_exposure(None));
+        assert!(!parse_without_auto_exposure(Some("1")));
+        assert!(!parse_without_auto_exposure(Some("on")));
+        assert!(!parse_without_auto_exposure(Some(" true ")));
+        assert!(parse_without_auto_exposure(Some("0")));
+        assert!(parse_without_auto_exposure(Some(" off ")));
+        assert!(parse_without_auto_exposure(Some("FALSE")));
+        assert!(parse_without_auto_exposure(Some("no")));
+    }
+
+    #[test]
+    fn pre_exposure_override_accepts_only_positive_finite_floats() {
+        assert_eq!(parse_pre_exposure(None), None);
+        assert_eq!(parse_pre_exposure(Some("0.25")), Some(0.25));
+        assert_eq!(parse_pre_exposure(Some(" 1.0 ")), Some(1.0));
+        assert_eq!(parse_pre_exposure(Some("0")), None);
+        assert_eq!(parse_pre_exposure(Some("-0.25")), None);
+        assert_eq!(parse_pre_exposure(Some("NaN")), None);
+        assert_eq!(parse_pre_exposure(Some("inf")), None);
+        assert_eq!(parse_pre_exposure(Some("invalid")), None);
     }
 }

@@ -332,8 +332,8 @@ fn ensure_file(path: PathBuf) -> io::Result<PathBuf> {
 pub fn bound_keys() -> Vec<(PadControl, Vec<u8>)> {
     let controls = file()
         .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|text| Controls::parse(&text))
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| Controls::parse(&super::mouse::decode_controls(&bytes)))
         .unwrap_or_default();
     controls.bound_keys()
 }
