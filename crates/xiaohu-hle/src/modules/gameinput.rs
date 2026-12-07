@@ -356,10 +356,10 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+/// Extracts the settings-menu action bitmask, digital gamepad button bitmask
+/// (excluding analog stick/trigger axes), and raw keyboard virtual keys for
+/// a single poll.
+fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
     // Virtual keys: F1, F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 12] = [
@@ -391,7 +391,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
+        // Controller toggle for the settings menu:
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
@@ -408,17 +408,102 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
             }
         }
     }
-    let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    let raw_vks: Vec<u8> = if menu::is_open() {
-        keys.iter().map(|k| k.virtual_key).collect()
-    } else {
-        Vec::new()
-    };
-    if menu::input_with_keys(held, anything, &raw_vks) {
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
+    (held, pad_buttons, raw_vks)
+}
+
+/// The settings menu's share of a poll (`crate::settings`): the actions
+/// held on the host's pads and keyboard. While the menu takes the input
+/// the title gets pads at rest and no keys.
+fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    use crate::settings as menu;
+    let (held, pad_buttons, raw_vks) = menu_poll_state(&pads, &keys);
+    if menu::input_with_state(held, pad_buttons, &raw_vks) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
+    use crate::settings as menu;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(20);
+
+    // Analog drift above the old 0.25 PadState::pressed() threshold (and up to
+    // the 0.5 stick-to-direction boundary) must not hold title input after the
+    // digital close button releases, while the held digital close button itself
+    // remains swallowed until release.
+    let drifting_close = PadState {
+        buttons: B,
+        left_x: 0.35,
+        right_y: -0.35,
+        left_trigger: 0.35,
+        ..Default::default()
+    };
+    assert!(drifting_close.pressed());
+    let pads_closing = [Some(drifting_close), None, None, None];
+    let (held_close, btns_close, vks_close) = menu_poll_state(&pads_closing, &[]);
+    assert_eq!(held_close, menu::BACK);
+    assert_eq!(btns_close, B);
+    let sw = menu::Swallow::start(held_close, btns_close, &vks_close, t0);
+    // Digital close button still held: stays swallowed.
+    assert!(sw.active(held_close, btns_close, &vks_close, t1));
+
+    // Release B while keeping analog drift above 0.25: PadState::pressed() is
+    // still true, but menu_poll_state emits no action or digital button, so
+    // swallow ends immediately.
+    let drifting_idle = PadState {
+        buttons: 0,
+        ..drifting_close
+    };
+    assert!(drifting_idle.pressed());
+    let (held_drift, btns_drift, vks_drift) = menu_poll_state(&[Some(drifting_idle), None, None, None], &[]);
+    assert_eq!((held_drift, btns_drift), (0, 0));
+    assert!(!sw.active(held_drift, btns_drift, &vks_drift, t1));
+
+    // Exact 0.5 boundary still emits no direction; above 0.5 maps to RIGHT
+    // without setting pad_buttons, and does not keep a B-close swallow active.
+    let at_half = PadState { left_x: 0.5, ..Default::default() };
+    assert!(at_half.pressed());
+    assert_eq!(menu_poll_state(&[Some(at_half), None, None, None], &[]).0, 0);
+
+    let past_half = PadState { left_x: 0.55, ..Default::default() };
+    let (held_past, btns_past, vks_past) = menu_poll_state(&[Some(past_half), None, None, None], &[]);
+    assert_eq!((held_past, btns_past), (menu::RIGHT, 0));
+    assert!(!sw.active(held_past, btns_past, &vks_past, t1));
+
+    // Even if the stick was deflected past 0.5 at the moment of close, the
+    // swallow still clears cleanly at SWALLOW_MAX.
+    let held_past_close = PadState { buttons: B, left_x: 0.55, ..Default::default() };
+    let (h, b, v) = menu_poll_state(&[Some(held_past_close), None, None, None], &[]);
+    assert_eq!((h, b), (menu::BACK | menu::RIGHT, B));
+    let sw_deflected = menu::Swallow::start(h, b, &v, t0);
+    assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
+    assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
+
+    // Controller close chord (View+Menu) with analog drift stays swallowed
+    // across a slow (~1 s) hold while either chord button is held, then
+    // releases despite ongoing drift (or at SWALLOW_MAX if held past the cap).
+    let chord_close = PadState { buttons: VIEW | MENU, left_x: 0.35, ..Default::default() };
+    let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
+    assert_eq!((ch, cb), (menu::TOGGLE, VIEW | MENU));
+    let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
+    let at_1s = t0 + Duration::from_secs(1);
+    assert!(sw_chord.active(ch, cb, &cv, at_1s));
+    let view_only = PadState { buttons: VIEW, left_x: 0.35, ..Default::default() };
+    let (vh, vb, vv) = menu_poll_state(&[Some(view_only), None, None, None], &[]);
+    assert!(sw_chord.active(vh, vb, &vv, at_1s));
+    let menu_only = PadState { buttons: MENU, left_x: 0.35, ..Default::default() };
+    let (mh, mb, mv) = menu_poll_state(&[Some(menu_only), None, None, None], &[]);
+    assert!(sw_chord.active(mh, mb, &mv, at_1s));
+    assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
+    assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
 }
 
 /// While the layer makes the title's pipelines the title gets pads at
@@ -1771,27 +1856,43 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
-        let mut down = Vec::new();
-        if focused() {
-            // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                // SAFETY: plain queries.
-                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                .collect();
-            down.extend(held);
+        if !focused() {
+            return Vec::new();
         }
-        down.into_iter()
-            .map(|vk| KeyState {
-                // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                virtual_key: vk,
-                // shortcut: no characters (code point 0);
-                // the title reads scan codes and virtual keys only.
-                ..Default::default()
-            })
-            .collect()
+        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
+        let held = (0x08..=0xFE_u8)
+            .filter(|vk| !(0x10..=0x12).contains(vk))
+            // SAFETY: plain queries.
+            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+        key_states(held)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn key_states_preserve_order_and_virtual_keys() {
+            let keys = key_states([b'A', b'B', b'Z'].into_iter());
+
+            assert_eq!(
+                keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
+                [b'A', b'B', b'Z']
+            );
+            assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
+        }
+    }
+
+    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+        held.map(|vk| KeyState {
+            // SAFETY: plain query.
+            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            virtual_key: vk,
+            // shortcut: no characters (code point 0);
+            // the title reads scan codes and virtual keys only.
+            ..Default::default()
+        })
+        .collect()
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

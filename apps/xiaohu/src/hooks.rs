@@ -176,7 +176,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
                 pool_mb = pool >> 20,
                 "hook: UI memory pool patched for custom resolution"
             );
-            println!(
+            crate::outln!(
                 "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
                 pool >> 20
             );
@@ -931,7 +931,10 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { xiaohu_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            xiaohu_hle::modules::d3d12x::render_phases_hooked();
+            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva)
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -1668,7 +1671,7 @@ pub fn upscaler_mode(base: usize, mode: &xiaohu_game::hooks::UpscalerMode) -> bo
             f.rva
         ),
         Err(e) => {
-            println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
+            crate::outln!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
             xiaohu_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             return false;
         }
@@ -1706,7 +1709,7 @@ pub fn upscaler_mode(base: usize, mode: &xiaohu_game::hooks::UpscalerMode) -> bo
             true
         }
         Err(e) => {
-            println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+            crate::outln!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
             xiaohu_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
         }

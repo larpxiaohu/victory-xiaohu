@@ -22,9 +22,9 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     xiaohu_hle::modules::lifecycle::wait_for_previous();
-    println!("Xiaohu v3.0    Xbox Series native runtime for Windows");
+    crate::outln!("Xiaohu v3.0    Xbox Series native runtime for Windows");
     if let Some(log) = log_path {
-        println!("log            {}", log.display());
+        crate::outln!("log            {}", log.display());
     }
     if let Some(hw) = hardware {
         hw.print_lines();
@@ -35,8 +35,8 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     let build = xiaohu_game::identify(&hash);
     match build {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
+        Some(build) => crate::outln!("build          {} ({hash})", build.label),
+        None => crate::outln!("build          unknown ({hash})"),
     }
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
@@ -79,7 +79,7 @@ pub fn run(
     xiaohu_hle::runtime::set_main_image(image.base());
     xiaohu_hle::runtime::set_image_path(image.base(), exe);
     xiaohu_hle::modules::kernel::set_title_args(exe, title_args);
-    println!(
+    crate::outln!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
         image.info().image_base
@@ -92,7 +92,7 @@ pub fn run(
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_id = format!("{:08X}", title.id);
     let storage = cfg.data_subdir(&format!("{title_id}/storage"))?;
-    println!(
+    crate::outln!(
         "title          {title_id}, storage {} ({} MB)",
         storage.display(),
         title.storage_bytes >> 20
@@ -106,12 +106,12 @@ pub fn run(
         match xiaohu_hle::settings::save_share::apply_pending_import(&cfg.data_dir, &title_id) {
             Ok(Some(msg)) => {
                 tracing::info!(title_id = %title_id, "{msg}");
-                println!("save_share     {msg}");
+                crate::outln!("save_share     {msg}");
             }
             Ok(None) => {}
             Err(err) => {
                 tracing::warn!(title_id = %title_id, error = %err, "pending save import failed");
-                println!("save_share     WARNING: pending save import failed: {err}");
+                crate::outln!("save_share     WARNING: pending save import failed: {err}");
             }
         }
     }
@@ -119,11 +119,11 @@ pub fn run(
         Console::SeriesX => xiaohu_hle::console::Console::SeriesX,
         Console::SeriesS => xiaohu_hle::console::Console::SeriesS,
     });
-    println!("console        {}", xiaohu_hle::console::current().name());
+    crate::outln!("console        {}", xiaohu_hle::console::current().name());
     xiaohu_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = xiaohu_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
-        println!("title dll      {name} at {:#x}", dll.base());
+        crate::outln!("title dll      {name} at {:#x}", dll.base());
         xiaohu_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
 
@@ -139,7 +139,7 @@ pub fn run(
     // XIAOHU_SKIP_BINK / XIAOHU_SKIP_INTRO ask for it (bound as before otherwise).
     let with_dlls = xiaohu_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
-        println!(
+        crate::outln!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,
             report.host,
@@ -147,7 +147,7 @@ pub fn run(
             report.missing.len()
         );
         for m in &report.missing {
-            println!("  missing      {}!{}", m.dll, m.symbol);
+            crate::outln!("  missing      {}!{}", m.dll, m.symbol);
         }
     };
     for (name, dll) in &dlls {
@@ -156,7 +156,7 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if !execute {
-        println!("not executing (pass --execute to start the title)");
+        crate::outln!("not executing (pass --execute to start the title)");
         return Ok(());
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
@@ -169,16 +169,13 @@ pub fn run(
     //   XIAOHU_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   XIAOHU_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let prompts_env = std::env::var("VICTORY_PROMPTS")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("XIAOHU_PROMPTS").ok());
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(xiaohu_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(xiaohu_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
+        let prompts_env = std::env::var_os("VICTORY_PROMPTS")
+            .filter(|v| !v.to_string_lossy().trim().is_empty())
+            .or_else(|| std::env::var_os("XIAOHU_PROMPTS"));
+        let style = match prompts_asked(prompts_env.as_deref()) {
+            PromptsAsked::Auto => auto_prompt_style(),
+            PromptsAsked::Xbox => None,
+            PromptsAsked::Forced(style) => Some(style),
         };
         if let Some(style) = style {
             let label = match style {
@@ -199,8 +196,8 @@ pub fn run(
             
             if let Some(b) = build {
                 match unsafe { xiaohu_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+                    Ok(()) => crate::outln!("prompts        {label}: hook placed"),
+                    Err(refused) => crate::outln!("prompts        {label}: {refused}"),
                 }
             }
         }
@@ -216,7 +213,7 @@ pub fn run(
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res)? };
             let _ = xiaohu_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+            crate::outln!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
@@ -224,7 +221,7 @@ pub fn run(
         // Opt-in: without it the display takes the size of the title's largest
         // plane (its 4K interface) as before, so the interface stays sharp.
         xiaohu_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
-        println!("resolution     small-console display capped at 1920x1080 (XIAOHU_SERIES_S_OUTPUT_CAP=1)");
+        crate::outln!("resolution     small-console display capped at 1920x1080 (XIAOHU_SERIES_S_OUTPUT_CAP=1)");
     }
     xiaohu_loader::report_crashes();
     xiaohu_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -288,7 +285,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    println!("title exited with {code}");
+    crate::outln!("title exited with {code}");
     xiaohu_core::logging::flush();
     Ok(())
 }
@@ -312,7 +309,7 @@ fn pipelines_dir(cfg: &xiaohu_core::Config, settings: &Path) -> Result<std::path
         match cache_dir_at(&dir) {
             Ok(dir) => {
                 let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
-                println!(
+                crate::outln!(
                     "pipelines      kept in {} (from {by}){}",
                     dir.display(),
                     if fixed { "; fixed by the environment: pipeline_cache_dir (XIAOHU_PIPELINE_CACHE_DIR)" } else { "" }
@@ -328,8 +325,26 @@ fn pipelines_dir(cfg: &xiaohu_core::Config, settings: &Path) -> Result<std::path
     cfg.cache_subdir("pipelines")
 }
 
+/// Whether warmed graphics pipelines stay resident: `XIAOHU_KEEP_GRAPHICS_PIPELINES`
+/// when set, else `keep_graphics_pipelines` in settings.ini. The variable is read
+/// trimmed, as `XIAOHU_PRELOAD` is: cmd's `set XIAOHU_KEEP_GRAPHICS_PIPELINES=1 && ...`
+/// leaves `1 `, which was read as off with no word. Any value but `0` or `1` is
+/// still off, and is now said.
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
-    env.map_or(setting == Some("on"), |value| value == "1")
+    let Some(value) = env else {
+        return setting == Some("on");
+    };
+    match value.to_str().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => {
+            tracing::warn!(
+                value = ?value,
+                "XIAOHU_KEEP_GRAPHICS_PIPELINES: not 0 or 1, graphics pipelines are not kept resident"
+            );
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +361,16 @@ mod pipeline_residency_tests {
         assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
+    }
+
+    #[test]
+    fn the_environment_value_is_read_trimmed() {
+        // cmd's `set NAME=1 && xiaohu ...` keeps the space before `&&`.
+        assert!(keep_graphics_pipelines(Some(OsStr::new("1 ")), None));
+        assert!(keep_graphics_pipelines(Some(OsStr::new(" 1\t")), Some("off")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("0 ")), Some("on")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("")), Some("on")));
+        assert!(!keep_graphics_pipelines(Some(OsStr::new("11")), None));
     }
 }
 
@@ -388,7 +413,7 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
     }
     bvh::now_hooked(console_prebuild);
     if !hw_rt {
-        println!(
+        crate::outln!(
             "ray tracing    off (XIAOHU_HW_RT=0): builder calls hooked as no-ops; host BLAS/TLAS and 512 MiB positions pool skipped"
         );
     }
@@ -412,14 +437,14 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
         return Ok(());
     }
     let not_used = |why: &str| {
-        println!("dlss           not used: {why}");
+        crate::outln!("dlss           not used: {why}");
         dlss::not_used(why);
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
     };
     let Some(mode) = mode else {
-        println!("dlss           not used: no hooks for this build (the upscaler's pick)");
+        crate::outln!("dlss           not used: no hooks for this build (the upscaler's pick)");
         dlss::not_used("no hooks for this build (the upscaler's pick)");
         return Ok(());
     };
@@ -438,11 +463,11 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
     for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", xiaohu_hle::fsr::prepare())] {
         match prepared {
             Ok(line) => {
-                println!("dlss           {name}: {line}");
+                crate::outln!("dlss           {name}: {line}");
                 ready = true;
             }
             Err(why) => {
-                println!("dlss           {name} not there: {why}");
+                crate::outln!("dlss           {name} not there: {why}");
                 dlss::missing(upscaler, &why);
             }
         }
@@ -464,7 +489,7 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
         // Each generator's answer: NGX's where DLSS's prepare made it
         // ready, AMD's where its runtime loads (`xiaohu_hle::ffx::prepare`).
         for line in xiaohu_hle::dlssfg::prepare() {
-            println!("dlss           {line}");
+            crate::outln!("dlss           {line}");
         }
     }
     Ok(())
@@ -532,7 +557,7 @@ impl LateDlls {
                 // As at startup: Bink imports of DLLs loaded later too.
                 let resolver = xiaohu_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
-                    println!(
+                    crate::outln!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );
@@ -601,6 +626,39 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+/// What `XIAOHU_PROMPTS` / `VICTORY_PROMPTS` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptsAsked {
+    /// `auto`, and unset, empty or unknown: chosen at start.
+    Auto,
+    /// `xbox`: the title's own prompts.
+    Xbox,
+    /// `playstation` (`ps`, `dualsense`) or `keys` (`keycaps`, `keyboard`, `kb`).
+    Forced(xiaohu_game::prompts::Style),
+}
+
+/// `XIAOHU_PROMPTS`, as [`xiaohu_core::switch::word`] reads it.
+fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
+    use xiaohu_game::prompts::Style;
+    let words = [
+        "auto",
+        "playstation",
+        "ps",
+        "dualsense",
+        "keys",
+        "keycaps",
+        "keyboard",
+        "kb",
+        "xbox",
+    ];
+    match xiaohu_core::switch::word_in("XIAOHU_PROMPTS", value, &words) {
+        Some("xbox") => PromptsAsked::Xbox,
+        Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
+        Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
+        _ => PromptsAsked::Auto,
     }
 }
 
@@ -683,9 +741,32 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::pick_prompt_style;
+    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
     use xiaohu_game::prompts::Style;
     use xiaohu_hle::modules::gameinput::mouse::ControlsMode;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn prompts_variable_maps_each_word_to_its_style() {
+        let asked = |v: &str| prompts_asked(Some(OsStr::new(v)));
+        assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
+        assert_eq!(asked("auto"), PromptsAsked::Auto);
+        assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        for v in ["playstation", "ps", "dualsense", " PS "] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
+        }
+        for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn prompts_variable_reads_empty_and_unknown_as_auto() {
+        for v in ["", "key", "playstation5", "1"] {
+            let asked = prompts_asked(Some(OsStr::new(v)));
+            assert_eq!(asked, PromptsAsked::Auto, "{v:?}");
+        }
+    }
 
     #[test]
     fn mnk_enabled_shows_key_caps_even_with_pads() {

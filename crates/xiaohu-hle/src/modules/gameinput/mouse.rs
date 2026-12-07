@@ -349,6 +349,13 @@ static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Capture handoff across the F1/F10 settings menu open/close lifecycle (matching
+/// `MAP_RELEASED`): 0 = idle, 1 = F1/F10 released capture before the 8 ms poll
+/// thread opened the menu, 2 = menu observed open (re-capture once it closes).
+const MENU_CAP_IDLE: u8 = 0;
+const MENU_CAP_F10_PENDING: u8 = 1;
+const MENU_CAP_OPEN: u8 = 2;
+static MENU_CAPTURE: AtomicU8 = AtomicU8::new(MENU_CAP_IDLE);
 /// True while holding `right_stick_mouse` (default Alt) under direct camera.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings.
@@ -2513,9 +2520,16 @@ pub(super) fn clear_motion() {
 }
 
 fn should_capture_now() -> bool {
-    if !mnk_enabled()
-        || MANUAL_UNCAPTURED.load(Ordering::Relaxed)
+    if !mnk_enabled() {
+        return false;
+    }
+    should_capture_when_mnk_enabled()
+}
+
+fn should_capture_when_mnk_enabled() -> bool {
+    if MANUAL_UNCAPTURED.load(Ordering::Relaxed)
         || crate::settings::is_open()
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING
         || (crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only())
     {
         return false;
@@ -2893,7 +2907,22 @@ pub(crate) fn handle_window_message(
         return WindowAction::PassThrough;
     }
 
+    handle_mnk_window_message(hwnd, message, wparam, lparam)
+}
+
+#[cfg(windows)]
+fn handle_mnk_window_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> WindowAction {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
     if message == wm::WM_TIMER && wparam == KBM_CAPTURE_TIMER {
+        if !crate::settings::is_open() && MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN {
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        }
         set_capture(hwnd, true);
         return WindowAction::Handled(0);
     }
@@ -2922,12 +2951,14 @@ pub(crate) fn handle_window_message(
                 wm::KillTimer(hwnd, KBM_CAPTURE_TIMER);
             }
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             return WindowAction::PassThrough;
         }
         wm::WM_KILLFOCUS => {
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             return WindowAction::PassThrough;
@@ -2951,6 +2982,7 @@ pub(crate) fn handle_window_message(
                     wm::KillTimer(hwnd, KBM_CAPTURE_TIMER);
                 }
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
@@ -2992,10 +3024,15 @@ pub(crate) fn handle_window_message(
         }
     }
 
-    // Release mouse capture cleanly whenever the overlay settings menu is open.
-    if crate::settings::is_open() {
+    // Release mouse capture cleanly whenever the overlay settings menu is open,
+    // and track the open/close handoff so capture restores cleanly on close.
+    let menu_open = crate::settings::is_open();
+    if menu_open {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+        } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING {
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
         return WindowAction::PassThrough;
     }
@@ -3021,6 +3058,12 @@ pub(crate) fn handle_window_message(
             return WindowAction::PassThrough;
         }
     } else if MAP_RELEASED.swap(false, Ordering::Relaxed) {
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        set_capture(hwnd, true);
+    } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+    {
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
         set_capture(hwnd, true);
     }
 
@@ -3034,6 +3077,7 @@ pub(crate) fn handle_window_message(
             WindowAction::DefProc
         }
         wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => {
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             if MANUAL_UNCAPTURED.swap(false, Ordering::Relaxed) {
                 set_capture(hwnd, true);
                 return WindowAction::Handled(0);
@@ -3104,10 +3148,13 @@ pub(crate) fn handle_window_message(
         wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x70 /* VK_F1 */ || wparam == 0x79 /* VK_F10 */ {
-                set_capture(hwnd, false);
+                if CAPTURED.load(Ordering::Relaxed) && !menu_open {
+                    set_capture(hwnd, false);
+                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                }
             } else if message == wm::WM_KEYDOWN
                 && !is_repeat
-                && !crate::settings::is_open()
+                && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
                 if wparam == 0x74 /* VK_F5 */
@@ -3118,6 +3165,7 @@ pub(crate) fn handle_window_message(
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return WindowAction::Handled(0);
                 } else if wparam == 0x75 /* VK_F6 */ {
+                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     let next_capture = !CAPTURED.load(Ordering::Relaxed);
                     MANUAL_UNCAPTURED.store(!next_capture, Ordering::Relaxed);
                     set_capture(hwnd, next_capture);
@@ -4390,6 +4438,104 @@ mod tests {
         let d = default_bindings();
         assert_eq!(eval_buttons(&d, &[], MB_X1, false, false, true), LEFT_SHOULDER);
         assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
+        use std::sync::Mutex;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        static CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset {
+            captured: bool,
+            registered: bool,
+            manual_uncaptured: bool,
+            menu_open: bool,
+            menu_capture: u8,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CAPTURED.store(self.captured, Ordering::Relaxed);
+                REGISTERED.store(self.registered, Ordering::Relaxed);
+                MANUAL_UNCAPTURED.store(self.manual_uncaptured, Ordering::Relaxed);
+                crate::settings::set_menu_open_for_test(self.menu_open);
+                MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
+                MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+                RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset {
+            captured: CAPTURED.load(Ordering::Relaxed),
+            registered: REGISTERED.load(Ordering::Relaxed),
+            manual_uncaptured: MANUAL_UNCAPTURED.load(Ordering::Relaxed),
+            menu_open: crate::settings::is_open(),
+            menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
+        };
+
+        // Mark Raw Input already registered so handle_window_message exercises
+        // the WM_SYSKEYDOWN / WM_KEYDOWN / re-capture handoff with a null HWND.
+        REGISTERED.store(true, Ordering::Relaxed);
+        MANUAL_UNCAPTURED.store(false, Ordering::Relaxed);
+        crate::settings::set_menu_open_for_test(false);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        CAPTURED.store(true, Ordering::Relaxed);
+        let hwnd = std::ptr::null_mut();
+
+        // Non-menu system key (VK_MENU / Alt) must leave capture intact.
+        let _ = handle_mnk_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x12, 0);
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // Windows delivers F10 via WM_SYSKEYDOWN: releases capture and arms handoff.
+        let _ = handle_mnk_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0);
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        assert!(!should_capture_when_mnk_enabled());
+
+        // Mouse motion before the 8 ms poll thread opens the menu must not re-capture early.
+        let _ = handle_mnk_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+
+        // Once the menu opens, the handoff promotes to MENU_CAP_OPEN while staying released.
+        crate::settings::set_menu_open_for_test(true);
+        let _ = handle_mnk_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+
+        // Closing the menu clears MENU_CAPTURE on the next mouse event and allows re-capture.
+        crate::settings::set_menu_open_for_test(false);
+        let _ = handle_mnk_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+        assert!(should_capture_when_mnk_enabled());
+
+        // If capture was already off before F1/F10 (e.g. F6), opening/closing does not arm handoff.
+        CAPTURED.store(false, Ordering::Relaxed);
+        let _ = handle_mnk_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+        crate::settings::set_menu_open_for_test(true);
+        let _ = handle_mnk_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+        crate::settings::set_menu_open_for_test(false);
+        let _ = handle_mnk_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert!(!mouse_captured());
+
+        // Losing focus while the menu is open cancels pending re-capture.
+        CAPTURED.store(true, Ordering::Relaxed);
+        let _ = handle_mnk_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0);
+        crate::settings::set_menu_open_for_test(true);
+        let _ = handle_mnk_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+        let _ = handle_mnk_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+        crate::settings::set_menu_open_for_test(false);
+        let _ = handle_mnk_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        assert!(!mouse_captured());
     }
 
 }

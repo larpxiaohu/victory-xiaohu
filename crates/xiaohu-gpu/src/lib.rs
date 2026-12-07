@@ -32,6 +32,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -97,6 +98,7 @@ mod queues;
 mod reflect_fast;
 pub mod reflex;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -135,6 +137,7 @@ mod writers;
 
 pub use host::{
     alt_enter, is_borderless, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_window_close,
     on_report, set_borderless, set_startup_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};

@@ -113,6 +113,13 @@ impl Heap {
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
     }
 
+    /// `(start, step, count)` of this heap's descriptor records, computed once
+    /// before a pass over many slots.
+    pub(crate) fn layout(&self) -> Option<(u64, u64, u32)> {
+        let step = u64::from(increment(self.desc.kind)?);
+        Some((self.start, step, self.desc.count))
+    }
+
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
@@ -1422,7 +1429,7 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+const ENDED_LOG: usize = 1 << 18;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.

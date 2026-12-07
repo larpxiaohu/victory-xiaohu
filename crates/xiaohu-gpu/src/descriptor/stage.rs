@@ -144,8 +144,18 @@ const SWEEP_FRAMES: u64 = 4;
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// count ([`changes_in`]). It was 4,096: while the world streams in more
+/// than that many copies change between two frames, and the pass over the
+/// buffer views shaders pick by index (`crate::draw`), told that the log no
+/// longer had them all, looked at every slot of the heap instead: 94,000
+/// views, 290 ms, on a recording thread with the others waiting at its lock
+/// (one trace; the freezes of 0.3 to 2 s after the world appears). 24 bytes
+/// an entry: 6 MB when full.
+const LOG: usize = 1 << 18;
+/// How far back [`met_since`] looks, newest first: the old size of the log.
+/// It walks the entries one by one for every view it is asked about, so it
+/// keeps its old bound (and its old answer past it: "may have met").
+const MET_SCAN: usize = 4096;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -728,7 +738,10 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    // The oldest entry this looks at: [`MET_SCAN`] back from the newest.
+    let oldest = log.get(log.len().saturating_sub(MET_SCAN));
+    oldest.is_some_and(|c| c.0 > stamp + 1)
+        || log.iter().rev().take(MET_SCAN).take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps

@@ -1378,12 +1378,22 @@ fn staging_bytes(request: &Request) -> u64 {
     bytes
 }
 
+/// Notifies `xiaohu_gpu::mips` that an unrun read's transient mip buffer failed
+/// so its buffer and open mip-change counter are released. Must be called
+/// without holding the scheduler lock.
+fn drop_unrun(command: Command) {
+    if let Command::Read(_, Some(into)) = command {
+        xiaohu_gpu::mips::landed(into, false);
+    }
+}
+
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let mut dropped = Vec::new();
     let mut lanes = scheduler.lock();
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1391,9 +1401,19 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, into) = command {
+            destinations.remove(r.address_destination());
+            if let Some(into) = into {
+                dropped.push(into);
+            }
+        }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, into) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+        if let Some(into) = into {
+            dropped.push(into);
+        }
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes.finished_waiters += 1;
@@ -1406,6 +1426,10 @@ fn close_lane(id: u64) {
     lanes.lanes.remove(&id);
     if lanes.finished_waiters > 0 {
         scheduler.finished.notify_all();
+    }
+    drop(lanes);
+    for into in dropped {
+        xiaohu_gpu::mips::landed(into, false);
     }
 }
 
@@ -1558,12 +1582,15 @@ fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
+        drop_unrun(command);
         return;
     };
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            drop(lanes);
+            drop_unrun(command);
+            return; // closed: dropped (a status releases its array; mip reads land failed)
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
@@ -1585,6 +1612,8 @@ fn queue(this: QueueRef, command: Command) {
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
+        drop(lanes);
+        drop_unrun(command);
         return;
     };
     if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
@@ -2753,5 +2782,146 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+        let handle = xiaohu_gpu::mips::hand_out(&xiaohu_gpu::mips::Range {
+            kind: xiaohu_gpu::mips::Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: len,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let ptr = xiaohu_gpu::mips::read_into(handle, 0, len);
+        xiaohu_gpu::mips::issued(handle);
+        assert!(xiaohu_gpu::mips::reads_pending(handle));
+        assert!(matches!(
+            xiaohu_gpu::mips::destination(ptr as usize, len as usize),
+            Destination::Buffer(_)
+        ));
+        (handle, ptr)
+    }
+
+    #[test]
+    fn close_lane_releases_unsubmitted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        close(q);
+
+        assert!(
+            !xiaohu_gpu::mips::reads_pending(handle),
+            "closing a queue with an unsubmitted mip read must land it failed"
+        );
+        assert!(
+            matches!(xiaohu_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed after unsubmitted read is dropped"
+        );
+        xiaohu_gpu::mips::release(handle);
+        release(q);
+    }
+
+    #[test]
+    fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let q = queue_for_test();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let scheduler = scheduler().unwrap();
+
+        // Reserve 1 byte of staging while submitting a read whose staging size
+        // equals `lanes.staging`, so workers cannot start it before `close(q)`
+        // drains `lane.reads` (without blocking other tests' 0-staging reads).
+        let source_size = {
+            let mut lanes = scheduler.lock();
+            lanes.staged += 1;
+            let limit = effective_staging_limit(lanes.staging).max(lanes.staging).max(1);
+            u32::try_from(limit).unwrap_or(u32::MAX)
+        };
+
+        let req = Request {
+            options: 0,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        {
+            let mut lanes = scheduler.lock();
+            // SAFETY: test holds `q` until `release(q)`.
+            let q_id = unsafe { (*q).state.id };
+            lanes.submit(q_id);
+            assert_eq!(lanes.lanes[&q_id].reads.len(), 1);
+        }
+
+        close(q);
+        {
+            let mut lanes = scheduler.lock();
+            lanes.staged -= 1;
+            scheduler.work.notify_all();
+        }
+
+        assert!(
+            !xiaohu_gpu::mips::reads_pending(handle),
+            "closing a queue with a submitted unstarted mip read must land it failed"
+        );
+        assert!(
+            matches!(xiaohu_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed after queued read is dropped"
+        );
+        xiaohu_gpu::mips::release(handle);
+        release(q);
+    }
+
+    #[test]
+    fn enqueue_on_closed_queue_releases_mip_destination() {
+        let q = queue_for_test();
+        close(q);
+
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+
+        assert!(
+            !xiaohu_gpu::mips::reads_pending(handle),
+            "enqueueing onto an already-closed queue must land the mip destination failed"
+        );
+        assert!(
+            matches!(xiaohu_gpu::mips::destination(ptr as usize, 64), Destination::Title),
+            "transient mip buffer must be removed when enqueue drops a read on a closed queue"
+        );
+        xiaohu_gpu::mips::release(handle);
+        release(q);
     }
 }

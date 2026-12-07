@@ -87,14 +87,20 @@ fn env_var_os(xiaohu: &str, victory: &str) -> Option<std::ffi::OsString> {
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = env_var("XIAOHU_FG_BACKEND", "VICTORY_FG_BACKEND")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| v == "streamline" || v == "sl");
+        let on = asks_streamline(env_var_os("XIAOHU_FG_BACKEND", "VICTORY_FG_BACKEND").as_deref());
         if on {
             tracing::info!("frame generation: Streamline backend asked for (XIAOHU_FG_BACKEND=streamline)");
         }
         on || PREFERRED.load(Acquire)
     })
+}
+
+/// `XIAOHU_FG_BACKEND` names Streamline (`streamline` or `sl`), as
+/// [`xiaohu_core::switch::word`] reads it.
+fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
+    let backends = ["ngx", "streamline", "sl"];
+    let backend = xiaohu_core::switch::word_in("XIAOHU_FG_BACKEND", value, &backends);
+    matches!(backend, Some("streamline" | "sl"))
 }
 
 /// [`prefer`] was called.
@@ -1024,6 +1030,19 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_variable_asks_streamline_only_by_its_names() {
+        let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
+        assert!(asks("streamline"));
+        assert!(asks("sl"));
+        assert!(asks("SL"));
+        assert!(asks(" Streamline\r"));
+        assert!(!asks_streamline(None), "unset");
+        for v in ["ngx", "NGX", "", "streamlin", "1"] {
+            assert!(!asks(v), "{v:?}");
+        }
+    }
 
     #[test]
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {

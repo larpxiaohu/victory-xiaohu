@@ -19,6 +19,7 @@ extern "system" fn create_device(
 ) -> HRESULT {
     xiaohu_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     xiaohu_gpu::on_failure(host_gpu_failed);
+    xiaohu_gpu::on_window_close(super::lifecycle::close_from_window);
     device::create(adapter, parameters, iid, out)
 }
 
@@ -44,8 +45,8 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
 
 pub use xiaohu_gpu::pipeline::{
     PreloadOptions, PreloadReport, configure_graphics_pipeline_residency, count_blobs_in_cache,
-    holding_input, preload as preload_pipelines, save_pipeline_cache, stacks_at_stall,
-    wait_until_all_made,
+    holding_input, preload as preload_pipelines, render_phases_hooked, save_pipeline_cache,
+    stacks_at_stall, wait_until_all_made,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.

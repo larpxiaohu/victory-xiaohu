@@ -288,15 +288,26 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+/// Whether a window message asks to close the title cleanly: either the
+/// system-menu/X-button/Alt+F4 `WM_SYSCOMMAND(SC_CLOSE)` or a direct
+/// `WM_CLOSE` posted to a top-level window (taskbar Close window, Task
+/// Manager End task, or `CloseMainWindow`).
+fn is_window_close_request(message: u32, wparam: usize, top_level: bool) -> bool {
+    (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+        || (message == wm::WM_CLOSE && top_level)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A user or external close (close button, Alt+F4, taskbar close, or
+    // CloseMainWindow); a console title never sees one, nor a WM_CLOSE from it.
+    // SAFETY: plain parent query on this window thread.
+    let top_level = unsafe { wm::GetParent(hwnd) }.is_null();
+    if is_window_close_request(message, wparam, top_level) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -342,6 +353,12 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+/// Ends the title cleanly when the layer's own fallback host window receives
+/// a close request (`xiaohu_gpu::on_window_close`).
+pub(crate) fn close_from_window() {
+    end_title("window closed", Box::new(|| {}));
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -461,7 +478,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::ime_detach_wanted;
+    use super::{ime_detach_wanted, is_window_close_request, wm};
 
     #[test]
     fn ime_detach_defaults_to_mnk_only_with_explicit_overrides() {
@@ -471,5 +488,15 @@ mod tests {
         assert!(!ime_detach_wanted(Some("off"), true));
         assert!(ime_detach_wanted(Some("1"), false));
         assert!(ime_detach_wanted(Some("on"), false));
+    }
+
+    #[test]
+    fn window_close_request_matches_sc_close_and_top_level_wm_close() {
+        assert!(is_window_close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, true));
+        assert!(is_window_close_request(wm::WM_SYSCOMMAND, (wm::SC_CLOSE as usize) | 0x2, false));
+        assert!(!is_window_close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, true));
+        assert!(is_window_close_request(wm::WM_CLOSE, 0, true));
+        assert!(!is_window_close_request(wm::WM_CLOSE, 0, false));
+        assert!(!is_window_close_request(wm::WM_DESTROY, 0, true));
     }
 }

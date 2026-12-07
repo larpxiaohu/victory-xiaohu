@@ -1380,6 +1380,17 @@ enum Mode {
     Free,
 }
 
+/// Parses `XIAOHU_CORES` (`fast`, `hybrid`, `title` or `free`), as
+/// [`xiaohu_core::switch::word`] reads it: anything else is [`Mode::Fast`].
+fn parse_mode_with_hybrid(value: Option<&std::ffi::OsStr>, cpu_is_hybrid: bool) -> Mode {
+    match xiaohu_core::switch::word_in("XIAOHU_CORES", value, &["fast", "hybrid", "title", "free"]) {
+        Some("title") => Mode::Title,
+        Some("free") => Mode::Free,
+        Some("hybrid") => if cpu_is_hybrid { Mode::Hybrid } else { Mode::Fast },
+        _ => Mode::Fast,
+    }
+}
+
 /// Pure mode resolution across `XIAOHU_CORES` / `VICTORY_CORES`,
 /// `VICTORY_HYBRID_PCORE`, and `VICTORY_TITLE_UNPACK_AFFINITY`.
 fn resolve_mode(
@@ -1389,23 +1400,7 @@ fn resolve_mode(
     cpu_is_hybrid: bool,
 ) -> Mode {
     if let Some(raw) = cores_env.map(str::trim).filter(|s| !s.is_empty()) {
-        if raw.eq_ignore_ascii_case("title") {
-            return Mode::Title;
-        }
-        if raw.eq_ignore_ascii_case("free") {
-            return Mode::Free;
-        }
-        if raw.eq_ignore_ascii_case("hybrid") {
-            return if cpu_is_hybrid { Mode::Hybrid } else { Mode::Fast };
-        }
-        if raw.eq_ignore_ascii_case("fast") {
-            return Mode::Fast;
-        }
-        tracing::warn!(
-            value = raw,
-            "thread placement: XIAOHU_CORES/VICTORY_CORES is none of fast, hybrid, title and free; fast is used"
-        );
-        return Mode::Fast;
+        return parse_mode_with_hybrid(Some(std::ffi::OsStr::new(raw)), cpu_is_hybrid);
     }
 
     if hybrid_pcore && cpu_is_hybrid {
@@ -2476,9 +2471,30 @@ mod tests {
 #[cfg(test)]
 mod symmetric_l3_tests {
     use super::{
-        CONSOLE_PROCESSORS, largest_cache_mask, largest_cache_mask_with,
-        parse_symmetric_ccd_pin_enabled, select_better_mask_with,
+        CONSOLE_PROCESSORS, Mode, largest_cache_mask, largest_cache_mask_with,
+        parse_mode_with_hybrid, parse_symmetric_ccd_pin_enabled, select_better_mask_with,
     };
+    use std::ffi::OsStr;
+
+    #[test]
+    fn cores_mode_reads_each_word_whatever_its_case() {
+        let mode = |v: &str| parse_mode_with_hybrid(Some(OsStr::new(v)), false);
+        assert_eq!(parse_mode_with_hybrid(None, false), Mode::Fast, "unset");
+        assert_eq!(mode("fast"), Mode::Fast);
+        assert_eq!(mode("title"), Mode::Title);
+        assert_eq!(mode("free"), Mode::Free);
+        assert_eq!(mode("FREE"), Mode::Free);
+        assert_eq!(mode(" Title\r"), Mode::Title);
+        assert_eq!(parse_mode_with_hybrid(Some(OsStr::new("HYBRID")), true), Mode::Hybrid);
+    }
+
+    #[test]
+    fn cores_mode_reads_empty_and_other_values_as_fast() {
+        let mode = |v: &str| parse_mode_with_hybrid(Some(OsStr::new(v)), false);
+        for value in ["", " ", "fre", "freely", "1"] {
+            assert_eq!(mode(value), Mode::Fast, "{value:?}");
+        }
+    }
 
     #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {

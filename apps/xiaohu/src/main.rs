@@ -270,7 +270,7 @@ enum Command {
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
         /// Remove the shader-heap driver profile (requires Administrator).
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["mb", "exes"])]
         remove: bool,
         /// Extra executable names to include alongside `xiaohu.exe` / `victory.exe`.
         #[arg(long = "exe", value_name = "EXE")]
@@ -300,6 +300,21 @@ pub struct HardwareSummary {
     pub applied_env: Vec<(String, String)>,
 }
 
+/// Writes one line to `w`, silently ignoring I/O errors such as a closed
+/// launcher stdout pipe (`ERROR_NO_DATA` / os error 232) so printing never
+/// panics during startup, gameplay callbacks, or shutdown.
+pub(crate) fn write_stdout_line(w: &mut impl std::io::Write, args: std::fmt::Arguments<'_>) {
+    let _ = w.write_fmt(args);
+    let _ = w.write_all(b"\n");
+}
+
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        crate::write_stdout_line(&mut std::io::stdout(), format_args!($($arg)*))
+    };
+}
+pub(crate) use outln;
+
 impl HardwareSummary {
     pub fn print_lines(&self) {
         let ram = self
@@ -312,14 +327,14 @@ impl HardwareSummary {
             (None, Some(mb)) => format!("{mb} MB VRAM"),
             (None, None) => "unknown GPU".to_owned(),
         };
-        println!("hardware       RAM {ram}, {gpu}");
+        outln!("hardware       RAM {ram}, {gpu}");
         if self.ram_16gb_on {
             let why = if self.ram_16gb_forced {
                 "--ram-16gb"
             } else {
                 "<20 GB RAM auto-detect; --no-ram-16gb to disable"
             };
-            println!("memory tier    16 GB RAM safe defaults active ({why})");
+            outln!("memory tier    16 GB RAM safe defaults active ({why})");
         }
         match self.vram_tier {
             VramTier::Card8Gb => {
@@ -328,10 +343,10 @@ impl HardwareSummary {
                 } else {
                     "<8.5 GB VRAM auto-detect; --no-card-8gb to disable"
                 };
-                println!("vram tier      8 GB VRAM safe defaults active ({why})");
+                outln!("vram tier      8 GB VRAM safe defaults active ({why})");
             }
             VramTier::Card10Gb => {
-                println!(
+                outln!(
                     "vram tier      10 GB VRAM safe defaults active (auto-detect; --no-card-8gb to disable)"
                 );
             }
@@ -344,7 +359,7 @@ impl HardwareSummary {
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            println!("safe defaults  {summary}");
+            outln!("safe defaults  {summary}");
         }
     }
 }
@@ -1428,6 +1443,42 @@ mod budget_tests {
                 (k == "XIAOHU_STREAM_BUDGET").then(|| "1048577".to_owned())
             }),
             None
+        );
+    }
+
+    #[test]
+    fn write_stdout_line_ignores_broken_pipe() {
+        struct ClosedPipe;
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut pipe = ClosedPipe;
+        super::write_stdout_line(&mut pipe, format_args!("title exited with {}", 0));
+        let mut buf = Vec::new();
+        super::write_stdout_line(&mut buf, format_args!("hello {}", 42));
+        assert_eq!(buf, b"hello 42\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_remove_rejects_install_and_executable_arguments() {
+        for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
+            let parsed =
+                Cli::try_parse_from(["xiaohu", "nv-profile", "--remove", args[0], args[1]]);
+            assert_eq!(
+                parsed.err().unwrap().kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
+        assert!(Cli::try_parse_from(["xiaohu", "nv-profile", "--remove"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["xiaohu", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
+                .is_ok()
         );
     }
 }

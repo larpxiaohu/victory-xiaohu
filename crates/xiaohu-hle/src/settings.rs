@@ -18,8 +18,15 @@ use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, s
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
-    input_with_keys, is_open,
+    input_with_keys, input_with_state, is_open,
 };
+#[cfg(test)]
+pub(crate) use menu::{SWALLOW_MAX, Swallow};
+
+#[cfg(test)]
+pub(crate) fn set_menu_open_for_test(open: bool) {
+    menu::set_open_for_test(open);
+}
 
 /// An option's value: one of its choices, or `None`, the title's/layer's own default.
 type Pick = Option<usize>;

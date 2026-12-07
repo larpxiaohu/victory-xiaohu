@@ -62,7 +62,7 @@ Two possibilities:
 ---
 
 ### 7. Copying saves crashed Xiaohu or started a new game from scratch!
-- **Started from scratch:** You must copy **both** `saves\` **and** `storage\` into `Xiaohu\data\7952987A\` (so you have `Xiaohu\data\7952987A\saves\` and `Xiaohu\data\7952987A\storage\`), with no extra nested folder.
+- **Started from scratch:** The active profile directory is normally `Xiaohu\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `XIAOHU_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `XIAOHU_DATA_DIR` (or `VICTORY_DATA_DIR`); `victory.exe config` prints the effective `data_dir` when run in the same environment. If unset, the Windows default is `%LOCALAPPDATA%\victory\data`. Copy **both** `saves\` **and** `storage\` into that profile directory, with no extra nested folder.
 - **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Xiaohu\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
 
 ---
@@ -74,5 +74,9 @@ Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.e
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
 - The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
-- The [`stock-original`](https://github.com/gamingwithhomie/xiaohu/tree/stock-original) branch is the **exact, unmodified** source archive.
 - Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p xiaohu` yourself.
+
+---
+
+### 10. Why does one key trigger two actions (for example, Space both jumps and confirms)?
+On foot, `controls.ini` bindings are independent, not context-sensitive overrides: if the same physical key is assigned to several actions, every matching Xbox button is sent while that key is held. (In a vehicle some keys change role: the handbrake key sends **A**, and Shift and Ctrl lean.) In the reported configuration, `sprint = SPACE` and `confirm = SPACE` both send **A**, while `jump = SPACE` sends **X**, which is melee in this title, not jump; together, Space sends **A + X**. With the **Modern PC** layout (the default), give actions that should stay separate different keys, for example `sprint = SHIFT`, `confirm = ENTER` and `jump = SPACE` (`jump` is Xbox X), as that layout ships. The **Classic PC** layout binds `sprint = SPACE` on purpose, because under the title's Default pad scheme **A** jumps; on Classic, keep `sprint` on Space and move `confirm` and `jump` off it instead. See [Controls & Input](controls-and-input.md) for the default layout and custom binding instructions.

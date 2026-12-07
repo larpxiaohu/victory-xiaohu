@@ -51,7 +51,15 @@ pub(super) fn section(page: Page) -> &'static str {
 impl File {
     pub(super) fn parse(text: &str) -> File {
         File {
-            lines: text.lines().map(str::to_owned).collect(),
+            lines: text
+                .trim_start_matches('\u{FEFF}')
+                .lines()
+                .map(|l| match entry(l).and_then(|(k, _)| xiaohu_game::settings::renamed_key(k).map(|new| (k, new))) {
+                    // An option's old key is read, and saved again, as its current one.
+                    Some((old, new)) => l.replacen(old, new, 1),
+                    None => l.to_owned(),
+                })
+                .collect(),
         }
     }
 
@@ -311,6 +319,19 @@ pub(super) mod victory_txt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_key_is_read_and_saved_as_the_current_one() {
+        let mut file = File::parse("[untested]\ntex_lod_scale_buildings = 0.75 ; mine\nlod_scale = 2\n");
+        let keys: Vec<(String, String)> = file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect();
+        assert_eq!(keys[0], ("texture_distance_buildings".to_owned(), "0.75".to_owned()));
+        assert_eq!(keys[1], ("object_detail_distance".to_owned(), "2".to_owned()));
+        file.set("texture_distance_buildings", "1", Page::Untested);
+        assert_eq!(
+            file.text(),
+            "[untested]\ntexture_distance_buildings = 1 ; mine\nobject_detail_distance = 2\n"
+        );
+    }
 
     #[test]
     fn a_value_changed_from_the_menu_keeps_its_lines_comment() {

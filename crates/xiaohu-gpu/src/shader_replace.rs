@@ -276,13 +276,15 @@ fn parse_nvidia_umd_version(umd_version: u64) -> Option<u32> {
     Some((hi_word - 10) * 10_000 + lo_word)
 }
 
-/// Whether a 5-digit NVIDIA Windows driver version is in `616.00..621.00`: the
+/// Whether a 5-digit NVIDIA Windows driver version is `616.00` or newer: the
 /// drivers whose RTX 50 shader compiler was reported to run out of memory or
-/// hang on the `-O3` build of `191ecaed66eea3b1.compute`. The same range as
-/// the release before: nothing measured says where it ends.
+/// hang on the `-O3` build of `191ecaed66eea3b1.compute`. The release before
+/// stopped at `620.99`; nothing measured said the fault ends there, and
+/// testers run newer drivers (621.40), so there is no upper end now: the
+/// optimised build is for drivers older than `616.00` on these cards.
 /// `XIAOHU_NVIDIA_SHADOW_REPLACE=o3` takes the optimised build regardless.
 fn is_nvidia_616_oom_driver(version: u32) -> bool {
-    (61_600..62_100).contains(&version)
+    version >= 61_600
 }
 
 /// Identifies NVIDIA Blackwell (RTX 50 / RTX PRO Blackwell) GPUs from the DXGI
@@ -328,7 +330,7 @@ fn is_nvidia_blackwell(vendor_id: u32, device_id: u32, description: Option<&str>
 /// - `od` -> unoptimized `-Od` sidecar (falls back to `None` + warning if missing)
 /// - `0` | `off` | `skip` -> `None` (generic translation)
 /// - `auto` / unset -> `force_191ecaed` selects `O3`; otherwise NVIDIA RTX 50
-///   (Blackwell) on driver `616.00..621.00` uses `None` (generic translation, as
+///   (Blackwell) on driver `616.00` or newer uses `None` (generic translation, as
 ///   the release before did for every NVIDIA card on those drivers), while every
 ///   other GPU/driver (including RTX 20/30/40 on those drivers) uses `O3`.
 ///
@@ -394,7 +396,7 @@ fn decide_nvidia_shadow_replace(
     if blackwell && driver_version.is_some_and(is_nvidia_616_oom_driver) {
         ShadowReplaceDecision {
             build: ShadowReplaceBuild::None,
-            reason: "auto: NVIDIA RTX 50 (Blackwell) on driver 616.00-620.99: the optimised build is left out (driver compiler fault), generic translation; XIAOHU_NVIDIA_SHADOW_REPLACE=o3 or od tries a build",
+            reason: "auto: NVIDIA RTX 50 (Blackwell) on driver 616.00 or newer: the optimised build is left out (driver compiler fault), generic translation; XIAOHU_NVIDIA_SHADOW_REPLACE=o3 or od tries a build",
             missing_od_sidecar: false,
         }
     } else {
@@ -694,23 +696,38 @@ fn folder() -> Result<Option<PathBuf>, String> {
         return Ok(None);
     };
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> = [
-        Some(at),
-        at.parent(),
-        at.parent().and_then(Path::parent),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|d| d.join("shader-replace"))
-    .collect();
-    if let Some(found) = looked.iter().find(|d| d.is_dir()) {
-        return Ok(Some(found.clone()));
+    let looked = candidates(at);
+    if let Some(found) = first_folder(&looked) {
+        return Ok(Some(found));
     }
     tracing::info!(
         looked = %looked.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "),
         "shader replacements: no shader-replace folder found; using generic translator only"
     );
     Ok(None)
+}
+
+/// Where the replacements' folder is looked for, in order, from the
+/// executable's folder `at`: beside the executable (a distribution's
+/// layout), then the build tree's `target\shader-replace`, which `build.rs`
+/// writes: one level up from `target\<profile>\` (a plain `cargo build`,
+/// as the README builds) and two levels up from `target\<target>\<profile>\`
+/// (a build with `--target`). `build.rs` writes only `target\shader-replace`,
+/// so the folder one level up is tried only when it is `target`: under
+/// `--target` it is `target\<target>`, and a stale `shader-replace` left
+/// there must not win over the real one.
+fn candidates(at: &Path) -> Vec<PathBuf> {
+    let up = at.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")));
+    [Some(at), up, at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .collect()
+}
+
+/// The first of `looked` that is a folder.
+fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
+    looked.iter().find(|d| d.is_dir()).cloned()
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -1613,6 +1630,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
+        use std::path::Path;
+        let repo = Path::new("repo");
+        let target = repo.join("target");
+        // `cargo build --release -p xiaohu`: target\release\victory.exe, and build.rs
+        // writes target\shader-replace, one level up.
+        let plain = target.join("release");
+        assert_eq!(
+            super::candidates(&plain),
+            vec![
+                plain.join("shader-replace"),
+                target.join("shader-replace"),
+                repo.join("shader-replace"),
+            ]
+        );
+        // `--target x86_64-pc-windows-msvc`: target\<target>\release\victory.exe,
+        // two levels up, as before, and not target\<target>\shader-replace,
+        // which the build never writes.
+        let explicit = target.join("x86_64-pc-windows-msvc").join("release");
+        assert_eq!(super::candidates(&explicit), vec![explicit.join("shader-replace"), target.join("shader-replace")]);
+    }
+
+    #[test]
+    fn a_stale_target_triple_shader_replace_does_not_win_over_the_build_output() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let repo = std::env::temp_dir().join(format!("xiaohu-shader-replace-order-{}-{unique}", std::process::id()));
+        let triple = repo.join("target").join("x86_64-pc-windows-msvc");
+        let built = repo.join("target").join("shader-replace");
+        std::fs::create_dir_all(triple.join("shader-replace")).unwrap();
+        std::fs::create_dir_all(triple.join("release")).unwrap();
+        std::fs::create_dir_all(&built).unwrap();
+        let found = super::first_folder(&super::candidates(&triple.join("release")));
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(found, Some(built));
+    }
+
+    #[test]
     fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
         assert_eq!(
             std::mem::size_of::<super::ReplacementHash>(),
@@ -1684,7 +1738,7 @@ mod tests {
         assert_eq!(v61742, 61_742);
         assert!(is_nvidia_616_oom_driver(v61742));
 
-        // Range boundaries: 616.00..621.00
+        // The boundary: 616.00 and everything newer
         let v61599 = parse_nvidia_umd_version(pack(32, 0, 16, 1599)).expect("615.99");
         assert_eq!(v61599, 61_599);
         assert!(!is_nvidia_616_oom_driver(v61599));
@@ -1699,16 +1753,16 @@ mod tests {
 
         let v62100 = parse_nvidia_umd_version(pack(32, 0, 16, 2100)).expect("621.00");
         assert_eq!(v62100, 62_100);
-        assert!(!is_nvidia_616_oom_driver(v62100));
+        assert!(is_nvidia_616_oom_driver(v62100));
 
-        // 5xx and 7xx branches are unaffected
+        // Older branches are unaffected; newer ones are in
         let v56636 = parse_nvidia_umd_version(pack(32, 0, 15, 6636)).expect("566.36");
         assert_eq!(v56636, 56_636);
         assert!(!is_nvidia_616_oom_driver(v56636));
 
         let v70100 = parse_nvidia_umd_version(pack(33, 0, 17, 100)).expect("701.00");
         assert_eq!(v70100, 70_100);
-        assert!(!is_nvidia_616_oom_driver(v70100));
+        assert!(is_nvidia_616_oom_driver(v70100));
 
         // Malformed / non-NVIDIA encodings rejected cleanly
         assert_eq!(parse_nvidia_umd_version(0), None);
@@ -1853,8 +1907,8 @@ mod tests {
         const RTX3080: Option<u32> = Some(0x2206);
         const RTX2080: Option<u32> = Some(0x1E82);
 
-        // auto: RTX 50 + 616.00..620.99 -> None (generic), with or without the sidecar; never Od
-        for drv in [61_600, 61_664, 61_742, 62_099] {
+        // auto: RTX 50 + 616.00 or newer -> None (generic), with or without the sidecar; never Od
+        for drv in [61_600, 61_664, 61_742, 62_099, 62_100, 62_140, 70_100] {
             let d_od = decide_nvidia_shadow_replace(
                 NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(drv), None, false, true,
             );
@@ -1868,8 +1922,8 @@ mod tests {
             assert!(!d_miss.missing_od_sidecar);
         }
 
-        // auto: RTX 50 outside 616.00..620.99 (or driver unknown) -> O3
-        for drv in [Some(61_599), Some(57_216), Some(62_100), Some(62_140), None] {
+        // auto: RTX 50 on a driver older than 616.00 (or driver unknown) -> O3
+        for drv in [Some(61_599), Some(57_216), None] {
             let d = decide_nvidia_shadow_replace(
                 NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), drv, None, false, true,
             );

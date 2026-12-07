@@ -9,7 +9,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
 | **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `victory.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Xiaohu\cache`. |
-| **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Update to **Enhanced v2+** (`SHA-256: 19FC9199...`), **delete `Xiaohu\cache`**, and relaunch. |
+| **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Both known crashes of AMD's shader compiler are already worked around in this program (nothing to download). Delete the shader cache folder `%LOCALAPPDATA%\victory\cache` and start again; if it still happens, run `REPORT.cmd` and send us its output (see 2.B). |
 | **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Xiaohu\bin\victory.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Xiaohu\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
@@ -34,11 +34,12 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Cause:** AMD's `amdxc64.dll` shader compiler had two null-pointer crashes on RDNA 3/4 drivers:
   1. When a buffer's `getDimensions` size query shared a uniform heap handle with the buffer's loads.
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
-- **Fix:**
-  1. Download the latest **`victory.exe`** from [`v2026.12.05-enhanced-v2`](https://github.com/gamingwithhomie/xiaohu/releases/tag/v2026.12.05-enhanced-v2) (or newer) and place it in `Xiaohu\bin\victory.exe`.
-  2. **Delete the entire `Xiaohu\cache` folder** (mandatory — otherwise previously cached DXIL before the translator fix will still be fed to `amdxc64.dll`!).
-  3. Launch `series-s.cmd`.
-  4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:XIAOHU_LEAVE_OUT = '<16-char-hex-hash>'`.
+- **Both are worked around in this program** (since v2.5; there is nothing to download or replace): the size query gets a handle of its own, and the breakable-glass prepass shader is left out on AMD cards (`XIAOHU_AMD_GLASS_PREPASS=1` keeps it, for tests).
+- **If you still get this exit code:**
+  1. Close the game and delete the shader cache folder `%LOCALAPPDATA%\victory\cache` (shaders translated by an older version stay in it otherwise and are handed to `amdxc64.dll` again). The next start builds it anew, which takes several minutes.
+  2. Update the AMD graphics driver, then start with `Xiaohu-Launcher.cmd` again.
+  3. If it crashes again, run **`REPORT.cmd`** (in the program's folder) right after the crash. It names the module that crashed and where. Open an issue on this project's GitHub page with that output, your card and your driver version: a crash of `amdxc64.dll` in a place we do not know yet needs exactly that to be worked around.
+  4. For a test, one shader can be left out by its hash: `XIAOHU_LEAVE_OUT=<16-character hash>` in `victory-settings.txt` (the log names the shader that was being compiled).
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
 - **Cause:** `xiaohu` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
@@ -108,7 +109,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - Known quirk when stretching a `3840x2160` Series X swapchain via `Alt+Enter` on certain `2560x1440` displays (opening the pause menu temporarily restores it).
   - **Workaround:** Play in the normal window (Windows DWM scales it cleanly without white-out), use a third-party borderless window utility (e.g. Borderless Gaming), or run `series-s.cmd`.
 - **Missing Voices / Audio During Phone Calls:**
-  - **Fixed in [`v2026.12.05-enhanced-v5`](https://github.com/gamingwithhomie/xiaohu/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `xiaohu-formats`). Replace `Xiaohu\bin\victory.exe` with the latest release.
+  - **Fixed in this program since v2.5** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `xiaohu-formats`). Replace `Xiaohu\bin\victory.exe` with the latest release.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10`.)*
 - **Windows Defender Flagging `victory.exe` / `xiaohu.zip`:**
   - False positive: `victory.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p xiaohu` yourself.
@@ -128,7 +129,7 @@ If your issue isn't solved above, bundle your logs safely in one click (this **a
    & "C:\path\to\Xiaohu\bin\victory.exe" zip-logs
    ```
 2. Find the generated `xiaohu-logs-<timestamp>.zip` inside **`Xiaohu\logs\`**.
-3. Open a new issue at **[github.com/gamingwithhomie/xiaohu/issues](https://github.com/gamingwithhomie/xiaohu/issues)** and attach:
+3. Open a new issue on this project's GitHub page (the **Issues** tab) and attach:
    - The `xiaohu-logs-*.zip` file
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**

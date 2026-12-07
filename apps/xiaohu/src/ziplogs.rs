@@ -160,6 +160,56 @@ fn write_zip_unique_with(
         }
     }
 }
+fn add_text_file(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    seen: &mut HashSet<String>,
+    zip_name: String,
+    path: &Path,
+) {
+    if !seen.insert(zip_name.to_ascii_lowercase()) {
+        return;
+    }
+    if let Ok(text) = fs::read_to_string(path) {
+        let clean = sanitize_text(&text);
+        entries.push((zip_name, clean.into_bytes()));
+    }
+}
+
+fn add_logs(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    seen: &mut HashSet<String>,
+    cfg_logs_dir: Option<&Path>,
+    root: &Path,
+    bin_dir: &Path,
+) {
+    let root_logs = root.join("logs");
+    let bin_logs = bin_dir.join("logs");
+    let mut dirs: Vec<(PathBuf, &str)> = Vec::with_capacity(3);
+    if let Some(dir) = cfg_logs_dir
+        && dir != root_logs
+        && dir != bin_logs
+    {
+        dirs.push((dir.to_path_buf(), "local/logs"));
+    }
+    dirs.push((root_logs, "logs"));
+    dirs.push((bin_logs, "bin/logs"));
+
+    for (dir, prefix) in dirs {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file()
+                    && p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+                    && let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned())
+                {
+                    add_text_file(entries, seen, format!("{prefix}/{name}"), &p);
+                }
+            }
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating Xiaohu executable")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
@@ -168,38 +218,18 @@ pub fn run() -> Result<()> {
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+
+    // 1. Xiaohu v3.0 logs (%LOCALAPPDATA%\victory\logs\*.log) plus portable logs\*.log and bin\logs\*.log
+    add_logs(
+        &mut entries,
+        &mut seen,
+        cfg.as_ref().map(|c| c.logs_dir.as_path()),
+        root,
+        bin_dir,
+    );
     let mut add_file = |zip_name: String, path: &Path| {
-        if !seen.insert(zip_name.to_ascii_lowercase()) {
-            return;
-        }
-        if let Ok(text) = fs::read_to_string(path) {
-            let clean = sanitize_text(&text);
-            entries.push((zip_name, clean.into_bytes()));
-        }
+        add_text_file(&mut entries, &mut seen, zip_name, path);
     };
-
-    // 1. Xiaohu v3.0 logs (%LOCALAPPDATA%\victory\logs\*.log) plus portable logs\*.log
-    let mut log_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(ref c) = cfg {
-        log_dirs.push(c.logs_dir.clone());
-    }
-    log_dirs.push(root.join("logs"));
-    log_dirs.push(bin_dir.join("logs"));
-
-    for dir in &log_dirs {
-        if let Ok(rd) = fs::read_dir(dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file()
-                    && p.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("log"))
-                    && let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned())
-                {
-                    add_file(format!("logs/{name}"), &p);
-                }
-            }
-        }
-    }
 
     // 2. victory-settings.txt (active settings file) + options.ini & controls.ini
     if let Some(settings_path) = xiaohu_core::config::find_settings_file() {
@@ -366,5 +396,27 @@ mod tests {
             assert_ne!(u16::from_le_bytes([zip[flags], zip[flags + 1]]) & (1 << 11), 0);
             assert_eq!(&zip[filename..filename + name.len()], name.as_bytes());
         }
+    }
+
+    #[test]
+    fn same_named_logs_keep_their_source_directories() {
+        let root = std::env::temp_dir().join(format!("xiaohu-log-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        for (dir, data) in [(&root, "root"), (&bin, "bin")] {
+            std::fs::create_dir_all(dir.join("logs")).unwrap();
+            std::fs::write(dir.join("logs/play.log"), data).unwrap();
+        }
+        let mut entries = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        super::add_logs(&mut entries, &mut seen, None, &root, &bin);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            entries,
+            [
+                ("logs/play.log".into(), b"root".to_vec()),
+                ("bin/logs/play.log".into(), b"bin".to_vec()),
+            ]
+        );
     }
 }

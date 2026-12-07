@@ -140,6 +140,8 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    slab: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2223,6 +2225,7 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            slab: None,
         }
     }
 
@@ -2258,7 +2261,9 @@ impl Shadow {
     /// A buffer of the title's alias pool is placed in the pool's heap
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
-    /// console, and it is not zeroed.
+    /// console, and it is not zeroed. Another copy of 1 MiB or less is
+    /// placed in a heap shared with other such copies, in a range never
+    /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
@@ -2267,6 +2272,17 @@ impl Shadow {
                 crate::poolheap::refused();
             }
             buffer
+        });
+        // Else placed with other copies (`crate::ownedslab`), zeroed as a
+        // committed buffer is.
+        let mut slab = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host()?
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            slab = Some(placed);
+            Some(buffer)
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
@@ -2279,6 +2295,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2420,6 +2437,15 @@ impl Shadow {
         self.uploaded.is_some()
     }
 
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn clamp_len(&self, address: u64, len: u64) -> u64 {
+        len.min(self.start + self.len - address)
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
     /// object this is the copy of.
     #[cfg(feature = "diagnostics")]
@@ -2434,7 +2460,24 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        // Placed in a pooled card heap (up to 32 MiB) so streaming bursts of
+        // buffer objects avoid per-buffer CreateCommittedResource kernel stalls.
+        // Upload::First writes all `len` bytes and zeroes the up-to-255-byte
+        // alignment tail before any shader reads the copy.
+        let buffer = if crate::perf_flags::opt_uploaded_copy_pooled() {
+            crate::heaps::buffer(
+                &host.device,
+                crate::heaps::Kind::Card,
+                crate::hostmem::Pool::Copies,
+                size,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+            .or_else(|| host.uav_buffer(crate::hostmem::Pool::Copies, size))?
+        } else {
+            host.uav_buffer(crate::hostmem::Pool::Copies, size)?
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3801,8 +3844,13 @@ fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
-    // ([`Kept`]) is given no more, and the lazy [`BufferIndex`] is invalidated.
-    map.invalidate();
+    // ([`Kept`]) is given no more. `Buffers::insert` and `Buffers::remove`
+    // already invalidate the lazy [`BufferIndex`] whenever keys or ends
+    // change; in-place updates (such as storing `entry.shadow` in `lookup`)
+    // leave keys and `entry.end` untouched and keep the index valid.
+    if !crate::perf_flags::opt_shadow_index_keep() {
+        map.invalidate();
+    }
     OPENED.fetch_add(1, Ordering::Release);
     map
 }
@@ -4316,19 +4364,45 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// Bytes uploaded on a copy's first upload: for placed buffer-object copies,
+/// round up to 256 bytes (clamped to the 64 KiB host buffer size) so 16-byte
+/// padded vertex/index views and 256-byte CBVs read zeroes past `len`.
+fn first_upload_len_for(len: u64, uploaded: bool, pooled: bool) -> u64 {
+    if uploaded && pooled {
+        let size = len.next_multiple_of(1 << 16);
+        len.next_multiple_of(256).min(size)
+    } else {
+        len
+    }
+}
+
+fn first_upload_len(shadow: &Shadow) -> u64 {
+    first_upload_len_for(
+        shadow.len,
+        shadow.uploaded.is_some(),
+        crate::perf_flags::opt_uploaded_copy_pooled(),
+    )
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// `shadow.len` bytes at least, or `first_upload_len(shadow)` for `Upload::First`).
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
-    let len = shadow.len;
+    let copy_len = shadow.len;
+    let send_len = if matches!(why, Upload::First) {
+        first_upload_len(shadow)
+    } else {
+        copy_len
+    };
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    // SAFETY: the upload memory's mapping, `send_len` bytes at least.
+    let all = unsafe { std::slice::from_raw_parts_mut(data, send_len as usize) };
+    let (into, tail) = all.split_at_mut(copy_len as usize);
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4339,7 +4413,7 @@ fn owned_upload_held(
             // not from the upload memory (write-combined).
             #[cfg(feature = "diagnostics")]
             {
-                let mut beside = vec![0u8; len as usize];
+                let mut beside = vec![0u8; copy_len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
@@ -4353,12 +4427,15 @@ fn owned_upload_held(
                 }
                 crate::bufobj::sent(object, why, into);
             }
+            if !tail.is_empty() {
+                tail.fill(0);
+            }
         }
         None => {
             // A readback object: what goes up is what the layer left on the
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
+                let mut beside = vec![0u8; copy_len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
@@ -4371,11 +4448,11 @@ fn owned_upload_held(
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;
                 OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
-                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(copy_len, Ordering::Relaxed);
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: send_len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4593,6 +4670,9 @@ fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), 
 /// inside that buffer, the view is that buffer's.
 pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     if width == 0 || !width.is_multiple_of(16) {
+        return width;
+    }
+    if crate::perf_flags::opt_heap_pass_opt() && crate::pieces::holds(base, width) {
         return width;
     }
     let Some(end) = base.checked_add(width) else { return width };
@@ -4957,7 +5037,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(first_upload_len(&copy), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
@@ -5726,5 +5806,41 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+
+    #[test]
+    fn first_upload_len_rounds_only_pooled_uploaded_copies() {
+        use super::first_upload_len_for;
+        assert_eq!(first_upload_len_for(12, true, true), 256);
+        assert_eq!(first_upload_len_for(256, true, true), 256);
+        assert_eq!(first_upload_len_for(257, true, true), 512);
+        assert_eq!(first_upload_len_for(65536, true, true), 65536);
+        assert_eq!(first_upload_len_for(12, true, false), 12);
+        assert_eq!(first_upload_len_for(12, false, true), 12);
+    }
+
+    #[test]
+    fn buffers_index_survives_in_place_updates_and_rebuilds_on_insert_remove() {
+        use super::{Buffers, Entry};
+        let mut map = Buffers::new();
+        map.insert(
+            (0x1000, 1),
+            Entry { end: 0x2000, shadow: None, taken: false, upload: false, object: None },
+        );
+        assert_eq!(map.index().find(0x1100, 0x1200), Some((0x1000, 1)));
+        let ptr_before = std::ptr::from_ref(map.index());
+        // In-place mutation of non-key/end fields preserves the built index.
+        if let Some(e) = map.get_mut(&(0x1000, 1)) {
+            e.upload = true;
+        }
+        assert_eq!(std::ptr::from_ref(map.index()), ptr_before);
+        // Structural insert/remove still invalidates and updates queries.
+        map.insert(
+            (0x1100, 2),
+            Entry { end: 0x1300, shadow: None, taken: false, upload: false, object: None },
+        );
+        assert_eq!(map.index().find(0x1100, 0x1200), Some((0x1100, 2)));
+        map.remove(&(0x1100, 2));
+        assert_eq!(map.index().find(0x1100, 0x1200), Some((0x1000, 1)));
     }
 }
