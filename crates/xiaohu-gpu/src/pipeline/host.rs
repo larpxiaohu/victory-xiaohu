@@ -8,6 +8,10 @@
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
+use xiaohu_core::pipeline_in_flight::{
+    IN_FLIGHT, Kind as InFlightKind, MAX_SHADERS as IN_FLIGHT_MAX_SHADERS,
+    SLOW_THRESHOLD_US as IN_FLIGHT_SLOW_US, ShaderRef, Stage as InFlightStage,
+};
 use xiaohu_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -817,6 +821,7 @@ fn root_for_stages(
     device: &ID3D12Device,
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
     compute: bool,
+    slot_shaders: &[ShaderRef],
 ) -> windows::core::Result<CachedStageRoot> {
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
@@ -928,7 +933,11 @@ fn root_for_stages(
                 });
             }
         }
-        places.extend(super::samplers::places(device, &t.static_samplers));
+        if !t.static_samplers.is_empty() {
+            places.extend(track_root_call(slot_shaders, || {
+                super::samplers::places(device, &t.static_samplers)
+            }));
+        }
         for (n, s) in t.static_samplers.iter().enumerate() {
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
                 Filter: D3D12_FILTER(s.filter as i32),
@@ -956,7 +965,7 @@ fn root_for_stages(
             unsafe { ranges.as_ptr().add(range_idx) };
     }
 
-    let (sig, blob) = root_signature(device, &params, &samplers, compute)?;
+    let (sig, blob) = root_signature(device, &params, &samplers, compute, slot_shaders)?;
     // Only names the cached blobs from here on.
     let blob: Arc<[u8]> = if places.is_empty() {
         blob
@@ -1153,7 +1162,21 @@ impl HostPipeline {
             stages.push((s, vis, q, t));
         }
 
-        let cached_root = match root_for_stages(&host.device, &stages, compute.is_some()) {
+        let mut slot_shaders = [ShaderRef::EMPTY; IN_FLIGHT_MAX_SHADERS];
+        let mut slot_count = 0usize;
+        for &(s, _, _, t) in &stages {
+            if slot_count < IN_FLIGHT_MAX_SHADERS {
+                slot_shaders[slot_count] = ShaderRef {
+                    stage: InFlightStage::from_name(s.stage),
+                    hash: s.hash_u64,
+                    replaced: t.replaced,
+                };
+                slot_count += 1;
+            }
+        }
+        let slot_slice = &slot_shaders[..slot_count];
+
+        let cached_root = match root_for_stages(&host.device, &stages, compute.is_some(), slot_slice) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -1191,9 +1214,14 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| {
-                    create_pso_with_oom_retry(cached.is_some(), || unsafe {
-                        host.device
-                            .CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    create_pso_with_oom_retry(cached.is_some(), || {
+                        track_pipeline_call(slot_slice, || unsafe {
+                            host.device.CreateComputePipelineState(&*with_cached(
+                                &desc,
+                                cached,
+                                |d, c| d.CachedPSO = c,
+                            ))
+                        })
                     })
                 },
             );
@@ -1280,7 +1308,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(host, &root, c0, c1, g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(host, &root, c0, c1, g, sample_mask, depth_bounds, &name, slot_slice) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => {
@@ -1388,7 +1416,7 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(host, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(host, &root, desc, g.depth1(), name, slot_slice);
             }
             super::blobs::pipeline(
                 name,
@@ -1396,9 +1424,14 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| {
-                    create_pso_with_oom_retry(cached.is_some(), || unsafe {
-                        host.device
-                            .CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    create_pso_with_oom_retry(cached.is_some(), || {
+                        track_pipeline_call(slot_slice, || unsafe {
+                            host.device.CreateGraphicsPipelineState(&*with_cached(
+                                desc,
+                                cached,
+                                |d, c| d.CachedPSO = c,
+                            ))
+                        })
                     })
                 },
             )
@@ -1522,6 +1555,7 @@ fn stream_pipeline<S>(
     stream: &mut S,
     name: &str,
     kind: &str,
+    slot_shaders: &[ShaderRef],
 ) -> windows::core::Result<ID3D12PipelineState> {
     /// The stream with a cached pipeline after its subobjects
     /// (`pipeline::blobs`).
@@ -1543,7 +1577,9 @@ fn stream_pipeline<S>(
         |cached| {
             create_pso_with_oom_retry(cached.is_some(), || match cached {
                 // SAFETY: the stream holds whole subobjects pointing at live data.
-                None => unsafe { device.CreatePipelineState(&desc) },
+                None => track_pipeline_call(slot_shaders, || unsafe {
+                    device.CreatePipelineState(&desc)
+                }),
                 Some(_) => {
                     let mut with = Cached {
                         // SAFETY: subobjects of plain data and borrowed
@@ -1556,7 +1592,9 @@ fn stream_pipeline<S>(
                         pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                     };
                     // SAFETY: as above; the cached blob outlives the call.
-                    unsafe { device.CreatePipelineState(&desc) }
+                    track_pipeline_call(slot_shaders, || unsafe {
+                        device.CreatePipelineState(&desc)
+                    })
                 }
             })
         },
@@ -1572,6 +1610,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
+    slot_shaders: &[ShaderRef],
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1616,13 +1655,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(host, &mut stream, name, "graphics")
+        stream_pipeline(host, &mut stream, name, "graphics", slot_shaders)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(host, &mut stream, name, "graphics")
+        stream_pipeline(host, &mut stream, name, "graphics", slot_shaders)
     }
 }
 
@@ -1642,6 +1681,7 @@ fn mesh_pipeline(
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
+    slot_shaders: &[ShaderRef],
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1675,7 +1715,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(host, &mut stream, name, "mesh")
+        stream_pipeline(host, &mut stream, name, "mesh", slot_shaders)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1694,10 +1734,66 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(host, &mut stream, name, "mesh")
+        stream_pipeline(host, &mut stream, name, "mesh", slot_shaders)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+/// Ensures the very first pipeline creation on this card is logged once before
+/// invoking the driver.
+static FIRST_PIPELINE_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records the active shaders in [`IN_FLIGHT`] right before a D3D12
+/// `Create*PipelineState` call and clears the slot right after. Logs the very
+/// first creation on this card before calling the driver, and logs any creation
+/// taking 2 seconds or longer (if not already logged by the progress thread),
+/// so even a fail-fast (`0xC0000409`) exit leaves the shader names in the log.
+#[inline]
+fn track_pipeline_call<T>(
+    shaders: &[ShaderRef],
+    f: impl FnOnce() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let tid = crate::host::thread_id();
+    let started = crate::host::now_us();
+    if !FIRST_PIPELINE_LOGGED.load(std::sync::atomic::Ordering::Relaxed)
+        && !FIRST_PIPELINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        let desc = xiaohu_core::pipeline_in_flight::format_shaders(shaders);
+        tracing::info!(
+            "pipelines: the first creation on this card: thread {tid} [{desc}]"
+        );
+    }
+    let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreatePipelineState);
+    let guard = IN_FLIGHT.enter(tid, InFlightKind::Pipeline, shaders, started);
+    let result = f();
+    let elapsed_us = crate::host::now_us().saturating_sub(started);
+    if elapsed_us >= IN_FLIGHT_SLOW_US && guard.mark_slow_logged() {
+        let desc = xiaohu_core::pipeline_in_flight::format_shaders(shaders);
+        let created = IN_FLIGHT.created_count();
+        tracing::info!(
+            ms = elapsed_us / 1000,
+            "pipelines: being made: thread {tid} [{desc}] (pipelines created: {created}) (took {:.1}s)",
+            elapsed_us as f64 / 1_000_000.0
+        );
+    }
+    drop(guard);
+    if result.is_ok() {
+        IN_FLIGHT.note_created();
+    }
+    result
+}
+
+/// Records the active shaders in [`IN_FLIGHT`] across a D3D12
+/// `CreateRootSignature` call and clears the slot right after.
+#[inline]
+fn track_root_call<T>(shaders: &[ShaderRef], f: impl FnOnce() -> T) -> T {
+    let tid = crate::host::thread_id();
+    let started = crate::host::now_us();
+    let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateRootSignature);
+    let _guard = IN_FLIGHT.enter(tid, InFlightKind::RootSignature, shaders, started);
+    f()
 }
 
 /// `HRESULT` value for `E_OUTOFMEMORY` (`0x8007000E`).
@@ -1826,6 +1922,7 @@ fn root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    slot_shaders: &[ShaderRef],
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
@@ -1860,7 +1957,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    let (sig, bytes): (ID3D12RootSignature, Arc<[u8]>) = unsafe {
+    let (sig, bytes): (ID3D12RootSignature, Arc<[u8]>) = track_root_call(slot_shaders, || unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1876,8 +1973,8 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let raw =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        (device.CreateRootSignature(0, raw)?, Arc::<[u8]>::from(raw))
-    };
+        Ok((device.CreateRootSignature(0, raw)?, Arc::<[u8]>::from(raw)))
+    })?;
     let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
     let (entry_sig, entry_blob) = map
         .entry(key)

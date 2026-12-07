@@ -21,6 +21,7 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod ambient;
+pub(crate) mod amdgen;
 mod askwhy;
 mod texheap;
 mod barriers;

@@ -362,6 +362,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Every UAV heap handle is globally coherent on AMD WGP compute programs
+    /// that exchange data across `s_barrier` (`amd_coherent_views`).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -451,6 +454,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -860,6 +864,50 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        self.heap_handle_with_first_lane(
+            block,
+            index,
+            sampler,
+            nonuniform,
+            props,
+            super::amd_heap_first_lane(),
+        )
+    }
+
+    fn heap_handle_with_first_lane(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        first_lane: bool,
+    ) -> V {
+        // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4): table-backed descriptor
+        // indices loaded via `rawBufferLoad` live in a VGPR. Passing a non-scalar
+        // VGPR into `createHandleFromHeap(..., nonuniform=false)` in pixel shaders
+        // with divergent control flow can miscompile into an out-of-bounds
+        // view-heap page fault (`0x887A0006`). Scalarizing non-constant uniform
+        // pixel-shader indices ahead of the clamp keeps the handle load scalar
+        // while leaving compute shaders untouched.
+        let index = if first_lane
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            self.op(
+                block,
+                "waveReadLaneFirst.i32",
+                Attr::NoUnwind,
+                self.t.i32,
+                118,
+                &[index],
+            )
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -903,6 +951,12 @@ impl Shader {
             props.0 | 0x2000
         } else {
             props.0
+        };
+        // bit 14: globally coherent on AMD WGP compute programs (`amd_coherent_views`)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 {
+            props0 | 0x4000
+        } else {
+            props0
         };
         self.annotate(block, h, props0, props.1)
     }
@@ -1288,6 +1342,9 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        if super::amd_join_edges() {
+            self.m.skip_empty_edges();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
@@ -1490,6 +1547,66 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn heap_handle_first_lane_pixel_only_and_off_unchanged() {
+        // Pixel + dynamic + uniform + enabled => sets WAVE_OPS and emits waveReadLaneFirst.i32.
+        let (dxil_on, flags_on) = {
+            let mut ps = Shader::new(true);
+            let b = ps.entry;
+            let h_cbv = ps.user_data_handle();
+            ps.user_data = 1;
+            let row = ps.m.i32(0);
+            let loaded = ps.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, ps.t.cbuf_ret, 59, &[h_cbv, row]);
+            let idx = ps.m.extract(b, loaded, 0);
+            let _h = ps.heap_handle_with_first_lane(b, idx, false, false, (2, 0x409), true);
+            ps.m.terminate(b, Term::Ret);
+            let f = ps.flags;
+            (ps.finish(), f)
+        };
+        let (dxil_off, flags_off) = {
+            let mut ps = Shader::new(true);
+            let b = ps.entry;
+            let h_cbv = ps.user_data_handle();
+            ps.user_data = 1;
+            let row = ps.m.i32(0);
+            let loaded = ps.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, ps.t.cbuf_ret, 59, &[h_cbv, row]);
+            let idx = ps.m.extract(b, loaded, 0);
+            let _h = ps.heap_handle_with_first_lane(b, idx, false, false, (2, 0x409), false);
+            ps.m.terminate(b, Term::Ret);
+            let f = ps.flags;
+            (ps.finish(), f)
+        };
+        assert_ne!(flags_on & flags::WAVE_OPS, 0);
+        assert_eq!(flags_off & flags::WAVE_OPS, 0);
+        assert_ne!(dxil_on, dxil_off);
+
+        // Compute shader: even when first_lane=true, does NOT scalarize (WAVE_OPS stays 0).
+        let mut cs = Shader::new(false);
+        cs.threads = Some([64, 1, 1]);
+        let b = cs.entry;
+        let h_cbv = cs.user_data_handle();
+        cs.user_data = 1;
+        let row = cs.m.i32(0);
+        let loaded = cs.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cs.t.cbuf_ret, 59, &[h_cbv, row]);
+        let idx = cs.m.extract(b, loaded, 0);
+        let _h = cs.heap_handle_with_first_lane(b, idx, false, false, (2, 0x409), true);
+        assert_eq!(cs.flags & flags::WAVE_OPS, 0);
+    }
+
+    #[test]
+    fn coherent_views_sets_globally_coherent_only_on_uav_handles() {
+        let mut s = Shader::new(false);
+        s.coherent_views = true;
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let (_, ops) = recording(|| {
+            let _srv = s.heap_handle_with_first_lane(b, k0, false, false, (11, 0), false);
+            let _uav = s.heap_handle_with_first_lane(b, k0, false, false, (11 | 0x1000, 0), false);
+        });
+        assert!(ops.iter().any(|o| o.contains("0x500b")), "expected coherent UAV bit 0x4000 in {ops:?}");
+        assert!(!ops.iter().any(|o| o.contains("0x400b")), "SRV must not get coherent bit in {ops:?}");
     }
 }
 

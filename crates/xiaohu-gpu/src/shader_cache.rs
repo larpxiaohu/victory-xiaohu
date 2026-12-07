@@ -192,17 +192,72 @@ fn build() -> &'static [u8; 32] {
             ("hw_rt_lift", normalized_bool("XIAOHU_HW_RT_LIFT", "VICTORY_HW_RT_LIFT", true)),
             ("hwrt_min_t", normalized_bool("XIAOHU_HWRT_MIN_T", "VICTORY_HWRT_MIN_T", true)),
             ("bvh_miss", normalized_bool("XIAOHU_BVH_MISS", "VICTORY_BVH_MISS", true)),
+            (
+                "amd_heap_index_split",
+                u8::from(xiaohu_shader::emit::amd_heap_index_split()),
+            ),
+            (
+                "amd_heap_first_lane",
+                u8::from(xiaohu_shader::emit::amd_heap_first_lane()),
+            ),
+            (
+                "amd_coherent_views",
+                u8::from(xiaohu_shader::emit::amd_coherent_views()),
+            ),
+            (
+                "amd_bvh_fences",
+                u8::from(xiaohu_shader::emit::amd_bvh_fences()),
+            ),
+            (
+                "amd_wave32_fallback",
+                u8::from(xiaohu_shader::emit::amd_wave32_fallback()),
+            ),
+            (
+                "amd_wave32_lane_mask",
+                u8::from(xiaohu_shader::emit::amd_wave32_lane_mask()),
+            ),
+            (
+                "amd_loop_exit",
+                u8::from(xiaohu_shader::emit::amd_loop_exit()),
+            ),
+            (
+                "amd_join_edges",
+                u8::from(xiaohu_shader::emit::amd_join_edges()),
+            ),
         ];
         for &(name, val) in norm {
             hash.update(name.as_bytes());
             hash.update(b"=");
             hash.update(&[val, 0]);
         }
+        if let Some(nlq) = xiaohu_shader::emit::amd_no_live_quads_key() {
+            hash.update(b"amd_no_live_quads=");
+            hash.update(nlq.as_bytes());
+            hash.update(&[0]);
+        }
         const NORMALIZED_SWITCHES: &[&str] = &[
             "XIAOHU_HW_RT",
             "XIAOHU_HW_RT_LIFT",
             "XIAOHU_HWRT_MIN_T",
             "XIAOHU_BVH_MISS",
+            "XIAOHU_AMD_BVH_FENCES",
+            "VICTORY_AMD_BVH_FENCES",
+            "XIAOHU_AMD_COHERENT_VIEWS",
+            "VICTORY_AMD_COHERENT_VIEWS",
+            "XIAOHU_AMD_HEAP_FIRST_LANE",
+            "VICTORY_AMD_HEAP_FIRST_LANE",
+            "XIAOHU_AMD_HEAP_INDEX_SPLIT",
+            "VICTORY_AMD_HEAP_INDEX_SPLIT",
+            "XIAOHU_AMD_JOIN_EDGES",
+            "VICTORY_AMD_JOIN_EDGES",
+            "XIAOHU_AMD_LOOP_EXIT",
+            "VICTORY_AMD_LOOP_EXIT",
+            "XIAOHU_AMD_NO_LIVE_QUADS",
+            "VICTORY_AMD_NO_LIVE_QUADS",
+            "XIAOHU_AMD_WAVE32_FALLBACK",
+            "VICTORY_AMD_WAVE32_FALLBACK",
+            "XIAOHU_AMD_WAVE32_LANE_MASK",
+            "VICTORY_AMD_WAVE32_LANE_MASK",
         ];
         // Remaining switches a translation reads.
         for name in xiaohu_shader::SWITCHES {

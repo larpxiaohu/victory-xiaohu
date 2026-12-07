@@ -356,6 +356,7 @@ pub(crate) fn probe_view_limit() {
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
         let fits = |count: u32| {
+            let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateDescriptorHeap);
             // SAFETY: plain heap creation; the heap is released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
                 host.device
@@ -502,6 +503,7 @@ impl HostHeap {
             if !sampler {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
+            let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateDescriptorHeap);
             // SAFETY: plain heap creation.
             let heap = unsafe {
                 host.device
@@ -1646,7 +1648,11 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let kept = make(view, self.cpu(index));
+        let kept = if !self.sampler && sampler_in_views(view, "a slot held by a list") {
+            None
+        } else {
+            make(view, self.cpu(index))
+        };
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
@@ -2258,6 +2264,8 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 event.map(|(kept, _)| (kept, 0))
+            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                None
             } else {
                 let (made, found_buf) = make_with_buffer(&view, self.cpu(index), capture_buffer);
                 prefound = found_buf;
@@ -4063,7 +4071,32 @@ fn constant_view_desc(address: u64, size: u32, gpu: u64) -> D3D12_CONSTANT_BUFFE
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
+/// Guards CBV/SRV/UAV view heaps against stray sampler records left in reused
+/// frame-allocator memory when `XIAOHU_AMD_SAMPLER_GUARD` is active (default ON
+/// on AMD, OFF on NVIDIA/Intel): calling `CreateSampler` into a view heap
+/// corrupts `amdxc64.dll`'s descriptor pointers. Returns `true` when the caller
+/// should emit a null view instead.
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    if !crate::amdgen::amd_sampler_guard() {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(
+            seen,
+            place,
+            "AMD sampler guard: stray sampler record in a view heap replaced with a null view"
+        );
+    }
+    true
+}
+
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateDescriptorView);
     make_with_buffer(view, at, false).0
 }
 

@@ -2319,6 +2319,14 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let (is_amd, device_id) = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .map_or((false, 0), |d| (d.VendorId == 0x1002, d.DeviceId));
+        xiaohu_shader::emit::set_host_is_amd(is_amd);
+        xiaohu_shader::emit::set_host_on_wine(on_wine());
+        crate::amdgen::set_host_device_id(device_id);
+        crate::amdgen::log_amd_switches(is_amd, device_id);
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -9472,6 +9480,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::ExecuteCommandLists);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
@@ -10345,8 +10354,17 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        let _first_frame = (!FIRST_FRAME_PRESENTED.load(Ordering::Relaxed)).then(|| {
+            xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::FirstFramePass)
+        });
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
+        // When AMD compare-split is active, submit `card_before`'s compare list
+        // in its own ExecuteCommandLists call to avoid COPY_DEST -> root SRV
+        // state hazards on AMD RDNA 2.
+        let check_at = crate::amdgen::amd_compare_split()
+            .then(|| card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len()))
+            .flatten();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -10403,6 +10421,14 @@ impl Host {
                     self.behind_fetch();
                     order
                 });
+                // The compare list in a call of its own (`XIAOHU_AMD_COMPARE_SPLIT`).
+                if let Some(at) = check_at
+                    && at > 0
+                    && !ends.contains(&at)
+                {
+                    ends.push(at);
+                    ends.sort_unstable();
+                }
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
@@ -10477,11 +10503,21 @@ impl Host {
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
+        } else if let Some(at) = check_at
+            && at > 0
+        {
+            vec![&lists[..at], &lists[at..]]
         } else {
             vec![&lists[..]]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if let Some(at) = check_at
+            && at > 0
+        {
+            vec![&lists[..at], &lists[at..]]
+        } else {
+            vec![&lists[..]]
+        };
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -15083,7 +15119,11 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                {
+                    let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::Present);
+                    presented(p.swap_chain.Present(0, present_flags()));
+                }
+                FIRST_FRAME_PRESENTED.store(true, Ordering::Relaxed);
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -15923,6 +15963,7 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
+        let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateHeap);
         // SAFETY: plain creation.
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
         let heap = match made.ok().and(heap) {
@@ -15959,6 +16000,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateResource);
         // SAFETY: plain creation in a live heap.
         let made =
             unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
@@ -15971,6 +16013,11 @@ impl Host {
         }
     }
 }
+
+/// Set once the first frame has finished presenting; submissions before then
+/// are tagged `HostCall::FirstFramePass` in the lock-free crash call table.
+static FIRST_FRAME_PRESENTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with

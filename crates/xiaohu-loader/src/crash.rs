@@ -24,7 +24,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -41,21 +41,56 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         std::panic::set_hook(Box::new(move |info| {
             print(info);
             append_to_log(&format!(
-                "xiaohu: panic on thread {:?}: {info}\n{}",
+                "xiaohu: panic on thread {:?}: {info}\n{}{}",
                 std::thread::current().name().unwrap_or("?"),
+                in_flight_block(Some(current_thread_id())),
                 title_output()
             ));
         }));
     }
 }
 
-/// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// Appends a failure that is not an exception (the host GPU's, or a host CRT
+/// `abort()` caught via `SIGABRT`) to the crash log, with any pipelines
+/// currently being made and the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
+    let text = format!(
+        "{text}\n{}{}",
+        in_flight_block(Some(current_thread_id())),
+        title_output()
+    );
     eprint!("{text}");
     append_to_log(&text);
+}
+
+fn current_thread_id() -> u32 {
+    // SAFETY: plain Win32 query of the current thread's numeric ID.
+    unsafe { GetCurrentThreadId() }
+}
+
+/// Lock-free snapshot of every non-empty pipeline/root-signature creation slot
+/// formatted as `  being made: thread <id> [...] (...)` lines, followed by
+/// active host D3D12 call markers (`  calling: thread <id> <Call>`).
+fn in_flight_lines(faulting_thread: Option<u32>) -> Vec<String> {
+    let mut lines = xiaohu_core::pipeline_in_flight::format_crash_lines(
+        &xiaohu_core::pipeline_in_flight::IN_FLIGHT,
+        faulting_thread,
+    );
+    lines.extend(xiaohu_core::host_call::format_crash_lines(faulting_thread));
+    lines
+}
+
+fn in_flight_block(faulting_thread: Option<u32>) -> String {
+    let lines = in_flight_lines(faulting_thread);
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for l in lines {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
 }
 
 fn append_to_log(text: &str) {
@@ -602,6 +637,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    for slot_line in in_flight_lines(Some(current_thread_id())) {
+        line(slot_line);
+    }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
     // at +0x188 to +0x1C8): the words
@@ -852,7 +890,22 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    let rva = address - module as usize;
+    // For frames in our own executable, also report the function's start RVA
+    // and offset within the function from the PE unwind table.
+    let self_mod = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
+    if !self_mod.is_null() && module == self_mod {
+        let mut image = 0u64;
+        // SAFETY: looks up the PE RUNTIME_FUNCTION entry covering `address`.
+        let entry = unsafe { RtlLookupFunctionEntry(address as u64, &mut image, null_mut()) };
+        if !entry.is_null() && image == module as u64 {
+            let begin = unsafe { (*entry).BeginAddress as usize };
+            if rva >= begin {
+                return Some(format!("{name}+{rva:#x} (fn {begin:#x}+{:#x})", rva - begin));
+            }
+        }
+    }
+    Some(format!("{name}+{rva:#x}"))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1016,6 +1069,37 @@ mod handler_record_tests {
         assert_eq!(
             unsafe { handler(&mut pointers) },
             EXCEPTION_CONTINUE_SEARCH
+        );
+    }
+
+    #[test]
+    fn in_flight_block_formats_active_slots_and_clears() {
+        use xiaohu_core::pipeline_in_flight::{IN_FLIGHT, Kind, ShaderRef, Stage, parse_hex16};
+
+        let tid = current_thread_id();
+        let vs = ShaderRef {
+            stage: Stage::Vertex,
+            hash: parse_hex16("1a2b3c4d5e6f7081"),
+            replaced: false,
+        };
+        let ps = ShaderRef {
+            stage: Stage::Pixel,
+            hash: parse_hex16("9a8b7c6d5e4f3021"),
+            replaced: true,
+        };
+        let guard = IN_FLIGHT.enter(tid, Kind::Pipeline, &[vs, ps], 42);
+        let block = in_flight_block(Some(tid));
+        let expected_prefix = format!(
+            "  being made: thread {tid} [vertex 1a2b3c4d5e6f7081, pixel 9a8b7c6d5e4f3021 (replacement)] (faulting, pipelines created: "
+        );
+        assert!(
+            block.starts_with(&expected_prefix),
+            "unexpected crash block: {block:?}"
+        );
+        drop(guard);
+        assert!(
+            !in_flight_block(Some(tid)).contains("1a2b3c4d5e6f7081"),
+            "cleared slot remained in crash block"
         );
     }
 }

@@ -170,10 +170,14 @@ function Get-Median([double[]]$v) {
 }
 
 function Read-LayerNote([string]$Line, $At) {
-    $note = @{ At = $At; Frames = @(); Code = ''; Module = ''; ForeignImage = $false; Summary = '' }
+    $note = @{ At = $At; Frames = @(); Compiling = @(); Calling = @(); Code = ''; Module = ''; ForeignImage = $false; Summary = '' }
     if ($Line -match '^(?:VIctory|xiaohu|Xiaohu): host GPU failure') {
         $note.Summary = $Line
         $note.ForeignImage = $Line -match '(?<![\w.-])victory-image-[0-9a-f]{16}\.dll(?![\w.-])'
+        return $note
+    }
+    if ($Line -match '^host abort \(the process exits with code 3\)') {
+        $note.Summary = 'host abort (exit code 3)'
         return $note
     }
     # locate() reports a bare address when Windows cannot resolve a module.
@@ -191,11 +195,48 @@ function Read-LayerNote([string]$Line, $At) {
 }
 
 function Add-LayerFrame($Note, [string]$Line) {
-    if ($Note.Code -and $Line -match '^\s+#(\d+)\s+(.+?)\+(0x[\da-f]+)\s*$') {
-        $index = $Matches[1]; $leaf = ($Matches[2] -split '[\\/]')[-1]; $offset = $Matches[3]
+    if ($Note.Code -and $Line -match '^\s+#(\d+)\s+(.+?)\+(0x[\da-f]+)(?:\s+\((fn\s+0x[\da-f]+\+0x[\da-f]+)\))?\s*$') {
+        $index = [int]$Matches[1]; $leaf = ($Matches[2] -split '[\\/]')[-1]; $offset = $Matches[3]; $fn = $Matches[4]
         if ($leaf -match $untaggedImage) { $Note.ForeignImage = $true }
-        if ($index -match '^[0-7]$' -and $Note.Frames.Count -lt 8) { $Note.Frames += $leaf + '+' + $offset }
+        if ($index -lt 40 -and $Note.Frames.Count -lt 40) {
+            $frame = $leaf + '+' + $offset
+            if ($fn) { $frame += " ($fn)" }
+            $Note.Frames += $frame
+        }
     }
+}
+
+# Strictly allow-lists "<CallName>[ (faulting)]" from a crash record's `calling:` line.
+function Add-LayerCalling($Note, [string]$Line) {
+    if (-not $Note -or $Note.Calling.Count -ge 16) { return }
+    if ($Line -match '^\s+calling:\s+thread\s+(\d+)\s+(CreatePipelineState|CreateRootSignature|CreateDescriptorHeap|CreateDescriptorView|CreateResource|CreateHeap|ExecuteCommandLists|Present|FirstFramePass)(\s+\(faulting\))?\s*$') {
+        $entry = "thread $($Matches[1]) $($Matches[2])$($Matches[3])"
+        if ($Note.Calling -notcontains $entry) { $Note.Calling += $entry }
+    }
+}
+
+# Strictly allow-lists "<stage> <16-hex-hash> [(replacement|translated)]" from a crash or slow-compile line,
+# so no paths or personal names can ever pass into the report's Compiling: line.
+function Parse-CompilingShaders([string]$Line) {
+    if ($Line -notmatch '\[([^\]]+)\]') { return '' }
+    $items = @()
+    foreach ($part in ($Matches[1] -split ',')) {
+        $p = $part.Trim()
+        if ($p -match '^(vertex|pixel|compute|mesh|geometry|hull|domain|amplification)\s+([0-9a-f]{16})(?:\s+\((replacement|translated)\))?$') {
+            $origin = if ($Matches[3]) { $Matches[3] } else { 'translated' }
+            $items += "$($Matches[1]) $($Matches[2]) ($origin)"
+        }
+    }
+    if (-not $items.Count) { return '' }
+    $text = $items -join ', '
+    if ($Line -match '\(root signature\b') { $text = "root signature: $text" }
+    return $text
+}
+
+function Add-LayerCompiling($Note, [string]$Line) {
+    if (-not $Note -or $Note.Compiling.Count -ge 4) { return }
+    $parsed = Parse-CompilingShaders $Line
+    if ($parsed -and $Note.Compiling -notcontains $parsed) { $Note.Compiling += $parsed }
 }
 
 # Each timestamp introduces exactly one entry, including panics which this report does not use.
@@ -224,11 +265,13 @@ function Find-LayerNote($From, $To, [string]$Path) {
                         if ($stamp -ge $start -and $stamp -le $end) { $at = $stamp }
                     }
                 } elseif ($at) {
-                    if ($line -match '^(?:VIctory|xiaohu|Xiaohu): (unhandled exception|host GPU failure)') {
+                    if ($line -match '^(?:(?:VIctory|xiaohu|Xiaohu): (?:unhandled exception|host GPU failure)|host abort \(the process exits with code 3\))') {
                         $entry = Read-LayerNote $line $at; $last = $entry
                     }
                     $at = $null
                 } elseif ($entry -and $line.StartsWith('  #')) { Add-LayerFrame $entry $line }
+                elseif ($entry -and $line.StartsWith('  being made: ')) { Add-LayerCompiling $entry $line }
+                elseif ($entry -and $line.StartsWith('  calling: ')) { Add-LayerCalling $entry $line }
                 elseif ($line -notmatch '^  (rax |r8 )') { $entry = $null }
             }
             if ($last) { break }
@@ -339,7 +382,7 @@ function Read-RunLog([string]$Path) {
         Adapter = ''; Driver = ''; ExeArg = ''; Lines = 0; InfoLines = 0; WarnLines = 0; LogLevelHint = ''; HeaderAdapter = ''; TextureNoRoom = 0
         Stage = 0; HostCard = ''; Model = ''; Rejected = $false; Closed = $false
         Making = (New-Object Collections.Generic.List[object]); PipelineDiag = @(); PipelineWarnings = [ordered]@{}; Library = ''
-        Layer = $null; Tail = (New-Object 'Collections.Generic.Queue[string]'); Reasons = @(); ExitCode = $null
+        Layer = $null; LastCompiling = ''; Tail = (New-Object 'Collections.Generic.Queue[string]'); Reasons = @(); ExitCode = $null
         # Startup / config
         BuildRev = ''; BuildProfile = ''; StartupConsole = ''; StartupDlssMode = ''; StartupDlssAvail = $null; StartupFgSummary = ''
         StartupDriver = ''; StartupVramMB = 0; StartupDxgiBudgetMB = 0; StartupRamTotalMB = 0; StartupRamAvailMB = 0; StartupCommitMB = 0
@@ -372,7 +415,8 @@ function Read-RunLog([string]$Path) {
         # Flicker trace (VICTORY_FLICKER_TRACE)
         FlickerSeen = $false; FlickerSummaryLast = ''; FlickerTop = @{}
         # Device removed / DRED
-        DeviceRemoved = ''; DredState = ''; DredFault = ''; DredBreadcrumb = ''; LastSubmission = '' }
+        DeviceRemoved = ''; DredState = ''; DredFault = ''; DredBreadcrumb = ''; LastSubmission = ''
+        AmdSwitches = [ordered]@{} }
     $stampRe = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+(\S+?):\s(.*)$'
     $ansi = [regex]'\x1b\[[0-9;]*m'
     # v2.3 host.rs 5-second line: "<fps> fps, ..., <draws> draws/frame, dropped <n> without a host pipeline (<m> being made) and <k> indirect"
@@ -417,13 +461,15 @@ function Read-RunLog([string]$Path) {
         $l = if ($raw.IndexOf([char]27) -ge 0) { $ansi.Replace($raw, '') } else { $raw }
         if ($details) {
             if ($l -match '^# (?:victory|xiaohu|xiaohu) exit code: (-?\d+)$') { $r.ExitCode = $Matches[1]; continue }
-            if ($l -match '^(?:VIctory|xiaohu|Xiaohu): (?:unhandled exception|host GPU failure)') {
+            if ($l -match '^(?:(?:VIctory|xiaohu|Xiaohu): (?:unhandled exception|host GPU failure)|host abort \(the process exits with code 3\))') {
                 $r.Layer = Read-LayerNote $l $r.Last
                 $inBlock = $true
                 continue
             }
             if ($inBlock) {
                 if ($l.StartsWith('  #')) { Add-LayerFrame $r.Layer $l; continue }
+                if ($l.StartsWith('  being made: ')) { Add-LayerCompiling $r.Layer $l; continue }
+                if ($l.StartsWith('  calling: ')) { Add-LayerCalling $r.Layer $l; continue }
                 # Title output can span lines. Resume only when the regular logger or launcher writes again.
                 if (-not $stampRe.IsMatch($l) -and -not $l.StartsWith('# ')) { continue }
                 $inBlock = $false
@@ -496,6 +542,11 @@ function Read-RunLog([string]$Path) {
             elseif ($r.Stage -lt 6 -and $nt -eq 'victory_gpu::queue' -and $msg.StartsWith('frame presented ')) { $r.Stage = 6 }
             elseif ($r.Stage -lt 6 -and ($nt -in @('victory_gpu::draw','victory_gpu::texture','victory_gpu::streamline','victory_gpu::dlss','victory_gpu::dlssfg') -or ($target -eq 'streamline' -and $msg.IndexOf('slEvaluateFeature') -ge 0))) { $r.Stage = 6 }
             elseif ($nt -eq 'victory_hle::modules::lifecycle' -and ($msg.StartsWith('window closed: suspending the title') -or $msg -match 'title: (?:suspending|ending) \(window closed')) { $r.Closed = $true }
+            elseif ($nt -eq 'victory_gpu::amdgen' -and $msg -match 'amd switches: effective settings') {
+                foreach ($am in [regex]::Matches($msg, '\b(heap_index_split|heap_first_lane|no_live_quads|coherent_views|bvh_fences|wave32_fallback|wave32_lane_mask|loop_exit|join_edges|worker_cap|compiler_guard|sampler_guard|compare_split|leave_out|glass_prepass)=([A-Za-z0-9_,]+)')) {
+                    $r.AmdSwitches[$am.Groups[1].Value] = $am.Groups[2].Value
+                }
+            }
         }
         if ($nt -eq 'victory_gpu::pipeline::library' -and $msg -match '^(?:no host pipeline library|host pipeline library (?:loaded|rejected))') {
             $r.Library = $msg
@@ -813,6 +864,12 @@ function Read-RunLog([string]$Path) {
                 $r.CardGfxMs.Add([double]::Parse($cz.Groups[1].Value, $inv))
                 $r.CardCmpMs.Add([double]::Parse($cz.Groups[2].Value, $inv))
             }
+            continue
+        }
+        if ($nt -in @('victory_gpu::pipeline::host', 'victory_gpu::pipeline::make') -and
+            ($msg.StartsWith('pipelines: being made:') -or $msg.StartsWith('pipelines: the first creation on this card:'))) {
+            $parsed = Parse-CompilingShaders $msg
+            if ($parsed) { $r.LastCompiling = $parsed }
             continue
         }
         if ($nt -eq 'victory_gpu::pipeline::make') {
@@ -1267,7 +1324,39 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
     if (-not $layer) { $layer = Find-LayerNote $From $To }
     $hdrSw = Get-HeaderSwitches $Run.Header
     $switches = [ordered]@{}
-    foreach ($name in 'READ_BOUNCE','COMPILER_GUARD','AMD_SIZE_HANDLE','LIST_TWINS_MOVED','DLSS','FRAMEGEN') {
+    $amdMap = [ordered]@{
+        'XIAOHU_AMD_HEAP_INDEX_SPLIT' = 'heap_index_split'
+        'XIAOHU_AMD_HEAP_FIRST_LANE'  = 'heap_first_lane'
+        'XIAOHU_AMD_NO_LIVE_QUADS'    = 'no_live_quads'
+        'XIAOHU_AMD_COHERENT_VIEWS'   = 'coherent_views'
+        'XIAOHU_AMD_BVH_FENCES'       = 'bvh_fences'
+        'XIAOHU_AMD_WAVE32_FALLBACK'  = 'wave32_fallback'
+        'XIAOHU_AMD_WAVE32_LANE_MASK' = 'wave32_lane_mask'
+        'XIAOHU_AMD_LOOP_EXIT'        = 'loop_exit'
+        'XIAOHU_AMD_JOIN_EDGES'       = 'join_edges'
+        'XIAOHU_AMD_WORKER_CAP'       = 'worker_cap'
+        'XIAOHU_AMD_COMPILER_GUARD'   = 'compiler_guard'
+        'XIAOHU_AMD_SAMPLER_GUARD'    = 'sampler_guard'
+        'XIAOHU_AMD_COMPARE_SPLIT'    = 'compare_split'
+        'XIAOHU_AMD_LEAVE_OUT'        = 'leave_out'
+        'XIAOHU_AMD_GLASS_PREPASS'    = 'glass_prepass'
+    }
+    foreach ($entry in $amdMap.GetEnumerator()) {
+        $key = $entry.Key; $field = $entry.Value
+        $vKey = $key -replace '^XIAOHU_', 'VICTORY_'
+        if ($Run.AmdSwitches -and $Run.AmdSwitches.Contains($field)) {
+            $rawVal = $Run.AmdSwitches[$field]
+            $switches[$key] = if ($rawVal -eq '1') { 'on' } elseif ($rawVal -eq '0') { 'off' } else { $rawVal }
+        } elseif ($hdrSw.Contains($key)) {
+            $switches[$key] = $hdrSw[$key]
+        } elseif ($hdrSw.Contains($vKey)) {
+            $switches[$key] = $hdrSw[$vKey]
+        } else {
+            $switches[$key] = 'unset'
+        }
+        if ($switches[$key] -match '[\\/]') { $switches[$key] = '<path>' }
+    }
+    foreach ($name in 'DLSS','FRAMEGEN') {
         $key = 'VICTORY_' + $name
         $switches[$key] = if ($hdrSw.Contains($key)) { $hdrSw[$key] } else { 'unset' }
         if ($switches[$key] -match '[\\/]') { $switches[$key] = '<path>' }
@@ -1276,6 +1365,11 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
     if ($layer) {
         "Layer:     $($layer.Summary)"
         if ($layer.Frames.Count) { 'Frames:    ' + ($layer.Frames -join ' < ') }
+        if ($layer.Compiling.Count) { 'Compiling: ' + ($layer.Compiling -join '; ') }
+        elseif ($Run.LastCompiling) { "Compiling: $($Run.LastCompiling) (last logged)" }
+        if ($layer.Calling.Count) { 'Calling:   ' + ($layer.Calling -join '; ') }
+    } elseif ($Run.LastCompiling -and ($Crash.Records.Count -or $Run.ExitCode -in @('-1073740791', '3', '-1073741819'))) {
+        "Compiling: $($Run.LastCompiling) (last logged)"
     }
     if ($Run.DeviceRemoved -or $Run.DredState -or $Run.DredFault -or $Run.DredBreadcrumb) {
         $gpuParts = @()
@@ -1366,7 +1460,7 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
             if ($fault.Offset -match '^0x0*2219650$' -and $Run.Header -match '^# console=series-s\b' -and $Run.Stage -eq 6 -and -not $Run.World) {
                 'Series S with DLAA (fixed in v1.9.17; on older versions put VICTORY_MENU_DLSS=quality in victory-settings.txt)'
             } elseif ($fault.Offset -notmatch '^0x0*22106e0$') { 'the game stopped at an early breakpoint (cause unknown)' }
-            elseif ($switches.VICTORY_READ_BOUNCE -eq '1') { 'the game stopped at its own start-up check within seconds although the read bounce was on' }
+            elseif ($hdrSw['VICTORY_READ_BOUNCE'] -eq '1') { 'the game stopped at its own start-up check within seconds although the read bounce was on' }
             else { 'the game stopped at its own start-up check within seconds (known on Windows 10: one large file read comes back wrong; from v1.9.14 the launcher sets VICTORY_READ_BOUNCE=1 on Windows 10 against it)' }
         }
         elseif ($fault -and $fault.Module -eq 'amdxc64.dll') { "the shader compiler of the card's driver crashed ($($fault.Module))" }
@@ -1834,7 +1928,7 @@ function Invoke-Report {
     $lines = @(Get-ReportLines $path "$game" | ForEach-Object {
             $p = Protect-Text $_ $ctx
             if ($p -match '^(Tail: |Launcher: |Library: |Pipeline warning: |Pipeline detail: )' -and $p.Length -gt 160) { $p.Substring(0,157) + '...' }
-            elseif ($p -match '^(GPU fault: |Config: |Hitches: |FrameWait: )' -and $p.Length -gt 240) { $p.Substring(0,237) + '...' }
+            elseif ($p -match '^(GPU fault: |Config: |Hitches: |FrameWait: |Compiling: |Calling: )' -and $p.Length -gt 240) { $p.Substring(0,237) + '...' }
             elseif ($p -and $p.StartsWith('           ') -and $p.Length -gt 120) { $p.Substring(0, 117) + '...' } else { $p }
         } | Where-Object { $null -ne $_ } | Select-Object -First 70)
     $lines | ForEach-Object { Write-Host $_ }
@@ -1995,11 +2089,12 @@ function Invoke-SelfTest {
         [IO.File]::WriteAllLines($logPath, ($opening + 'VIctory: host GPU failure: earlier' + $before + $block))
         $run = Read-RunLog $logPath
         $lines = @(Get-FailureLines $run $none 'release' '' | ForEach-Object { Protect-Text $_ $ctx })
-        $frames = (0..7 | ForEach-Object { "frame$_.dll+0xabc" }) -join ' < '
+        $frames = (0..9 | ForEach-Object { "frame$_.dll+0xabc" }) -join ' < '
         if ($lines -notcontains "Frames:    $frames" -or $lines -notcontains "Layer:     0x80000003 at $image+0x123 [read C:\<path>]") { throw 'exception, frames or private detail' }
-        if (($lines -join ' ') -match 'Private Example|hidden.bin|frame8|title text|continuation|rax|0x222|Synthetic Folder|earlier') { throw 'unexpected crash-block content' }
+        if (($lines -join ' ') -match 'Private Example|hidden.bin|title text|continuation|rax|0x222|Synthetic Folder|earlier') { throw 'unexpected crash-block content' }
         if ((@($lines -like 'Tail:*') -join '|') -ne (($before | ForEach-Object { "Tail: $_" }) -join '|')) { throw 'tail before crash block' }
-        if ($lines -notcontains 'Switches: VICTORY_READ_BOUNCE=unset VICTORY_COMPILER_GUARD=unset VICTORY_AMD_SIZE_HANDLE=unset VICTORY_LIST_TWINS_MOVED=unset VICTORY_DLSS=1 VICTORY_FRAMEGEN=0') { throw 'run switches mismatch' }
+        $swLine = @($lines -like 'Switches: *') | Select-Object -First 1
+        if (-not $swLine -or $swLine -notlike '*XIAOHU_AMD_HEAP_INDEX_SPLIT=unset*VICTORY_DLSS=1 VICTORY_FRAMEGEN=0*') { throw "run switches mismatch: $swLine" }
         $neutral = 'Verdict:   the game stopped at an early breakpoint (cause unknown)'
         if ($lines -notcontains $neutral) { throw 'unknown offset verdict' }
         $run.Layer = Read-LayerNote ($head.Replace('+0x123','+0x2219650')) $run.Layer.At
@@ -2052,6 +2147,69 @@ function Invoke-SelfTest {
             [IO.File]::WriteAllLines($history, @('unix time 1800000000, process 2') + $block)
             $note = Find-LayerNote $epoch $epoch
             if ($note.At -ne $epoch -or ($note.Frames -join ' < ') -ne $frames) { throw 'history frames or inclusive lower bound' }
+
+            # Shader-in-flight crash record: Compiling: appears right after Frames:, from both run log and crashes.log,
+            # and rejects any path/name injected into a being-made line.
+            $amdHead = 'xiaohu: unhandled exception 0xc0000005 at amdxc64.dll+0x861b9f (read 0x8: nothing mapped there)'
+            $amdBlock = @(
+                $amdHead,
+                '  rax 0x0',
+                '  r8 0x0',
+                '  #0  amdxc64.dll+0x861b9f',
+                '  #1  amdxc64.dll+0x861c10',
+                '  being made: thread 4216 [vertex 1a2b3c4d5e6f7081, pixel 9a8b7c6d5e4f3021 (replacement)] (faulting, pipelines created: 17)',
+                '  being made: thread 4220 [compute 191ecaed66eea3b1 (replacement)] (pipelines created: 17)',
+                '  being made: thread 9999 [C:\Users\Private Example\bad.dxil] (pipelines created: 17)',
+                '  title said: private title text'
+            )
+            $wantCompiling = 'Compiling: vertex 1a2b3c4d5e6f7081 (translated), pixel 9a8b7c6d5e4f3021 (replacement); compute 191ecaed66eea3b1 (replacement)'
+            [IO.File]::WriteAllLines($logPath, ($opening + $amdBlock))
+            $amdRun = Read-RunLog $logPath
+            $amdLines = @(Get-FailureLines $amdRun $none 'release' '' | ForEach-Object { Protect-Text $_ $ctx })
+            $fi = [array]::IndexOf($amdLines, 'Frames:    amdxc64.dll+0x861b9f < amdxc64.dll+0x861c10')
+            $ci = [array]::IndexOf($amdLines, $wantCompiling)
+            if ($fi -lt 0 -or $ci -ne ($fi + 1)) { throw 'Compiling line missing or not immediately after Frames' }
+            if (($amdLines -join ' ') -match 'Private Example|bad\.dxil') { throw 'private path leaked via Compiling line' }
+
+            [IO.File]::WriteAllLines($history, @('unix time 1800000000, process 9') + $amdBlock)
+            $histNote = Find-LayerNote $epoch $epoch
+            if (-not $histNote -or ($histNote.Compiling -join '; ') -ne $wantCompiling.Substring(11)) { throw 'history Compiling line mismatch' }
+
+            # Abort / fail-fast (0xC0000409) fallback: no Layer: block, shader captured from first-creation log line.
+            $intelRows = @(
+                $header,
+                "$(& $st 1)  INFO xiaohu_gpu::pipeline::host: pipelines: the first creation on this card: thread 100 [compute 191ecaed66eea3b1 (replacement)]",
+                '# victory exit code: -1073740791'
+            )
+            [IO.File]::WriteAllLines($logPath, $intelRows)
+            $intelRun = Read-RunLog $logPath
+            $intelApp = Read-CrashRecord 'Application Error' '<Event><EventData><Data Name="AppName">victory.exe</Data><Data Name="ModuleName">igc-default64.dll</Data><Data Name="ExceptionCode">c0000409</Data><Data Name="FaultingOffset">00001234</Data></EventData></Event>'
+            $intelLines = @(Get-FailureLines $intelRun @{Records=@($intelApp)} 'release' '' | ForEach-Object { Protect-Text $_ $ctx })
+            if ($intelLines -notcontains 'Compiling: compute 191ecaed66eea3b1 (replacement) (last logged)') { throw 'abort fallback Compiling line missing' }
+
+            # Extended AMD diagnostics: Calling: line, >8 frames with victory.exe (fn ...) offset, and AMD Switches on/off.
+            $extRows = @(
+                $header,
+                "$(& $st 1)  INFO xiaohu_gpu::amdgen: is_amd=true device_id=0x7590 amd_gen=`"RDNA4`" heap_index_split=1 heap_first_lane=1 no_live_quads=1 coherent_views=1 bvh_fences=1 wave32_fallback=1 wave32_lane_mask=1 loop_exit=1 join_edges=1 worker_cap=1 compiler_guard=1 sampler_guard=1 compare_split=1 leave_out=1 glass_prepass=0 amd switches: effective settings",
+                $amdHead,
+                '  rax 0x0',
+                '  r8 0x0'
+            ) + (0..9 | ForEach-Object { "  #$_  amdxc64.dll+0x$(($_ + 1) * 100)" }) + @(
+                '  #10 victory.exe+0x12345 (fn 0x12300+0x45)',
+                '  being made: thread 4216 [compute 191ecaed66eea3b1 (translated)] (faulting, pipelines created: 5)',
+                '  calling: thread 4216 CreatePipelineState (faulting)',
+                '  calling: thread 4220 ExecuteCommandLists',
+                '  calling: thread 9999 C:\Users\Private\bad'
+            )
+            [IO.File]::WriteAllLines($logPath, $extRows)
+            $extRun = Read-RunLog $logPath
+            $extLines = @(Get-FailureLines $extRun $none 'release' '' | ForEach-Object { Protect-Text $_ $ctx })
+            $extFramesLine = $extLines | Where-Object { $_.StartsWith('Frames:    ') } | Select-Object -First 1
+            if (-not $extFramesLine -or $extFramesLine -notlike '*victory.exe+0x12345 (fn 0x12300+0x45)*') { throw "Frames line truncated or missing fn offset: $extFramesLine" }
+            if ($extLines -notcontains 'Calling:   thread 4216 CreatePipelineState (faulting); thread 4220 ExecuteCommandLists') { throw "Calling line mismatch: $($extLines -join ' | ')" }
+            $extSwLine = $extLines | Where-Object { $_.StartsWith('Switches: ') } | Select-Object -First 1
+            if ($extSwLine -notlike '*XIAOHU_AMD_HEAP_INDEX_SPLIT=on*XIAOHU_AMD_COMPILER_GUARD=on*XIAOHU_AMD_GLASS_PREPASS=off*') { throw "AMD Switches line mismatch: $extSwLine" }
+            if (($extLines -join ' ') -match 'Private\\bad') { throw 'private path leaked via Calling line' }
         } finally { $env:VICTORY_HOME = $savedHome }
         $window = & {
             $runEnd = $t.AddMinutes(5); $followingRun = $runEnd.AddMinutes(1)

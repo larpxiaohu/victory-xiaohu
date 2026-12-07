@@ -233,6 +233,288 @@ pub(crate) fn env_var_os(xiaohu: &str, victory: &str) -> Option<std::ffi::OsStri
     std::env::var_os(xiaohu).or_else(|| std::env::var_os(victory))
 }
 
+/// Whether the host GPU adapter is an AMD Radeon GPU (`VendorId == 0x1002`),
+/// reported by the GPU host once the D3D12 device is created.
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the process is running under Wine/Proton, reported by the GPU host.
+static HOST_ON_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the active host GPU is AMD (called once by `xiaohu-gpu`
+/// during device creation, before shader translation or cache keying).
+pub fn set_host_is_amd(is_amd: bool) {
+    HOST_IS_AMD.store(is_amd, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether the active host GPU is AMD.
+pub fn host_is_amd() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records whether the active host is running under Wine/Proton.
+pub fn set_host_on_wine(on_wine: bool) {
+    HOST_ON_WINE.store(on_wine, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether the active host is running under Wine/Proton.
+pub fn host_on_wine() -> bool {
+    HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Parses an AMD-only boolean switch (`XIAOHU_AMD_*` / `VICTORY_AMD_*`).
+/// Explicit `1`/`true`/`on`/`yes` forces the workaround on even on non-AMD
+/// cards (for testing); explicit `0`/`false`/`off`/`no` disables it even on
+/// AMD; unset follows `host_is_amd()` (and `!host_on_wine()` when
+/// `windows_only` is true).
+pub(crate) fn parse_amd_bool(value: Option<&str>, windows_only: bool) -> bool {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => host_is_amd() && (!windows_only || !host_on_wine()),
+    }
+}
+
+/// Keeps the SSA index of a non-uniform `createHandleFromHeap` call (such as
+/// `size_view_handle` for `getDimensions`) apart from an equal uniform heap
+/// handle index during bitcode optimisation (`opt::Module::merge`).
+///
+/// On Windows AMD RDNA 3/4 (`amdxc64.dll`), merging the two index values so
+/// that a uniform handle and a non-uniform size-query handle share the same
+/// index SSA value triggers an access violation (`0xC0000005`, read `0x8` at
+/// `amdxc64.dll+0x861b9f`) during pipeline compilation.
+///
+/// Default: ON on AMD hosts, OFF on NVIDIA/Intel. Override with
+/// `XIAOHU_AMD_HEAP_INDEX_SPLIT=0|1` (or `VICTORY_AMD_HEAP_INDEX_SPLIT`).
+pub fn amd_heap_index_split() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_HEAP_INDEX_SPLIT.get() {
+        return v;
+    }
+    let raw = env_var_os("XIAOHU_AMD_HEAP_INDEX_SPLIT", "VICTORY_AMD_HEAP_INDEX_SPLIT");
+    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+}
+
+/// Default pixel shaders translated without live-quad helper continuation on
+/// Windows AMD: the three pixel programs named in AMD RDNA 2/3/4 device-removed
+/// (`0x887A0006`) reports. Using this targeted set by default avoids multi-hour
+/// first-start compilation while keeping `XIAOHU_AMD_NO_LIVE_QUADS=all` or a
+/// custom hash list available.
+pub const DEFAULT_AMD_NO_LIVE_QUADS_HASHES: &[u64] = &[
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// Selection for `XIAOHU_AMD_NO_LIVE_QUADS` (pixel shaders whose killed lanes
+/// leave at the kill instead of continuing with their quad).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoLiveQuads {
+    /// Follow host: default 3-shader list on Windows AMD, none elsewhere.
+    ByHost,
+    /// Disabled on every host.
+    None,
+    /// The default 3-shader list on every host (e.g. `=1` / `=on` / `=default`).
+    DefaultList,
+    /// Every pixel shader with live-quad sources (`=all` / `=true` / `=yes`).
+    All,
+    /// Sorted, deduplicated list of 64-bit shader hashes.
+    Named(Vec<u64>),
+}
+
+impl NoLiveQuads {
+    pub fn takes(&self, is_windows_amd: bool, hash: u64) -> bool {
+        match self {
+            NoLiveQuads::ByHost => is_windows_amd && DEFAULT_AMD_NO_LIVE_QUADS_HASHES.contains(&hash),
+            NoLiveQuads::None => false,
+            NoLiveQuads::DefaultList => DEFAULT_AMD_NO_LIVE_QUADS_HASHES.contains(&hash),
+            NoLiveQuads::All => true,
+            NoLiveQuads::Named(list) => list.binary_search(&hash).is_ok(),
+        }
+    }
+
+    /// Canonical cache key string, or `None` when no program is affected on
+    /// this host (so non-AMD hosts keep identical keys).
+    pub fn cache_key(&self, is_windows_amd: bool) -> Option<String> {
+        let format_list = |hashes: &[u64]| -> String {
+            let mut sorted = hashes.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            sorted
+                .into_iter()
+                .map(|h| format!("{h:016x}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match self {
+            NoLiveQuads::ByHost if is_windows_amd => Some(format_list(DEFAULT_AMD_NO_LIVE_QUADS_HASHES)),
+            NoLiveQuads::ByHost | NoLiveQuads::None => None,
+            NoLiveQuads::DefaultList => Some(format_list(DEFAULT_AMD_NO_LIVE_QUADS_HASHES)),
+            NoLiveQuads::All => Some("all".to_string()),
+            NoLiveQuads::Named(list) if !list.is_empty() => Some(format_list(list)),
+            NoLiveQuads::Named(_) => None,
+        }
+    }
+}
+
+/// Parses `XIAOHU_AMD_NO_LIVE_QUADS` (or `VICTORY_AMD_NO_LIVE_QUADS`).
+pub fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return NoLiveQuads::ByHost;
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "off" | "none" | "false" | "no" => return NoLiveQuads::None,
+        "1" | "on" | "default" => return NoLiveQuads::DefaultList,
+        "all" | "true" | "yes" => return NoLiveQuads::All,
+        _ => {}
+    }
+    let mut hashes = Vec::new();
+    let mut saw_any = false;
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        let t_low = token.to_ascii_lowercase();
+        if matches!(t_low.as_str(), "all" | "true" | "yes") {
+            return NoLiveQuads::All;
+        }
+        if t_low == "default" {
+            hashes.extend_from_slice(DEFAULT_AMD_NO_LIVE_QUADS_HASHES);
+            continue;
+        }
+        let hex = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if hex.len() != 16 {
+            return NoLiveQuads::ByHost;
+        }
+        let Ok(h) = u64::from_str_radix(hex, 16) else {
+            return NoLiveQuads::ByHost;
+        };
+        hashes.push(h);
+    }
+    if !saw_any || hashes.is_empty() {
+        return NoLiveQuads::ByHost;
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    NoLiveQuads::Named(hashes)
+}
+
+/// Active `XIAOHU_AMD_NO_LIVE_QUADS` selection.
+pub fn amd_no_live_quads() -> NoLiveQuads {
+    let raw = env_var_os("XIAOHU_AMD_NO_LIVE_QUADS", "VICTORY_AMD_NO_LIVE_QUADS");
+    parse_no_live_quads(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+}
+
+/// Canonical cache key for `XIAOHU_AMD_NO_LIVE_QUADS` on the active host.
+pub fn amd_no_live_quads_key() -> Option<String> {
+    amd_no_live_quads().cache_key(host_is_amd() && !host_on_wine())
+}
+
+/// Whether pixel-shader `heap_handle` calls without `NonUniformResourceIndex`
+/// scalarize non-constant indices with `dx.op.waveReadLaneFirst.i32` before
+/// the heap clamp. Default: ON on Windows AMD, OFF on NVIDIA/Intel/Wine.
+/// Override: `XIAOHU_AMD_HEAP_FIRST_LANE=0|1`.
+pub fn amd_heap_first_lane() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_HEAP_FIRST_LANE.get() {
+        return v;
+    }
+    let raw = env_var_os("XIAOHU_AMD_HEAP_FIRST_LANE", "VICTORY_AMD_HEAP_FIRST_LANE");
+    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), true)
+}
+
+/// Whether compute shaders that write UAVs, read views, and execute `s_barrier`
+/// mark UAV handles globally coherent on AMD WGP architectures (fixes facial
+/// animation tearing across CUs). Default: ON on AMD, OFF on NVIDIA/Intel.
+/// Override: `XIAOHU_AMD_COHERENT_VIEWS=0|1`.
+pub fn amd_coherent_views() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_COHERENT_VIEWS.get() {
+        return v;
+    }
+    let raw = env_var_os("XIAOHU_AMD_COHERENT_VIEWS", "VICTORY_AMD_COHERENT_VIEWS");
+    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+}
+
+/// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
+/// memory fence (`dx.op.barrier(2)`) on AMD GPUs. Default: ON on AMD, OFF on
+/// NVIDIA/Intel. Override: `XIAOHU_AMD_BVH_FENCES=0|1`.
+pub fn amd_bvh_fences() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_BVH_FENCES.get() {
+        return v;
+    }
+    let raw = env_var_os("XIAOHU_AMD_BVH_FENCES", "VICTORY_AMD_BVH_FENCES");
+    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+}
+
+/// Whether wave64 compute shaders that fail to translate for 64-lane hosts on
+/// AMD retry without early-outs/skips and then with 32-lane lowering forms.
+/// Default: ON on AMD, OFF on NVIDIA/Intel. Override: `XIAOHU_AMD_WAVE32_FALLBACK=0|1`.
+pub fn amd_wave32_fallback() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_WAVE32_FALLBACK.get() {
+        return v;
+    }
+    let raw = env_var_os("XIAOHU_AMD_WAVE32_FALLBACK", "VICTORY_AMD_WAVE32_FALLBACK");
+    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+}
+
+/// Whether wave32 pixel/vertex shaders mask `v_mbcnt_*` all-lanes lane indices
+/// to `0..31` on 64-lane hosts. Default: ON on AMD, OFF on NVIDIA/Intel.
+/// Override: `XIAOHU_AMD_WAVE32_LANE_MASK=0|1`.
+pub fn amd_wave32_lane_mask() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_WAVE32_LANE_MASK.get() {
+        return v;
+    }
+    let raw = env_var_os("XIAOHU_AMD_WAVE32_LANE_MASK", "VICTORY_AMD_WAVE32_LANE_MASK");
+    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+}
+
+/// Whether a counted loop whose back edge is a latch block of its own folds
+/// its iteration-limit check into the preceding branch and leaves via the
+/// loop's normal exit instead of an abort return (reduces AMD VGPR pressure).
+/// Default: ON on Windows AMD, OFF on NVIDIA/Intel/Wine.
+/// Override: `XIAOHU_AMD_LOOP_EXIT=0|1`.
+pub fn amd_loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_LOOP_EXIT.get() {
+        return v;
+    }
+    let raw = env_var_os("XIAOHU_AMD_LOOP_EXIT", "VICTORY_AMD_LOOP_EXIT");
+    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), true)
+}
+
+/// Whether empty forward edge blocks are removed before `single_latches` so
+/// loops whose exits all reach one join share a single exit block (reduces AMD
+/// VGPR pressure). Default: ON on Windows AMD, OFF on NVIDIA/Intel/Wine.
+/// Override: `XIAOHU_AMD_JOIN_EDGES=0|1`.
+pub fn amd_join_edges() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_AMD_JOIN_EDGES.get() {
+        return v;
+    }
+    let raw = env_var_os("XIAOHU_AMD_JOIN_EDGES", "VICTORY_AMD_JOIN_EDGES");
+    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), true)
+}
+
+#[cfg(test)]
+pub(crate) fn with_amd_heap_index_split<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_AMD_HEAP_INDEX_SPLIT.set(self.0);
+        }
+    }
+    let _guard = Guard(TEST_AMD_HEAP_INDEX_SPLIT.replace(Some(on)));
+    f()
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`hw_rt`], for its thread only.
@@ -241,6 +523,22 @@ thread_local! {
     pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`nan_scrub`], for its thread only.
     pub(crate) static TEST_NAN_SCRUB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_heap_index_split`], for its thread only.
+    pub(crate) static TEST_AMD_HEAP_INDEX_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_heap_first_lane`], for its thread only.
+    pub(crate) static TEST_AMD_HEAP_FIRST_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_coherent_views`], for its thread only.
+    pub(crate) static TEST_AMD_COHERENT_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_bvh_fences`], for its thread only.
+    pub(crate) static TEST_AMD_BVH_FENCES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_wave32_fallback`], for its thread only.
+    pub(crate) static TEST_AMD_WAVE32_FALLBACK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_wave32_lane_mask`], for its thread only.
+    pub(crate) static TEST_AMD_WAVE32_LANE_MASK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_loop_exit`], for its thread only.
+    pub(crate) static TEST_AMD_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`amd_join_edges`], for its thread only.
+    pub(crate) static TEST_AMD_JOIN_EDGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -488,6 +786,23 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_for_host(container);
+    // On AMD hosts whose widest waves are 64 lanes, RDNA also runs 32-lane waves:
+    // a compute program that does not translate for 64 lanes is tried once more
+    // with the 32-lane forms when `amd_wave32_fallback` is enabled.
+    if matches!(first, Err(ShaderError::Unsupported { .. }))
+        && amd_wave32_fallback()
+        && lower::host_runs_wave64()
+        && !host_uses_wave32()
+        && let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container))
+    {
+        return Ok(shader);
+    }
+    first
+}
+
+/// [`translate`] using the active host's wave size (or forced 32-lane forms).
+fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = xiaohu_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
@@ -591,6 +906,11 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    if amd_no_live_quads().takes(host_is_amd() && !host_on_wine(), by_hash::hash(c))
+        && !structure::live_quad_sources(p).is_empty()
+    {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -763,6 +1083,32 @@ fn emit_forms(
     }
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    // On AMD 64-lane hosts, a console wave64 compute program refused where not
+    // every lane runs tries once more without its early-outs and skips before
+    // falling back to 32-lane forms.
+    if amd_wave32_fallback()
+        && !host_uses_wave32()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+    {
+        for form in [
+            ir::without_early_outs(p),
+            ir::without_skips(p, false),
+            ir::without_skips(p, true),
+        ] {
+            let Some(p) = form else { continue };
+            let Ok(st) = structure::structure(&p) else { continue };
+            let Ok(io) = io::raise(&p, native) else { continue };
+            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else {
+                continue;
+            };
+            let again = emit_program(c, native, &p, &st, &io, &res);
+            if let Ok((shader, wave, _)) = again {
+                return Ok((shader, wave));
+            }
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -1685,5 +2031,57 @@ mod tests {
         assert_eq!(HW_RT_LIFT_OVERRIDE.get(), None, "guard restores override on panic");
         assert!(hw_rt_lift(), "TEST_HW_RT_LIFT restored after panic");
         TEST_HW_RT_LIFT.set(prev_test);
+    }
+
+    #[test]
+    fn amd_no_live_quads_parsing_and_cache_key() {
+        let known = DEFAULT_AMD_NO_LIVE_QUADS_HASHES[0];
+        let other = 0x1111_2222_3333_4444u64;
+
+        let by_host = parse_no_live_quads(None);
+        assert_eq!(by_host, NoLiveQuads::ByHost);
+        assert!(by_host.takes(true, known));
+        assert!(!by_host.takes(true, other));
+        assert!(!by_host.takes(false, known));
+        assert_eq!(by_host.cache_key(false), None);
+        assert!(by_host.cache_key(true).is_some());
+
+        let forced_default = parse_no_live_quads(Some("1"));
+        assert_eq!(forced_default, NoLiveQuads::DefaultList);
+        assert!(forced_default.takes(false, known));
+        assert!(!forced_default.takes(false, other));
+        assert_eq!(forced_default.cache_key(false), by_host.cache_key(true));
+
+        let off = parse_no_live_quads(Some("0"));
+        assert_eq!(off, NoLiveQuads::None);
+        assert!(!off.takes(true, known));
+        assert_eq!(off.cache_key(true), None);
+
+        let all = parse_no_live_quads(Some("all"));
+        assert_eq!(all, NoLiveQuads::All);
+        assert!(all.takes(false, other));
+        assert_eq!(all.cache_key(false).as_deref(), Some("all"));
+
+        let list = parse_no_live_quads(Some("0xC10E7D95D8266D2A, 43fc2af1f70920f1"));
+        assert!(list.takes(false, 0xc10e_7d95_d826_6d2a));
+        assert!(list.takes(false, 0x43fc_2af1_f709_20f1));
+        assert!(!list.takes(false, other));
+        assert_eq!(
+            list.cache_key(false).as_deref(),
+            Some("43fc2af1f70920f1,c10e7d95d8266d2a")
+        );
+    }
+
+    #[test]
+    fn non_amd_host_disables_every_amd_shader_switch_by_default() {
+        // Without explicit XIAOHU_AMD_* overrides, a non-AMD host must have every
+        // AMD shader workaround off so NVIDIA/Intel translated DXIL is identical.
+        assert!(!parse_amd_bool(None, false) || host_is_amd());
+        assert!(!parse_amd_bool(None, true) || (host_is_amd() && !host_on_wine()));
+        assert!(parse_amd_bool(Some("1"), false));
+        assert!(parse_amd_bool(Some("1"), true));
+        assert!(!parse_amd_bool(Some("0"), false));
+        assert!(!parse_amd_bool(Some("0"), true));
+        assert_eq!(parse_no_live_quads(None).cache_key(false), None);
     }
 }

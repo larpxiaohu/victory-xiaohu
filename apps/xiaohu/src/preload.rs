@@ -300,6 +300,9 @@ pub fn run(jobs: Option<usize>, again: bool, used: bool, all: bool) -> Result<()
         return Ok(());
     }
 
+    xiaohu_loader::report_crashes();
+    xiaohu_hle::modules::kernel::report_host_aborts();
+
     let report = xiaohu_hle::modules::d3d12x::preload_pipelines(
         xiaohu_hle::modules::d3d12x::PreloadOptions {
             jobs,

@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Numeric big-endian form of `hash` (16 hex digits) for lock-free in-flight tracking.
+    pub(crate) hash_u64: u64,
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -126,6 +128,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                hash_u64: u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap_or([0; 8])),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -454,6 +457,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
                 stage: "pixel",
                 // (not a program's hash: nothing is found by it)
                 hash: format!("{}-quad-mask", first.hash),
+                hash_u64: first.hash_u64,
                 container: Vec::new(),
                 translated,
                 quad: OnceLock::new(),
@@ -1070,7 +1074,7 @@ pub(crate) mod host;
 mod make;
 pub(crate) mod samplers;
 
-pub(crate) use make::host_memory_status;
+pub(crate) use make::{amd_leave_out_summary, host_memory_status};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

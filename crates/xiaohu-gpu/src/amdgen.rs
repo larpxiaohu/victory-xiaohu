@@ -1,0 +1,177 @@
+//! AMD Radeon generation detection by PCI device ID and AMD-only runtime
+//! workaround switches (`XIAOHU_AMD_*` / `VICTORY_AMD_*`).
+//!
+//! Every workaround switch here defaults to ON only on AMD adapters
+//! (`VendorId == 0x1002`), and OFF on NVIDIA/Intel so non-AMD hosts stay
+//! completely unchanged. Setting `XIAOHU_AMD_<NAME>=0` disables a single fix on
+//! AMD; setting `=1` forces it on a non-AMD host for testing.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Discrete AMD Radeon Navi generation, identified by PCI device ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AmdGen {
+    Rdna1,
+    Rdna2,
+    Rdna3,
+    Rdna4,
+}
+
+impl AmdGen {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            AmdGen::Rdna1 => "RDNA1",
+            AmdGen::Rdna2 => "RDNA2",
+            AmdGen::Rdna3 => "RDNA3",
+            AmdGen::Rdna4 => "RDNA4",
+        }
+    }
+}
+
+/// Identifies the discrete Navi generation from the adapter's PCI `DeviceId`.
+pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
+    match device_id {
+        // Navi 10 / 12 / 14 (RX 5000)
+        0x7310..=0x737f => Some(AmdGen::Rdna1),
+        // Navi 21 / 22 / 23 / 24 (RX 6000)
+        0x73a0..=0x73ff | 0x7420..=0x743f => Some(AmdGen::Rdna2),
+        // Navi 31 / 32 / 33 (RX 7000)
+        0x7440..=0x749f => Some(AmdGen::Rdna3),
+        // Navi 48 (0x7550: RX 9070 / 9070 XT), Navi 44 (0x7590: RX 9060 XT)
+        0x7500..=0x75ff => Some(AmdGen::Rdna4),
+        _ => None,
+    }
+}
+
+static HOST_DEVICE_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Records the active GPU's PCI `DeviceId` during host device creation.
+pub(crate) fn set_host_device_id(device_id: u32) {
+    HOST_DEVICE_ID.store(device_id, Ordering::Relaxed);
+}
+
+/// Returns the active GPU's PCI `DeviceId` (0 if not yet initialized).
+pub(crate) fn host_device_id() -> u32 {
+    HOST_DEVICE_ID.load(Ordering::Relaxed)
+}
+
+/// Returns whether the active host is an AMD Radeon RX 9000 (RDNA 4) GPU.
+pub(crate) fn is_host_amd_rx9000() -> bool {
+    xiaohu_shader::emit::host_is_amd() && generation(host_device_id()) == Some(AmdGen::Rdna4)
+}
+
+/// Parses an AMD-only runtime boolean switch (`XIAOHU_AMD_*` / `VICTORY_AMD_*`).
+pub(crate) fn parse_amd_bool(xiaohu: &str, victory: &str, is_amd: bool) -> bool {
+    let raw = std::env::var(xiaohu)
+        .ok()
+        .or_else(|| std::env::var(victory).ok());
+    match raw.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => is_amd,
+    }
+}
+
+/// Whether pipeline worker threads are capped to at most 8 by default on AMD
+/// (`amdxc64.dll` crashes more frequently under heavy parallel compilation).
+/// Explicit `XIAOHU_PRELOAD_THREADS` / `VICTORY_PIPELINE_WORKERS_FORCE` still win.
+/// Default: ON on AMD, OFF on NVIDIA/Intel. Override: `XIAOHU_AMD_WORKER_CAP=0|1`.
+pub(crate) fn amd_worker_cap() -> bool {
+    parse_amd_bool(
+        "XIAOHU_AMD_WORKER_CAP",
+        "VICTORY_AMD_WORKER_CAP",
+        xiaohu_shader::emit::host_is_amd(),
+    )
+}
+
+/// Whether the vectored exception guard catches `amdxc64.dll` null-page access
+/// violations on pipeline worker threads and quarantines crashing pipelines.
+/// Default: ON on AMD, OFF on NVIDIA/Intel. Override: `XIAOHU_AMD_COMPILER_GUARD=0|1`.
+pub(crate) fn amd_compiler_guard() -> bool {
+    parse_amd_bool(
+        "XIAOHU_AMD_COMPILER_GUARD",
+        "VICTORY_AMD_COMPILER_GUARD",
+        xiaohu_shader::emit::host_is_amd(),
+    )
+}
+
+/// Whether stray sampler records found in CBV/SRV/UAV view heaps are replaced
+/// with a null view instead of calling `CreateSampler` into a view heap.
+/// Default: ON on AMD, OFF on NVIDIA/Intel. Override: `XIAOHU_AMD_SAMPLER_GUARD=0|1`.
+pub(crate) fn amd_sampler_guard() -> bool {
+    parse_amd_bool(
+        "XIAOHU_AMD_SAMPLER_GUARD",
+        "VICTORY_AMD_SAMPLER_GUARD",
+        xiaohu_shader::emit::host_is_amd(),
+    )
+}
+
+/// Whether `card_before`'s compare command list is submitted in its own
+/// `ExecuteCommandLists` call (avoids COPY_DEST -> root SRV state hazard on
+/// AMD RDNA 2). Default: ON on AMD, OFF on NVIDIA/Intel.
+/// Override: `XIAOHU_AMD_COMPARE_SPLIT=0|1`.
+pub(crate) fn amd_compare_split() -> bool {
+    parse_amd_bool(
+        "XIAOHU_AMD_COMPARE_SPLIT",
+        "VICTORY_AMD_COMPARE_SPLIT",
+        xiaohu_shader::emit::host_is_amd(),
+    )
+}
+
+/// Logs the effective state of every AMD workaround switch on startup so run
+/// logs and crash reports always show which fixes were active.
+pub(crate) fn log_amd_switches(is_amd: bool, device_id: u32) {
+    let amd_gen = if is_amd {
+        generation(device_id).map_or("unknown", AmdGen::label)
+    } else {
+        "non-amd"
+    };
+    let nlq = match xiaohu_shader::emit::amd_no_live_quads_key() {
+        None => "0".to_string(),
+        Some(ref s) if s == "all" => "all".to_string(),
+        Some(_) => "1".to_string(),
+    };
+    let glass_keep = std::env::var_os("VICTORY_AMD_GLASS_PREPASS")
+        .or_else(|| std::env::var_os("XIAOHU_AMD_GLASS_PREPASS"))
+        .is_some_and(|v| v == "1");
+    let leave_out = crate::pipeline::amd_leave_out_summary();
+    tracing::info!(
+        is_amd,
+        device_id = format_args!("{device_id:#06x}"),
+        amd_gen,
+        heap_index_split = u8::from(xiaohu_shader::emit::amd_heap_index_split()),
+        heap_first_lane = u8::from(xiaohu_shader::emit::amd_heap_first_lane()),
+        no_live_quads = %nlq,
+        coherent_views = u8::from(xiaohu_shader::emit::amd_coherent_views()),
+        bvh_fences = u8::from(xiaohu_shader::emit::amd_bvh_fences()),
+        wave32_fallback = u8::from(xiaohu_shader::emit::amd_wave32_fallback()),
+        wave32_lane_mask = u8::from(xiaohu_shader::emit::amd_wave32_lane_mask()),
+        loop_exit = u8::from(xiaohu_shader::emit::amd_loop_exit()),
+        join_edges = u8::from(xiaohu_shader::emit::amd_join_edges()),
+        worker_cap = u8::from(amd_worker_cap()),
+        compiler_guard = u8::from(amd_compiler_guard()),
+        sampler_guard = u8::from(amd_sampler_guard()),
+        compare_split = u8::from(amd_compare_split()),
+        leave_out = %leave_out,
+        glass_prepass = u8::from(glass_keep),
+        "amd switches: effective settings"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_matches_known_amd_device_ids() {
+        assert_eq!(generation(0x7550), Some(AmdGen::Rdna4)); // RX 9070 / 9070 XT
+        assert_eq!(generation(0x7590), Some(AmdGen::Rdna4)); // RX 9060 XT
+        assert_eq!(generation(0x744c), Some(AmdGen::Rdna3)); // RX 7900 XTX
+        assert_eq!(generation(0x747e), Some(AmdGen::Rdna3)); // RX 7800 XT
+        assert_eq!(generation(0x73bf), Some(AmdGen::Rdna2)); // RX 6800 XT / 6900 XT
+        assert_eq!(generation(0x73df), Some(AmdGen::Rdna2)); // RX 6700 XT / 6750 XT
+        assert_eq!(generation(0x731f), Some(AmdGen::Rdna1)); // RX 5700 XT
+        assert_eq!(generation(0x15bf), None); // integrated
+        assert_eq!(generation(0x2786), None); // NVIDIA
+    }
+}

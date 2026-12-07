@@ -6,9 +6,11 @@
 //! * [`logging`]: one tracing setup for all binaries.
 
 pub mod config;
+pub mod host_call;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
+pub mod pipeline_in_flight;
 pub mod policy;
 pub mod switch;
 pub mod threads;

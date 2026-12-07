@@ -2293,6 +2293,7 @@ fn host_texture(
         let mut texture: Option<ID3D12Resource> = None;
         if let Some((pool_heap, offset)) = &in_pool {
             let _zone = xiaohu_tracy::zone!("host texture: CreatePlacedResource2");
+            let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateResource);
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
@@ -2327,6 +2328,7 @@ fn host_texture(
             }
         }
         let _zone = xiaohu_tracy::zone!("host texture: CreateCommittedResource3");
+        let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateResource);
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
