@@ -1645,8 +1645,10 @@ mod tests {
         let i32t = m.int(32);
         let void = m.void();
         let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
         let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
         let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
         m.function("main", main_ty, None, true);
         let (b0, e1, b2, e2, j, e3, k) = (
             m.new_block(),

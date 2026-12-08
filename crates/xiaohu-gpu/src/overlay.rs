@@ -18,7 +18,7 @@ mod font;
 mod menu_ui;
 pub mod perf;
 
-pub use menu_ui::{MenuIcon, MenuRow, MenuView, RowControl, SidebarTab, render_menu_rgba};
+pub use menu_ui::{MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab, render_menu_rgba};
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

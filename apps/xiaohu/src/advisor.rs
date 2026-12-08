@@ -251,19 +251,29 @@ fn query_primary_gpu() -> Option<(String, u64)> {
     result
 }
 
+/// Startup log line for NVIDIA's driver shader heap (`None`: no NVIDIA driver,
+/// nothing to say).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn nvidia_shader_heap_line(read: Option<Option<u32>>) -> Option<String> {
+    Some(match read? {
+        None => "shader heap: 512 MiB, the driver's default (`victory.exe nv-profile` raises it)".to_owned(),
+        Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
+    })
+}
+
 #[cfg(windows)]
-pub fn check() {
+pub fn check(heap: Option<Option<u32>>) {
     let silenced = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
     if silenced("XIAOHU_NO_ADVISOR") || silenced("VICTORY_NO_ADVISOR") {
         return;
     }
 
     // 1. NVIDIA shader heap check
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "victory.exe".to_owned());
-    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own)
+    if let Some(line) = nvidia_shader_heap_line(heap) {
+        crate::outln!("nvidia         {line}");
+        tracing::info!("nvidia: {line}");
+    }
+    if let Some(heap_mb) = heap
         && heap_mb.is_none_or(|mb| mb < 1024)
     {
         eprintln!("[Xiaohu advisor] {}", xiaohu_core::i18n::text("advisor.nv_heap_warn"));
@@ -290,7 +300,7 @@ pub fn check() {
 }
 
 #[cfg(not(windows))]
-pub fn check() {}
+pub fn check(_heap: Option<Option<u32>>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -467,6 +477,19 @@ mod tests {
             let table = type17(16384, 3200, configured, &[]);
             assert_eq!(parse_smbios_ram_below_rated(&table), None);
         }
+    }
+
+    #[test]
+    fn nvidia_shader_heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
+        assert_eq!(nvidia_shader_heap_line(None), None);
+        assert_eq!(
+            nvidia_shader_heap_line(Some(None)).as_deref(),
+            Some("shader heap: 512 MiB, the driver's default (`victory.exe nv-profile` raises it)")
+        );
+        assert_eq!(
+            nvidia_shader_heap_line(Some(Some(2048))).as_deref(),
+            Some("shader heap: 2048 MiB, from the driver profile")
+        );
     }
 
     #[test]

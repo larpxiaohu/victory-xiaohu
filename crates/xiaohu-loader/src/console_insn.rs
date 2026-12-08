@@ -91,7 +91,7 @@ static KIND_COUNTS: [AtomicU64; INSN_KIND_COUNT] = [
 
 /// Lock-free open-addressed table of faulting RIPs (populated only when
 /// `XIAOHU_INSN_TRACE=1` so the VEH never allocates or blocks).
-const RVA_SLOTS: usize = 64;
+const RVA_SLOTS: usize = 128;
 
 struct RvaSlot {
     addr: AtomicUsize,
@@ -307,6 +307,14 @@ pub(crate) fn log_startup_features() {
                 missing.join(", ")
             );
         }
+        let intel_mode = test_intel_mode();
+        if intel_mode.is_active() {
+            tracing::info!(
+                target: "xiaohu_loader::console_insn",
+                mode = ?intel_mode,
+                "XIAOHU_TEST_INTEL={intel_mode:?} active (simulating Intel missing AMD instructions)"
+            );
+        }
     });
 }
 
@@ -329,9 +337,9 @@ pub(crate) fn format_emulated_rate(total_per_sec: u64, per_sec: &[u64; INSN_KIND
         .map(|&(name, n)| format!("{name} {n}"))
         .collect();
     if parts.is_empty() {
-        format!("emulated instructions: {total_per_sec} a second")
+        format!("emulated by exception: {total_per_sec} a second")
     } else {
-        format!("emulated instructions: {total_per_sec} a second ({})", parts.join(", "))
+        format!("emulated by exception: {total_per_sec} a second ({})", parts.join(", "))
     }
 }
 
@@ -413,7 +421,7 @@ pub(crate) fn start_stats_thread() {
                             }
                         }
                         rva_hits.sort_by(|a, b| b.1.cmp(&a.1));
-                        rva_hits.truncate(5);
+                        rva_hits.truncate(8);
                         let top: Vec<(String, u64)> = rva_hits
                             .into_iter()
                             .map(|(a, n)| (crate::crash::locate(a), n))
@@ -572,17 +580,17 @@ fn writable_span_end(addr: usize, len: usize) -> Option<usize> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CmpKind {
-    /// Continue while `rax < end` (`cmp rax, rEnd; jb` or `cmp rEnd, rax; ja`).
+pub(crate) enum CmpKind {
+    /// Continue while `ptr < end` (`cmp ptr, rEnd; jb` or `cmp rEnd, ptr; ja`).
     Below,
-    /// Continue while `rax <= end` (`cmp rax, rEnd; jbe` or `cmp rEnd, rax; jae`).
+    /// Continue while `ptr <= end` (`cmp ptr, rEnd; jbe` or `cmp rEnd, ptr; jae`).
     BelowOrEqual,
-    /// Continue while `rax != end` (`cmp rax, rEnd; jne` or `cmp rEnd, rax; jne`).
+    /// Continue while `ptr != end` (`cmp ptr, rEnd; jne` or `cmp rEnd, ptr; jne`).
     NotEqual,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClzeroLoopKind {
+pub(crate) enum ClzeroLoopKind {
     PointerCmp {
         end_reg: u8,
         kind: CmpKind,
@@ -597,16 +605,83 @@ enum ClzeroLoopKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ClzeroLoop {
-    kind: ClzeroLoopKind,
+pub(crate) struct ClzeroLoop {
+    pub kind: ClzeroLoopKind,
     /// Total byte length from `clzero` through the end of the backward `jcc`.
-    len: usize,
+    pub len: usize,
+    /// Byte length of the leading `clzero` instruction (3 or 4).
+    pub clzero_len: usize,
+}
+
+/// A tail-form `clzero` loop as emitted in the title's overflow paths
+/// (`0x4e8ab4c..0x4e8abbc`):
+///
+/// ```text
+/// top: mov rax, rPtr       ; 3 bytes
+///      add rPtr, 0x40      ; 4 bytes
+///      clzero              ; 3 bytes (`clzero_offset == 7`)
+///      cmp rPtr, rEnd      ; 3 bytes (or reversed `cmp rEnd, rPtr`)
+///      jcc top             ; 2 bytes (`rel8 == -15`)
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClzeroTailLoop {
+    pub ptr_reg: u8,
+    pub end_reg: u8,
+    pub kind: CmpKind,
+    pub reversed_cmp: bool,
+    /// Byte length from `mov rax, rPtr` through the end of `jcc` (`15` for 3B `clzero`).
+    pub total_len: usize,
+    /// Byte length from `clzero` through the end of `jcc` (`clzero_len + 5`).
+    pub tail_len: usize,
+}
+
+/// Decodes a `cmp lhs, rhs; jcc rel8` loop-exit pair targeting `-(jump_back)`
+/// where one operand is `ptr_reg` and the other is `end_reg != ptr_reg`.
+fn decode_ptr_cmp_jcc(
+    five: &[u8; 5],
+    ptr_reg: u8,
+    jump_back: i32,
+) -> Option<(u8, CmpKind, bool)> {
+    let &[rex, op, modrm, jcc, rel8] = five;
+    if (rex & 0xFA) != 0x48 || !matches!(op, 0x39 | 0x3B) || (modrm >> 6) != 3 {
+        return None;
+    }
+    if i32::from(rel8 as i8) != -jump_back {
+        return None;
+    }
+    let reg_field = ((modrm >> 3) & 7) | (((rex >> 2) & 1) << 3);
+    let rm_field = (modrm & 7) | ((rex & 1) << 3);
+    // `0x39` computes `r/m - reg`; `0x3B` computes `reg - r/m`.
+    let (lhs, rhs) = if op == 0x39 {
+        (rm_field, reg_field)
+    } else {
+        (reg_field, rm_field)
+    };
+    if lhs == ptr_reg && rhs != ptr_reg {
+        let kind = match jcc {
+            0x72 => CmpKind::Below,
+            0x76 => CmpKind::BelowOrEqual,
+            0x75 => CmpKind::NotEqual,
+            _ => return None,
+        };
+        Some((rhs, kind, false))
+    } else if rhs == ptr_reg && lhs != ptr_reg {
+        let kind = match jcc {
+            0x77 => CmpKind::Below,
+            0x73 => CmpKind::BelowOrEqual,
+            0x75 => CmpKind::NotEqual,
+            _ => return None,
+        };
+        Some((lhs, kind, true))
+    } else {
+        None
+    }
 }
 
 /// Attempts to decode a tight `clzero` zeroing loop starting at `code[0]`,
 /// where `clzero_len` is the byte length of the leading `clzero` instruction
 /// (3 for `0F 01 FC`, 4 with a redundant REX prefix).
-fn match_clzero_loop(code: &[u8], clzero_len: usize) -> Option<ClzeroLoop> {
+pub(crate) fn match_clzero_loop(code: &[u8], clzero_len: usize) -> Option<ClzeroLoop> {
     // Must be immediately followed by `add rax, 0x40` (`48 83 C0 40`).
     let after_add = clzero_len + 4;
     if code.get(clzero_len..after_add)? != [0x48, 0x83, 0xC0, 0x40] {
@@ -614,56 +689,18 @@ fn match_clzero_loop(code: &[u8], clzero_len: usize) -> Option<ClzeroLoop> {
     }
 
     // Form 1: Pointer compare (`cmp rax, rEnd` or `cmp rEnd, rax`) + `jcc rel8`.
-    if let Some(&[rex, op, modrm, jcc, rel8]) = code.get(after_add..after_add + 5)
-        && (rex & 0xFA) == 0x48
-        && matches!(op, 0x39 | 0x3B)
-        && (modrm >> 6) == 3
-    {
+    if let Some(five) = code.get(after_add..after_add + 5).and_then(|s| s.try_into().ok()) {
         let loop_len = after_add + 5;
-        if i32::from(rel8 as i8) == -(loop_len as i32) {
-            let reg_field = ((modrm >> 3) & 7) | (((rex >> 2) & 1) << 3);
-            let rm_field = (modrm & 7) | ((rex & 1) << 3);
-            // `0x39` computes `r/m - reg`; `0x3B` computes `reg - r/m`.
-            let (lhs, rhs) = if op == 0x39 {
-                (rm_field, reg_field)
-            } else {
-                (reg_field, rm_field)
-            };
-            if lhs == 0 && rhs != 0 {
-                let cmp_kind = match jcc {
-                    0x72 => Some(CmpKind::Below),
-                    0x76 => Some(CmpKind::BelowOrEqual),
-                    0x75 => Some(CmpKind::NotEqual),
-                    _ => None,
-                };
-                if let Some(kind) = cmp_kind {
-                    return Some(ClzeroLoop {
-                        kind: ClzeroLoopKind::PointerCmp {
-                            end_reg: rhs,
-                            kind,
-                            reversed_cmp: false,
-                        },
-                        len: loop_len,
-                    });
-                }
-            } else if rhs == 0 && lhs != 0 {
-                let cmp_kind = match jcc {
-                    0x77 => Some(CmpKind::Below),
-                    0x73 => Some(CmpKind::BelowOrEqual),
-                    0x75 => Some(CmpKind::NotEqual),
-                    _ => None,
-                };
-                if let Some(kind) = cmp_kind {
-                    return Some(ClzeroLoop {
-                        kind: ClzeroLoopKind::PointerCmp {
-                            end_reg: lhs,
-                            kind,
-                            reversed_cmp: true,
-                        },
-                        len: loop_len,
-                    });
-                }
-            }
+        if let Some((end_reg, kind, reversed_cmp)) = decode_ptr_cmp_jcc(five, 0, loop_len as i32) {
+            return Some(ClzeroLoop {
+                kind: ClzeroLoopKind::PointerCmp {
+                    end_reg,
+                    kind,
+                    reversed_cmp,
+                },
+                len: loop_len,
+                clzero_len,
+            });
         }
     }
 
@@ -681,6 +718,7 @@ fn match_clzero_loop(code: &[u8], clzero_len: usize) -> Option<ClzeroLoop> {
                     is_dec: false,
                 },
                 len: loop_len,
+                clzero_len,
             });
         }
     }
@@ -699,11 +737,56 @@ fn match_clzero_loop(code: &[u8], clzero_len: usize) -> Option<ClzeroLoop> {
                     is_dec: true,
                 },
                 len: loop_len,
+                clzero_len,
             });
         }
     }
 
     None
+}
+
+/// Attempts to decode a tail-form `clzero` loop where `pre` is the 7 bytes
+/// immediately preceding `clzero` (`mov rax, rPtr; add rPtr, 0x40`) and `post`
+/// begins at `clzero` (`clzero; cmp rPtr, rEnd; jcc -total_len`).
+pub(crate) fn match_clzero_tail_loop(
+    pre: &[u8; 7],
+    post: &[u8],
+    clzero_len: usize,
+) -> Option<ClzeroTailLoop> {
+    // 1. `mov rax, rPtr` (3 bytes): `48|4C 89 C0|(rPtr&7)<<3` or `48|49 8B C0|(rPtr&7)`.
+    let ptr_reg = match (pre[0], pre[1], pre[2]) {
+        (rex @ (0x48 | 0x4C), 0x89, modrm) if (modrm & 0xC7) == 0xC0 => {
+            ((modrm >> 3) & 7) | (((rex >> 2) & 1) << 3)
+        }
+        (rex @ (0x48 | 0x49), 0x8B, modrm) if (modrm & 0xF8) == 0xC0 => {
+            (modrm & 7) | ((rex & 1) << 3)
+        }
+        _ => return None,
+    };
+    if ptr_reg == 0 || ptr_reg == 4 {
+        return None;
+    }
+    // 2. `add rPtr, 0x40` (4 bytes): `48|49 83 C0|(rPtr&7) 40`.
+    let expected_add = [0x48 | (ptr_reg >> 3), 0x83, 0xC0 | (ptr_reg & 7), 0x40];
+    if pre[3..7] != expected_add {
+        return None;
+    }
+    // 3. `cmp rPtr, rEnd` + `jcc -total_len` (5 bytes immediately after `clzero`).
+    let five: &[u8; 5] = post.get(clzero_len..clzero_len + 5)?.try_into().ok()?;
+    let tail_len = clzero_len + 5;
+    let total_len = 7 + tail_len;
+    let (end_reg, kind, reversed_cmp) = decode_ptr_cmp_jcc(five, ptr_reg, total_len as i32)?;
+    if end_reg == 4 {
+        return None;
+    }
+    Some(ClzeroTailLoop {
+        ptr_reg,
+        end_reg,
+        kind,
+        reversed_cmp,
+        total_len,
+        tail_len,
+    })
 }
 
 fn gpr_mut(ctx: &mut CONTEXT, reg: u8) -> &mut u64 {
@@ -864,6 +947,110 @@ fn try_step_clzero_loop(ctx: &mut CONTEXT, lp: ClzeroLoop) -> bool {
     true
 }
 
+/// Attempts fast step-ahead execution of a tail-form `clzero` loop
+/// (`mov rax, rPtr; add rPtr, 0x40; clzero; cmp rPtr, rEnd; jcc -15`) when
+/// faulting at `clzero` (where `rax == cur` and `rPtr == cur + 64`).
+fn try_step_clzero_tail_loop(ctx: &mut CONTEXT, lp: ClzeroTailLoop) -> bool {
+    let cur = ctx.Rax;
+    let next_ptr = *gpr_mut(ctx, lp.ptr_reg);
+    let Some(expected_next) = cur.checked_add(64) else {
+        return false;
+    };
+    if next_ptr != expected_next {
+        return false;
+    }
+    let line0 = (cur as usize) & !63usize;
+    let Some(span_end) = writable_span_end(line0, 64) else {
+        return false;
+    };
+    let max_iters_in_span = span_end.saturating_sub(line0) / 64;
+    if max_iters_in_span == 0 {
+        return false;
+    }
+    let end = *gpr_mut(ctx, lp.end_reg);
+    let total_iters: u64 = match lp.kind {
+        CmpKind::Below => {
+            if next_ptr >= end {
+                1
+            } else {
+                let rem = (end - next_ptr).div_ceil(64);
+                let Some(iters) = rem.checked_add(1) else {
+                    return false;
+                };
+                if cur.checked_add(iters.saturating_mul(64)).is_none() {
+                    return false;
+                }
+                iters
+            }
+        }
+        CmpKind::BelowOrEqual => {
+            if next_ptr > end {
+                1
+            } else {
+                let rem = (end - next_ptr) / 64 + 1;
+                let Some(iters) = rem.checked_add(1) else {
+                    return false;
+                };
+                if cur.checked_add(iters.saturating_mul(64)).is_none() {
+                    return false;
+                }
+                iters
+            }
+        }
+        CmpKind::NotEqual => {
+            if next_ptr == end {
+                1
+            } else if next_ptr > end || !(end - next_ptr).is_multiple_of(64) {
+                return false;
+            } else {
+                let rem = (end - next_ptr) / 64;
+                let Some(iters) = rem.checked_add(1) else {
+                    return false;
+                };
+                if cur.checked_add(iters.saturating_mul(64)).is_none() {
+                    return false;
+                }
+                iters
+            }
+        }
+    };
+
+    let step_cap = max_iters_in_span.min(MAX_STEP_LINES) as u64;
+    if total_iters <= step_cap {
+        let bytes = (total_iters as usize) * 64;
+        // SAFETY: `[line0, line0 + bytes)` lies inside `[line0, span_end)`.
+        unsafe { std::ptr::write_bytes(line0 as *mut u8, 0, bytes) };
+        let final_ptr = cur + bytes as u64;
+        let final_rax = final_ptr - 64;
+        ctx.Rax = final_rax;
+        *gpr_mut(ctx, lp.ptr_reg) = final_ptr;
+        let flags = if lp.reversed_cmp {
+            sub_flags(end, final_ptr)
+        } else {
+            sub_flags(final_ptr, end)
+        };
+        ctx.EFlags = (ctx.EFlags & !STATUS_FLAGS_MASK) | flags;
+        let rip = ctx.Rip as usize;
+        ctx.Rip += lp.tail_len as u64;
+        record_emulated(InsnKind::ClzeroLoop, rip);
+        ZEROED_BYTES.fetch_add(bytes as u64, Relaxed);
+        return true;
+    }
+
+    let chunk = step_cap.min(total_iters - 1);
+    if chunk < 2 {
+        return false;
+    }
+    let bytes = (chunk as usize) * 64;
+    // SAFETY: `[line0, line0 + bytes)` lies inside `[line0, span_end)`.
+    unsafe { std::ptr::write_bytes(line0 as *mut u8, 0, bytes) };
+    ctx.Rax = cur + bytes as u64;
+    *gpr_mut(ctx, lp.ptr_reg) = cur + bytes as u64 + 64;
+    record_emulated(InsnKind::ClzeroLoop, ctx.Rip as usize);
+    ZEROED_BYTES.fetch_add(bytes as u64, Relaxed);
+    true
+}
+
 /// Decoded `clwb m8` instruction (`66 [REX] 0F AE /6`, memory operand).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClwbInsn {
@@ -921,6 +1108,188 @@ pub(crate) fn test_no_clwb_mode() -> TestNoClwbMode {
         std::env::var("XIAOHU_TEST_NO_CLWB")
             .ok()
             .map_or(TestNoClwbMode::Off, |v| TestNoClwbMode::from_str(&v))
+    })
+}
+
+/// Test switch (`XIAOHU_TEST_INTEL`, off by default, never set by the launcher)
+/// for reproducing and measuring Intel-CPU instruction-emulation overhead on
+/// AMD Zen hosts:
+/// - `1` / `current` / `on` / `true`: simulates a 12th-gen+ Intel CPU (lacks
+///   `clzero`, `monitorx`, `mwaitx`, `sse4a`; has `clwb`).
+/// - `old` / `pre12`: simulates a <=11th-gen Intel CPU (additionally lacks
+///   `clwb`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestIntelMode {
+    Off,
+    Current,
+    Old,
+}
+
+impl TestIntelMode {
+    pub(crate) fn from_str(val: &str) -> Self {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "current" => Self::Current,
+            "old" | "pre12" => Self::Old,
+            _ => Self::Off,
+        }
+    }
+
+    pub(crate) fn is_active(self) -> bool {
+        self != Self::Off
+    }
+}
+
+pub(crate) fn test_intel_mode() -> TestIntelMode {
+    static MODE: OnceLock<TestIntelMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("XIAOHU_TEST_INTEL")
+            .ok()
+            .map_or(TestIntelMode::Off, |v| TestIntelMode::from_str(&v))
+    })
+}
+
+pub(crate) fn intel_standin_enabled() -> bool {
+    test_intel_mode().is_active()
+}
+
+/// Effective CPU features used by ahead-of-time patching: pure host CPUID in
+/// normal runs, or simulated Intel feature sets when `XIAOHU_TEST_INTEL=1|old`.
+pub(crate) fn effective_features() -> HostCpuFeatures {
+    let mut f = host_features();
+    match test_intel_mode() {
+        TestIntelMode::Off => f,
+        TestIntelMode::Current => {
+            f.clzero = false;
+            f.monitorx = false;
+            f.rdpru = false;
+            f.sse4a = false;
+            f
+        }
+        TestIntelMode::Old => {
+            f.clwb = false;
+            f.clzero = false;
+            f.monitorx = false;
+            f.rdpru = false;
+            f.sse4a = false;
+            f
+        }
+    }
+}
+
+/// Opt-out switch (`XIAOHU_INSN_PATCH=0` / `VICTORY_INSN_PATCH=0`) to disable
+/// all ahead-of-time instruction patching/detouring and fall back to VEH
+/// emulation (with `#UD` stand-ins when `XIAOHU_TEST_INTEL` is active).
+pub(crate) fn insn_patch_disabled_by_env() -> bool {
+    ["XIAOHU_INSN_PATCH", "VICTORY_INSN_PATCH"]
+        .into_iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Decoded AMD `0F 01 FA/FB/FC` instruction (`monitorx`, `mwaitx`, `clzero`) or
+/// its test-only `0F B9 FA/FB/FC` (`UD1`) stand-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Amd0f01Insn {
+    pub len: usize,
+    pub opcode_offset: usize,
+    pub sub_op: u8,
+}
+
+/// Decodes `monitorx` (`0F 01 FA`), `mwaitx` (`0F 01 FB`), or `clzero`
+/// (`0F 01 FC`), optionally also matching the same-length `0F B9 FA/FB/FC`
+/// (`UD1`) stand-in when `allow_standin` is true.
+pub(crate) fn decode_0f01_amd(code: &[u8], allow_standin: bool) -> Option<Amd0f01Insn> {
+    let limit = code.len().min(15);
+    let mut i = 0usize;
+    while i < limit {
+        match code[i] {
+            0x66 | 0x67 | 0xF3 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => i += 1,
+            0x40..=0x4F => {
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    if i + 3 > limit || code[i] != 0x0F {
+        return None;
+    }
+    let op_ok = code[i + 1] == 0x01 || (allow_standin && code[i + 1] == 0xB9);
+    let sub_op = code[i + 2];
+    if op_ok && matches!(sub_op, 0xFA | 0xFB | 0xFC) {
+        Some(Amd0f01Insn {
+            len: i + 3,
+            opcode_offset: i,
+            sub_op,
+        })
+    } else {
+        None
+    }
+}
+
+/// Decoded SSE4a `insertq`/`extrq` instruction (register forms only) or its
+/// test-only `#UD` stand-in (`0F 0B` for `0F 78` imm, `0F B9` for `0F 79` reg).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sse4aInsn {
+    pub len: usize,
+    pub opcode_offset: usize,
+    /// True for `insertq` (`0xF2`), false for `extrq` (`0x66`).
+    pub is_insertq: bool,
+    /// True for immediate form (`0F 78` / stand-in `0F 0B`), false for register
+    /// form (`0F 79` / stand-in `0F B9`).
+    pub immediate: bool,
+    /// Destination XMM register (`0..=15`) from ModRM `reg` + `REX.R`.
+    pub dst: usize,
+    /// Source XMM register (`0..=15`) from ModRM `rm` + `REX.B` (also the
+    /// target register for `extrq` immediate form).
+    pub src: usize,
+    /// Immediate `(length, index)` bytes when `immediate == true`.
+    pub imm: (u8, u8),
+}
+
+/// Decodes an SSE4a `insertq` or `extrq` instruction at `code[0]`.
+/// When `allow_standin` is true, also recognizes the test-only same-length
+/// `#UD` stand-ins (`0F 0B` for `0F 78`, `0F B9` for `0F 79`).
+pub(crate) fn decode_sse4a(code: &[u8], allow_standin: bool) -> Option<Sse4aInsn> {
+    let prefix = *code.first()?;
+    if !matches!(prefix, 0x66 | 0xF2) {
+        return None;
+    }
+    let b1 = *code.get(1)?;
+    let (rex, at) = if (b1 & 0xF0) == 0x40 { (b1, 2) } else { (0, 1) };
+    if *code.get(at)? != 0x0F {
+        return None;
+    }
+    let op2 = *code.get(at + 1)?;
+    let immediate = match op2 {
+        0x78 => true,
+        0x79 => false,
+        0x0B if allow_standin => true,
+        0xB9 if allow_standin => false,
+        _ => return None,
+    };
+    let modrm = *code.get(at + 2)?;
+    if (modrm >> 6) != 3 {
+        return None;
+    }
+    let is_insertq = prefix == 0xF2;
+    if !is_insertq && immediate && ((modrm >> 3) & 7) != 0 {
+        return None;
+    }
+    let dst = usize::from(((modrm >> 3) & 7) | ((rex & 4) << 1));
+    let src = usize::from((modrm & 7) | ((rex & 1) << 3));
+    let (imm, len) = if immediate {
+        ((*code.get(at + 3)?, *code.get(at + 4)?), at + 5)
+    } else {
+        ((0, 0), at + 3)
+    };
+    Some(Sse4aInsn {
+        len,
+        opcode_offset: at,
+        is_insertq,
+        immediate,
+        dst,
+        src,
+        imm,
     })
 }
 
@@ -1174,8 +1543,18 @@ fn try_step_clwb_loop(ctx: &mut CONTEXT, lp: ClwbLoop) -> bool {
 /// `ctx` must point to a valid faulting thread context whose `Rip` is readable.
 pub unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let mode = test_no_clwb_mode();
+    let intel = test_intel_mode();
+    let allow_clwb_standin = mode.uses_standin() || intel == TestIntelMode::Old;
+    let allow_intel_standin = intel.is_active();
     // SAFETY: forwarded from caller.
-    unsafe { emulate_with_options(ctx, mode.uses_standin(), mode == TestNoClwbMode::ReleasedSingle) }
+    unsafe {
+        emulate_with_options(
+            ctx,
+            allow_clwb_standin,
+            mode == TestNoClwbMode::ReleasedSingle,
+            allow_intel_standin,
+        )
+    }
 }
 
 /// Inner implementation of [`emulate`], parameterized for deterministic unit
@@ -1187,6 +1566,7 @@ pub(crate) unsafe fn emulate_with_options(
     ctx: &mut CONTEXT,
     allow_clwb_standin: bool,
     force_single_clwb: bool,
+    allow_intel_standin: bool,
 ) -> i32 {
     let rip = ctx.Rip as usize;
     if rip < 0x10000 {
@@ -1232,7 +1612,16 @@ pub(crate) unsafe fn emulate_with_options(
         }
     }
 
-    if i + 3 <= avail && code[i] == 0x0F && code[i + 1] == 0x01 {
+    let is_0f_01 = i + 3 <= avail && code[i] == 0x0F && code[i + 1] == 0x01;
+    // Test-only `UD1` (`0F B9 FA/FB/FC`) stand-in substituted by
+    // `XIAOHU_TEST_INTEL` (never matches `66 0F B9` / `F2 0F B9` SSE4a reg
+    // stand-ins because `has_66` is false here and `0xF2` stops the loop).
+    let is_intel_0f01_standin = allow_intel_standin
+        && !has_66
+        && i + 3 <= avail
+        && code[i] == 0x0F
+        && code[i + 1] == 0xB9;
+    if is_0f_01 || is_intel_0f01_standin {
         let insn_len = i + 3;
         match code[i + 2] {
             // CLZERO: zeroes the 64-byte cache line containing rAX (or eAX with 0x67).
@@ -1242,6 +1631,18 @@ pub(crate) unsafe fn emulate_with_options(
                         && try_step_clzero_loop(ctx, lp)
                     {
                         return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    if (rip & 0xFFF) >= 7 {
+                        let mut pre = [0u8; 7];
+                        // SAFETY: `(rip & 0xFFF) >= 7`, so `rip - 7..rip` lies on the same readable page as `rip`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping((rip - 7) as *const u8, pre.as_mut_ptr(), 7);
+                        }
+                        if let Some(lp) = match_clzero_tail_loop(&pre, &code[..avail], insn_len)
+                            && try_step_clzero_tail_loop(ctx, lp)
+                        {
+                            return EXCEPTION_CONTINUE_EXECUTION;
+                        }
                     }
                 }
                 let raw_addr = if has_67 {
@@ -1274,7 +1675,7 @@ pub(crate) unsafe fn emulate_with_options(
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // RDPRU: read processor register (APERF/MPERF); return 0 in EDX:EAX.
-            0xFD => {
+            0xFD if is_0f_01 => {
                 ctx.Rax = 0;
                 ctx.Rdx = 0;
                 ctx.Rip += insn_len as u64;
@@ -1492,6 +1893,61 @@ mod tests {
         assert!(buf.0[..64].iter().all(|&b| b == 0x33));
         assert!(buf.0[64..64 * 5].iter().all(|&b| b == 0));
         assert!(buf.0[64 * 5..].iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn clzero_tail_loops_step_ahead_and_match_all_four_title_sites() {
+        #[repr(C, align(64))]
+        struct Buf([u8; 64 * 10]);
+        let mut buf = Buf([0xAAu8; 64 * 10]);
+        let start = buf.0.as_mut_ptr() as usize + 64;
+        let end = start + 64 * 8;
+
+        // All 4 exact title overflow tail-loop encodings (RVAs 0x4e8ab4c..0x4e8abbc):
+        let cases: &[(&str, [u8; 15], u8, u8)] = &[
+            (
+                "0x4e8ab4c (r10/r11)",
+                [0x4C, 0x89, 0xD0, 0x49, 0x83, 0xC2, 0x40, 0x0F, 0x01, 0xFC, 0x4D, 0x39, 0xDA, 0x72, 0xF1],
+                10,
+                11,
+            ),
+            (
+                "0x4e8ab6b (r9/r10)",
+                [0x4C, 0x89, 0xC8, 0x49, 0x83, 0xC1, 0x40, 0x0F, 0x01, 0xFC, 0x4D, 0x39, 0xD1, 0x72, 0xF1],
+                9,
+                10,
+            ),
+            (
+                "0x4e8ab8a (r8/r9)",
+                [0x4C, 0x89, 0xC0, 0x49, 0x83, 0xC0, 0x40, 0x0F, 0x01, 0xFC, 0x4D, 0x39, 0xC8, 0x72, 0xF1],
+                8,
+                9,
+            ),
+            (
+                "0x4e8abad (rdx/r8)",
+                [0x48, 0x89, 0xD0, 0x48, 0x83, 0xC2, 0x40, 0x0F, 0x01, 0xFC, 0x4C, 0x39, 0xC2, 0x72, 0xF1],
+                2,
+                8,
+            ),
+        ];
+
+        for &(name, bytes, ptr_reg, end_reg) in cases {
+            buf.0.fill(0xAA);
+            // Fault occurs at `clzero` (offset 7), after `mov rax, rPtr; add rPtr, 0x40`.
+            let mut ctx = blank_ctx(bytes.as_ptr() as usize + 7);
+            ctx.Rax = start as u64;
+            *gpr_mut(&mut ctx, ptr_reg) = (start + 64) as u64;
+            *gpr_mut(&mut ctx, end_reg) = end as u64;
+            assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION, "{name}");
+            assert_eq!(ctx.Rip, bytes.as_ptr() as u64 + 15, "{name}");
+            assert_eq!(ctx.Rax, (end - 64) as u64, "{name}: rax holds last line address");
+            assert_eq!(*gpr_mut(&mut ctx, ptr_reg), end as u64, "{name}: rPtr advanced to end");
+            assert_eq!(*gpr_mut(&mut ctx, end_reg), end as u64, "{name}: rEnd unchanged");
+            assert_eq!(ctx.EFlags & STATUS_FLAGS_MASK, sub_flags(end as u64, end as u64), "{name}");
+            assert!(buf.0[..64].iter().all(|&b| b == 0xAA), "{name}: leading guard");
+            assert!(buf.0[64..64 * 9].iter().all(|&b| b == 0), "{name}: 8 lines zeroed");
+            assert!(buf.0[64 * 9..].iter().all(|&b| b == 0xAA), "{name}: trailing guard");
+        }
     }
 
     #[test]
@@ -1762,7 +2218,7 @@ mod tests {
         per_sec[InsnKind::Mwaitx as usize] = 400;
         assert_eq!(
             format_emulated_rate(281_650, &per_sec),
-            "emulated instructions: 281650 a second (clwb 280050, clzero 1200, mwaitx 400)"
+            "emulated by exception: 281650 a second (clwb 280050, clzero 1200, mwaitx 400)"
         );
 
         let top = vec![

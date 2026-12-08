@@ -82,6 +82,36 @@ pub(crate) fn opt_release_held() -> bool {
 }
 
 #[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_dedup_fixed_state() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_OPT_DEDUP_FIXED_STATE",
+        "deduplicate redundant fixed-function state calls",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_fast_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_OPT_FAST_PRESENT",
+        "fast-path execute_own and skip redundant backbuffer barrier",
+    )
+}
+
+#[inline]
 pub(crate) fn opt_heap_pass_no_renote() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
@@ -118,6 +148,16 @@ pub(crate) fn opt_uploaded_copy_pooled() -> bool {
         &ON,
         "XIAOHU_UPLOADED_COPY_POOLED",
         "place Shadow::uploaded_copy buffers in pooled card heaps",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_pooled_copy_zero() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_POOLED_COPY_ZERO",
+        "zero reused pooled uploaded-copy tails and OOM copies on the card",
     )
 }
 

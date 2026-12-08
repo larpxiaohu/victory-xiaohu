@@ -85,21 +85,51 @@ fn total_physical_ram() -> u64 {
     })
 }
 
+/// Smaller card heap block size under the 12 GB Series X profile (`32 MiB` vs
+/// `128 MiB`) to cut empty heap stranding and spare size in VRAM.
+const CARD_HEAP_CARD12: u64 = 32 << 20;
+
+/// Optional environment override (`XIAOHU_CARD_HEAP_MB` / `VICTORY_CARD_HEAP_MB`,
+/// in MiB, 16..=512) for `Kind::Card` heap block size.
+fn card_heap_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let mb = std::env::var("XIAOHU_CARD_HEAP_MB")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_CARD_HEAP_MB")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .and_then(|v| v.trim().parse::<u64>().ok())?;
+        let bytes = mb.clamp(16, 512) << 20;
+        tracing::info!("heaps: card heap block size {} MiB (XIAOHU_CARD_HEAP_MB)", bytes >> 20);
+        Some(bytes)
+    })
+}
+
+fn card_heap_size_for_profile(len: u64, env_override: Option<u64>, card12: bool) -> u64 {
+    let base = env_override.unwrap_or(if card12 { CARD_HEAP_CARD12 } else { HEAP });
+    base.max(len)
+}
+
 /// Heap size for `kind`, ensuring at least `len` bytes fit even for oversized
 /// single allocations: `64 MiB` for PC heaps (`Upload`/`ReadBack`/`Shared`) on
-/// `< 20 GiB` RAM hosts, `128 MiB` otherwise (and always `128 MiB` for `Card`).
+/// `< 20 GiB` RAM hosts, `128 MiB` otherwise (`32 MiB` for `Card` under the
+/// 12 GB Series X profile, overridable via `XIAOHU_CARD_HEAP_MB`).
 fn heap_size_for(kind: Kind, len: u64) -> u64 {
-    let base = if kind != Kind::Card {
+    if kind != Kind::Card {
         let total = total_physical_ram();
-        if total > 0 && total < SMALL_RAM_THRESHOLD {
+        let base = if total > 0 && total < SMALL_RAM_THRESHOLD {
             PC_HEAP_SMALL_RAM
         } else {
             HEAP
-        }
+        };
+        base.max(len)
     } else {
-        HEAP
-    };
-    base.max(len)
+        card_heap_size_for_profile(len, card_heap_override(), crate::cardmem::card12_profile())
+    }
 }
 
 /// Whether available host physical RAM is below [`LOW_AVAIL_RAM`] (2 GiB),
@@ -143,21 +173,133 @@ impl Kind {
     }
 }
 
+/// A returned piece waiting for its retiring submission (`until`) to finish
+/// before it may be handed out again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetiredPiece {
+    at: u64,
+    len: u64,
+    until: u64,
+}
+
+/// Pure free-block allocator for one heap of `size` bytes.
+///
+/// Tracks:
+/// - `free`: coalesced free pieces (`offset -> len`), none touching another.
+/// - `fresh_from`: monotonic high-water mark; bytes in `[fresh_from, size)`
+///   have never been handed out since the heap was created (so D3D12's initial
+///   zeros still hold there). Any allocation with `at >= fresh_from` is fresh
+///   (guaranteed zeroed); any allocation with `at < fresh_from` is reused and
+///   may contain previous-tenant bytes.
+/// - `retired`: pieces whose retiring submission has not yet finished; they
+///   are not counted in `free_bytes` and cannot be allocated or allow the heap
+///   to become `empty()` until `reclaim(finished)` reaches `until`.
+struct HeapSlots {
+    size: u64,
+    free: BTreeMap<u64, u64>,
+    free_bytes: u64,
+    fresh_from: u64,
+    retired: Vec<RetiredPiece>,
+}
+
+impl HeapSlots {
+    fn new(size: u64) -> Self {
+        let mut free = BTreeMap::new();
+        if size > 0 {
+            free.insert(0, size);
+        }
+        Self { size, free, free_bytes: size, fresh_from: 0, retired: Vec::new() }
+    }
+
+    fn empty(&self) -> bool {
+        self.free_bytes == self.size
+    }
+
+    fn has_retired(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
+    /// Moves pieces whose retiring submission has finished (`until <= finished`)
+    /// back onto the free list, coalescing adjacent ranges.
+    fn reclaim(&mut self, finished: u64) {
+        if self.retired.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.retired.len() {
+            if self.retired[i].until <= finished {
+                let piece = self.retired.swap_remove(i);
+                self.give(piece.at, piece.len);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn find_fit(&self, len: u64) -> Option<(u64, u64)> {
+        self.free.iter().find(|&(_, &n)| n >= len).map(|(&at, &n)| (at, n))
+    }
+
+    /// Cuts `len` bytes at `at` (which must be an existing free entry of length `n >= len`).
+    /// Returns `fresh = true` iff `[at, at + len)` has never been allocated before.
+    fn cut(&mut self, at: u64, n: u64, len: u64) -> bool {
+        self.free.remove(&at);
+        if n > len {
+            self.free.insert(at + len, n - len);
+        }
+        self.free_bytes -= len;
+        let fresh = at >= self.fresh_from;
+        self.fresh_from = self.fresh_from.max(at + len);
+        fresh
+    }
+
+    /// First-fit allocation of `len` bytes: returns `(offset, fresh)`.
+    #[cfg(test)]
+    fn take(&mut self, len: u64, finished: u64) -> Option<(u64, bool)> {
+        self.reclaim(finished);
+        let (at, n) = self.find_fit(len)?;
+        let fresh = self.cut(at, n, len);
+        Some((at, fresh))
+    }
+
+    /// Returns `[at, at + len)` immediately to the free list (coalescing neighbors).
+    fn give(&mut self, mut at: u64, mut len: u64) {
+        self.free_bytes += len;
+        if let Some((&before, &n)) = self.free.range(..at).next_back()
+            && before + n == at
+        {
+            self.free.remove(&before);
+            at = before;
+            len += n;
+        }
+        if let Some(&n) = self.free.get(&(at + len)) {
+            self.free.remove(&(at + len));
+            len += n;
+        }
+        self.free.insert(at, len);
+    }
+
+    /// Returns `[at, at + len)` once submission `until` has finished (`until <= finished`).
+    #[cfg(test)]
+    fn retire(&mut self, at: u64, len: u64, until: u64, finished: u64) {
+        if until <= finished {
+            self.give(at, len);
+        } else {
+            self.retired.push(RetiredPiece { at, len, until });
+        }
+    }
+}
+
 struct Heap {
     heap: ID3D12Heap,
-    /// Total bytes of this heap.
-    size: u64,
-    /// Free pieces: offset to length, none touching another.
-    free: BTreeMap<u64, u64>,
-    /// Their bytes.
-    free_bytes: u64,
+    slots: HeapSlots,
     /// When this heap became completely empty (`None` while any piece is taken).
     empty_since: Option<Instant>,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == self.size
+        self.slots.empty()
     }
 }
 
@@ -200,30 +342,33 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, bool)> {
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
+        let mut finished = None;
+        for h in pool.heaps.iter_mut().flatten() {
+            if h.slots.has_retired() {
+                let done = *finished.get_or_insert_with(crate::host::finished);
+                h.slots.reclaim(done);
+            }
+        }
         let fullest = pool
             .heaps
             .iter()
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
+                let (at, n) = h.slots.find_fit(len)?;
+                Some((h.slots.free_bytes, i, at, n))
             })
             .min_by_key(|&(free, ..)| free);
         if let Some((_, i, at, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
+            let fresh = h.slots.cut(at, n, len);
             h.empty_since = None;
-            return Some((h.heap.clone(), i, at));
+            return Some((h.heap.clone(), i, at, fresh));
         }
         if pool.refused {
             return None;
@@ -267,15 +412,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut free = BTreeMap::new();
-    if heap_size > len {
-        free.insert(len, heap_size - len);
-    }
+    let mut slots = HeapSlots::new(heap_size);
+    let fresh = slots.cut(0, heap_size, len);
     let made = Heap {
         heap: heap.clone(),
-        size: heap_size,
-        free,
-        free_bytes: heap_size - len,
+        slots,
         empty_since: None,
     };
     let mut pools = pools();
@@ -290,7 +431,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
-    Some((heap, number, 0))
+    Some((heap, number, 0, fresh))
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -303,7 +444,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare, and even an empty
 /// spare is released once idle for [`SPARE_IDLE`] (15 s) or when available
 /// physical RAM drops below [`LOW_AVAIL_RAM`] (2 GiB).
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let now = Instant::now();
     let low_ram = low_physical_ram();
     let do_sweep = {
@@ -321,19 +462,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         {
             let pool = &mut pools[kind];
             let became_empty = if let Some(Some(h)) = pool.heaps.get_mut(heap) {
-                h.free_bytes += len;
-                if let Some((&before, &n)) = h.free.range(..at).next_back()
-                    && before + n == at
-                {
-                    h.free.remove(&before);
-                    at = before;
-                    len += n;
-                }
-                if let Some(&n) = h.free.get(&(at + len)) {
-                    h.free.remove(&(at + len));
-                    len += n;
-                }
-                h.free.insert(at, len);
+                h.slots.give(at, len);
                 if h.empty() {
                     h.empty_since = Some(now);
                     true
@@ -380,7 +509,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         } else {
             crate::hostmem::Place::Pc
         };
-        crate::hostmem::heap_of_pieces_gone(place, h.size);
+        crate::hostmem::heap_of_pieces_gone(place, h.slots.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -451,7 +580,8 @@ impl Piece {
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
-/// Its bytes are not zeroed.
+/// Its bytes are not zeroed unless the caller uses [`buffer_tracked`] and sees
+/// `fresh == true`.
 #[track_caller]
 pub(crate) fn buffer(
     device: &ID3D12Device,
@@ -461,11 +591,27 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    buffer_tracked(device, kind, pool, size, state, flags).map(|(buffer, _)| buffer)
+}
+
+/// Like [`buffer`], also returning `fresh`: `true` iff the placed piece comes
+/// from a never-previously-allocated region of its heap (so D3D12's initial
+/// zeros still hold across the entire piece), `false` if the piece was reused
+/// after a previous tenant and may contain non-zero bytes.
+#[track_caller]
+pub(crate) fn buffer_tracked(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<(ID3D12Resource, bool)> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at, fresh) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -518,7 +664,7 @@ pub(crate) fn buffer(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, fresh))
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved
@@ -569,7 +715,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at, _) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }
@@ -585,4 +731,132 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HeapSlots, STEP};
+
+    /// A reused block reports `fresh == false`; applying the pooled-copy zero
+    /// range guarantees every exposed byte past the uploaded length (and the
+    /// whole block on staging OOM) reads as zero even when the previous tenant
+    /// filled the entire block with non-zero bytes.
+    #[test]
+    fn reused_block_reads_zero_beyond_uploaded_len_and_on_oom() {
+        let heap_size = 2 * STEP;
+        let mut slots = HeapSlots::new(heap_size);
+        // Simulate a newly created D3D12 heap (zero-initialized).
+        let mut backing = vec![0u8; heap_size as usize];
+
+        // First allocation is fresh (already zeroed by D3D12).
+        let (at1, fresh1) = slots.take(STEP, 0).unwrap();
+        assert_eq!(at1, 0);
+        assert!(fresh1);
+        assert!(backing[0..STEP as usize].iter().all(|&b| b == 0));
+
+        // Previous tenant fills all 64 KiB with non-zero data and retires at submission 4.
+        backing[0..STEP as usize].fill(0xA5);
+        slots.retire(at1, STEP, 4, 4);
+
+        // Second allocation gets the same block, marked not fresh (dirty).
+        let (at2, fresh2) = slots.take(STEP, 4).unwrap();
+        assert_eq!(at2, 0);
+        assert!(!fresh2);
+
+        // Normal first upload of 300 bytes + GPU tail zero from `first_zero_range_for`:
+        let upload_len = 300usize;
+        let payload: Vec<u8> = (0..upload_len).map(|i| (i as u8).wrapping_add(1)).collect();
+        backing[at2 as usize..at2 as usize + upload_len].copy_from_slice(&payload);
+        let (zero_at, zero_len) =
+            crate::shadow::first_zero_range_for(upload_len as u64, !fresh2, true);
+        assert_eq!((zero_at, zero_len), (upload_len as u64, STEP - upload_len as u64));
+        backing[(at2 + zero_at) as usize..(at2 + zero_at + zero_len) as usize].fill(0);
+
+        // Uploaded bytes match payload; every exposed byte past `upload_len` reads zero.
+        assert_eq!(&backing[0..upload_len], payload.as_slice());
+        assert!(backing[upload_len..STEP as usize].iter().all(|&b| b == 0));
+
+        // Free and reuse again, simulating staging OOM (no upload): full exposed size is zeroed.
+        backing[0..STEP as usize].fill(0x5A);
+        slots.retire(at2, STEP, 5, 5);
+        let (at3, fresh3) = slots.take(STEP, 5).unwrap();
+        assert_eq!(at3, 0);
+        assert!(!fresh3);
+        let (oom_at, oom_len) = crate::shadow::first_zero_range_for(upload_len as u64, !fresh3, false);
+        assert_eq!((oom_at, oom_len), (0, STEP));
+        backing[(at3 + oom_at) as usize..(at3 + oom_at + oom_len) as usize].fill(0);
+        assert!(backing[0..STEP as usize].iter().all(|&b| b == 0));
+
+        // Allocating from the untouched upper half of the heap is still fresh.
+        let (at4, fresh4) = slots.take(STEP, 5).unwrap();
+        assert_eq!(at4, STEP);
+        assert!(fresh4);
+    }
+
+    /// A retired block is never handed out (nor does its heap report empty)
+    /// before `finished` reaches its retire submission point; once reached, it
+    /// is reclaimed, coalesced, and available for reuse (marked not fresh).
+    #[test]
+    fn block_is_not_handed_out_before_its_retire_point() {
+        let heap_size = 2 * STEP;
+        let mut slots = HeapSlots::new(heap_size);
+
+        let (a, fresh_a) = slots.take(STEP, 0).unwrap();
+        let (b, fresh_b) = slots.take(STEP, 0).unwrap();
+        assert_eq!((a, fresh_a), (0, true));
+        assert_eq!((b, fresh_b), (STEP, true));
+        assert_eq!(slots.take(STEP, 0), None);
+
+        // Retire `a` at submission 10 and `b` at submission 15 while finished == 9.
+        slots.retire(a, STEP, 10, 9);
+        slots.retire(b, STEP, 15, 9);
+
+        // Before submission 10 finishes: neither block may be handed out, heap not empty.
+        assert_eq!(slots.take(STEP, 9), None);
+        assert!(!slots.empty());
+
+        // At submission 10: only `a` is reclaimed; a 2*STEP request still fails.
+        assert_eq!(slots.take(2 * STEP, 10), None);
+        assert_eq!(slots.take(STEP, 10), Some((0, false)));
+        assert_eq!(slots.take(STEP, 14), None);
+
+        // Retire `a` again at submission 15; once submission 15 finishes, both coalesce
+        // so the full 2*STEP heap is empty and can satisfy a 2*STEP request (marked dirty).
+        slots.retire(0, STEP, 15, 14);
+        assert_eq!(slots.take(STEP, 14), None);
+        slots.reclaim(15);
+        assert!(slots.empty());
+        assert_eq!(slots.take(2 * STEP, 15), Some((0, false)));
+    }
+
+    /// Coalescing a freed dirty block with the untouched fresh tail must NOT
+    /// treat an allocation spanning the boundary as fresh.
+    #[test]
+    fn coalesced_dirty_and_fresh_boundary_is_marked_not_fresh() {
+        let mut slots = HeapSlots::new(3 * STEP);
+        let (a, fresh_a) = slots.take(STEP, 0).unwrap();
+        assert_eq!((a, fresh_a), (0, true));
+        // Free `a`; it coalesces with untouched `[STEP, 3*STEP)` into `[0, 3*STEP)`.
+        slots.give(a, STEP);
+        let (b, fresh_b) = slots.take(2 * STEP, 0).unwrap();
+        assert_eq!(b, 0);
+        assert!(!fresh_b);
+        // The remaining `[2*STEP, 3*STEP)` has never been allocated, so it is fresh.
+        let (c, fresh_c) = slots.take(STEP, 0).unwrap();
+        assert_eq!((c, fresh_c), (2 * STEP, true));
+    }
+}
+
+#[cfg(test)]
+mod card12_tests {
+    use super::*;
+
+    #[test]
+    fn card12_uses_smaller_card_heap_block_and_respects_override() {
+        assert_eq!(card_heap_size_for_profile(4 << 20, None, false), HEAP);
+        assert_eq!(card_heap_size_for_profile(4 << 20, None, true), CARD_HEAP_CARD12);
+        assert_eq!(card_heap_size_for_profile(64 << 20, None, true), 64 << 20);
+        assert_eq!(card_heap_size_for_profile(4 << 20, Some(64 << 20), true), 64 << 20);
+        assert_eq!(card_heap_size_for_profile(4 << 20, Some(64 << 20), false), 64 << 20);
+    }
 }

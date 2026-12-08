@@ -32,6 +32,7 @@ pub fn run(
     let cfg = xiaohu_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = xiaohu_loader::prepare(&original)?;
+    let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = xiaohu_game::identify(&hash);
     match build {
@@ -45,6 +46,15 @@ pub fn run(
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = xiaohu_hle::runtime::Title::from_manifest(&manifest);
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    // Decide hardware ray tracing ONCE before shader cache keying, replacement
+    // loading, warmup key stamping, settings menu load, or BVH hooks.
+    let ini_ray_tracing = xiaohu_hle::settings::layer_value(&settings, "ray_tracing");
+    let rt_decision = xiaohu_hle::hwrt_policy::init(ini_ray_tracing.as_deref());
+    crate::outln!(
+        "ray tracing    {} ({})",
+        if rt_decision.enabled { "on" } else { "off" },
+        rt_decision.reason_short()
+    );
     let keep = xiaohu_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("XIAOHU_KEEP_GRAPHICS_PIPELINES")
         .filter(|v| !v.is_empty())
@@ -63,13 +73,13 @@ pub fn run(
     }
     // DirectStorage's decoded results, beside the translations.
     xiaohu_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
-    let image = xiaohu_loader::load(&prepared, &images)?;
+    // Keep an owner in this scope until the watchdog guard has joined its worker.
+    let image = Arc::new(xiaohu_loader::load(&prepared, &images)?);
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`xiaohu_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = xiaohu_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
+    if let Some(heartbeat) = xiaohu_loader::watchdog_heartbeat(image.base(), &original_hash) {
         xiaohu_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
-    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -177,6 +187,7 @@ pub fn run(
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
+        xiaohu_game::prompts::set_chosen_style(style);
         if let Some(style) = style {
             let label = match style {
                 xiaohu_game::prompts::Style::PlayStation => "PlayStation symbols",
@@ -203,6 +214,14 @@ pub fn run(
         }
         xiaohu_hle::modules::gameinput::install_dualsense_triggers();
     }
+    // Release any active DualSense adaptive triggers if `run` returns normally or unwinds.
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            xiaohu_hle::modules::gameinput::stop_rumble();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     xiaohu_hle::modules::placement::start();
     // The settings file before the hooks that read it.
@@ -225,6 +244,16 @@ pub fn run(
     }
     xiaohu_loader::report_crashes();
     xiaohu_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    {
+        static PANIC_PAD_RELEASE: std::sync::Once = std::sync::Once::new();
+        PANIC_PAD_RELEASE.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                xiaohu_hle::modules::gameinput::stop_rumble();
+                prev(info);
+            }));
+        });
+    }
     xiaohu_hle::modules::kernel::report_host_aborts();
     xiaohu_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -236,6 +265,7 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -253,6 +283,7 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::audio_lock_fix(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::mapmouse::install(image.base()) };
@@ -269,6 +300,10 @@ pub fn run(
     // Vehicle keyboard driving, auto-center camera hook, and weapon-state helper (M&K only, build 1.0.2.1).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::vehicle::install(&hash, image.base()) };
+    if xiaohu_hle::modules::gameinput::dualsense_triggers_or_trace_enabled() {
+        // SAFETY: read-only telemetry base for build 1.0.2.1 (no hooks).
+        unsafe { xiaohu_hle::vehicle::enable_telemetry(&hash, image.base()) };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -280,11 +315,16 @@ pub fn run(
     xiaohu_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Start only after setup succeeds, immediately before title code can run.
+    // The guard joins its worker before the mapped image is released.
+    let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, xiaohu_hle::modules::placement::title_thread)? };
+    let main =
+        unsafe { image.clone().spawn_main(dlls, xiaohu_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    drop(_title_watchdog);
     crate::outln!("title exited with {code}");
     xiaohu_core::logging::flush();
     Ok(())
@@ -413,8 +453,10 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
     }
     bvh::now_hooked(console_prebuild);
     if !hw_rt {
+        let rt = xiaohu_hle::hwrt_policy::decision();
         crate::outln!(
-            "ray tracing    off (XIAOHU_HW_RT=0): builder calls hooked as no-ops; host BLAS/TLAS and 512 MiB positions pool skipped"
+            "ray tracing    off ({}): builder calls hooked as no-ops; host BLAS/TLAS and 512 MiB positions pool skipped",
+            rt.reason_short()
         );
     }
     Ok(())
@@ -618,14 +660,72 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
+        // Released on every path out of `hold`, including a panicking `f`:
+        // otherwise a panic inside a DLL load leaves the count at 1 and the
+        // owner at a dead thread, and every later `hold` waits forever.
+        struct Release<'a>(&'a LoaderLock);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
         }
-        result
+        let _release = Release(self);
+        f()
+    }
+}
+
+#[cfg(test)]
+mod loader_lock_tests {
+    use super::LoaderLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    /// A panicking closure inside `hold` must not leak the lock: later
+    /// `hold`s from other threads must still get in (pre-fix they hang,
+    /// because the owner stays `Some(dead thread)` and the count at 1).
+    #[test]
+    fn hold_releases_the_lock_when_the_closure_panics() {
+        let lock = Arc::new(LoaderLock::default());
+        let panicked = {
+            let lock = lock.clone();
+            // Keep the panic message out of the test log.
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let result = std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock.hold(|| panic!("dll load failed"))))
+            })
+            .join()
+            .expect("the worker thread itself must not panic");
+            std::panic::set_hook(hook);
+            result
+        };
+        assert!(panicked.is_err(), "the panic must propagate out of hold");
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let lock = lock.clone();
+            let counter = counter.clone();
+            std::thread::spawn(move || {
+                lock.hold(|| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                });
+                let _ = tx.send(());
+            })
+        };
+        // Fail rather than hang if the lock leaked.
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "hold() deadlocked after a panicking load"
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        let _ = worker.join();
     }
 }
 
@@ -715,27 +815,90 @@ fn pick_prompt_style(
 /// trips it. The flag is set again every half second, as the title may clear
 /// it while it starts. Off by default: with it a real hang stays a hang
 /// instead of ending.
-fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+struct QuietTitleWatchdog {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for QuietTitleWatchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            // Wake the worker immediately; joining guarantees it can no longer
+            // touch the mapped image when run returns and drops it.
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
     if !std::env::var("XIAOHU_TITLE_WATCHDOG")
         .or_else(|_| std::env::var("VICTORY_TITLE_WATCHDOG"))
         .is_ok_and(|v| v.trim() == "0")
     {
-        return;
+        return None;
     }
     let Some(flag) = xiaohu_loader::watchdog_quit_flag(base, hash) else {
-        eprintln!("XIAOHU_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
-        return;
+        eprintln!(
+            "XIAOHU_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone"
+        );
+        return None;
     };
     eprintln!("XIAOHU_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
-    let started = std::thread::Builder::new().name("xiaohu-watchdog-off".to_owned()).spawn(move || loop {
-        // SAFETY: a byte of the image's writable data (the flag the
-        // watchdog reads), found by `watchdog_quit_flag`.
-        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
-        byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    });
-    if let Err(error) = started {
-        eprintln!("XIAOHU_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = std::sync::Arc::clone(&stop);
+    let worker = std::thread::Builder::new()
+        .name("xiaohu-watchdog-off".to_owned())
+        .spawn(move || {
+            // SAFETY: the guard joins this worker before the mapped image is
+            // dropped, so this writable byte remains valid for the worker's life.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::park_timeout(std::time::Duration::from_millis(500));
+            }
+        });
+    match worker {
+        Ok(worker) => Some(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        }),
+        Err(error) => {
+            eprintln!(
+                "XIAOHU_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod quiet_title_watchdog_tests {
+    use super::QuietTitleWatchdog;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn dropping_the_guard_stops_and_joins_its_worker() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_finished = Arc::clone(&finished);
+        let worker = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            worker_finished.store(true, Ordering::Release);
+        });
+
+        drop(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        });
+        assert!(finished.load(Ordering::Acquire));
     }
 }
 

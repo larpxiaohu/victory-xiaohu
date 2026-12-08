@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use xiaohu_game::settings::{Page, Target, When};
-use xiaohu_gpu::overlay::{self, MenuIcon, MenuRow, MenuView, RowControl, SidebarTab};
+use xiaohu_gpu::overlay::{self, MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab};
 
 use super::{
     Pick, QUEUED, State, apply_extra, file, save, save_share, state, sync_victory_for_opt,
@@ -102,7 +102,7 @@ const VISIBLE: usize = 19;
 const PAGE_COUNT: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
+pub(super) enum Action {
     PerformancePreset,
     ControlsEditor,
     SaveAndRestart,
@@ -114,8 +114,58 @@ enum Action {
     Close,
 }
 
+/// Canonical layout of Page 0 (curated Xiaohu F1 menu), shared by both the
+/// in-game F1 overlay and the `victory.exe settings-schema` JSON exporter so
+/// the two can never drift apart.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Entry {
+pub(super) enum Page0Item {
+    Section(&'static str),
+    Opt(&'static str),
+    Extra(&'static str),
+    Action(Action),
+}
+
+pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
+    Page0Item::Section("menu.section.visual"),
+    Page0Item::Opt("upscaler"),
+    Page0Item::Opt("upscaler_mode"),
+    Page0Item::Extra("dlss_preset"),
+    Page0Item::Opt("upscaler_sharpening"),
+    Page0Item::Opt("resolution"),
+    Page0Item::Extra("ray_tracing"),
+    Page0Item::Opt("exposure"),
+    Page0Item::Opt("texture_detail"),
+    Page0Item::Action(Action::PerformancePreset),
+    Page0Item::Section("menu.section.framegen"),
+    Page0Item::Opt("frame_generation"),
+    Page0Item::Opt("frame_generator"),
+    Page0Item::Opt("reflex"),
+    Page0Item::Opt("antilag2"),
+    Page0Item::Opt("frame_rate"),
+    Page0Item::Section("menu.section.display"),
+    Page0Item::Extra("display_mode"),
+    Page0Item::Extra("fps_pill"),
+    Page0Item::Extra("perf_panel"),
+    Page0Item::Opt("first_person"),
+    Page0Item::Opt("language"),
+    Page0Item::Section("menu.section.controls"),
+    Page0Item::Extra("mnk_mode"),
+    Page0Item::Extra("mnk_preset"),
+    Page0Item::Action(Action::ControlsEditor),
+    Page0Item::Extra("ds5_icons"),
+    Page0Item::Extra("ds5_triggers"),
+    Page0Item::Section("menu.section.actions"),
+    Page0Item::Action(Action::SaveAndRestart),
+    Page0Item::Action(Action::ExitGame),
+    Page0Item::Action(Action::PreloadShaders),
+    Page0Item::Action(Action::ResetDefaults),
+    Page0Item::Action(Action::ExportSave),
+    Page0Item::Action(Action::ImportSave),
+    Page0Item::Action(Action::Close),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Entry {
     Section(&'static str),
     Opt(usize),
     Extra(usize),
@@ -147,7 +197,79 @@ struct ControlsEditor {
 }
 
 /// Number of top-level option rows in [`ControlsEditor`] before `mouse::CONTROLS`.
-const CTRL_OPT_ROWS: usize = 8;
+const CTRL_OPT_ROWS: usize = 13;
+
+/// Which input device most recently drove the settings menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InputDevice {
+    #[default]
+    Pad,
+    Keyboard,
+}
+
+/// Effective button-label style shown on the top tab bar and footer hints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuPromptStyle {
+    Xbox,
+    PlayStation,
+    Keyboard,
+}
+
+fn is_menu_vk(vk: u8) -> bool {
+    matches!(
+        vk,
+        0x09 | 0x0D | 0x1B | 0x21 | 0x22 | 0x25 | 0x26 | 0x27 | 0x28 | 0x70 | 0x76 | 0x79
+    )
+}
+
+fn detect_input_device(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> Option<InputDevice> {
+    let kb_active = raw_vks.iter().any(|&vk| is_menu_vk(vk));
+    let pad_active = pad_buttons != 0 || (held != 0 && !kb_active);
+    if pad_active {
+        Some(InputDevice::Pad)
+    } else if kb_active {
+        Some(InputDevice::Keyboard)
+    } else {
+        None
+    }
+}
+
+fn resolve_prompt_style(
+    last_input: InputDevice,
+    chosen: Option<Option<xiaohu_game::prompts::Style>>,
+    playstation_pad: bool,
+) -> MenuPromptStyle {
+    if last_input == InputDevice::Keyboard {
+        return MenuPromptStyle::Keyboard;
+    }
+    match chosen {
+        Some(Some(xiaohu_game::prompts::Style::PlayStation)) => MenuPromptStyle::PlayStation,
+        Some(None) => MenuPromptStyle::Xbox,
+        Some(Some(xiaohu_game::prompts::Style::KeyCaps)) | None => {
+            if playstation_pad {
+                MenuPromptStyle::PlayStation
+            } else {
+                MenuPromptStyle::Xbox
+            }
+        }
+    }
+}
+
+fn current_prompt_style(last_input: InputDevice) -> MenuPromptStyle {
+    resolve_prompt_style(
+        last_input,
+        xiaohu_game::prompts::chosen_style(),
+        crate::modules::gameinput::playstation_pad_present(),
+    )
+}
+
+fn page_button_hints(style: MenuPromptStyle) -> (&'static str, &'static str, Option<&'static str>) {
+    match style {
+        MenuPromptStyle::Xbox => ("LB", "RB", None),
+        MenuPromptStyle::PlayStation => ("L1", "R1", None),
+        MenuPromptStyle::Keyboard => ("PgUp", "PgDn", Some("Tab")),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Menu {
@@ -158,6 +280,8 @@ pub(super) struct Menu {
     cursor: [usize; PAGE_COUNT],
     /// Per page: first flat-row index shown in the viewport.
     top: [usize; PAGE_COUNT],
+    /// Most recent input device used to open or navigate the menu.
+    last_input: InputDevice,
     /// Pending two-press confirmation for destructive/exit actions (Exit Game, Preload Shaders, Reset).
     confirm_action: Option<Action>,
     /// Active Save Import picker sub-screen, if opened.
@@ -186,59 +310,26 @@ fn find_extra(s: &State, key: &str) -> Option<usize> {
 }
 
 /// Builds the flat display list (including section headers) for `page`.
-fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
+pub(super) fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
     match page {
         0 => {
-            let mut out = Vec::with_capacity(29);
-            let push_opt = |out: &mut Vec<Entry>, k: &str| {
-                if let Some(i) = find_opt(s, k) {
-                    out.push(Entry::Opt(i));
+            let mut out = Vec::with_capacity(PAGE0_LAYOUT.len());
+            for &item in PAGE0_LAYOUT {
+                match item {
+                    Page0Item::Section(key) => out.push(Entry::Section(key)),
+                    Page0Item::Opt(key) => {
+                        if let Some(i) = find_opt(s, key) {
+                            out.push(Entry::Opt(i));
+                        }
+                    }
+                    Page0Item::Extra(key) => {
+                        if let Some(i) = find_extra(s, key) {
+                            out.push(Entry::Extra(i));
+                        }
+                    }
+                    Page0Item::Action(action) => out.push(Entry::Action(action)),
                 }
-            };
-            let push_extra = |out: &mut Vec<Entry>, k: &str| {
-                if let Some(i) = find_extra(s, k) {
-                    out.push(Entry::Extra(i));
-                }
-            };
-
-            out.push(Entry::Section("menu.section.visual"));
-            push_opt(&mut out, "upscaler");
-            push_opt(&mut out, "upscaler_mode");
-            push_extra(&mut out, "dlss_preset");
-            push_opt(&mut out, "upscaler_sharpening");
-            push_opt(&mut out, "resolution");
-            push_extra(&mut out, "ray_tracing");
-            push_opt(&mut out, "exposure");
-            push_opt(&mut out, "texture_detail");
-            out.push(Entry::Action(Action::PerformancePreset));
-
-            out.push(Entry::Section("menu.section.framegen"));
-            push_opt(&mut out, "frame_generation");
-            push_opt(&mut out, "frame_generator");
-            push_opt(&mut out, "reflex");
-            push_opt(&mut out, "frame_rate");
-
-            out.push(Entry::Section("menu.section.display"));
-            push_extra(&mut out, "display_mode");
-            push_extra(&mut out, "fps_pill");
-            push_extra(&mut out, "perf_panel");
-            push_opt(&mut out, "first_person");
-            push_opt(&mut out, "language");
-
-            out.push(Entry::Section("menu.section.controls"));
-            push_extra(&mut out, "mnk_mode");
-            out.push(Entry::Action(Action::ControlsEditor));
-            push_extra(&mut out, "ds5_icons");
-            push_extra(&mut out, "ds5_triggers");
-
-            out.push(Entry::Section("menu.section.actions"));
-            out.push(Entry::Action(Action::SaveAndRestart));
-            out.push(Entry::Action(Action::ExitGame));
-            out.push(Entry::Action(Action::PreloadShaders));
-            out.push(Entry::Action(Action::ResetDefaults));
-            out.push(Entry::Action(Action::ExportSave));
-            out.push(Entry::Action(Action::ImportSave));
-            out.push(Entry::Action(Action::Close));
+            }
             out
         }
         1 => (0..s.opts.len())
@@ -311,6 +402,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
+    let prev_input = s.menu.last_input;
+    if let Some(dev) = detect_input_device(held, pad_buttons, raw_vks) {
+        s.menu.last_input = dev;
+    }
+    let input_changed = s.menu.last_input != prev_input;
     let pressed = held & !s.menu.held;
     s.menu.held = held;
 
@@ -409,6 +505,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else if input_changed {
+        show(s);
     }
     true
 }
@@ -490,6 +588,7 @@ fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]
         let meta = &mouse::CONTROLS[ctrl_idx];
         match mouse::rebind_control(meta.key, vk) {
             Ok((name, path)) => {
+                let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
                 s.menu.note = Some(format!(
                     "{} -> {} (saved to {})",
                     meta.label,
@@ -517,6 +616,7 @@ fn try_clear_selected_control(s: &mut State) -> bool {
     let meta = &mouse::CONTROLS[ed.cursor - ctrl_start];
     match mouse::clear_control(meta.key) {
         Ok(path) => {
+            let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
             s.menu.note = Some(format!(
                 "{} cleared (saved to {})",
                 meta.label,
@@ -529,7 +629,9 @@ fn try_clear_selected_control(s: &mut State) -> bool {
 }
 
 fn act_on_controls_editor(s: &mut State, act: u32) {
-    use crate::modules::gameinput::mouse::{self, AutoCenterMode, Profile};
+    use crate::modules::gameinput::mouse::{
+        self, AutoCenterMode, MouseLookMode, Profile, WheelMode,
+    };
     let Some(ed) = s.menu.controls_editor.as_mut() else {
         return;
     };
@@ -566,13 +668,33 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
         }
         match row {
             0 => {
-                // Profile: Modern PC / Classic PC / Custom
+                // Profile: Modern PC (default) / Suggested / Classic PC / Custom
                 let cur = mouse::profile();
                 let idx = Profile::ALL.iter().position(|&p| p == cur).unwrap_or(0);
                 let next_idx = (idx as isize + dir).rem_euclid(Profile::ALL.len() as isize) as usize;
                 let next = Profile::ALL[next_idx];
                 match mouse::set_profile(next) {
-                    Ok(_) => s.menu.note = Some(format!("Profile -> {} (live)", next.label())),
+                    Ok((_, backup)) => {
+                        let preset_val = match next {
+                            Profile::Suggested => "suggested",
+                            Profile::Classic => "classic",
+                            Profile::Modern | Profile::Custom => "",
+                        };
+                        let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", preset_val);
+                        let suffix = if let Some(bak) = backup {
+                            format!(
+                                "live; custom backup saved to {}",
+                                bak.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("controls.custom.bak.ini")
+                            )
+                        } else if next == Profile::Custom {
+                            "live; custom bindings restored".to_owned()
+                        } else {
+                            "live".to_owned()
+                        };
+                        s.menu.note = Some(format!("Profile -> {} ({suffix})", next.label()));
+                    }
                     Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
                 }
             }
@@ -605,7 +727,10 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
                 let idx = modes.iter().position(|&m| m == cur).unwrap_or(0);
                 let next = modes[(idx as isize + dir).rem_euclid(modes.len() as isize) as usize];
                 match mouse::set_vehicle_auto_center_mode(next) {
-                    Ok(_) => s.menu.note = Some(format!("Vehicle auto-center -> {} (live; F8 cycles)", next.as_str())),
+                    Ok(_) => {
+                        let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
+                        s.menu.note = Some(format!("Vehicle auto-center -> {} (live; F8 cycles)", next.as_str()));
+                    }
                     Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
                 }
             }
@@ -614,6 +739,7 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
                 let next = !mouse::keyboard_driving_wanted();
                 match mouse::set_keyboard_driving(next) {
                     Ok(_) => {
+                        let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
                         let live = crate::vehicle::keyboard_driving() == next;
                         let suffix = if live { "(live)" } else { "(applies at next start)" };
                         s.menu.note = Some(format!(
@@ -658,6 +784,74 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
                     Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
                 }
             }
+            8 => {
+                // Driving RMB -> LB
+                let next = !mouse::driving_rmb_lb();
+                match mouse::set_driving_rmb_lb(next) {
+                    Ok(_) => {
+                        let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
+                        s.menu.note = Some(format!(
+                            "Driving RMB -> LB -> {} (live)",
+                            if next { "ON" } else { "OFF" }
+                        ));
+                    }
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            9 => {
+                // Mouse stick look curve: Default (velocity) / Smooth EMA
+                let next = match mouse::mouse_look_mode() {
+                    MouseLookMode::Default => MouseLookMode::Ema,
+                    MouseLookMode::Ema => MouseLookMode::Default,
+                };
+                match mouse::set_mouse_look_mode(next) {
+                    Ok(_) => {
+                        let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
+                        s.menu.note = Some(format!("Mouse stick curve -> {} (live)", next.label()));
+                    }
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            10 => {
+                // Radial wheel virtual cursor
+                let next = !mouse::radial_wheel_cursor();
+                match mouse::set_radial_wheel_cursor(next) {
+                    Ok(_) => {
+                        let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
+                        s.menu.note = Some(format!(
+                            "Radial wheel cursor -> {} (live)",
+                            if next { "ON" } else { "OFF" }
+                        ));
+                    }
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            11 => {
+                // Mouse scroll wheel mode: D-pad Left/Right vs Radial wheel LT/RT
+                let next = match mouse::wheel_mode() {
+                    WheelMode::Dpad => WheelMode::Radial,
+                    WheelMode::Radial => WheelMode::Dpad,
+                };
+                match mouse::set_wheel_mode(next) {
+                    Ok(_) => {
+                        let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
+                        s.menu.note = Some(format!("Scroll wheel mode -> {} (live)", next.label()));
+                    }
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
+            12 => {
+                // Map/menu keyboard stick speed (0.25 .. 1.00 in 0.05 steps)
+                let cur = mouse::menu_stick_scale();
+                let next = ((cur * 20.0).round() + dir as f32).clamp(5.0, 20.0) / 20.0;
+                match mouse::set_menu_stick_scale(next) {
+                    Ok(_) => {
+                        let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
+                        s.menu.note = Some(format!("Map/menu key speed -> {next:.2}x (live)"));
+                    }
+                    Err(e) => s.menu.note = Some(format!("Save failed: {e}")),
+                }
+            }
             r if r >= CTRL_OPT_ROWS && r < reset_row => {
                 if act & CONFIRM != 0 {
                     let ctrl_idx = r - CTRL_OPT_ROWS;
@@ -675,7 +869,10 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
                     if ed.confirm_reset {
                         ed.confirm_reset = false;
                         match mouse::reset_defaults() {
-                            Ok(_) => s.menu.note = Some("M&K controls reset to Modern PC defaults.".to_owned()),
+                            Ok(_) => {
+                                let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
+                                s.menu.note = Some("M&K controls reset to Modern PC defaults.".to_owned());
+                            }
                             Err(e) => s.menu.note = Some(format!("Reset failed: {e}")),
                         }
                     } else {
@@ -1188,6 +1385,16 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     sync_victory_for_opt(def.key, pick_text);
+    if def.key == "upscaler" && pick_text != Some("off") {
+        // Re-sync `upscaler_mode` so a stale `VICTORY_MENU_DLSS=off` left from an earlier
+        // `upscaler = off` does not conflict with `VICTORY_UPSCALER=dlss|fsr` on next launch.
+        let mode_text = s
+            .opts
+            .iter()
+            .find(|x| x.def.key == "upscaler_mode")
+            .and_then(|x| x.wanted.map(|i| x.def.choices[i].text));
+        sync_victory_for_opt("upscaler_mode", mode_text);
+    }
     if def.key == "frame_rate" {
         super::apply_frame_rate_pacing(to.map(|i| def.choices[i].value));
     }
@@ -1287,15 +1494,19 @@ fn extra_about(def: &super::ExtraDef) -> &str {
     xiaohu_core::i18n::lookup(def.about_key).unwrap_or(def.about_fallback)
 }
 
-fn section_title(key: &str) -> &str {
-    xiaohu_core::i18n::lookup(key).unwrap_or(match key {
+pub(super) fn section_fallback(key: &str) -> &str {
+    match key {
         "menu.section.visual" => "VISUAL / UPSCALING",
         "menu.section.framegen" => "FRAME GEN / PERFORMANCE",
         "menu.section.display" => "DISPLAY / OVERLAYS",
         "menu.section.controls" => "CONTROLS / INPUT",
         "menu.section.actions" => "ACTIONS",
         _ => key,
-    })
+    }
+}
+
+fn section_title(key: &str) -> &str {
+    xiaohu_core::i18n::lookup(key).unwrap_or_else(|| section_fallback(key))
 }
 
 fn section_icon(key: &str) -> MenuIcon {
@@ -1320,6 +1531,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
         "frame_generation" => MenuIcon::Layers,
         "frame_generator" => MenuIcon::StarGear,
         "reflex" => MenuIcon::Wave,
+        "antilag2" => MenuIcon::Wave,
         "frame_rate" => MenuIcon::Gauge,
         "first_person" => MenuIcon::Eye,
         "language" => MenuIcon::Globe,
@@ -1328,7 +1540,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
             Target::OutputSize { .. } => MenuIcon::Monitor,
             Target::Upscaler | Target::UpscalerScale => MenuIcon::Eye,
             Target::FrameGeneration | Target::FrameGenerator => MenuIcon::Layers,
-            Target::Reflex => MenuIcon::Wave,
+            Target::Reflex | Target::AntiLag2 => MenuIcon::Wave,
             Target::Language => MenuIcon::Globe,
             _ => MenuIcon::KeyList,
         },
@@ -1342,7 +1554,7 @@ fn extra_icon(key: &str) -> MenuIcon {
         "display_mode" => MenuIcon::Fullscreen,
         "fps_pill" => MenuIcon::FpsBadge,
         "perf_panel" => MenuIcon::Bars,
-        "mnk_mode" => MenuIcon::Keyboard,
+        "mnk_mode" | "mnk_preset" => MenuIcon::Keyboard,
         "ds5_icons" | "ds5_triggers" => MenuIcon::Gamepad,
         _ => MenuIcon::KeyList,
     }
@@ -1438,62 +1650,64 @@ fn active_section_index(entries: &[Entry], selected_flat: usize) -> usize {
     section.min(4)
 }
 
-fn sidebar_tabs_for_page(page: usize, active_section: usize) -> Vec<SidebarTab> {
-    if page == 0 {
-        return vec![
-            SidebarTab {
-                icon: MenuIcon::Monitor,
-                line1: "Visual /".to_owned(),
-                line2: Some("Upscaling".to_owned()),
-                active: active_section == 0,
-            },
-            SidebarTab {
-                icon: MenuIcon::Gauge,
-                line1: "Frame Gen /".to_owned(),
-                line2: Some("Performance".to_owned()),
-                active: active_section == 1,
-            },
-            SidebarTab {
-                icon: MenuIcon::Fullscreen,
-                line1: "Display /".to_owned(),
-                line2: Some("Overlays".to_owned()),
-                active: active_section == 2,
-            },
-            SidebarTab {
-                icon: MenuIcon::Mouse,
-                line1: "Controls /".to_owned(),
-                line2: Some("Input".to_owned()),
-                active: active_section == 3,
-            },
-            SidebarTab {
-                icon: MenuIcon::StarGear,
-                line1: "Actions".to_owned(),
-                line2: None,
-                active: active_section == 4,
-            },
-        ];
-    }
+fn page_tabs_for_menu(page: usize) -> Vec<PageTab> {
+    vec![
+        PageTab {
+            icon: MenuIcon::Monitor,
+            label: xiaohu_core::i18n::lookup("menu.page.xiaohu")
+                .unwrap_or("Xiaohu")
+                .to_owned(),
+            active: page == 0,
+        },
+        PageTab {
+            icon: MenuIcon::Eye,
+            label: xiaohu_core::i18n::text("menu.page.picture").to_owned(),
+            active: page == 1,
+        },
+        PageTab {
+            icon: MenuIcon::KeyList,
+            label: xiaohu_core::i18n::text("menu.page.untested").to_owned(),
+            active: page == 2,
+        },
+    ]
+}
 
+fn sidebar_tabs_for_page(page: usize, active_section: usize) -> Vec<SidebarTab> {
+    if page != 0 {
+        // Pages 1 and 2 have no subsections; their pages live in the top tab
+        // bar, so drop the sidebar and give its width to the setting rows.
+        return Vec::new();
+    }
     vec![
         SidebarTab {
             icon: MenuIcon::Monitor,
-            line1: xiaohu_core::i18n::lookup("menu.page.xiaohu")
-                .unwrap_or("Xiaohu")
-                .to_owned(),
-            line2: Some("Curated".to_owned()),
-            active: page == 0,
+            line1: "Visual /".to_owned(),
+            line2: Some("Upscaling".to_owned()),
+            active: active_section == 0,
         },
         SidebarTab {
-            icon: MenuIcon::Eye,
-            line1: xiaohu_core::i18n::text("menu.page.picture").to_owned(),
-            line2: Some("Settings".to_owned()),
-            active: page == 1,
+            icon: MenuIcon::Gauge,
+            line1: "Frame Gen /".to_owned(),
+            line2: Some("Performance".to_owned()),
+            active: active_section == 1,
         },
         SidebarTab {
-            icon: MenuIcon::KeyList,
-            line1: xiaohu_core::i18n::text("menu.page.untested").to_owned(),
-            line2: Some("Title Opts".to_owned()),
-            active: page == 2,
+            icon: MenuIcon::Fullscreen,
+            line1: "Display /".to_owned(),
+            line2: Some("Overlays".to_owned()),
+            active: active_section == 2,
+        },
+        SidebarTab {
+            icon: MenuIcon::Mouse,
+            line1: "Controls /".to_owned(),
+            line2: Some("Input".to_owned()),
+            active: active_section == 3,
+        },
+        SidebarTab {
+            icon: MenuIcon::StarGear,
+            line1: "Actions".to_owned(),
+            line2: None,
+            active: active_section == 4,
         },
     ]
 }
@@ -1574,22 +1788,13 @@ fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
         close_keys: "ESC / B".to_owned(),
         close_label: "BACK".to_owned(),
         page_badge: Some("SAVES".to_owned()),
+        page_tabs: Vec::new(),
+        prev_page_hint: None,
+        next_page_hint: None,
+        next_page_alt_hint: None,
         current_index: picker.cursor + 1,
         total_items: total,
-        tabs: vec![
-            SidebarTab {
-                icon: MenuIcon::Import,
-                line1: "Import".to_owned(),
-                line2: Some("Save".to_owned()),
-                active: true,
-            },
-            SidebarTab {
-                icon: MenuIcon::Close,
-                line1: "Back".to_owned(),
-                line2: Some("Settings".to_owned()),
-                active: false,
-            },
-        ],
+        tabs: Vec::new(),
         rows,
         scroll_top: picker.top,
         visible_rows: slots.max(1),
@@ -1598,6 +1803,7 @@ fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
         info_amber,
         footer_move: ("UP/DOWN".to_owned(), "PICK".to_owned()),
         footer_change: ("ESC / B".to_owned(), "BACK".to_owned()),
+        footer_page: None,
         footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "IMPORT".to_owned()),
         footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
     }
@@ -1720,6 +1926,59 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                     amber_dot: false,
                 },
             ),
+            8 => {
+                let on = mouse::driving_rmb_lb();
+                (
+                    MenuIcon::Mouse,
+                    "Driving RMB -> LB".to_owned(),
+                    RowControl::Toggle {
+                        on,
+                        state_label: if on { "On" } else { "Off" }.to_owned(),
+                        live: true,
+                        amber_dot: false,
+                    },
+                )
+            }
+            9 => (
+                MenuIcon::Mouse,
+                "Mouse stick curve".to_owned(),
+                RowControl::Choice {
+                    value: mouse::mouse_look_mode().label().to_owned(),
+                    live: true,
+                    amber_dot: false,
+                },
+            ),
+            10 => {
+                let on = mouse::radial_wheel_cursor();
+                (
+                    MenuIcon::Mouse,
+                    "Radial wheel cursor".to_owned(),
+                    RowControl::Toggle {
+                        on,
+                        state_label: if on { "On" } else { "Off" }.to_owned(),
+                        live: true,
+                        amber_dot: false,
+                    },
+                )
+            }
+            11 => (
+                MenuIcon::Mouse,
+                "Scroll wheel mode".to_owned(),
+                RowControl::Choice {
+                    value: mouse::wheel_mode().label().to_owned(),
+                    live: true,
+                    amber_dot: false,
+                },
+            ),
+            12 => (
+                MenuIcon::Keyboard,
+                "Map/menu key speed".to_owned(),
+                RowControl::Choice {
+                    value: format!("{:.2}x", mouse::menu_stick_scale()),
+                    live: true,
+                    amber_dot: false,
+                },
+            ),
             r if r >= CTRL_OPT_ROWS && r < reset_row => {
                 let ctrl_idx = r - CTRL_OPT_ROWS;
                 let meta = &mouse::CONTROLS[ctrl_idx];
@@ -1768,7 +2027,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
     }
 
     let info_text = s.menu.note.clone().unwrap_or_else(|| match ed.cursor {
-        0 => "Switch between Modern PC (default), Classic PC (Space jump, Shift run, Ctrl crouch, G horn, Q radio, H headlights), or Custom.".to_owned(),
+        0 => "Switch between Modern PC (default), Suggested (an alternative layout many players prefer), Classic PC, or Custom. Switching away from Custom backs it up to controls.custom.bak.ini.".to_owned(),
         1 => "Adjust mouse look sensitivity live (also '[' / ']' in-game). Saved atomically.".to_owned(),
         2 => "Invert vertical mouse look on both direct 1:1 camera and right-stick fallback.".to_owned(),
         3 => "Reverse scroll wheel direction for weapon / radio cycling.".to_owned(),
@@ -1776,6 +2035,11 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         5 => "Driver seat: W/S gas & brake, Shift/Ctrl lean, Space handbrake (yields to Auto Drive in cinematic cam), LMB car fire. F5 overrides.".to_owned(),
         6 => "On foot and unarmed, Left Mouse Button also presses X (melee).".to_owned(),
         7 => "Sensitivity multiplier while aiming a weapon on foot (1.00x = unchanged).".to_owned(),
+        8 => "While driving with Keyboard driving on (and radial wheel closed), Right Mouse Button presses LB (vehicle aim).".to_owned(),
+        9 => "Emulated right-stick look curve (when direct camera is off or inactive): Default velocity filter or Smooth EMA with deadzone floor.".to_owned(),
+        10 => "Hold mouse position on the weapon/radio radial wheel using a persistent virtual cursor instead of centering after idle.".to_owned(),
+        11 => "Mouse wheel action: D-pad Left/Right on foot (Default), or LT/RT variant cycling inside the radial wheel (Suggested).".to_owned(),
+        12 => "Scale WASD left-stick speed on the world map and in menus (0.50x in Suggested, 1.00x full speed in Default).".to_owned(),
         r if r >= CTRL_OPT_ROWS && r < reset_row => {
             let meta = &mouse::CONTROLS[r - CTRL_OPT_ROWS];
             format!("{} Enter: rebind key/mouse button. Del/Backspace: unbind.", meta.about)
@@ -1791,22 +2055,13 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         close_keys: "ESC / B".to_owned(),
         close_label: "BACK".to_owned(),
         page_badge: Some("M&K".to_owned()),
+        page_tabs: Vec::new(),
+        prev_page_hint: None,
+        next_page_hint: None,
+        next_page_alt_hint: None,
         current_index: ed.cursor + 1,
         total_items: total,
-        tabs: vec![
-            SidebarTab {
-                icon: MenuIcon::Keyboard,
-                line1: "Controls".to_owned(),
-                line2: Some("Editor".to_owned()),
-                active: true,
-            },
-            SidebarTab {
-                icon: MenuIcon::Close,
-                line1: "Back".to_owned(),
-                line2: Some("Settings".to_owned()),
-                active: false,
-            },
-        ],
+        tabs: Vec::new(),
         rows,
         scroll_top: ed.top,
         visible_rows: slots.max(1),
@@ -1815,6 +2070,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         info_amber,
         footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
         footer_change: ("L/R / DEL".to_owned(), "CHANGE / CLEAR".to_owned()),
+        footer_page: None,
         footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "REBIND".to_owned()),
         footer_close: ("ESC".to_owned(), "BACK".to_owned()),
     }
@@ -2017,7 +2273,29 @@ fn build_menu_view(s: &State) -> MenuView {
             Some(Entry::Extra(ex_i)) => {
                 let ex = &s.extras[ex_i];
                 let mismatch = !ex.def.live && ex.wanted != ex.running;
-                if let Some(val) = &ex.env_fixed {
+                if ex.def.key == "ray_tracing" {
+                    let rt = xiaohu_gpu::hwrt_policy::decision();
+                    let active = if rt.enabled { "on" } else { "off" };
+                    if mismatch {
+                        (
+                            format!(
+                                "{} Active this run: {active} ({}). Applies at next start — select Save & Restart.",
+                                extra_about(ex.def),
+                                rt.reason_short()
+                            ),
+                            true,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "{} Active this run: {active} ({}).",
+                                extra_about(ex.def),
+                                rt.reason_short()
+                            ),
+                            false,
+                        )
+                    }
+                } else if let Some(val) = &ex.env_fixed {
                     (
                         format!(
                             "{} {}",
@@ -2051,12 +2329,47 @@ fn build_menu_view(s: &State) -> MenuView {
         }
     };
 
+    let prompt_style = current_prompt_style(s.menu.last_input);
+    let (prev_hint, next_hint, next_alt) = page_button_hints(prompt_style);
+    let page_tabs = page_tabs_for_menu(page);
+    let (close_keys, footer_move, footer_change, footer_page, footer_apply, footer_close) =
+        match prompt_style {
+            MenuPromptStyle::Xbox => (
+                "B / F1".to_owned(),
+                ("D-PAD".to_owned(), "MOVE".to_owned()),
+                ("L/R".to_owned(), "CHANGE".to_owned()),
+                Some(("LB / RB".to_owned(), "PAGE".to_owned())),
+                ("A".to_owned(), String::new(), "APPLY".to_owned()),
+                ("B".to_owned(), "CLOSE".to_owned()),
+            ),
+            MenuPromptStyle::PlayStation => (
+                "Circle / F1".to_owned(),
+                ("D-PAD".to_owned(), "MOVE".to_owned()),
+                ("L/R".to_owned(), "CHANGE".to_owned()),
+                Some(("L1 / R1".to_owned(), "PAGE".to_owned())),
+                ("Cross".to_owned(), String::new(), "APPLY".to_owned()),
+                ("Circle".to_owned(), "CLOSE".to_owned()),
+            ),
+            MenuPromptStyle::Keyboard => (
+                "F1 / ESC".to_owned(),
+                ("UP/DOWN".to_owned(), "MOVE".to_owned()),
+                ("L/R".to_owned(), "CHANGE".to_owned()),
+                Some(("PgUp/PgDn/Tab".to_owned(), "PAGE".to_owned())),
+                ("Enter".to_owned(), String::new(), "APPLY".to_owned()),
+                ("F1 / Esc".to_owned(), "CLOSE".to_owned()),
+            ),
+        };
+
     MenuView {
         brand,
         title,
-        close_keys: "F1 / ESC / B".to_owned(),
+        close_keys,
         close_label: "CLOSE".to_owned(),
         page_badge,
+        page_tabs,
+        prev_page_hint: Some(prev_hint.to_owned()),
+        next_page_hint: Some(next_hint.to_owned()),
+        next_page_alt_hint: next_alt.map(str::to_owned),
         current_index: at_sel + 1,
         total_items: sel.len().max(1),
         tabs,
@@ -2066,10 +2379,11 @@ fn build_menu_view(s: &State) -> MenuView {
         total_rows: entries.len().max(1),
         info_text,
         info_amber,
-        footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
-        footer_change: ("L/R".to_owned(), "CHANGE".to_owned()),
-        footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "APPLY".to_owned()),
-        footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
+        footer_move,
+        footer_change,
+        footer_page,
+        footer_apply,
+        footer_close,
     }
 }
 
@@ -2081,7 +2395,10 @@ fn show(s: &State) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use xiaohu_game::settings::SETTINGS;
+
+    static I18N_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn sample_state() -> State {
         let mut opts: Vec<super::super::Opt> = SETTINGS
@@ -2127,7 +2444,7 @@ mod tests {
                 e.running = idx;
             }
         };
-        set_extra(&mut extras, "ray_tracing", 1); // ON (glowing emerald toggle)
+        set_extra(&mut extras, "ray_tracing", 2); // ON (chosen)
         set_extra(&mut extras, "fps_pill", 1);    // ON (Live)
         set_extra(&mut extras, "perf_panel", 0);  // OFF (Live)
         set_extra(&mut extras, "mnk_mode", 2);    // FoxHound
@@ -2221,6 +2538,7 @@ mod tests {
 
     #[test]
     fn render_menu_preview_smoke() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         xiaohu_core::i18n::set_language(Some("en"));
         let s = sample_state();
         let view = build_menu_view(&s);
@@ -2293,6 +2611,7 @@ mod tests {
 
     #[test]
     fn sidebar_tracks_all_five_sections_and_import_picker_renders() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         xiaohu_core::i18n::set_language(Some("en"));
         let mut s = sample_state();
         let entries = entries_for_page(&s, 0);
@@ -2367,6 +2686,234 @@ mod tests {
                 "{key} must offer {value}"
             );
         }
+    }
+
+    #[test]
+    fn page_navigation_wraps_at_both_ends_and_left_right_rules_agree() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        assert_eq!(s.menu.page, 0);
+
+        // Forward wrap: 0 -> 1 -> 2 -> 0.
+        act_on(&mut s, NEXT_PAGE);
+        assert_eq!(s.menu.page, 1);
+        act_on(&mut s, NEXT_PAGE);
+        assert_eq!(s.menu.page, 2);
+        act_on(&mut s, NEXT_PAGE);
+        assert_eq!(s.menu.page, 0);
+
+        // Backward wrap: 0 -> 2 -> 1 -> 0.
+        act_on(&mut s, PREV_PAGE);
+        assert_eq!(s.menu.page, 2);
+        act_on(&mut s, PREV_PAGE);
+        assert_eq!(s.menu.page, 1);
+        act_on(&mut s, PREV_PAGE);
+        assert_eq!(s.menu.page, 0);
+
+        // On an option row, Left/Right edits the option and stays on page 0.
+        s.menu.cursor[0] = 0;
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.page, 0);
+
+        // On an action row (e.g., Close Menu at the end of Page 0), Left/Right wraps pages.
+        let entries = entries_for_page(&s, 0);
+        let sel = selectable_rows(&entries);
+        s.menu.cursor[0] = sel.len() - 1;
+        assert!(matches!(entries[sel[s.menu.cursor[0]]], Entry::Action(_)));
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.page, 2);
+        s.menu.page = 0;
+        s.menu.cursor[0] = sel.len() - 1;
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.page, 1);
+    }
+
+    #[test]
+    fn button_labels_follow_xbox_playstation_and_keyboard_prompt_styles() {
+        use xiaohu_game::prompts::Style;
+
+        assert_eq!(
+            resolve_prompt_style(InputDevice::Pad, Some(None), false),
+            MenuPromptStyle::Xbox
+        );
+        assert_eq!(
+            resolve_prompt_style(InputDevice::Pad, Some(Some(Style::PlayStation)), false),
+            MenuPromptStyle::PlayStation
+        );
+        assert_eq!(
+            resolve_prompt_style(InputDevice::Pad, None, true),
+            MenuPromptStyle::PlayStation
+        );
+        assert_eq!(
+            resolve_prompt_style(InputDevice::Keyboard, Some(Some(Style::PlayStation)), true),
+            MenuPromptStyle::Keyboard
+        );
+
+        assert_eq!(page_button_hints(MenuPromptStyle::Xbox), ("LB", "RB", None));
+        assert_eq!(page_button_hints(MenuPromptStyle::PlayStation), ("L1", "R1", None));
+        assert_eq!(
+            page_button_hints(MenuPromptStyle::Keyboard),
+            ("PgUp", "PgDn", Some("Tab"))
+        );
+
+        // Detect device from poll inputs.
+        assert_eq!(detect_input_device(NEXT_PAGE, 0, &[0x09]), Some(InputDevice::Keyboard));
+        assert_eq!(detect_input_device(TOGGLE, 0, &[0x70]), Some(InputDevice::Keyboard));
+        assert_eq!(detect_input_device(NEXT_PAGE, 0x200, &[]), Some(InputDevice::Pad));
+        assert_eq!(detect_input_device(RIGHT, 0, &[]), Some(InputDevice::Pad));
+        assert_eq!(detect_input_device(0, 0, &[]), None);
+    }
+
+    #[test]
+    fn secondary_pages_drop_redundant_sidebar_and_show_top_page_tabs() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+
+        let p0 = build_menu_view(&s);
+        assert_eq!(p0.page_tabs.len(), 3);
+        assert!(p0.page_tabs[0].active && !p0.page_tabs[1].active && !p0.page_tabs[2].active);
+        assert_eq!(p0.tabs.len(), 5, "Page 0 keeps its 5-section sidebar");
+
+        s.menu.page = 1;
+        let p1 = build_menu_view(&s);
+        assert_eq!(p1.page_tabs.len(), 3);
+        assert!(!p1.page_tabs[0].active && p1.page_tabs[1].active && !p1.page_tabs[2].active);
+        assert!(p1.tabs.is_empty(), "Page 1 removes the page-repeating sidebar");
+
+        s.menu.page = 2;
+        let p2 = build_menu_view(&s);
+        assert_eq!(p2.page_tabs.len(), 3);
+        assert!(!p2.page_tabs[0].active && !p2.page_tabs[1].active && p2.page_tabs[2].active);
+        assert!(p2.tabs.is_empty(), "Page 2 removes the page-repeating sidebar");
+
+        // All 10 locales render every page cleanly at 1920x1080 and 2560x1440.
+        let langs: Vec<&'static str> = xiaohu_core::i18n::languages().map(|(t, _)| t).collect();
+        for &lang in &langs {
+            xiaohu_core::i18n::set_language(Some(lang));
+            for page in 0..PAGE_COUNT {
+                s.menu.page = page;
+                let v = build_menu_view(&s);
+                for (w, h) in [(1920u32, 1080u32), (2560u32, 1440u32)] {
+                    let (rw, rh, rgba) = overlay::render_menu_rgba(&v, w, h);
+                    assert!(rw > 0 && rh > 0 && rw <= w && rh <= h);
+                    assert_eq!(rgba.len(), (rw * rh * 4) as usize);
+                }
+            }
+        }
+        if let Ok(dir) = std::env::var("XIAOHU_MENU_PREVIEW_DIR")
+            && !dir.trim().is_empty()
+        {
+            let dir = std::path::Path::new(dir.trim());
+            xiaohu_core::i18n::set_language(Some("en"));
+            for page in 0..PAGE_COUNT {
+                s.menu.page = page;
+                s.menu.last_input = InputDevice::Pad;
+                let v = build_menu_view(&s);
+                let (w, h, rgba) = overlay::render_menu_rgba(&v, 1920, 1080);
+                write_composited_preview(&dir.join(format!("after-en-pad-p{page}.png")), w, h, &rgba);
+            }
+            s.menu.page = 0;
+            s.menu.last_input = InputDevice::Keyboard;
+            let vk = build_menu_view(&s);
+            let (w, h, rgba) = overlay::render_menu_rgba(&vk, 1920, 1080);
+            write_composited_preview(&dir.join("after-en-kb-p0.png"), w, h, &rgba);
+
+            xiaohu_core::i18n::set_language(Some("tr"));
+            s.menu.page = 2;
+            s.menu.last_input = InputDevice::Pad;
+            let vt = build_menu_view(&s);
+            let (w, h, rgba) = overlay::render_menu_rgba(&vt, 1920, 1080);
+            write_composited_preview(&dir.join("after-tr-pad-p2.png"), w, h, &rgba);
+        }
+        xiaohu_core::i18n::set_language(Some("en"));
+    }
+
+    #[test]
+    fn antilag2_menu_row_sits_beside_reflex_defaults_off_and_round_trips() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+
+        // Page 0 and Page 1 both place `antilag2` immediately after `reflex`.
+        for page in [0usize, 1usize] {
+            let entries = entries_for_page(&s, page);
+            let keys: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| match *e {
+                    Entry::Opt(i) => Some(s.opts[i].def.key),
+                    _ => None,
+                })
+                .collect();
+            let reflex_pos = keys.iter().position(|&k| k == "reflex").expect("reflex row");
+            assert_eq!(
+                keys.get(reflex_pos + 1).copied(),
+                Some("antilag2"),
+                "antilag2 must appear right after reflex on page {page}"
+            );
+        }
+
+        // Default state renders as a live Off toggle labelled "Radeon Anti-Lag 2".
+        let al2_idx = s.opts.iter().position(|o| o.def.key == "antilag2").unwrap();
+        assert!(s.opts[al2_idx].is_toggle());
+        assert!(!s.opts[al2_idx].toggle_on());
+
+        s.menu.page = 0;
+        let entries = entries_for_page(&s, 0);
+        let sel = selectable_rows(&entries);
+        let al2_flat = entries
+            .iter()
+            .position(|&e| e == Entry::Opt(al2_idx))
+            .expect("antilag2 on page 0");
+        s.menu.cursor[0] = sel.iter().position(|&r| r == al2_flat).unwrap();
+        s.menu.top[0] = al2_flat.saturating_sub(2);
+
+        let view_off = build_menu_view(&s);
+        let row_off = view_off
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                MenuRow::Item { label, control, .. } if label == "Radeon Anti-Lag 2" => Some(control),
+                _ => None,
+            })
+            .expect("Radeon Anti-Lag 2 row rendered");
+        assert!(matches!(
+            row_off,
+            RowControl::Toggle {
+                on: false,
+                live: true,
+                amber_dot: false,
+                ..
+            }
+        ));
+
+        // Simulate toggling to On, persisting to settings.ini, and reloading.
+        s.opts[al2_idx].wanted = Some(1);
+        s.opts[al2_idx].running = Some(1);
+        s.file.set("antilag2", "on", s.opts[al2_idx].def.page);
+        let saved = s.file.text();
+        let reloaded = file::File::parse(&saved);
+        assert_eq!(reloaded.get("antilag2"), Some("on"));
+
+        let view_on = build_menu_view(&s);
+        let row_on = view_on
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                MenuRow::Item { label, control, .. } if label == "Radeon Anti-Lag 2" => Some(control),
+                _ => None,
+            })
+            .expect("Radeon Anti-Lag 2 row rendered when on");
+        assert!(matches!(
+            row_on,
+            RowControl::Toggle {
+                on: true,
+                live: true,
+                amber_dot: false,
+                ..
+            }
+        ));
     }
 }
 

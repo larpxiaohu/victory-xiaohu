@@ -22,6 +22,7 @@ mod aftermath;
 mod allocators;
 mod ambient;
 pub(crate) mod amdgen;
+pub mod antilag2;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -68,6 +69,10 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
@@ -82,6 +87,7 @@ mod formatviews;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
+pub mod hwrt_policy;
 mod host;
 pub mod nvapi;
 mod indirect;
@@ -137,9 +143,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, is_borderless, on_alt_enter, on_every_report, on_failure, on_frame_thread,
-    on_window_close,
-    on_report, set_borderless, set_startup_borderless,
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, is_borderless, on_alt_enter,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
+    on_window_close, set_borderless, set_startup_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

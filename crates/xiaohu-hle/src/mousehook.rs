@@ -211,7 +211,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::hook_return_lost("the mouse look hook (mousehook)");
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
@@ -312,6 +312,30 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
         let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
         ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
     }
+}
+
+/// Whether the title is currently in a pause, frontend, or shop menu.
+pub fn is_menu_or_paused() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+        }
+    }
+    false
 }
 
 /// Whether the title shows its weapon / equipment / radio wheel

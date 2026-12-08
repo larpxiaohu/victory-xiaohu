@@ -256,25 +256,40 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
+/// Whether `XIAOHU_CAPTURE_OVERLAY` is on: read captured frames back from the
+/// swap-chain back buffer after `crate::overlay::record` draws over it (at
+/// full resolution), so screenshots include the settings menu or perf panel.
+/// Off by default.
+pub(crate) fn with_overlay() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_CAPTURE_OVERLAY"))
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size (or full size
+/// when `XIAOHU_CAPTURE_OVERLAY` is on so UI text stays sharp). The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    let full = with_overlay();
+    let (w, h, step) = if full {
+        (width.max(1), height.max(1), 1usize)
+    } else {
+        ((width / 2).max(1), (height / 2).max(1), 2usize)
+    };
+    // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -1328,6 +1343,30 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             }
             return Some(out);
         }
+        // B5G6R5, B5G5R5A1 and B4G4R4A4 store blue in the low bits.
+        85 | 86 | 115 => {
+            let (rb_bits, green_bits) = match format {
+                85 => (5, 6),
+                86 => (5, 5),
+                _ => (4, 4),
+            };
+            let unorm8 = |value: u16, bits: u32| {
+                let max = (1u16 << bits) - 1;
+                (((value & max) * 255 + max / 2) / max) as u8
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let word = u16_at(px(x, y, 2), 0);
+                    out.extend([
+                        unorm8(word >> (rb_bits + green_bits), rb_bits),
+                        unorm8(word >> rb_bits, green_bits),
+                        unorm8(word, rb_bits),
+                        255,
+                    ]);
+                }
+            }
+            return Some(out);
+        }
         23..=25 | 89 => (4, Box::new(move |b| {
             let v = u32_at(b, 0);
             [(v & 0x3ff) as f32, (v >> 10 & 0x3ff) as f32, (v >> 20 & 0x3ff) as f32]
@@ -1482,6 +1521,21 @@ const GRID: u32 = 4;
 const SLOT: u64 = 512;
 
 #[cfg(feature = "diagnostics")]
+/// Whether [`probe`] may copy from a resource: a single-sampled,
+/// non-degenerate TEXTURE2D of one of the 8-bit colour formats the grid's
+/// 256-byte footprints name. The guards [`probe_cells`] applies before it
+/// copies a pixel box: a multisampled, 3D or volume resource, or one under
+/// 64 pixels on a side, is a validation error (device removal on strict
+/// drivers) at `CopyTextureRegion`.
+fn probeable(format: i32, samples: u32, dimension: i32, width: u64, height: u64) -> bool {
+    matches!(format, 27..=29 | 87 | 90 | 91)
+        && samples == 1
+        && dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+        && width >= 64
+        && height >= 64
+}
+
+#[cfg(feature = "diagnostics")]
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
@@ -1491,7 +1545,7 @@ pub(crate) fn probe(
 ) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
+    if !probeable(d.Format.0, d.SampleDesc.Count, d.Dimension.0, d.Width, d.Height as u64) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {
@@ -1604,4 +1658,65 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod probe_shape_tests {
+    use super::probeable;
+
+    const TEXTURE2D: i32 = 3;
+    const TEXTURE1D: i32 = 2;
+    const TEXTURE3D: i32 = 4;
+
+    #[test]
+    fn probe_rejects_shapes_copy_texture_region_cannot_read() {
+        // Multisampled (SampleDesc.Count > 1).
+        assert!(!probeable(27, 2, TEXTURE2D, 1920, 1080), "2x MSAA target");
+        assert!(!probeable(27, 4, TEXTURE2D, 1920, 1080), "4x MSAA target");
+        // Non-TEXTURE2D.
+        assert!(!probeable(27, 1, TEXTURE1D, 1920, 1080), "1D texture");
+        assert!(!probeable(27, 1, TEXTURE3D, 1920, 1080), "3D texture");
+        assert!(!probeable(27, 1, 0, 1920, 1080), "buffer");
+        // Degenerate extents (the pixel box would fall outside).
+        assert!(!probeable(27, 1, TEXTURE2D, 63, 1080), "width 63");
+        assert!(!probeable(27, 1, TEXTURE2D, 1920, 0), "height 0");
+        assert!(!probeable(27, 1, TEXTURE2D, 0, 0), "zero-sized");
+        // Formats outside the 8-bit colour set the footprints name.
+        assert!(!probeable(0, 1, TEXTURE2D, 1920, 1080), "R32G32B32A32_FLOAT");
+    }
+
+    #[test]
+    fn probe_still_accepts_single_sampled_texture2d_targets() {
+        // The formats the pre-fix check accepted, single-sampled and at
+        // least 64 on a side: still probed.
+        for format in [27i32, 28, 29, 87, 90, 91] {
+            assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
+            assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod packed_bgr_tests {
+    #[test]
+    fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
+        // Each 2x2 target has red, green, blue and a mixed color. The first
+        // row has a padding word, and alpha bits do not affect the RGB dump.
+        for (format, words, mixed) in [
+            (85, [0xf800u16, 0x07e0, 0x001f, 0x8408], [132, 130, 66, 255]),
+            (86, [0x7c00, 0x03e0, 0x801f, 0xc208], [132, 132, 66, 255]),
+            (115, [0x0f00, 0x00f0, 0xf00f, 0xf841], [136, 68, 17, 255]),
+        ] {
+            let [red, green, blue, blend] = words;
+            let rows = [red, green, 0xcafe, blue, blend]
+                .map(u16::to_le_bytes)
+                .concat();
+            let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], mixed].concat();
+            assert_eq!(
+                super::to_rgba(format, 2, 2, 6, &rows),
+                Some(expected),
+                "format {format}"
+            );
+        }
+    }
 }

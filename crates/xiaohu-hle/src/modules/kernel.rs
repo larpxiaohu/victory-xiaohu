@@ -250,6 +250,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
+    crate::modules::gameinput::stop_rumble();
     tracing::error!(from = %host::callers(), "title: aborts");
     host::abort()
 }
@@ -257,12 +258,14 @@ pub extern "C" fn abort() -> ! {
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
+    crate::modules::gameinput::stop_rumble();
     tracing::error!(from = %host::callers(), "title: calls terminate");
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
+    crate::modules::gameinput::stop_rumble();
     tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
     host::abort()
 }
@@ -279,6 +282,7 @@ pub fn report_host_aborts() {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
     extern "C" fn on_abort(_: i32) {
+        crate::modules::gameinput::stop_rumble();
         let mut frames = [std::ptr::null_mut(); 40];
         // SAFETY: fills at most `frames.len()` return addresses.
         let n = unsafe {
@@ -311,6 +315,7 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 }
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
+    crate::modules::gameinput::stop_rumble();
     host::report_unhandled(info);
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
@@ -333,6 +338,7 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
+        crate::modules::gameinput::stop_rumble();
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
     }
     host::terminate_process(process, code)

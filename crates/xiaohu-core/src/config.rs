@@ -46,9 +46,8 @@ impl Config {
     fn load_with(env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
         let env_path = |primary: &str, alias: &str| {
             env(primary)
-                .filter(|v| !v.is_empty())
-                .or_else(|| env(alias).filter(|v| !v.is_empty()))
-                .map(PathBuf::from)
+                .and_then(|v| env_path_value(&v))
+                .or_else(|| env(alias).and_then(|v| env_path_value(&v)))
         };
         let cache_dir = env_path("XIAOHU_CACHE_DIR", "VICTORY_CACHE_DIR")
             .map_or_else(|| default_dir_with("cache-v3", &env), Ok)?;
@@ -118,6 +117,14 @@ pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<
 
 fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
+}
+
+/// An environment value as a path: surrounding spaces and quotes go, as cmd
+/// keeps them (`set XIAOHU_CACHE_DIR="D:\my cache"`); a value that is no
+/// Unicode is taken as it is. Empty after that, as unset.
+fn env_path_value(v: &OsStr) -> Option<PathBuf> {
+    let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
+    if v.is_empty() { None } else { Some(PathBuf::from(v)) }
 }
 
 /// Returns `dir` as an absolute path, creating it, after checking that it is
@@ -343,12 +350,16 @@ pub fn resolve_settings_updates(
         ("VICTORY_MFG_UNLOCKER", "XIAOHU_MFG_UNLOCKER"),
         ("VICTORY_MFG_UNLOCKER_DLL", "XIAOHU_MFG_UNLOCKER_DLL"),
         ("VICTORY_HW_RT", "XIAOHU_HW_RT"),
+        ("VICTORY_HW_RT_DEFAULT", "XIAOHU_HW_RT_DEFAULT"),
+        ("VICTORY_HW_RT_FORCE_RTX50", "XIAOHU_HW_RT_FORCE_RTX50"),
+        ("VICTORY_CARD_BUDGET", "XIAOHU_CARD_BUDGET"),
         ("VICTORY_BVH_MISS", "XIAOHU_BVH_MISS"),
         ("VICTORY_HW_RT_LIFT", "XIAOHU_HW_RT_LIFT"),
         ("VICTORY_HWRT_MIN_T", "XIAOHU_HWRT_MIN_T"),
         ("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET"),
         ("VICTORY_DLSS_PATH", "XIAOHU_DLSS_PATH"),
         ("VICTORY_STREAMLINE_DIR", "XIAOHU_DLSS_PATH"),
+        ("VICTORY_ANTILAG2", "XIAOHU_ANTILAG2"),
         ("VICTORY_FSR_PATH", "XIAOHU_FSR_PATH"),
         ("VICTORY_FSR_DIR", "XIAOHU_FSR_PATH"),
         ("VICTORY_LEAVE_OUT", "XIAOHU_LEAVE_OUT"),
@@ -367,10 +378,12 @@ pub fn resolve_settings_updates(
         ("VICTORY_AMD_SAMPLER_GUARD", "XIAOHU_AMD_SAMPLER_GUARD"),
         ("VICTORY_AMD_COMPARE_SPLIT", "XIAOHU_AMD_COMPARE_SPLIT"),
         ("VICTORY_AMD_LEAVE_OUT", "XIAOHU_AMD_LEAVE_OUT"),
+        ("VICTORY_PIPELINE_TRACE", "XIAOHU_PIPELINE_TRACE"),
         ("VICTORY_NVIDIA_SHADOW_REPLACE", "XIAOHU_NVIDIA_SHADOW_REPLACE"),
         ("VICTORY_FORCE_191ECAED", "XIAOHU_FORCE_191ECAED"),
         ("VICTORY_CONTROLS", "XIAOHU_CONTROLS"),
         ("VICTORY_MNK_BINDINGS", "XIAOHU_CONTROLS_INI"),
+        ("VICTORY_MNK_PRESET", "XIAOHU_MNK_PRESET"),
         ("VICTORY_CORES", "XIAOHU_CORES"),
         ("VICTORY_DUALSENSE", "XIAOHU_DUALSENSE"),
         ("VICTORY_DUALSENSE_TRIGGERS", "XIAOHU_DS_TRIGGERS"),
@@ -392,43 +405,54 @@ pub fn resolve_settings_updates(
         }
     }
 
-    // 2. Upscaler & DLSS (`VICTORY_PC_FSR`, `VICTORY_DLSS`, `VICTORY_MENU_DLSS`).
+    // 2. Upscaler & DLSS (`VICTORY_PC_FSR`, `VICTORY_DLSS`, `VICTORY_MENU_DLSS`, `VICTORY_DLSS_MODE`).
+    let dlss_scale_for = |raw: &str| -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quality" => Some("0.6667"),
+            "balanced" => Some("0.58"),
+            "performance" => Some("0.5"),
+            "ultraperformance" | "ultra_performance" | "ultra performance" | "ultra-performance" => {
+                Some("0.3333")
+            }
+            "dlaa" | "native" => Some("1.0"),
+            _ => None,
+        }
+    };
     let pc_fsr_on = effective
         .get("VICTORY_PC_FSR")
         .is_some_and(|v| is_truthy(v));
     if pc_fsr_on {
         set_mapped(&mut updates, "XIAOHU_UPSCALER", "fsr".to_owned());
+        if let Some(scale) = effective
+            .get("VICTORY_MENU_DLSS")
+            .and_then(|v| dlss_scale_for(v))
+            .or_else(|| {
+                effective
+                    .get("VICTORY_DLSS_MODE")
+                    .and_then(|v| dlss_scale_for(v))
+            })
+        {
+            set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", scale.to_owned());
+        }
     } else if let Some(v) = effective.get("VICTORY_MENU_DLSS") {
-        let lc = v.to_ascii_lowercase();
-        match lc.as_str() {
-            "off" | "0" => set_mapped(&mut updates, "XIAOHU_UPSCALER", "off".to_owned()),
-            "quality" => {
-                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
-                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "0.6667".to_owned());
-            }
-            "balanced" => {
-                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
-                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "0.58".to_owned());
-            }
-            "performance" => {
-                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
-                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "0.5".to_owned());
-            }
-            "ultraperformance" | "ultra_performance" | "ultra performance" => {
-                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
-                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "0.3333".to_owned());
-            }
-            "dlaa" | "native" => {
-                set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
-                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", "1.0".to_owned());
-            }
-            _ => {}
+        let lc = v.trim().to_ascii_lowercase();
+        if matches!(lc.as_str(), "off" | "0") {
+            set_mapped(&mut updates, "XIAOHU_UPSCALER", "off".to_owned());
+        } else if let Some(scale) = dlss_scale_for(&lc) {
+            set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
+            set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", scale.to_owned());
         }
     } else if let Some(v) = effective.get("VICTORY_DLSS") {
         if is_falsy(v) {
             set_mapped(&mut updates, "XIAOHU_UPSCALER", "off".to_owned());
         } else if is_truthy(v) {
             set_mapped(&mut updates, "XIAOHU_UPSCALER", "dlss".to_owned());
+            if let Some(scale) = effective
+                .get("VICTORY_DLSS_MODE")
+                .and_then(|m| dlss_scale_for(m))
+            {
+                set_mapped(&mut updates, "XIAOHU_UPSCALER_SCALE", scale.to_owned());
+            }
         }
     }
 
@@ -592,13 +616,20 @@ pub fn resolve_settings_updates(
     }
 
     // 7. FPS cap (`VICTORY_FPS_CAP`, `VICTORY_MENU_FPS`).
+    // Reject absurdly low caps (< 10 fps) so a typo or mis-wired mode number (e.g. 3) cannot lock the game to 3 fps.
     if let Some(fps) = effective
         .get("VICTORY_FPS_CAP")
         .or_else(|| effective.get("VICTORY_MENU_FPS"))
         && let Ok(n) = fps.parse::<u32>()
-        && (1..1000).contains(&n)
     {
-        set_mapped(&mut updates, "XIAOHU_FRAME_RATE", n.to_string());
+        if (10..1000).contains(&n) {
+            set_mapped(&mut updates, "XIAOHU_FRAME_RATE", n.to_string());
+        } else if (1..10).contains(&n) {
+            tracing::warn!(
+                fps = n,
+                "VICTORY_FPS_CAP / VICTORY_MENU_FPS refused: absurdly low FPS cap (<10 fps); ignored"
+            );
+        }
     }
 
     // 8. NIS sharpening (`VICTORY_NIS_SHARPEN`).
@@ -871,6 +902,32 @@ mod tests {
     }
 
     #[test]
+    fn resolve_maps_ultraperformance_for_dlss_and_pc_fsr_and_explicit_reflex_wins() {
+        let empty = BTreeMap::new();
+        let dlss_up = parse_settings_file("VICTORY_MENU_DLSS=ultraperformance\n");
+        let u_dlss = resolve_settings_updates(&empty, &dlss_up);
+        assert_eq!(u_dlss.get("XIAOHU_UPSCALER").map(String::as_str), Some("dlss"));
+        assert_eq!(u_dlss.get("XIAOHU_UPSCALER_SCALE").map(String::as_str), Some("0.3333"));
+
+        let fsr_up = parse_settings_file("VICTORY_PC_FSR=1\nVICTORY_MENU_DLSS=ultraperformance\n");
+        let u_fsr = resolve_settings_updates(&empty, &fsr_up);
+        assert_eq!(u_fsr.get("XIAOHU_UPSCALER").map(String::as_str), Some("fsr"));
+        assert_eq!(u_fsr.get("XIAOHU_UPSCALER_SCALE").map(String::as_str), Some("0.3333"));
+
+        let reflex_on = parse_settings_file("VICTORY_REFLEX=on\nVICTORY_REFLEX_BOOST=1\n");
+        let u_reflex = resolve_settings_updates(&empty, &reflex_on);
+        assert_eq!(u_reflex.get("XIAOHU_REFLEX").map(String::as_str), Some("on"));
+
+        let al2_file = parse_settings_file("VICTORY_ANTILAG2=1\n");
+        let u_al2 = resolve_settings_updates(&empty, &al2_file);
+        assert_eq!(u_al2.get("XIAOHU_ANTILAG2").map(String::as_str), Some("1"));
+        let mut env_off = BTreeMap::new();
+        env_off.insert("XIAOHU_ANTILAG2".to_owned(), "0".to_owned());
+        let u_al2_env = resolve_settings_updates(&env_off, &al2_file);
+        assert_eq!(u_al2_env.get("XIAOHU_ANTILAG2"), None);
+    }
+
+    #[test]
     fn resolve_maps_framegen_multipliers_cleanly() {
         let empty = BTreeMap::new();
         let entries = parse_settings_file("VICTORY_FRAMEGEN=3\n");
@@ -934,6 +991,19 @@ mod tests {
         let uncapped = parse_settings_file("VICTORY_FPS_CAP=0\nVICTORY_MENU_FPS=1000\n");
         let updates = resolve_settings_updates(&empty, &uncapped);
         assert_eq!(updates.get("XIAOHU_FRAME_RATE"), None);
+
+        // Absurdly low FPS caps (< 10, e.g. 3) must be refused and never set XIAOHU_FRAME_RATE.
+        let low_cap = parse_settings_file("VICTORY_FPS_CAP=3\nVICTORY_MENU_FPS=3\n");
+        let u_low = resolve_settings_updates(&empty, &low_cap);
+        assert_eq!(u_low.get("XIAOHU_FRAME_RATE"), None);
+
+        let low_menu = parse_settings_file("VICTORY_MENU_FPS=9\n");
+        let u_low_menu = resolve_settings_updates(&empty, &low_menu);
+        assert_eq!(u_low_menu.get("XIAOHU_FRAME_RATE"), None);
+
+        let valid_min = parse_settings_file("VICTORY_MENU_FPS=10\n");
+        let u_min = resolve_settings_updates(&empty, &valid_min);
+        assert_eq!(u_min.get("XIAOHU_FRAME_RATE").map(String::as_str), Some("10"));
     }
 
     #[test]
@@ -1074,6 +1144,23 @@ mod pipeline_dir_tests {
         }
         // Quotes alone are as unset.
         assert_eq!(pipelines_override(env("\"\""), None), None);
+    }
+
+    /// A plain, unquoted value passes through byte-identical.
+    #[test]
+    fn a_plain_environment_value_is_taken_as_it_is() {
+        assert_eq!(env_path_value(OsStr::new(r"D:\pso")), Some(PathBuf::from(r"D:\pso")));
+    }
+
+    /// cmd keeps the quotes of `set XIAOHU_CACHE_DIR="D:\my pso"`; the value is
+    /// read as `pipelines_override` reads it, and quotes alone are as unset.
+    #[test]
+    fn an_environment_path_value_is_trimmed_and_unquoted() {
+        assert_eq!(
+            env_path_value(OsStr::new("\"D:\\my pso\"")),
+            Some(PathBuf::from(r"D:\my pso"))
+        );
+        assert_eq!(env_path_value(OsStr::new("\"\"")), None);
     }
 
     /// A folder of this test's own under the system's temporary folder.

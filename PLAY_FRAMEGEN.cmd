@@ -35,6 +35,11 @@ if /i "%~1"=="check" (
 set "PICK=%~1"
 if not "%PICK%"=="" goto :run
 
+if not "%VICTORY_DRIVER_ADVICE_SHOWN%"=="1" (
+  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -DriverAdvicePrompt
+  set "VICTORY_DRIVER_ADVICE_SHOWN=1"
+)
+
 echo ================================================
 echo   GTA VI - Xiaohu v3.0, DLSS + frame generation
 echo   (RTX 50: frame generation 4x automatically)

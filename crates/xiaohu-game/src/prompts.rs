@@ -36,6 +36,31 @@ pub enum Style {
     PlayStation,
 }
 
+/// The prompt style chosen at startup: 0 = unset, 1 = Xbox, 2 = KeyCaps, 3 = PlayStation.
+static CHOSEN_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records the prompt style chosen at startup so other subsystems (such as the
+/// in-game settings overlay) can display matching button labels.
+pub fn set_chosen_style(style: Option<Style>) {
+    let code = match style {
+        None => 1,
+        Some(Style::KeyCaps) => 2,
+        Some(Style::PlayStation) => 3,
+    };
+    CHOSEN_STYLE.store(code, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns the prompt style recorded at startup (`Some(None)` = Xbox,
+/// `Some(Some(style))` = KeyCaps or PlayStation, `None` = not yet recorded).
+pub fn chosen_style() -> Option<Option<Style>> {
+    match CHOSEN_STYLE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => Some(None),
+        2 => Some(Some(Style::KeyCaps)),
+        3 => Some(Some(Style::PlayStation)),
+        _ => None,
+    }
+}
+
 impl Style {
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(

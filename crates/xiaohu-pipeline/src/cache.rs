@@ -84,27 +84,32 @@ impl Cache {
     }
 
     /// Atomically writes `output` for `key` via a unique temporary file and
-    /// rename so concurrent readers never observe partial output.
+    /// rename so concurrent readers never observe partial output. A stale
+    /// `.tmp-*` leftover from a previously crashed process must not poison
+    /// the write: retry with a fresh name on `AlreadyExists`.
     pub fn write_bytes(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
         self.ensure_shard_dirs();
         let path = self.path_for(key);
         let dir = path.parent().expect("hashed path has a parent");
-        let tmp = tempfile_in(dir);
-        let write_once = |tmp: &Path| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
+        let mut created_dir = false;
+        let (tmp, mut file) = loop {
+            let candidate = tempfile_in(dir);
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(tmp)?;
-            file.write_all(output)
-        };
-        let written = write_once(&tmp).or_else(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                let _ = std::fs::create_dir_all(dir);
-                write_once(&tmp)
-            } else {
-                Err(e)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !created_dir => {
+                    let _ = std::fs::create_dir_all(dir);
+                    created_dir = true;
+                }
+                Err(e) => return Err(e.into()),
             }
-        });
+        };
+        let written = file.write_all(output);
+        drop(file);
         let published = written.and_then(|()| match std::fs::rename(&tmp, &path) {
             Ok(()) => Ok(()),
             Err(_) if path.is_file() => {
@@ -196,10 +201,11 @@ impl Drop for Flight<'_> {
     }
 }
 
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn tempfile_in(dir: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    use std::sync::atomic::Ordering;
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".tmp-{}-{n}", std::process::id()))
 }
 
@@ -296,6 +302,28 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn stale_tmp_file_does_not_poison_conversion() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        let key = CacheKey::new(&converter, b"stale-tmp");
+        let path = cache.path_for(&key);
+        let out_dir = path.parent().unwrap();
+        std::fs::create_dir_all(out_dir).unwrap();
+        // Occupy the next batch of temp names this process would generate so
+        // the write path is guaranteed to hit a stale `.tmp-*` file.
+        let base = TMP_COUNTER.load(Ordering::Relaxed);
+        for i in base..base + 64 {
+            let stale = out_dir.join(format!(".tmp-{}-{i}", std::process::id()));
+            std::fs::write(&stale, b"junk").unwrap();
+        }
+        let published = cache
+            .get_or_convert(&converter, b"stale-tmp")
+            .expect("stale .tmp file must not fail the conversion");
+        assert_eq!(std::fs::read(&published).unwrap(), b"stale-tmp");
     }
 
     #[test]

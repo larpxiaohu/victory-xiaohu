@@ -31,6 +31,30 @@ const ID_CREATE_HEAP2: u32 = 0x924B_E9D6;
 /// `NV_D3D12_HEAP_FLAG_CPUVISIBLE_VIDMEM` from `nvapi.h`.
 const NV_D3D12_HEAP_FLAG_CPUVISIBLE_VIDMEM: u32 = 1;
 
+/// `NVAPI_NOT_SUPPORTED` from `nvapi_lite_common.h`.
+const NVAPI_NOT_SUPPORTED: i32 = -104;
+
+/// Result of probing NVIDIA NVAPI CPU-visible VRAM for a D3D12 device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CvvProbe {
+    /// Driver reported `total` bytes of CPU-visible VRAM.
+    Available(u64),
+    /// Driver explicitly refused (`NVAPI_NOT_SUPPORTED`, status `-104`): nothing to turn on.
+    NotSupported,
+    /// Opt-in flag is off, `nvapi64.dll` is absent, or the query returned 0 / another error.
+    Unavailable,
+}
+
+fn classify_cvv_query(status: i32, total: u64) -> CvvProbe {
+    if status == 0 && total > 0 {
+        CvvProbe::Available(total)
+    } else if status == NVAPI_NOT_SUPPORTED {
+        CvvProbe::NotSupported
+    } else {
+        CvvProbe::Unavailable
+    }
+}
+
 /// Stock non-ReBAR RTX 20/30 cards report 200-256 MiB of CVV; only treat CVV as a
 /// Resizable-BAR-class mapped VRAM pool when the aperture exceeds 256 MiB.
 pub(crate) const MIN_EXPANDED_BAR_BYTES: u64 = 256 << 20;
@@ -153,30 +177,43 @@ pub(crate) fn has_expanded_bar(total: u64) -> bool {
     total > MIN_EXPANDED_BAR_BYTES
 }
 
-/// Total bytes of NVAPI CPU-visible video memory reported for `device`, cached once per process.
+/// Probes NVAPI CPU-visible video memory for `device`, cached once per process.
 /// Opt-in via F10 (`nvapi_cvv = on`) or `XIAOHU_CVV=1`.
-pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
-    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
-    *TOTAL.get_or_init(|| {
+pub(crate) fn probe_cpu_visible_vidmem(device: &ID3D12Device) -> CvvProbe {
+    static RESULT: OnceLock<CvvProbe> = OnceLock::new();
+    *RESULT.get_or_init(|| {
         if !cvv_asked() {
-            return None;
+            return CvvProbe::Unavailable;
         }
-        let api = api()?;
+        let Some(api) = api() else {
+            return CvvProbe::Unavailable;
+        };
         let mut total = 0u64;
         let mut free = 0u64;
         // SAFETY: `device.as_raw()` is a live `ID3D12Device` pointer and `total`/`free` are valid
         // writable out-parameters matching `NvAPI_D3D12_QueryCpuVisibleVidmem`.
         let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
-        if status != 0 || total == 0 {
-            tracing::warn!(status, total, "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable");
-            return None;
+        match classify_cvv_query(status, total) {
+            CvvProbe::Available(total) => {
+                tracing::info!(
+                    total_mib = total >> 20,
+                    free_mib = free >> 20,
+                    "NVAPI CPU-visible vidmem"
+                );
+                CvvProbe::Available(total)
+            }
+            CvvProbe::NotSupported => {
+                tracing::info!(
+                    status,
+                    "NVAPI CPU-visible vidmem: this card and driver do not offer it (NVAPI_NOT_SUPPORTED): nothing to turn on"
+                );
+                CvvProbe::NotSupported
+            }
+            CvvProbe::Unavailable => {
+                tracing::warn!(status, total, "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable");
+                CvvProbe::Unavailable
+            }
         }
-        tracing::info!(
-            total_mib = total >> 20,
-            free_mib = free >> 20,
-            "NVAPI CPU-visible vidmem"
-        );
-        Some(total)
     })
 }
 
@@ -251,5 +288,13 @@ mod tests {
         assert_eq!(parse_env_bool("0"), Some(false));
         assert_eq!(parse_env_bool("off"), Some(false));
         assert_eq!(parse_env_bool(""), None);
+    }
+
+    #[test]
+    fn cvv_query_classifies_not_supported_distinctly() {
+        assert_eq!(classify_cvv_query(-104, 0), CvvProbe::NotSupported);
+        assert_eq!(classify_cvv_query(0, 16 << 30), CvvProbe::Available(16 << 30));
+        assert_eq!(classify_cvv_query(0, 0), CvvProbe::Unavailable);
+        assert_eq!(classify_cvv_query(-1, 0), CvvProbe::Unavailable);
     }
 }

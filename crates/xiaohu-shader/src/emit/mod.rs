@@ -465,7 +465,8 @@ pub fn amd_wave32_fallback() -> bool {
 }
 
 /// Whether wave32 pixel/vertex shaders mask `v_mbcnt_*` all-lanes lane indices
-/// to `0..31` on 64-lane hosts. Default: ON on AMD, OFF on NVIDIA/Intel.
+/// to `0..31` on 64-lane hosts. Default: ON everywhere (a mathematical no-op on
+/// 32-lane hosts, required on 64-lane hosts such as AMD/RADV).
 /// Override: `XIAOHU_AMD_WAVE32_LANE_MASK=0|1`.
 pub fn amd_wave32_lane_mask() -> bool {
     #[cfg(test)]
@@ -473,7 +474,14 @@ pub fn amd_wave32_lane_mask() -> bool {
         return v;
     }
     let raw = env_var_os("XIAOHU_AMD_WAVE32_LANE_MASK", "VICTORY_AMD_WAVE32_LANE_MASK");
-    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+    !matches!(
+        raw.as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 /// Whether a counted loop whose back edge is a latch block of its own folds
@@ -559,19 +567,33 @@ pub fn with_hw_rt_lift<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// `XIAOHU_HW_RT=1` / `VICTORY_HW_RT=1` (off by default): hardware ray tracing
-/// (DXR 1.1). Structural GFX10 BVH traversal loops (`image_bvh64_intersect_ray`
-/// and paired `image_bvh_intersect_ray` loops) are lifted to SM 6.6 DXIL
-/// `RayQuery` where every live-out value and attribute load is verified;
-/// unlifted node tests short-circuit to a miss ([`bvh_miss`]).
+/// Resolved hardware ray tracing state pushed by `xiaohu-gpu::hwrt_policy::init`
+/// (`0` = unconfigured, `1` = off, `2` = on).
+static HW_RT_CONFIGURED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records the resolved hardware ray tracing state for this run (called once at
+/// startup before shader translation, replacement loading, or cache keying).
+pub fn configure_hw_rt(on: bool) {
+    HW_RT_CONFIGURED.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+}
+
+/// Hardware ray tracing (DXR 1.1): explicit `XIAOHU_HW_RT` / `VICTORY_HW_RT`
+/// or `settings.ini` choice, or on by default on eligible NVIDIA RTX 50 cards
+/// (resolved once via [`configure_hw_rt`]). Structural GFX10 BVH traversal loops
+/// (`image_bvh64_intersect_ray` and paired `image_bvh_intersect_ray` loops) are
+/// lifted to SM 6.6 DXIL `RayQuery` where every live-out value and attribute
+/// load is verified; unlifted node tests short-circuit to a miss ([`bvh_miss`]).
 /// Part of the translation: the shader cache keys on it.
 pub fn hw_rt() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HW_RT.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_var_os("XIAOHU_HW_RT", "VICTORY_HW_RT").is_some_and(|v| v == "1"))
+    match HW_RT_CONFIGURED.load(std::sync::atomic::Ordering::Acquire) {
+        2 => true,
+        1 => false,
+        _ => env_var_os("XIAOHU_HW_RT", "VICTORY_HW_RT").is_some_and(|v| v == "1"),
+    }
 }
 
 /// `XIAOHU_HW_RT_LIFT=0` / `VICTORY_HW_RT_LIFT=0` (diagnostic; on by default):

@@ -125,12 +125,13 @@ impl Figures {
     /// - Under shared-GPU (`>= 85%`) or OS-commit (`< 2 GiB`) pressure
     ///   ([`shared_or_commit_tight`]), trims tighten by [`TIGHT_TRIM_EXTRA`].
     pub(crate) fn target(&self) -> u64 {
-        target_for(
+        target_for_with_large_fg(
             self.budget,
             margin_least(),
             small_card_overhead(),
             fg_headroom_for(crate::dlssfg::generated_each()),
             shared_or_commit_tight(),
+            fg_headroom_in_target_override().unwrap_or_else(card12_profile),
         )
     }
 
@@ -254,19 +255,178 @@ fn fg_headroom_for(generated_each: u32) -> u64 {
     ((512 << 20) + extra).min(1024 << 20)
 }
 
+/// Lower DXGI local-VRAM budget bound (inclusive, in MiB) for the automatic
+/// 12 GB Series X profile: `9,500 MiB` (~9.28 GiB). Covers 12 GB cards even
+/// when a browser / second monitor trims Windows' budget down to ~9.5–10.8 GB
+/// (e.g. 9,848 MB, 10,017 MB, 10,400 MB, 10,826 MB), while leaving 8 GB
+/// (~6.8–7.4 GiB) and 10 GB (~8.5–9.2 GiB) cards to their existing tiers.
+pub const CARD12_BUDGET_MIN_MB: u64 = 9_500;
+
+/// Upper DXGI local-VRAM budget bound (inclusive, in MiB) for the automatic
+/// 12 GB Series X profile: `13 GiB` (`13,312 MiB`). Covers clean 12 GB cards
+/// (~11.0–12.0 GiB DXGI budget) while leaving 16 GB (~14.2–15.4 GiB) and
+/// 24 GB (~21–23 GiB) cards completely untouched.
+pub const CARD12_BUDGET_MAX_MB: u64 = 13_312;
+
+/// Parses `XIAOHU_CARD12_PROFILE` / `VICTORY_CARD12_PROFILE`:
+/// - `0`, `off`, `false`, `no` -> `Some(false)` (force off)
+/// - `1`, `on`, `true`, `yes` -> `Some(true)` (force on)
+/// - unset / `auto` / other -> `None` (decide automatically by budget & console)
+pub fn parse_card12_env(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        _ => None,
+    }
+}
+
+/// Pure decision for the 12 GB Series X VRAM profile:
+/// - Explicit `env_override` (`XIAOHU_CARD12_PROFILE=0|1` / `--no-card-12gb` /
+///   `--card-12gb`) always wins.
+/// - Otherwise active iff `console == Console::SeriesX` and `budget_bytes` lies
+///   in `CARD12_BUDGET_MIN_MB..=CARD12_BUDGET_MAX_MB` (by budget, never by GPU
+///   name). Leaves 8 GB, 10 GB, 16+ GB, and Series S untouched.
+pub fn decide_card12_profile(
+    env_override: Option<bool>,
+    console: crate::console::Console,
+    budget_bytes: Option<u64>,
+) -> bool {
+    if let Some(forced) = env_override {
+        return forced;
+    }
+    if console != crate::console::Console::SeriesX {
+        return false;
+    }
+    let Some(bytes) = budget_bytes else {
+        return false;
+    };
+    let mb = bytes >> 20;
+    (CARD12_BUDGET_MIN_MB..=CARD12_BUDGET_MAX_MB).contains(&mb)
+}
+
+fn card12_env_override() -> Option<bool> {
+    let raw = std::env::var("XIAOHU_CARD12_PROFILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("VICTORY_CARD12_PROFILE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    parse_card12_env(raw.as_deref())
+}
+
+static CARD12_PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn latch_card12_profile(raw_system_budget: Option<u64>) -> bool {
+    *CARD12_PROFILE.get_or_init(|| {
+        let env_override = card12_env_override();
+        let console = crate::console::current();
+        let asked = ASKED.load(Relaxed);
+        let effective_budget = match (raw_system_budget, asked) {
+            (Some(sys), 0) => Some(sys),
+            (Some(sys), cap) => Some(sys.min(cap)),
+            (None, 0) => None,
+            (None, cap) => Some(cap),
+        };
+        let on = decide_card12_profile(env_override, console, effective_budget);
+        let budget_mb = effective_budget.map_or(0, |b| b >> 20);
+        if on {
+            if env_override.is_none() && console == crate::console::Console::SeriesX {
+                tracing::info!("12 GB profile: on (budget {budget_mb} MB, Series X)");
+            } else {
+                let c_name = match console {
+                    crate::console::Console::SeriesX => "Series X",
+                    crate::console::Console::SeriesS => "Series S",
+                };
+                tracing::info!("12 GB profile: on (budget {budget_mb} MB, {c_name}, forced)");
+            }
+        } else if env_override == Some(false)
+            && decide_card12_profile(None, console, effective_budget)
+        {
+            tracing::info!(
+                "12 GB profile: off (budget {budget_mb} MB, Series X, XIAOHU_CARD12_PROFILE=0)"
+            );
+        }
+        on
+    })
+}
+
+/// Latches the 12 GB Series X profile decision once right after the D3D12 host
+/// initializes, using the live DXGI local budget (capped by `--card-budget`).
+pub(crate) fn init_card12_profile(raw_system_budget: Option<u64>) -> bool {
+    latch_card12_profile(raw_system_budget)
+}
+
+/// Whether the 12 GB Series X VRAM profile is active for this run (one latched
+/// decision, logged once).
+pub(crate) fn card12_profile() -> bool {
+    if let Some(&on) = CARD12_PROFILE.get() {
+        return on;
+    }
+    let env_override = card12_env_override();
+    if env_override.is_some() || crate::console::current() != crate::console::Console::SeriesX {
+        return latch_card12_profile(figures().map(|f| f.system));
+    }
+    if let Some(f) = figures() {
+        return latch_card12_profile(Some(f.system));
+    }
+    false
+}
+
+/// Optional override (`XIAOHU_FG_HEADROOM_IN_TARGET=1|0`): whether to subtract
+/// active FG headroom in [`Figures::target`] on `>= 7.5 GiB` budgets (defaults
+/// to [`card12_profile`] when unset).
+fn fg_headroom_in_target_override() -> Option<bool> {
+    static ENABLED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_FG_HEADROOM_IN_TARGET")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let parsed = match raw.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "on" | "true") => Some(true),
+            Some("0" | "off" | "false") => Some(false),
+            _ => None,
+        };
+        if let Some(on) = parsed {
+            tracing::info!(
+                on,
+                "card memory: frame-generation headroom in target (XIAOHU_FG_HEADROOM_IN_TARGET)"
+            );
+        }
+        parsed
+    })
+}
+
+/// Optional override (`XIAOHU_PLACE_LIMIT_PCT`, 0..=100) for the copy-placement
+/// ceiling percentage of budget in [`may_place`].
+fn place_limit_pct_override() -> Option<u64> {
+    static PCT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        let pct = std::env::var("XIAOHU_PLACE_LIMIT_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())?;
+        let clamped = pct.min(100);
+        tracing::info!("card memory: copy-placement ceiling {clamped}% of budget (XIAOHU_PLACE_LIMIT_PCT)");
+        Some(clamped)
+    })
+}
+
 /// Pure target calculation for a smoothed DXGI budget `budget`:
-/// - `budget >= 7.5 GiB` (12-24 GB cards): unchanged `budget - max(budget/16, margin_floor)`.
+/// - `budget >= 7.5 GiB` (12-24 GB cards): unchanged `budget - max(budget/16, margin_floor)`
+///   (unless `fg_in_large` is set, which also reserves `fg_headroom`).
 /// - `budget < 7.5 GiB` (6-8 GB cards): `min(small_card_target, full_minus_fg)`
 ///   so unaccounted DLSS/driver/swapchain overhead and FG headroom are never
 ///   double-subtracted, and an 8 GB card is never capped to 50%.
 /// - When `tight` is true (shared GPU `>= 85%` or OS commit `< 2 GiB`), trims
 ///   tighten by [`TIGHT_TRIM_EXTRA`].
-fn target_for(
+fn target_for_with_large_fg(
     budget: u64,
     margin_floor: u64,
     small_overhead: u64,
     fg_headroom: u64,
     tight: bool,
+    fg_in_large: bool,
 ) -> u64 {
     if budget == 0 {
         return 0;
@@ -287,6 +447,9 @@ fn target_for(
         };
         let floor = (budget / 2).max(1024 << 20).min(budget);
         combined.max(floor)
+    } else if fg_in_large && fg_headroom > 0 {
+        let floor = (budget / 2).max(1024 << 20).min(budget);
+        full.saturating_sub(fg_headroom).max(floor)
     } else {
         full
     };
@@ -298,11 +461,46 @@ fn target_for(
     }
 }
 
+#[cfg(test)]
+fn target_for(
+    budget: u64,
+    margin_floor: u64,
+    small_overhead: u64,
+    fg_headroom: u64,
+    tight: bool,
+) -> u64 {
+    target_for_with_large_fg(budget, margin_floor, small_overhead, fg_headroom, tight, false)
+}
+
 /// Pure copy-placement ceiling for [`may_place`]:
 /// - On 12-24 GB cards without shared/commit pressure: unchanged `budget * 8 / 10`.
 /// - On small cards (`< 7.5 GiB`) or under shared/commit pressure: respects
 ///   [`target_for`] and active FG headroom minus `reserve()`, preventing host
 ///   copies from crowding out streamed textures and frame generation.
+fn place_limit_for_with_card12(
+    f: Figures,
+    margin_floor: u64,
+    small_overhead: u64,
+    fg_headroom: u64,
+    tight: bool,
+    card12: bool,
+) -> u64 {
+    if f.budget < SMALL_CARD_BUDGET || tight || card12 {
+        let target = target_for_with_large_fg(
+            f.budget,
+            margin_floor,
+            small_overhead,
+            fg_headroom,
+            tight,
+            card12,
+        );
+        (target / 10 * 8).min(target.saturating_sub(f.reserve()))
+    } else {
+        f.budget / 10 * 8
+    }
+}
+
+#[cfg(test)]
 fn place_limit_for(
     f: Figures,
     margin_floor: u64,
@@ -310,12 +508,7 @@ fn place_limit_for(
     fg_headroom: u64,
     tight: bool,
 ) -> u64 {
-    if f.budget < SMALL_CARD_BUDGET || tight {
-        let target = target_for(f.budget, margin_floor, small_overhead, fg_headroom, tight);
-        (target / 10 * 8).min(target.saturating_sub(f.reserve()))
-    } else {
-        f.budget / 10 * 8
-    }
+    place_limit_for_with_card12(f, margin_floor, small_overhead, fg_headroom, tight, false)
 }
 
 /// Pure pressure predicate: true when DXGI `NON_LOCAL` shared GPU usage is at
@@ -538,13 +731,17 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// is counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let limit = place_limit_for(
-        f,
-        margin_least(),
-        small_card_overhead(),
-        fg_headroom_for(crate::dlssfg::generated_each()),
-        shared_or_commit_tight(),
-    );
+    let limit = match place_limit_pct_override() {
+        Some(pct) => (u128::from(f.budget) * u128::from(pct) / 100) as u64,
+        None => place_limit_for_with_card12(
+            f,
+            margin_least(),
+            small_card_overhead(),
+            fg_headroom_for(crate::dlssfg::generated_each()),
+            shared_or_commit_tight(),
+            card12_profile(),
+        ),
+    };
     let may = f
         .used
         .saturating_add(PLACED_SINCE.load(Relaxed))
@@ -581,9 +778,14 @@ pub(crate) fn share_pool() -> bool {
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+    ASKED.unwrap_or_else(|| {
+        if card12_profile() {
+            return true;
+        }
+        match BY_BUDGET.get() {
+            Some(&share) => share,
+            None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        }
     })
 }
 
@@ -792,5 +994,63 @@ mod tests {
         assert!(is_shared_or_commit_tight(shared_budget, 0, Some(2 * GIB - 1)));
         assert!(!is_shared_or_commit_tight(shared_budget, 0, Some(2 * GIB)));
         assert!(!is_shared_or_commit_tight(0, 0, None));
+    }
+
+    #[test]
+    fn card12_profile_decision_respects_budget_console_and_overrides() {
+        use crate::console::Console;
+
+        // 8 GB and 10 GB DXGI budgets stay on their own tiers, never triggering 12 GB profile.
+        assert!(!decide_card12_profile(None, Console::SeriesX, Some(7_200 * MIB)));
+        assert!(!decide_card12_profile(None, Console::SeriesX, Some(9_000 * MIB)));
+        assert!(!decide_card12_profile(None, Console::SeriesX, Some(9_499 * MIB)));
+
+        // 12 GB DXGI budgets (browser load 9,500-10,826 MB through clean 11,242-13,312 MB) on Series X turn ON.
+        assert!(decide_card12_profile(None, Console::SeriesX, Some(9_500 * MIB)));
+        assert!(decide_card12_profile(None, Console::SeriesX, Some(10_017 * MIB)));
+        assert!(decide_card12_profile(None, Console::SeriesX, Some(10_400 * MIB)));
+        assert!(decide_card12_profile(None, Console::SeriesX, Some(10_826 * MIB)));
+        assert!(decide_card12_profile(None, Console::SeriesX, Some(11_242 * MIB)));
+        assert!(decide_card12_profile(None, Console::SeriesX, Some(13_312 * MIB)));
+
+        // 16 GB and 24 GB DXGI budgets (> 13 GiB) get nothing.
+        assert!(!decide_card12_profile(None, Console::SeriesX, Some(13_313 * MIB)));
+        assert!(!decide_card12_profile(None, Console::SeriesX, Some(14_800 * MIB)));
+        assert!(!decide_card12_profile(None, Console::SeriesX, Some(22_500 * MIB)));
+
+        // Series S stays untouched even on a 12 GB card.
+        assert!(!decide_card12_profile(None, Console::SeriesS, Some(10_826 * MIB)));
+        assert!(!decide_card12_profile(None, Console::SeriesS, Some(11_242 * MIB)));
+
+        // Unknown budget stays off.
+        assert!(!decide_card12_profile(None, Console::SeriesX, None));
+
+        // Explicit off/on overrides always win.
+        assert!(!decide_card12_profile(Some(false), Console::SeriesX, Some(10_400 * MIB)));
+        assert!(decide_card12_profile(Some(true), Console::SeriesX, Some(15_000 * MIB)));
+        assert!(decide_card12_profile(Some(true), Console::SeriesS, Some(10_400 * MIB)));
+
+        // Env parser handles 0/off/false/no and 1/on/true/yes cleanly.
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert_eq!(parse_card12_env(Some(off)), Some(false));
+        }
+        for on in ["1", "on", "true", "yes", " ON "] {
+            assert_eq!(parse_card12_env(Some(on)), Some(true));
+        }
+        for auto in [None, Some(""), Some("auto"), Some("other")] {
+            assert_eq!(parse_card12_env(auto), None);
+        }
+
+        // Under 12 GB profile with 2x FG on a 10,400 MiB budget, target reserves FG headroom (~9,238 MiB, < 95%).
+        let b10400 = 10_400 * MIB;
+        let fg_2x = fg_headroom_for(1);
+        let t_off = target_for_with_large_fg(b10400, MARGIN_LEAST, SMALL_CARD_OVERHEAD_DEFAULT_MB * MIB, fg_2x, false, false);
+        let t_on = target_for_with_large_fg(b10400, MARGIN_LEAST, SMALL_CARD_OVERHEAD_DEFAULT_MB * MIB, fg_2x, false, true);
+        assert_eq!(t_on, t_off - fg_2x);
+        assert!(t_on < b10400 * 95 / 100);
+        let f10400 = Figures { budget: b10400, system: 11_242 * MIB, used: 0 };
+        let pl_off = place_limit_for_with_card12(f10400, MARGIN_LEAST, SMALL_CARD_OVERHEAD_DEFAULT_MB * MIB, fg_2x, false, false);
+        let pl_on = place_limit_for_with_card12(f10400, MARGIN_LEAST, SMALL_CARD_OVERHEAD_DEFAULT_MB * MIB, fg_2x, false, true);
+        assert!(pl_on < pl_off);
     }
 }

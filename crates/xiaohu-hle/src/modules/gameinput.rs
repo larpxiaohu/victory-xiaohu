@@ -65,9 +65,44 @@ pub fn xinput_pad_present() -> bool {
 }
 
 /// Installs the DualSense adaptive-trigger hook when `VICTORY_DUALSENSE_TRIGGERS`
-/// (`VICTORY_DS5_TRIGGERS` / `XIAOHU_DS_TRIGGERS`) is enabled.
+/// (`VICTORY_DS5_TRIGGERS` / `XIAOHU_DS_TRIGGERS`) is enabled, plus a console
+/// control handler so Ctrl+C / console close releases active triggers cleanly.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
+    #[cfg(windows)]
+    if playstation::enabled() {
+        install_console_ctrl_handler();
+    }
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            stop_rumble();
+        }
+        0
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid static process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
+}
+
+/// Whether DualSense adaptive triggers or `XIAOHU_TRIGGER_TRACE=1` are enabled.
+pub fn dualsense_triggers_or_trace_enabled() -> bool {
+    playstation::enabled() || playstation::trace_enabled()
 }
 
 /// Stops motors and cleanly releases any active DualSense adaptive-trigger
@@ -361,8 +396,9 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F1, F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 12] = [
+    // Virtual keys: F1, F10, F7, the arrows, Enter, Escape, Page Up, Page Down
+    // (Tab is handled below so Shift+Tab goes to PREV_PAGE and Tab to NEXT_PAGE).
+    const KEYS: [(u8, u32); 11] = [
         (0x70, menu::TOGGLE),
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
@@ -372,7 +408,6 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         (0x27, menu::RIGHT),
         (0x0D, menu::CONFIRM),
         (0x1B, menu::BACK),
-        (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
     ];
@@ -390,6 +425,12 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    if keys.iter().any(|k| k.virtual_key == 0x09) {
+        let shift = keys
+            .iter()
+            .any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
+        held |= if shift { menu::PREV_PAGE } else { menu::NEXT_PAGE };
+    }
     for pad in pads.iter().flatten() {
         // Controller toggle for the settings menu:
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
@@ -585,7 +626,11 @@ impl Device {
             // Low and high frequency (plus trigger motors for PlayStation adaptive triggers).
             // Include `FALLBACK` so `VICTORY_ONE_PAD=1` forwards rumble/triggers to host pads.
             rumble_motors: if index <= FALLBACK {
-                if playstation::enabled() { 0xF } else { 0x3 }
+                if playstation::enabled() || playstation::trace_enabled() {
+                    0xF
+                } else {
+                    0x3
+                }
             } else {
                 0
             },
@@ -861,6 +906,20 @@ impl Hub {
             .fold(0u8, |a, b| a | b);
         self.connected_pads.store(mask, Ordering::Relaxed);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        if playstation::enabled() || playstation::trace_enabled() {
+            let (lt, rt) = pads
+                .iter()
+                .flatten()
+                .fold((0.0f32, 0.0f32), |(lt, rt), p| {
+                    (lt.max(p.left_trigger), rt.max(p.right_trigger))
+                });
+            playstation::note_poll_context(
+                lt,
+                rt,
+                host::focused(),
+                crate::settings::is_open() || xiaohu_gpu::pipeline::holding_input(),
+            );
+        }
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
         stats::polled();
         self.deliver(events);
@@ -1502,6 +1561,9 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    if playstation::trace_enabled() {
+        playstation::trace_rumble(low, high, left_trigger, right_trigger);
+    }
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
@@ -1896,7 +1958,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

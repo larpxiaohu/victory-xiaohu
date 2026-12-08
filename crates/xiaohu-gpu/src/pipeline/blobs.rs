@@ -460,6 +460,17 @@ impl WarmMap {
         }
     }
 
+    fn forget(&self, pk: &[u8; 16]) {
+        let shard = &self.shards[index_shard(pk)];
+        if !shard.read().unwrap_or_else(|e| e.into_inner()).contains_key(pk) {
+            return;
+        }
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        if map.remove(pk).is_some() {
+            self.dirty.store(true, Release);
+        }
+    }
+
     fn is_dirty(&self) -> bool {
         self.dirty.load(Acquire)
     }
@@ -495,11 +506,38 @@ impl WarmMap {
     }
 }
 
+fn warm_manifest_switch(xiaohu: Option<&std::ffi::OsStr>, victory: Option<&std::ffi::OsStr>) -> bool {
+    const OFF: &[&str] = &["0", "off", "false", "no"];
+    let (name, value) = match (xiaohu, victory) {
+        (Some(v), _) => ("XIAOHU_WARM_MANIFEST", Some(v)),
+        (None, Some(v)) => ("VICTORY_WARM_MANIFEST", Some(v)),
+        (None, None) => return true,
+    };
+    xiaohu_core::switch::word_in(name, value, OFF).is_none()
+}
+
+/// Whether the warm-skip manifest (`warm-map.bin`) is active: on by default,
+/// turned off by `XIAOHU_WARM_MANIFEST=0|off|false|no` (or `VICTORY_WARM_MANIFEST`).
+pub(crate) fn warm_manifest_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = warm_manifest_switch(
+            std::env::var_os("XIAOHU_WARM_MANIFEST").as_deref(),
+            std::env::var_os("VICTORY_WARM_MANIFEST").as_deref(),
+        );
+        if !on {
+            tracing::info!("pipeline blobs: warm-skip manifest off (XIAOHU_WARM_MANIFEST)");
+        }
+        on
+    })
+}
+
 fn warm_map_fingerprint() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(WARM_MAP_TAG);
     h.update(crate::shader_cache::build_digest());
     h.update(&crate::shader_replace::digest());
+    h.update(&crate::shader_replace::identity());
     let stamp = crate::host::host().map_or([0u8; 32], crate::host::Host::driver_stamp);
     h.update(&stamp);
     super::samplers::mix_fingerprint(&mut h);
@@ -523,6 +561,9 @@ fn warm_map_fingerprint() -> [u8; 32] {
 static WARM_MAP: OnceLock<Option<WarmMap>> = OnceLock::new();
 
 fn warm_map() -> Option<&'static WarmMap> {
+    if !warm_manifest_on() {
+        return None;
+    }
     WARM_MAP
         .get_or_init(|| {
             let dir = DIR.get()?;
@@ -545,7 +586,7 @@ fn warm_map_dirty() -> bool {
 /// currently present in the queue or on disk.
 #[allow(dead_code)]
 pub(crate) fn warm_map_hit(pending_key: &str) -> bool {
-    if !blobs_on() || driver_changed() {
+    if !blobs_on() || !warm_manifest_on() || driver_changed() {
         return false;
     }
     if entries().is_none() {
@@ -566,10 +607,22 @@ pub(crate) fn warm_map_hit(pending_key: &str) -> bool {
 /// Records `pending_key -> blob_name` in the warm-skip manifest so subsequent
 /// warm starts and preloads can skip shader loading and DXIL hashing.
 pub(crate) fn note_warm_map(pending_key: &str, blob_name: &str) {
+    if !warm_manifest_on() {
+        return;
+    }
     let (Some(pk), Some(bk), Some(wm)) = (parse_hex16(pending_key), parse_hex16(blob_name), warm_map()) else {
         return;
     };
     wm.note(pk, bk);
+}
+
+/// Drops `pending_key` from the warm-skip manifest (for pipelines whose static
+/// sampler place is this run's own, so a later run will never skip them).
+pub(crate) fn forget_warm_map(pending_key: &str) {
+    let (Some(pk), Some(wm)) = (parse_hex16(pending_key), warm_map()) else {
+        return;
+    };
+    wm.forget(&pk);
 }
 
 /// Atomically persists the warm-skip manifest if any new mappings were recorded.
@@ -2383,6 +2436,100 @@ fn count_blobs_in_dir(dir: &Path) -> usize {
     let mut keys: HashSet<[u8; 16]> = HashSet::new();
     scan_blobs_into(dir, &mut keys);
     keys.len()
+}
+
+/// Snapshot of pipeline cache readiness for offline `victory shader-key --probe-cache`.
+#[derive(Debug, Clone, Default)]
+pub struct CacheProbe {
+    pub driver_stamp_hex: String,
+    pub driver_changed: bool,
+    pub listed_total: usize,
+    pub warm_count: usize,
+    pub blob_count: usize,
+}
+
+fn format_hex32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Checks if the persisted `driver-stamp.bin` in `pipelines_dir` differs from
+/// `current_stamp`, without mutating any cache file.
+fn probe_driver_changed_in(pipelines_dir: &Path, current_stamp: &[u8; 32]) -> bool {
+    let mut saw_stamp = false;
+    let mut any_match = false;
+    let check = |dir: &Path, saw: &mut bool, matched: &mut bool| {
+        if let Ok(bytes) = std::fs::read(dir.join(DRIVER_STAMP_FILE))
+            && bytes.len() == DRIVER_STAMP_LEN
+        {
+            *saw = true;
+            if bytes.as_slice() == current_stamp {
+                *matched = true;
+            }
+        }
+    };
+    check(&pipelines_dir.join("blobs"), &mut saw_stamp, &mut any_match);
+    if let Ok(read_dir) = std::fs::read_dir(pipelines_dir) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| s.starts_with("blobs-windows-v1-"))
+                && entry.path().is_dir()
+            {
+                check(&entry.path(), &mut saw_stamp, &mut any_match);
+            }
+        }
+    }
+    saw_stamp && !any_match
+}
+
+/// Counts valid records in `<pipelines_dir>/warm-map.bin` whose header matches
+/// `expected_fp` (returns 0 if absent, corrupt, or fingerprint-mismatched).
+fn probe_warm_map_count(pipelines_dir: &Path, expected_fp: &[u8; 32]) -> usize {
+    let Ok(bytes) = std::fs::read(pipelines_dir.join(WARM_MAP_FILE)) else {
+        return 0;
+    };
+    if bytes.len() < WARM_MAP_HEADER || &bytes[..8] != WARM_MAP_TAG {
+        return 0;
+    }
+    if &bytes[8..WARM_MAP_HEADER] != expected_fp {
+        return 0;
+    }
+    (bytes.len() - WARM_MAP_HEADER) / WARM_MAP_REC_SIZE
+}
+
+/// Probes `<pipelines_dir>` for offline cache status without modifying files:
+/// current adapter/driver stamp, whether the driver changed since the cached
+/// blobs were built, listed pipeline count, valid warm-map entry count, and
+/// total cached blob count.
+pub fn probe_cache(pipelines_dir: &Path) -> CacheProbe {
+    let listed_total = super::created::count_listed_records(pipelines_dir);
+    let blob_count = count_blobs_in_cache(pipelines_dir);
+    let stamp = crate::host::host().map(crate::host::Host::driver_stamp);
+    let (driver_stamp_hex, driver_changed, warm_count) = match stamp {
+        Some(s) => {
+            let changed = probe_driver_changed_in(pipelines_dir, &s);
+            let fp = warm_map_fingerprint();
+            let warm = if changed {
+                0
+            } else {
+                probe_warm_map_count(pipelines_dir, &fp)
+            };
+            (format_hex32(&s), changed, warm)
+        }
+        None => (String::new(), false, 0),
+    };
+    CacheProbe {
+        driver_stamp_hex,
+        driver_changed,
+        listed_total,
+        warm_count,
+        blob_count,
+    }
 }
 
 /// Counts valid cached pipeline blobs (union of pack `.idx` entries and legacy

@@ -37,7 +37,16 @@ pub enum MenuIcon {
     Close,
 }
 
-/// One category tab in the left sidebar.
+/// One page tab in the top navigation bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageTab {
+    pub icon: MenuIcon,
+    pub label: String,
+    pub active: bool,
+}
+
+/// One category section indicator in the left sidebar (used only on pages that
+/// have sections, e.g. Page 0; empty on other pages so rows take the full width).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarTab {
     pub icon: MenuIcon,
@@ -92,8 +101,18 @@ pub struct MenuView {
     pub close_keys: String,
     pub close_label: String,
     pub page_badge: Option<String>,
+    /// Top page navigation tabs (empty on sub-screens like Controls / Import).
+    pub page_tabs: Vec<PageTab>,
+    /// Previous-page button label shown at the left end of the top tab bar (`LB`, `L1`, `PgUp`).
+    pub prev_page_hint: Option<String>,
+    /// Next-page button label shown at the right end of the top tab bar (`RB`, `R1`, `PgDn`).
+    pub next_page_hint: Option<String>,
+    /// Optional secondary next-page keycap (`Tab` on keyboard).
+    pub next_page_alt_hint: Option<String>,
     pub current_index: usize,
     pub total_items: usize,
+    /// Optional left section sidebar (kept on Page 0 which has 5 sections; empty on Pages 1 & 2
+    /// and sub-screens so rows get the full panel width).
     pub tabs: Vec<SidebarTab>,
     pub rows: Vec<MenuRow>,
     pub scroll_top: usize,
@@ -103,6 +122,8 @@ pub struct MenuView {
     pub info_amber: bool,
     pub footer_move: (String, String),
     pub footer_change: (String, String),
+    /// Optional page-switch hint in the footer (`(keys, label)` e.g. `("LB / RB", "PAGE")`).
+    pub footer_page: Option<(String, String)>,
     pub footer_apply: (String, String, String),
     pub footer_close: (String, String),
 }
@@ -115,8 +136,11 @@ const TOTAL_W: f32 = PANEL_W + 2.0 * HALO_PAD;
 const TOTAL_H: f32 = PANEL_H + 2.0 * HALO_PAD;
 
 // Vertical bands (relative to panel top-left).
-const HEADER_H: f32 = 58.0;
-const SUBBAR_Y1: f32 = 96.0;
+const HEADER_H: f32 = 54.0;
+const TABBAR_Y0: f32 = HEADER_H;
+const TABBAR_Y1: f32 = 98.0;
+const STATUS_Y1_WITH_TABS: f32 = 124.0;
+const SUBBAR_Y1_NO_TABS: f32 = 92.0;
 const BODY_Y1: f32 = 700.0;
 const INFO_Y0: f32 = 708.0;
 const INFO_Y1: f32 = 768.0;
@@ -124,11 +148,15 @@ const FOOTER_CY: f32 = 797.0;
 
 // Horizontal columns (relative to panel top-left).
 const SIDEBAR_W: f32 = 182.0;
-const ROW_CARD_X0: f32 = 198.0;
+const ROW_CARD_X0_SIDEBAR: f32 = 198.0;
+const ROW_ICON_CX_SIDEBAR: f32 = 216.0;
+const ROW_LABEL_X_SIDEBAR: f32 = 234.0;
+const CTRL_X0_SIDEBAR: f32 = 752.0;
+const ROW_CARD_X0_FULL: f32 = 16.0;
+const ROW_ICON_CX_FULL: f32 = 34.0;
+const ROW_LABEL_X_FULL: f32 = 52.0;
+const CTRL_X0_FULL: f32 = 716.0;
 const ROW_CARD_X1: f32 = 1092.0;
-const ROW_ICON_CX: f32 = 216.0;
-const ROW_LABEL_X: f32 = 234.0;
-const CTRL_X0: f32 = 752.0;
 const CTRL_X1: f32 = 1086.0;
 const SCROLL_X0: f32 = 1110.0;
 const SCROLL_W: f32 = 3.5;
@@ -278,9 +306,21 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
         [52, 60, 80, 175],
     );
 
-    // 3. Sub-Header Status Strip (`y = 58..96`).
-    let sub_cy = py((HEADER_H + SUBBAR_Y1) * 0.5);
-    let sub_font = fpx(12.0);
+    let has_page_tabs = !view.page_tabs.is_empty();
+
+    // 3. Top Page Tab Bar (`y = 54..98`, shown on main settings pages).
+    if has_page_tabs {
+        draw_top_tab_bar(&mut c, view, ox, oy, s, one, traditional_cjk);
+    }
+
+    // 4. Status Strip (`y = 98..124` below tab bar, or `y = 54..92` on sub-screens).
+    let (status_y0, status_y1) = if has_page_tabs {
+        (TABBAR_Y1, STATUS_Y1_WITH_TABS)
+    } else {
+        (HEADER_H, SUBBAR_Y1_NO_TABS)
+    };
+    let sub_cy = py((status_y0 + status_y1) * 0.5);
+    let sub_font = fpx(if has_page_tabs { 11.5 } else { 12.0 });
     let mut sx = px(16.0).round() as i32;
     sx += draw_text_centered_y(
         &mut c,
@@ -291,25 +331,25 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
         Weight::SemiBold,
         0,
         traditional_cjk,
-        [174, 184, 204],
+        [158, 168, 190],
         None,
     );
     sx += sc(8.0).round() as i32;
-    draw_mini_switch(&mut c, sx as f32, sub_cy, s);
-    sx += sc(34.0).round() as i32;
+    draw_mini_switch(&mut c, sx as f32, sub_cy, s * 0.92);
+    sx += sc(31.0).round() as i32;
     // Vertical hairline separator.
-    let sep_h = sc(14.0).round() as i32;
+    let sep_h = sc(12.0).round() as i32;
     c.fill_rect(
         sx,
         sub_cy.round() as i32 - sep_h / 2,
         sx + one,
         sub_cy.round() as i32 + sep_h / 2,
-        [78, 90, 116, 205],
+        [72, 84, 110, 190],
     );
-    sx += sc(14.0).round() as i32;
-    // Glowing emerald dot + LIVE = INSTANT.
-    c.glow_dot(sx as f32 + sc(3.5), sub_cy, sc(3.2), sc(5.5), [44, 214, 125, 255]);
     sx += sc(12.0).round() as i32;
+    // Glowing emerald dot + LIVE = INSTANT.
+    c.glow_dot(sx as f32 + sc(3.2), sub_cy, sc(3.0), sc(5.0), [44, 214, 125, 255]);
+    sx += sc(11.0).round() as i32;
     sx += draw_text_centered_y(
         &mut c,
         sx,
@@ -332,17 +372,17 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
         Weight::SemiBold,
         0,
         traditional_cjk,
-        [174, 184, 204],
+        [158, 168, 190],
         None,
     );
 
-    // Right side of sub-header: zero-padded counter `01 / 23` (+ optional page badge).
+    // Right side of status strip: zero-padded counter `01 / 23` (+ optional badge on sub-screens).
     let counter_str = format!(
         "{:02} / {:02}",
         view.current_index.max(1),
         view.total_items.max(1)
     );
-    let cnt_font = fpx(13.5);
+    let cnt_font = fpx(13.0);
     let (cnt_w, _) = font::measure_proportional(&counter_str, cnt_font, Weight::SemiBold, 0, traditional_cjk);
     let cnt_x = px(1104.0).round() as i32 - cnt_w as i32;
     draw_text_centered_y(
@@ -357,7 +397,9 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
         [236, 184, 68],
         None,
     );
-    if let Some(badge) = &view.page_badge {
+    if !has_page_tabs
+        && let Some(badge) = &view.page_badge
+    {
         let bf = fpx(11.5);
         let (bw, _) = font::measure_proportional(badge, bf, Weight::SemiBold, 0, traditional_cjk);
         let bx1 = cnt_x as f32 - sc(12.0);
@@ -386,92 +428,115 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
         );
     }
 
-    // Sub-header bottom divider.
+    // Subtle divider below the status strip.
     c.fill_rect(
         px(1.0).round() as i32,
-        py(SUBBAR_Y1).round() as i32,
+        py(status_y1).round() as i32,
         px(PANEL_W - 1.0).round() as i32,
-        py(SUBBAR_Y1).round() as i32 + one,
-        [48, 56, 74, 175],
+        py(status_y1).round() as i32 + one,
+        [44, 52, 70, 145],
     );
 
-    // 4. Left Sidebar (`x = 0..182`, `y = 96..700`).
-    let div_x = px(SIDEBAR_W).round() as i32;
-    c.fill_rect(
-        div_x,
-        py(SUBBAR_Y1).round() as i32,
-        div_x + one,
-        py(BODY_Y1).round() as i32,
-        [46, 54, 72, 165],
-    );
+    // 5. Optional Left Section Sidebar (`x = 0..182`, shown only when `view.tabs` is non-empty).
+    let has_sidebar = !view.tabs.is_empty();
+    let (row_card_x0, row_icon_cx, row_label_x, ctrl_x0) = if has_sidebar {
+        (ROW_CARD_X0_SIDEBAR, ROW_ICON_CX_SIDEBAR, ROW_LABEL_X_SIDEBAR, CTRL_X0_SIDEBAR)
+    } else {
+        (ROW_CARD_X0_FULL, ROW_ICON_CX_FULL, ROW_LABEL_X_FULL, CTRL_X0_FULL)
+    };
 
-    let tab_font = fpx(14.0);
-    let mut tab_y = 114.0f32;
-    for tab in &view.tabs {
-        let tab_h = if tab.line2.is_some() { 50.0 } else { 42.0 };
-        let cy = py(tab_y + tab_h * 0.5);
-        if tab.active {
-            c.round_rect_hgrad(
-                px(8.0),
-                py(tab_y),
-                px(SIDEBAR_W - 10.0),
-                py(tab_y + tab_h),
-                sc(6.5),
-                [76, 54, 18, 138],
-                [46, 34, 14, 120],
-                sc(1.15).max(1.0),
-                [212, 156, 56, 240],
-            );
-        }
-        let icon_col = if tab.active {
-            [238, 186, 66, 255]
-        } else {
-            [138, 150, 174, 235]
-        };
-        draw_icon(&mut c, tab.icon, px(26.0), cy, sc(7.0), s, icon_col);
+    if has_sidebar {
+        let div_x = px(SIDEBAR_W).round() as i32;
+        c.fill_rect(
+            div_x,
+            py(status_y1).round() as i32,
+            div_x + one,
+            py(BODY_Y1).round() as i32,
+            [46, 54, 72, 165],
+        );
 
-        let text_col = if tab.active {
-            [246, 228, 184]
-        } else {
-            [184, 195, 214]
-        };
-        let weight = if tab.active { Weight::SemiBold } else { Weight::Regular };
-        let tx = px(44.0).round() as i32;
-        let max_tx = px(SIDEBAR_W - 14.0).round() as i32;
-        if let Some(line2) = &tab.line2 {
-            draw_text_centered_y(&mut c, tx, cy - sc(8.5), &tab.line1, tab_font, weight, 0, traditional_cjk, text_col, Some(max_tx));
-            draw_text_centered_y(&mut c, tx, cy + sc(8.5), line2, tab_font, weight, 0, traditional_cjk, text_col, Some(max_tx));
-        } else {
-            draw_text_centered_y(&mut c, tx, cy, &tab.line1, tab_font, weight, 0, traditional_cjk, text_col, Some(max_tx));
+        let tab_font = fpx(13.5);
+        let mut tab_y = status_y1 + 14.0;
+        for tab in &view.tabs {
+            let tab_h = if tab.line2.is_some() { 48.0 } else { 40.0 };
+            let cy = py(tab_y + tab_h * 0.5);
+            if tab.active {
+                c.round_rect_hgrad(
+                    px(10.0),
+                    py(tab_y),
+                    px(SIDEBAR_W - 10.0),
+                    py(tab_y + tab_h),
+                    sc(5.5),
+                    [62, 46, 18, 118],
+                    [36, 28, 16, 92],
+                    sc(1.0).max(1.0),
+                    [168, 126, 48, 185],
+                );
+                // Left amber accent bar distinguishes section-rail from the top page tabs.
+                c.round_rect(
+                    px(10.0),
+                    py(tab_y + 6.0),
+                    px(13.0),
+                    py(tab_y + tab_h - 6.0),
+                    sc(1.5),
+                    [242, 188, 66, 250],
+                    0.0,
+                    [0; 4],
+                );
+            }
+            let icon_col = if tab.active {
+                [238, 186, 66, 255]
+            } else {
+                [132, 144, 168, 225]
+            };
+            draw_icon(&mut c, tab.icon, px(28.0), cy, sc(6.5), s, icon_col);
+
+            let text_col = if tab.active {
+                [246, 228, 184]
+            } else {
+                [172, 184, 206]
+            };
+            let weight = if tab.active { Weight::SemiBold } else { Weight::Regular };
+            let tx = px(44.0).round() as i32;
+            let max_tx = px(SIDEBAR_W - 14.0).round() as i32;
+            if let Some(line2) = &tab.line2 {
+                draw_text_centered_y(&mut c, tx, cy - sc(8.0), &tab.line1, tab_font, weight, 0, traditional_cjk, text_col, Some(max_tx));
+                draw_text_centered_y(&mut c, tx, cy + sc(8.0), line2, tab_font, weight, 0, traditional_cjk, text_col, Some(max_tx));
+            } else {
+                draw_text_centered_y(&mut c, tx, cy, &tab.line1, tab_font, weight, 0, traditional_cjk, text_col, Some(max_tx));
+            }
+            tab_y += tab_h + 8.0;
         }
-        tab_y += tab_h + 9.0;
     }
 
-    // 5. Right Settings List (`y = 104..696`).
-    const SECTION_H: f32 = 29.0;
-    const ITEM_H: f32 = 31.2;
-    let sec_font = fpx(12.5);
-    let label_font = fpx(14.5);
-    let val_font = fpx(13.8);
-    let live_font = fpx(11.8);
+    // 6. Settings List (`y = status_y1 + 4 .. BODY_Y1 - 4`).
+    let (section_h, item_h) = if has_page_tabs {
+        (26.5f32, 29.5f32)
+    } else {
+        (28.0f32, 30.8f32)
+    };
+    let sec_font = fpx(12.2);
+    let label_font = fpx(14.2);
+    let val_font = fpx(13.5);
+    let live_font = fpx(11.6);
 
-    let mut ry = 104.0f32;
+    let mut ry = status_y1 + 5.0;
     for (idx, row) in view.rows.iter().enumerate() {
         let rh = match row {
-            MenuRow::Section { .. } => SECTION_H,
-            MenuRow::Item { .. } => ITEM_H,
+            MenuRow::Section { .. } => section_h,
+            MenuRow::Item { .. } => item_h,
         };
-        if ry + rh > BODY_Y1 - 4.0 {
+        if ry + rh > BODY_Y1 - 2.0 {
             break;
         }
         let rcy = py(ry + rh * 0.5);
 
         match row {
             MenuRow::Section { icon, title } => {
-                draw_icon(&mut c, *icon, px(ROW_ICON_CX), rcy, sc(6.5), s, [230, 172, 54, 255]);
+                draw_icon(&mut c, *icon, px(row_icon_cx), rcy, sc(6.3), s, [230, 172, 54, 255]);
                 draw_text_centered_y(
                     &mut c,
-                    px(ROW_LABEL_X).round() as i32,
+                    px(row_label_x).round() as i32,
                     rcy,
                     title,
                     sec_font,
@@ -495,7 +560,7 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                 if !*selected && !next_needs_clean_edge && idx + 1 < view.rows.len() {
                     let ly = py(ry + rh).round() as i32;
                     c.fill_rect(
-                        px(ROW_CARD_X0 + 4.0).round() as i32,
+                        px(row_card_x0 + 4.0).round() as i32,
                         ly,
                         px(ROW_CARD_X1 - 4.0).round() as i32,
                         ly + one,
@@ -506,7 +571,7 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                 // Selected row amber glass highlight card.
                 if *selected {
                     c.round_rect_hgrad(
-                        px(ROW_CARD_X0),
+                        px(row_card_x0),
                         py(ry + 1.0),
                         px(ROW_CARD_X1),
                         py(ry + rh - 1.0),
@@ -523,7 +588,7 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                 } else {
                     [138, 150, 174, 230]
                 };
-                draw_icon(&mut c, *icon, px(ROW_ICON_CX), rcy, sc(6.5), s, icon_col);
+                draw_icon(&mut c, *icon, px(row_icon_cx), rcy, sc(6.3), s, icon_col);
 
                 let label_col = if *selected {
                     [248, 206, 94]
@@ -532,7 +597,7 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                 };
                 draw_text_centered_y(
                     &mut c,
-                    px(ROW_LABEL_X).round() as i32,
+                    px(row_label_x).round() as i32,
                     rcy,
                     label,
                     label_font,
@@ -540,14 +605,14 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                     0,
                     traditional_cjk,
                     label_col,
-                    Some(px(CTRL_X0 - 14.0).round() as i32),
+                    Some(px(ctrl_x0 - 14.0).round() as i32),
                 );
 
                 // Right-hand control widget.
-                let cx0 = px(CTRL_X0);
+                let cx0 = px(ctrl_x0);
                 let cx1 = px(CTRL_X1);
-                let pill_y0 = rcy - sc(11.0);
-                let pill_y1 = rcy + sc(11.0);
+                let pill_y0 = rcy - sc(10.5);
+                let pill_y1 = rcy + sc(10.5);
 
                 match control {
                     RowControl::Choice {
@@ -750,10 +815,10 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
         ry += rh;
     }
 
-    // 6. Vertical Scrollbar on right edge of settings pane.
+    // 7. Vertical Scrollbar on right edge of settings pane.
     let track_x0 = px(SCROLL_X0);
     let track_x1 = px(SCROLL_X0 + SCROLL_W);
-    let track_y0 = py(110.0);
+    let track_y0 = py(status_y1 + 6.0);
     let track_y1 = py(688.0);
     let track_h = (track_y1 - track_y0).max(1.0);
     c.round_rect(
@@ -1022,7 +1087,644 @@ fn draw_mini_switch(c: &mut Canvas<'_>, x0: f32, cy: f32, s: f32) {
     c.fill_circle(x0 + w - r, cy, r - 1.9 * s, [238, 244, 252, 255]);
 }
 
-/// Centered bottom keybind footer bar matching the mockup's 4 clean items.
+// ---------------------------------------------------------------------------
+// Top Page Tab Bar Layout & Rendering
+// ---------------------------------------------------------------------------
+
+/// How the top page tabs were fitted into the available tab-strip width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabFitMode {
+    /// All tabs fit at the default font size with full labels.
+    Normal,
+    /// Font shrunk one step so all tabs fit with full labels.
+    ShrunkFont,
+    /// Shrunk font plus ellipsis abbreviation so all tabs fit without scrolling.
+    Ellipsis,
+    /// Horizontally scrolled keeping the active tab fully visible.
+    Scrolled,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TabSlot {
+    pub(crate) index: usize,
+    pub(crate) x0: f32,
+    pub(crate) x1: f32,
+    pub(crate) label: String,
+    pub(crate) abbreviated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TabBarLayout {
+    pub(crate) mode: TabFitMode,
+    pub(crate) font_px: u32,
+    pub(crate) pad_x: f32,
+    pub(crate) items: Vec<TabSlot>,
+    pub(crate) viewport_x0: f32,
+    pub(crate) viewport_x1: f32,
+    pub(crate) can_scroll_left: bool,
+    pub(crate) can_scroll_right: bool,
+}
+
+/// Computes the top tab-bar layout in the exact fallback order:
+/// 1. Default font, full labels (`Normal`).
+/// 2. Shrink font one step, full labels (`ShrunkFont`).
+/// 3. Abbreviate overflowing labels with `...` (`Ellipsis`).
+/// 4. Scroll horizontally keeping `active_idx` fully visible (`Scrolled`).
+///
+/// Coordinates in the returned [`TabSlot`]s are relative to `0.0..available_w`.
+pub(crate) fn layout_tab_bar<M, E>(
+    labels: &[&str],
+    active_idx: usize,
+    available_w: f32,
+    s: f32,
+    measure: M,
+    elide: E,
+) -> TabBarLayout
+where
+    M: Fn(&str, u32, bool) -> u32,
+    E: Fn(&str, u32, u32, bool) -> String,
+{
+    let n = labels.len();
+    let font_normal = (14.5 * s).round().max(9.0) as u32;
+    let font_small = (12.0 * s).round().max(8.0) as u32;
+    if n == 0 || available_w <= 1.0 {
+        return TabBarLayout {
+            mode: TabFitMode::Normal,
+            font_px: font_normal,
+            pad_x: 18.0 * s,
+            items: Vec::new(),
+            viewport_x0: 0.0,
+            viewport_x1: available_w.max(0.0),
+            can_scroll_left: false,
+            can_scroll_right: false,
+        };
+    }
+
+    let active_idx = active_idx.min(n - 1);
+    let icon_slot_w = 20.0 * s;
+
+    // Stage 1: Default font, comfortable padding.
+    let pad_normal = 18.0 * s;
+    let gap_normal = 8.0 * s;
+    let min_comfort_w = 132.0 * s;
+    let chrome_normal = icon_slot_w + 2.0 * pad_normal;
+    let widths_normal: Vec<f32> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, lbl)| (measure(lbl, font_normal, i == active_idx) as f32 + chrome_normal).max(min_comfort_w))
+        .collect();
+    let total_normal: f32 = widths_normal.iter().sum::<f32>() + (n - 1) as f32 * gap_normal;
+    if total_normal <= available_w {
+        let mut x = (available_w - total_normal) * 0.5;
+        let items = labels
+            .iter()
+            .enumerate()
+            .map(|(i, &lbl)| {
+                let x0 = x;
+                let x1 = x0 + widths_normal[i];
+                x = x1 + gap_normal;
+                TabSlot {
+                    index: i,
+                    x0,
+                    x1,
+                    label: lbl.to_owned(),
+                    abbreviated: false,
+                }
+            })
+            .collect();
+        return TabBarLayout {
+            mode: TabFitMode::Normal,
+            font_px: font_normal,
+            pad_x: pad_normal,
+            items,
+            viewport_x0: 0.0,
+            viewport_x1: available_w,
+            can_scroll_left: false,
+            can_scroll_right: false,
+        };
+    }
+
+    // Stage 2: Shrink the font a step, tighter padding.
+    let pad_small = 12.0 * s;
+    let gap_small = 6.0 * s;
+    let min_small_w = 92.0 * s;
+    let chrome_small = icon_slot_w + 2.0 * pad_small;
+    let text_widths_small: Vec<f32> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, lbl)| measure(lbl, font_small, i == active_idx) as f32)
+        .collect();
+    let widths_small: Vec<f32> = text_widths_small
+        .iter()
+        .map(|&tw| (tw + chrome_small).max(min_small_w))
+        .collect();
+    let total_small: f32 = widths_small.iter().sum::<f32>() + (n - 1) as f32 * gap_small;
+    if total_small <= available_w {
+        let mut x = (available_w - total_small) * 0.5;
+        let items = labels
+            .iter()
+            .enumerate()
+            .map(|(i, &lbl)| {
+                let x0 = x;
+                let x1 = x0 + widths_small[i];
+                x = x1 + gap_small;
+                TabSlot {
+                    index: i,
+                    x0,
+                    x1,
+                    label: lbl.to_owned(),
+                    abbreviated: false,
+                }
+            })
+            .collect();
+        return TabBarLayout {
+            mode: TabFitMode::ShrunkFont,
+            font_px: font_small,
+            pad_x: pad_small,
+            items,
+            viewport_x0: 0.0,
+            viewport_x1: available_w,
+            can_scroll_left: false,
+            can_scroll_right: false,
+        };
+    }
+
+    // Stage 3: Abbreviate overflowing labels with an ellipsis so all tabs fit.
+    let min_elided_w = 78.0 * s;
+    let min_total = n as f32 * min_elided_w + (n - 1) as f32 * gap_small;
+    if min_total <= available_w {
+        let mut budget = available_w - (n - 1) as f32 * gap_small;
+        let desired: Vec<f32> = text_widths_small
+            .iter()
+            .map(|&tw| (tw + chrome_small).max(min_elided_w))
+            .collect();
+        let mut alloc = vec![0.0f32; n];
+        let mut fixed = vec![false; n];
+        let mut remaining = n;
+        loop {
+            if remaining == 0 {
+                break;
+            }
+            let share = budget / remaining as f32;
+            let mut newly_fixed = false;
+            for i in 0..n {
+                if !fixed[i] && desired[i] <= share {
+                    alloc[i] = desired[i];
+                    fixed[i] = true;
+                    budget -= desired[i];
+                    remaining -= 1;
+                    newly_fixed = true;
+                }
+            }
+            if !newly_fixed {
+                for i in 0..n {
+                    if !fixed[i] {
+                        alloc[i] = share;
+                    }
+                }
+                break;
+            }
+        }
+        let total_elided: f32 = alloc.iter().sum::<f32>() + (n - 1) as f32 * gap_small;
+        let mut x = ((available_w - total_elided) * 0.5).max(0.0);
+        let items = labels
+            .iter()
+            .enumerate()
+            .map(|(i, &lbl)| {
+                let w = alloc[i];
+                let x0 = x;
+                let x1 = x0 + w;
+                x = x1 + gap_small;
+                let max_text_w = (w - chrome_small).max(8.0);
+                let (label, abbreviated) = if text_widths_small[i] > max_text_w + 0.5 {
+                    (elide(lbl, max_text_w.floor() as u32, font_small, i == active_idx), true)
+                } else {
+                    (lbl.to_owned(), false)
+                };
+                TabSlot {
+                    index: i,
+                    x0,
+                    x1,
+                    label,
+                    abbreviated,
+                }
+            })
+            .collect();
+        return TabBarLayout {
+            mode: TabFitMode::Ellipsis,
+            font_px: font_small,
+            pad_x: pad_small,
+            items,
+            viewport_x0: 0.0,
+            viewport_x1: available_w,
+            can_scroll_left: false,
+            can_scroll_right: false,
+        };
+    }
+
+    // Stage 4: Scroll the bar horizontally keeping the current tab fully visible.
+    let scroll_ind_w = 18.0 * s;
+    let view_w = (available_w - 2.0 * scroll_ind_w).max(min_elided_w);
+    let max_single_tab_w = (view_w * 0.65).max(min_elided_w);
+    let mut raw_slots = Vec::with_capacity(n);
+    let mut cx = 0.0f32;
+    for (i, &lbl) in labels.iter().enumerate() {
+        let want = (text_widths_small[i] + chrome_small).clamp(min_elided_w, max_single_tab_w);
+        let max_text_w = (want - chrome_small).max(8.0);
+        let (label, abbreviated) = if text_widths_small[i] > max_text_w + 0.5 {
+            (elide(lbl, max_text_w.floor() as u32, font_small, i == active_idx), true)
+        } else {
+            (lbl.to_owned(), false)
+        };
+        let x0 = cx;
+        let x1 = x0 + want;
+        cx = x1 + gap_small;
+        raw_slots.push(TabSlot {
+            index: i,
+            x0,
+            x1,
+            label,
+            abbreviated,
+        });
+    }
+    let content_w = raw_slots.last().map_or(0.0, |slot| slot.x1);
+    let active_slot = &raw_slots[active_idx];
+    let active_mid = (active_slot.x0 + active_slot.x1) * 0.5;
+    let max_scroll = (content_w - view_w).max(0.0);
+    let scroll_x = (active_mid - view_w * 0.5).clamp(0.0, max_scroll);
+    let shift = scroll_ind_w - scroll_x;
+    for slot in &mut raw_slots {
+        slot.x0 += shift;
+        slot.x1 += shift;
+    }
+
+    TabBarLayout {
+        mode: TabFitMode::Scrolled,
+        font_px: font_small,
+        pad_x: pad_small,
+        items: raw_slots,
+        viewport_x0: scroll_ind_w,
+        viewport_x1: available_w - scroll_ind_w,
+        can_scroll_left: scroll_x > 0.5,
+        can_scroll_right: scroll_x + view_w < content_w - 0.5,
+    }
+}
+
+/// Draws a top-rounded folder-style tab whose bottom edge sits flush on `y1`,
+/// optionally leaving the bottom open so an active tab merges into the page below.
+#[allow(clippy::too_many_arguments)]
+fn draw_top_tab_shape(
+    c: &mut Canvas<'_>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    top_fill: [u8; 4],
+    bot_fill: [u8; 4],
+    border_w: f32,
+    border_col: [u8; 4],
+    clip_x0: i32,
+    clip_x1: i32,
+) {
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let r = radius.min(w * 0.5).min(h).max(0.0);
+    // Extend the SDF rect below `y1` by `r + border_w + 2` so the bottom corners
+    // are completely square and border-free when clipped at `y < y1`.
+    let ext_y1 = y1 + r + border_w + 2.0;
+    let (cx, cy, hx, hy) = (
+        (x0 + x1) * 0.5,
+        (y0 + ext_y1) * 0.5,
+        w * 0.5,
+        (ext_y1 - y0) * 0.5,
+    );
+    let ix0 = ((x0 - 1.0).floor() as i32).max(clip_x0).max(0);
+    let ix1 = ((x1 + 1.0).ceil() as i32).min(clip_x1).min(c.width);
+    let iy0 = ((y0 - 1.0).floor() as i32).max(0);
+    let iy1 = (y1.ceil() as i32).min(c.height);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return;
+    }
+    for y in iy0..iy1 {
+        let py = y as f32 + 0.5;
+        let ty = ((py - y0) / h).clamp(0.0, 1.0);
+        let fill = [
+            lerp_u8(top_fill[0], bot_fill[0], ty),
+            lerp_u8(top_fill[1], bot_fill[1], ty),
+            lerp_u8(top_fill[2], bot_fill[2], ty),
+            lerp_u8(top_fill[3], bot_fill[3], ty),
+        ];
+        for x in ix0..ix1 {
+            let px = x as f32 + 0.5;
+            let d = sd_round_rect(px, py, cx, cy, hx, hy, r);
+            if d < 0.5 {
+                let c_out = (0.5 - d).clamp(0.0, 1.0);
+                if border_w > 0.0 && border_col[3] > 0 {
+                    let c_in = (0.5 - (d + border_w)).clamp(0.0, 1.0);
+                    if fill[3] > 0 && c_in > 0.002 {
+                        c.blend_cov(x, y, fill, c_in);
+                    }
+                    let c_bd = (c_out - c_in).max(0.0);
+                    if c_bd > 0.002 {
+                        c.blend_cov(x, y, border_col, c_bd);
+                    }
+                } else if fill[3] > 0 {
+                    c.blend_cov(x, y, fill, c_out);
+                }
+            }
+        }
+    }
+}
+
+/// Measures a bumper/keycap control pill at the left or right end of the top tab bar.
+fn measure_hint_pill(label: &str, font_px: u32, with_chevron: bool, s: f32, traditional_cjk: bool) -> f32 {
+    let (tw, _) = font::measure_proportional(label, font_px, Weight::Bold, 0, traditional_cjk);
+    let pad_x = 10.0 * s;
+    let chev = if with_chevron { 12.0 * s } else { 0.0 };
+    (tw as f32 + pad_x * 2.0 + chev).max(38.0 * s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hint_pill(
+    c: &mut Canvas<'_>,
+    x0: f32,
+    cy: f32,
+    w: f32,
+    label: &str,
+    font_px: u32,
+    chevron_left: bool,
+    chevron_right: bool,
+    s: f32,
+    traditional_cjk: bool,
+) {
+    let h = 24.0 * s;
+    let y0 = cy - h * 0.5;
+    let y1 = cy + h * 0.5;
+    c.round_rect(
+        x0,
+        y0,
+        x0 + w,
+        y1,
+        5.5 * s,
+        [24, 30, 46, 238],
+        (1.1 * s).max(1.0),
+        [124, 102, 58, 228],
+    );
+    let (tw, _) = font::measure_proportional(label, font_px, Weight::Bold, 0, traditional_cjk);
+    let tx = if chevron_left {
+        draw_chevron_left(c, x0 + 10.5 * s, cy, 3.8 * s, s, [238, 186, 68, 250]);
+        x0 + 17.0 * s + ((w - 17.0 * s - 8.0 * s) - tw as f32).max(0.0) * 0.5
+    } else if chevron_right {
+        draw_chevron_right(c, x0 + w - 10.5 * s, cy, 3.8 * s, s, [238, 186, 68, 250]);
+        x0 + 8.0 * s + ((w - 17.0 * s - 8.0 * s) - tw as f32).max(0.0) * 0.5
+    } else {
+        x0 + (w - tw as f32) * 0.5
+    };
+    draw_text_centered_y(
+        c,
+        tx.round() as i32,
+        cy,
+        label,
+        font_px,
+        Weight::Bold,
+        0,
+        traditional_cjk,
+        [244, 234, 206],
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_top_tab_bar(
+    c: &mut Canvas<'_>,
+    view: &MenuView,
+    ox: f32,
+    oy: f32,
+    s: f32,
+    one: i32,
+    traditional_cjk: bool,
+) {
+    let px = |v: f32| ox + v * s;
+    let py = |v: f32| oy + v * s;
+    let sc = |v: f32| v * s;
+    let fpx = |v: f32| (v * s).round().max(8.0) as u32;
+
+    // Recessed obsidian trough behind the top tab strip so the raised active tab pops.
+    c.fill_rect(
+        px(1.5).round() as i32,
+        py(TABBAR_Y0).round() as i32 + one,
+        px(PANEL_W - 1.5).round() as i32,
+        py(TABBAR_Y1).round() as i32,
+        [9, 12, 20, 155],
+    );
+
+    let bar_cy = py((TABBAR_Y0 + TABBAR_Y1) * 0.5);
+    let hint_font = fpx(12.0);
+    let edge_pad = sc(16.0);
+    let ctrl_gap = sc(12.0);
+
+    // Left end: previous-page control (`LB` / `L1` / `PgUp`).
+    let mut strip_x0 = ox + edge_pad;
+    if let Some(prev) = &view.prev_page_hint {
+        let pw = measure_hint_pill(prev, hint_font, true, s, traditional_cjk);
+        draw_hint_pill(c, ox + edge_pad, bar_cy, pw, prev, hint_font, true, false, s, traditional_cjk);
+        strip_x0 = ox + edge_pad + pw + ctrl_gap;
+    }
+
+    // Right end: next-page control (`RB` / `R1` / `PgDn`, plus optional `Tab` keycap).
+    let mut strip_x1 = px(PANEL_W) - edge_pad;
+    if let Some(next) = &view.next_page_hint {
+        let nw = measure_hint_pill(next, hint_font, true, s, traditional_cjk);
+        let nx0 = strip_x1 - nw;
+        draw_hint_pill(c, nx0, bar_cy, nw, next, hint_font, false, true, s, traditional_cjk);
+        strip_x1 = nx0;
+        if let Some(alt) = &view.next_page_alt_hint {
+            let aw = measure_hint_pill(alt, hint_font, false, s, traditional_cjk);
+            let ax0 = strip_x1 - sc(6.0) - aw;
+            draw_hint_pill(c, ax0, bar_cy, aw, alt, hint_font, false, false, s, traditional_cjk);
+            strip_x1 = ax0;
+        }
+        strip_x1 -= ctrl_gap;
+    }
+
+    let available_w = (strip_x1 - strip_x0).max(1.0);
+    let labels: Vec<&str> = view.page_tabs.iter().map(|t| t.label.as_str()).collect();
+    let active_idx = view.page_tabs.iter().position(|t| t.active).unwrap_or(0);
+    let layout = layout_tab_bar(
+        &labels,
+        active_idx,
+        available_w,
+        s,
+        |text, px_h, active| {
+            let weight = if active { Weight::Bold } else { Weight::Regular };
+            font::measure_proportional(text, px_h, weight, 0, traditional_cjk).0
+        },
+        |text, max_w, px_h, active| {
+            let weight = if active { Weight::Bold } else { Weight::Regular };
+            elide_text(text, max_w, px_h, weight, 0, traditional_cjk)
+        },
+    );
+
+    let clip_x0 = (strip_x0 + layout.viewport_x0).floor() as i32;
+    let clip_x1 = (strip_x0 + layout.viewport_x1).ceil() as i32;
+    let base_y = py(TABBAR_Y1);
+    let base_yi = base_y.round() as i32;
+
+    // Track the active tab's screen span so the baseline divider stops cleanly at its sides.
+    let mut active_span: Option<(i32, i32)> = None;
+
+    // Draw inactive tabs first, then the raised active tab on top.
+    for pass_active in [false, true] {
+        for slot in &layout.items {
+            let tab = &view.page_tabs[slot.index];
+            if tab.active != pass_active {
+                continue;
+            }
+            let tx0 = strip_x0 + slot.x0;
+            let tx1 = strip_x0 + slot.x1;
+            if tx1 <= clip_x0 as f32 || tx0 >= clip_x1 as f32 {
+                continue;
+            }
+            if tab.active {
+                let y0 = py(TABBAR_Y0 + 5.0);
+                let y1 = base_y + sc(1.2);
+                draw_top_tab_shape(
+                    c,
+                    tx0,
+                    y0,
+                    tx1,
+                    y1,
+                    sc(7.5),
+                    [94, 68, 22, 232],
+                    [26, 25, 32, 245],
+                    sc(1.35).max(1.0),
+                    [236, 180, 62, 250],
+                    clip_x0,
+                    clip_x1,
+                );
+                // Crisp golden top accent cap inside the active tab.
+                let cap_x0 = ((tx0 + sc(10.0)).round() as i32).max(clip_x0);
+                let cap_x1 = ((tx1 - sc(10.0)).round() as i32).min(clip_x1);
+                if cap_x0 < cap_x1 {
+                    c.fill_rect(
+                        cap_x0,
+                        y0.round() as i32 + one,
+                        cap_x1,
+                        y0.round() as i32 + (sc(2.4).round() as i32).max(2),
+                        [252, 206, 86, 240],
+                    );
+                }
+                active_span = Some((
+                    (tx0.round() as i32).max(clip_x0),
+                    (tx1.round() as i32).min(clip_x1),
+                ));
+            } else {
+                let y0 = py(TABBAR_Y0 + 10.0);
+                let y1 = base_y;
+                draw_top_tab_shape(
+                    c,
+                    tx0,
+                    y0,
+                    tx1,
+                    y1,
+                    sc(6.5),
+                    [23, 29, 44, 195],
+                    [16, 20, 32, 185],
+                    sc(1.0).max(1.0),
+                    [58, 68, 92, 180],
+                    clip_x0,
+                    clip_x1,
+                );
+            }
+
+            let weight = if tab.active { Weight::Bold } else { Weight::Regular };
+            let (lbl_w, _) = font::measure_proportional(&slot.label, layout.font_px, weight, 0, traditional_cjk);
+            let icon_gap = sc(7.0);
+            let icon_r = sc(if tab.active { 6.5 } else { 5.8 });
+            let content_w = icon_r * 2.0 + icon_gap + lbl_w as f32;
+            let content_x0 = (tx0 + (tx1 - tx0 - content_w) * 0.5).max(tx0 + layout.pad_x * 0.5);
+            let tab_cy = if tab.active {
+                py(TABBAR_Y0 + 5.0 + (TABBAR_Y1 - (TABBAR_Y0 + 5.0)) * 0.5)
+            } else {
+                py(TABBAR_Y0 + 10.0 + (TABBAR_Y1 - (TABBAR_Y0 + 10.0)) * 0.5)
+            };
+
+            let icon_cx = content_x0 + icon_r;
+            if icon_cx - icon_r >= clip_x0 as f32 && icon_cx + icon_r <= clip_x1 as f32 {
+                let icon_col = if tab.active {
+                    [248, 202, 82, 255]
+                } else {
+                    [144, 156, 180, 220]
+                };
+                draw_icon(c, tab.icon, icon_cx, tab_cy, icon_r, s, icon_col);
+            }
+
+            let text_x = (content_x0 + icon_r * 2.0 + icon_gap).round() as i32;
+            let text_col = if tab.active {
+                [254, 242, 204]
+            } else {
+                [188, 198, 218]
+            };
+            let max_text_x = (tx1 - layout.pad_x * 0.4).round().min(clip_x1 as f32) as i32;
+            if text_x < max_text_x && text_x >= clip_x0 {
+                draw_text_centered_y(
+                    c,
+                    text_x,
+                    tab_cy,
+                    &slot.label,
+                    layout.font_px,
+                    weight,
+                    0,
+                    traditional_cjk,
+                    text_col,
+                    Some(max_text_x),
+                );
+            }
+        }
+    }
+
+    // Horizontal baseline joining the tab bar to the page below:
+    // slate line to the left & right of the active tab, plus a glowing amber
+    // underline bridging the active tab directly into the page content.
+    let panel_x0 = px(1.0).round() as i32;
+    let panel_x1 = px(PANEL_W - 1.0).round() as i32;
+    let line_h = one.max(1);
+    let base_col = [74, 84, 108, 220];
+    if let Some((ax0, ax1)) = active_span {
+        if panel_x0 < ax0 {
+            c.fill_rect(panel_x0, base_yi, ax0, base_yi + line_h, base_col);
+        }
+        if ax1 < panel_x1 {
+            c.fill_rect(ax1, base_yi, panel_x1, base_yi + line_h, base_col);
+        }
+        // Bright golden underline connecting active tab to the page below.
+        let ul_h = (sc(2.6).round() as i32).max(2);
+        c.fill_rect(ax0, base_yi - ul_h / 2, ax1, base_yi + ul_h - ul_h / 2, [246, 194, 68, 255]);
+    } else {
+        c.fill_rect(panel_x0, base_yi, panel_x1, base_yi + line_h, base_col);
+    }
+
+    // Subtle scroll chevrons if the tab bar is in Stage 4 (Scrolled).
+    if layout.can_scroll_left {
+        draw_chevron_left(c, strip_x0 + layout.viewport_x0 * 0.5, bar_cy, sc(4.2), s, [238, 186, 68, 240]);
+    }
+    if layout.can_scroll_right {
+        draw_chevron_right(
+            c,
+            strip_x0 + layout.viewport_x1 + (available_w - layout.viewport_x1) * 0.5,
+            bar_cy,
+            sc(4.2),
+            s,
+            [238, 186, 68, 240],
+        );
+    }
+}
+
+/// Centered bottom keybind footer bar (`MOVE`, `CHANGE`, optional `PAGE`, `APPLY`, `CLOSE`).
 #[allow(clippy::too_many_arguments)]
 fn draw_footer_bar(
     c: &mut Canvas<'_>,
@@ -1036,7 +1738,7 @@ fn draw_footer_bar(
     let f_key = (12.0 * s).round().max(8.0) as u32;
     let f_cap = (11.5 * s).round().max(8.0) as u32;
     let gap_sm = 6.0 * s;
-    let gap_item = 30.0 * s;
+    let gap_item = if view.footer_page.is_some() { 22.0 * s } else { 30.0 * s };
     let icon_w = 13.0 * s;
     let cap_pad = 7.5 * s;
 
@@ -1048,21 +1750,36 @@ fn draw_footer_bar(
     let (c_l_w, _) = font::measure_proportional(&view.footer_change.1, f_key, Weight::Regular, 0, traditional_cjk);
     let w2 = icon_w + gap_sm + c_k_w as f32 + gap_sm + c_l_w as f32;
 
+    let page_dims = view.footer_page.as_ref().map(|(k, l)| {
+        let (pk_w, _) = font::measure_proportional(k, f_cap, Weight::SemiBold, 0, traditional_cjk);
+        let (pl_w, _) = font::measure_proportional(l, f_key, Weight::Regular, 0, traditional_cjk);
+        let cap_w = (pk_w as f32 + cap_pad * 2.0).max(28.0 * s);
+        (pk_w, pl_w, cap_w, cap_w + gap_sm + pl_w as f32)
+    });
+
     let (a_cap_w, _) = font::measure_proportional(&view.footer_apply.0, f_cap, Weight::Regular, 0, traditional_cjk);
     let (a_k_w, _) = font::measure_proportional(&view.footer_apply.1, f_key, Weight::SemiBold, 0, traditional_cjk);
     let (a_l_w, _) = font::measure_proportional(&view.footer_apply.2, f_key, Weight::Regular, 0, traditional_cjk);
-    let cap1_w = a_cap_w as f32 + cap_pad * 2.0;
-    let w3 = cap1_w + gap_sm + a_k_w as f32 + gap_sm + a_l_w as f32;
+    let cap1_w = (a_cap_w as f32 + cap_pad * 2.0).max(24.0 * s);
+    let w3 = if view.footer_apply.1.is_empty() {
+        cap1_w + gap_sm + a_l_w as f32
+    } else {
+        cap1_w + gap_sm + a_k_w as f32 + gap_sm + a_l_w as f32
+    };
 
     let (f_cap_w, _) = font::measure_proportional(&view.footer_close.0, f_cap, Weight::Regular, 0, traditional_cjk);
     let (f_l_w, _) = font::measure_proportional(&view.footer_close.1, f_key, Weight::Regular, 0, traditional_cjk);
     let cap2_w = (f_cap_w as f32 + cap_pad * 2.0).max(24.0 * s);
     let w4 = cap2_w + gap_sm + f_l_w as f32;
 
-    let total_w = w1 + w2 + w3 + w4 + gap_item * 3.0;
+    let total_w = if let Some((_, _, _, wp)) = page_dims {
+        w1 + w2 + wp + w3 + w4 + gap_item * 4.0
+    } else {
+        w1 + w2 + w3 + w4 + gap_item * 3.0
+    };
     let mut x = panel_x0 + (panel_w - total_w) * 0.5;
 
-    // 1. ↕ UP/DOWN MOVE
+    // 1. ↕ MOVE
     draw_double_arrow_v(c, x + icon_w * 0.5, cy, 5.5 * s, s, [218, 226, 240, 240]);
     x += icon_w + gap_sm;
     draw_text_centered_y(c, x.round() as i32, cy, &view.footer_move.0, f_key, Weight::SemiBold, 0, traditional_cjk, [230, 236, 246], None);
@@ -1070,7 +1787,7 @@ fn draw_footer_bar(
     draw_text_centered_y(c, x.round() as i32, cy, &view.footer_move.1, f_key, Weight::Regular, 0, traditional_cjk, [144, 156, 178], None);
     x += m_l_w as f32 + gap_item;
 
-    // 2. ↔ L/R CHANGE
+    // 2. ↔ CHANGE
     draw_double_arrow_h(c, x + icon_w * 0.5, cy, 5.5 * s, s, [218, 226, 240, 240]);
     x += icon_w + gap_sm;
     draw_text_centered_y(c, x.round() as i32, cy, &view.footer_change.0, f_key, Weight::SemiBold, 0, traditional_cjk, [230, 236, 246], None);
@@ -1078,7 +1795,36 @@ fn draw_footer_bar(
     draw_text_centered_y(c, x.round() as i32, cy, &view.footer_change.1, f_key, Weight::Regular, 0, traditional_cjk, [144, 156, 178], None);
     x += c_l_w as f32 + gap_item;
 
-    // 3. [Enter] ENTER APPLY
+    // 3. Optional [LB / RB] PAGE
+    if let (Some((pk, pl)), Some((pk_w, pl_w, cap_w, _))) = (&view.footer_page, page_dims) {
+        c.round_rect(
+            x,
+            cy - 10.0 * s,
+            x + cap_w,
+            cy + 10.0 * s,
+            4.0 * s,
+            [36, 30, 18, 232],
+            (1.0 * s).max(1.0),
+            [176, 134, 56, 225],
+        );
+        draw_text_centered_y(
+            c,
+            (x + (cap_w - pk_w as f32) * 0.5).round() as i32,
+            cy,
+            pk,
+            f_cap,
+            Weight::SemiBold,
+            0,
+            traditional_cjk,
+            [246, 206, 98],
+            None,
+        );
+        x += cap_w + gap_sm;
+        draw_text_centered_y(c, x.round() as i32, cy, pl, f_key, Weight::Regular, 0, traditional_cjk, [144, 156, 178], None);
+        x += pl_w as f32 + gap_item;
+    }
+
+    // 4. [Enter / A] APPLY
     c.round_rect(
         x,
         cy - 10.0 * s,
@@ -1102,12 +1848,14 @@ fn draw_footer_bar(
         None,
     );
     x += cap1_w + gap_sm;
-    draw_text_centered_y(c, x.round() as i32, cy, &view.footer_apply.1, f_key, Weight::SemiBold, 0, traditional_cjk, [236, 184, 68], None);
-    x += a_k_w as f32 + gap_sm;
+    if !view.footer_apply.1.is_empty() {
+        draw_text_centered_y(c, x.round() as i32, cy, &view.footer_apply.1, f_key, Weight::SemiBold, 0, traditional_cjk, [236, 184, 68], None);
+        x += a_k_w as f32 + gap_sm;
+    }
     draw_text_centered_y(c, x.round() as i32, cy, &view.footer_apply.2, f_key, Weight::Regular, 0, traditional_cjk, [144, 156, 178], None);
     x += a_l_w as f32 + gap_item;
 
-    // 4. [F1] CLOSE
+    // 5. [F1 / B] CLOSE
     c.round_rect(
         x,
         cy - 10.0 * s,
@@ -1666,6 +2414,26 @@ mod tests {
             close_keys: "F1 / ESC / B".to_owned(),
             close_label: "CLOSE".to_owned(),
             page_badge: None,
+            page_tabs: vec![
+                PageTab {
+                    icon: MenuIcon::Monitor,
+                    label: "Xiaohu".to_owned(),
+                    active: true,
+                },
+                PageTab {
+                    icon: MenuIcon::Eye,
+                    label: "Picture".to_owned(),
+                    active: false,
+                },
+                PageTab {
+                    icon: MenuIcon::KeyList,
+                    label: "Untested".to_owned(),
+                    active: false,
+                },
+            ],
+            prev_page_hint: Some("LB".to_owned()),
+            next_page_hint: Some("RB".to_owned()),
+            next_page_alt_hint: None,
             current_index: 1,
             total_items: 26,
             tabs: vec![
@@ -1716,6 +2484,7 @@ mod tests {
             info_amber: false,
             footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
             footer_change: ("L/R".to_owned(), "CHANGE".to_owned()),
+            footer_page: Some(("LB / RB".to_owned(), "PAGE".to_owned())),
             footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "APPLY".to_owned()),
             footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
         };
@@ -1729,5 +2498,128 @@ mod tests {
             let center = pic.pixels[(pic.height as usize / 2) * pic.width as usize + (pic.width as usize / 2)];
             assert!(center[3] > 200);
         }
+    }
+
+    #[test]
+    fn tab_bar_layout_follows_normal_shrink_ellipsis_scroll_order() {
+        // Deterministic monospace metric: each char is `font_px * 0.6` wide.
+        let measure = |text: &str, font_px: u32, _active: bool| -> u32 {
+            (text.chars().count() as f32 * font_px as f32 * 0.6).ceil() as u32
+        };
+        let elide = |text: &str, max_w: u32, font_px: u32, active: bool| -> String {
+            let ell = "...";
+            let ell_w = measure(ell, font_px, active);
+            if max_w <= ell_w {
+                return String::new();
+            }
+            let mut out = String::new();
+            for ch in text.chars() {
+                out.push(ch);
+                if measure(&out, font_px, active) + ell_w > max_w {
+                    out.pop();
+                    break;
+                }
+            }
+            out.push_str(ell);
+            out
+        };
+
+        // 1. Normal fit: 3 standard tabs on a wide strip.
+        let labels = ["Xiaohu", "Picture", "Untested"];
+        let normal = layout_tab_bar(&labels, 0, 900.0, 1.0, measure, elide);
+        assert_eq!(normal.mode, TabFitMode::Normal);
+        assert_eq!(normal.items.len(), 3);
+        assert!(normal.items.iter().all(|t| !t.abbreviated));
+        assert!(!normal.can_scroll_left && !normal.can_scroll_right);
+
+        // 2. Shrunk font: tighten strip so normal font (14.5) overflows, small font (12.0) fits.
+        let long_labels = ["Xiaohu Curated", "Picture Quality", "Untested Title Options"];
+        let wide_normal = layout_tab_bar(&long_labels, 1, 900.0, 1.0, measure, elide);
+        assert_eq!(wide_normal.mode, TabFitMode::Normal);
+        let shrunk = layout_tab_bar(&long_labels, 1, 550.0, 1.0, measure, elide);
+        assert_eq!(shrunk.mode, TabFitMode::ShrunkFont);
+        assert!(shrunk.font_px < wide_normal.font_px);
+        assert!(shrunk.items.iter().all(|t| !t.abbreviated));
+        assert!(shrunk.items.last().unwrap().x1 <= 550.5);
+
+        // 3. Ellipsis: tighten further so small font overflows, but 3 tabs still fit >= min_elided_w.
+        let elided = layout_tab_bar(&long_labels, 2, 320.0, 1.0, measure, elide);
+        assert_eq!(elided.mode, TabFitMode::Ellipsis);
+        assert!(elided.items.iter().any(|t| t.abbreviated && t.label.ends_with("...")));
+        assert!(elided.items.first().unwrap().x0 >= -0.5);
+        assert!(elided.items.last().unwrap().x1 <= 320.5);
+        assert!(!elided.can_scroll_left && !elided.can_scroll_right);
+
+        // 4. Scrolled: many tabs on a narrow strip where even min_elided_w overflows.
+        let many = ["Tab One", "Tab Two", "Tab Three", "Tab Four", "Tab Five", "Tab Six"];
+        for active in [0usize, 2, 5] {
+            let scrolled = layout_tab_bar(&many, active, 320.0, 1.0, measure, elide);
+            assert_eq!(scrolled.mode, TabFitMode::Scrolled);
+            let cur = &scrolled.items[active];
+            assert!(
+                cur.x0 >= scrolled.viewport_x0 - 0.5 && cur.x1 <= scrolled.viewport_x1 + 0.5,
+                "active tab {active} [{:.1}, {:.1}] must stay inside viewport [{:.1}, {:.1}]",
+                cur.x0,
+                cur.x1,
+                scrolled.viewport_x0,
+                scrolled.viewport_x1
+            );
+            if active == 0 {
+                assert!(!scrolled.can_scroll_left && scrolled.can_scroll_right);
+            } else if active == many.len() - 1 {
+                assert!(scrolled.can_scroll_left && !scrolled.can_scroll_right);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_bar_fits_all_locales_at_1080p_and_1440p() {
+        let prev_lang = xiaohu_core::i18n::language();
+        let langs: Vec<&'static str> = xiaohu_core::i18n::languages().map(|(tag, _)| tag).collect();
+        assert_eq!(langs.len(), 11);
+
+        for (back_w, back_h) in [(1920u32, 1080u32), (2560u32, 1440u32)] {
+            let s = menu_scale(back_w, back_h);
+            let hint_font = (12.0 * s).round().max(8.0) as u32;
+            // Worst-case keyboard hints (`PgUp` on left, `Tab` + `PgDn` on right).
+            let left_w = measure_hint_pill("PgUp", hint_font, true, s, false);
+            let right_w = measure_hint_pill("PgDn", hint_font, true, s, false)
+                + 6.0 * s
+                + measure_hint_pill("Tab", hint_font, false, s, false);
+            let available_w = PANEL_W * s - 2.0 * (16.0 * s + 12.0 * s) - left_w - right_w;
+
+            for &tag in &langs {
+                xiaohu_core::i18n::set_language(Some(tag));
+                let trad = tag == "zh-TW";
+                let p0 = xiaohu_core::i18n::lookup("menu.page.xiaohu").unwrap_or("Xiaohu");
+                let p1 = xiaohu_core::i18n::text("menu.page.picture");
+                let p2 = xiaohu_core::i18n::text("menu.page.untested");
+                let labels = [p0, p1, p2];
+                for active in 0..3 {
+                    let layout = layout_tab_bar(
+                        &labels,
+                        active,
+                        available_w,
+                        s,
+                        |text, px_h, is_act| {
+                            let w = if is_act { Weight::Bold } else { Weight::Regular };
+                            font::measure_proportional(text, px_h, w, 0, trad).0
+                        },
+                        |text, max_w, px_h, is_act| {
+                            let w = if is_act { Weight::Bold } else { Weight::Regular };
+                            elide_text(text, max_w, px_h, w, 0, trad)
+                        },
+                    );
+                    assert_eq!(
+                        layout.mode,
+                        TabFitMode::Normal,
+                        "locale {tag} at {back_w}x{back_h} active={active} should fit cleanly at normal font"
+                    );
+                    assert!(layout.items.first().unwrap().x0 >= -0.5);
+                    assert!(layout.items.last().unwrap().x1 <= available_w + 0.5);
+                }
+            }
+        }
+        xiaohu_core::i18n::set_language(Some(prev_lang));
     }
 }

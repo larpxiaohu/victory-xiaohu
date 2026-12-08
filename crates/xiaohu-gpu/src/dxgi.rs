@@ -859,6 +859,42 @@ pub fn selected_card() -> Option<(String, u64)> {
     hardware_adapter_with_luid().map(|(_, name, bytes, _)| (name, bytes >> 20))
 }
 
+/// Identifying details for the single hardware adapter selected for this run.
+#[derive(Debug, Clone)]
+pub struct SelectedCardInfo {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub name: String,
+    /// Raw physical dedicated video memory in MiB from DXGI `GetDesc1`.
+    pub dedicated_vram_mb: u64,
+    /// Effective dedicated video memory in MiB after honoring any lower
+    /// `VICTORY_VRAM_BUDGET_MB` / `XIAOHU_VRAM_BUDGET_MB` cap.
+    pub effective_vram_mb: u64,
+}
+
+/// Atomically returns vendor/device IDs, adapter description, and dedicated VRAM
+/// for the single hardware adapter selected for this run (cached once).
+pub fn selected_adapter() -> Option<&'static SelectedCardInfo> {
+    static SELECTED: OnceLock<Option<SelectedCardInfo>> = OnceLock::new();
+    SELECTED
+        .get_or_init(|| {
+            let (adapter, name, bytes, _) = hardware_adapter_with_luid()?;
+            // SAFETY: plain descriptor query on a live DXGI adapter.
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            let dedicated_vram_mb = bytes >> 20;
+            let effective_vram_mb =
+                vram_budget_override_mb().map_or(dedicated_vram_mb, |cap| dedicated_vram_mb.min(cap));
+            Some(SelectedCardInfo {
+                vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                name,
+                dedicated_vram_mb,
+                effective_vram_mb,
+            })
+        })
+        .as_ref()
+}
+
 // ============================================================================
 // Present-loss handling (DXGI_ERROR_DEVICE_REMOVED / DEVICE_HUNG) & tearing.
 // ============================================================================

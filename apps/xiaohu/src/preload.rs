@@ -1,15 +1,45 @@
-//! `xiaohu preload` and `xiaohu shader-key`: standalone offline pipeline
-//! preloading, launcher cache-status reporting, and automatic `preloaded-keys.txt`
-//! stamping once in-game shader warmup completes.
+//! `xiaohu preload`, `xiaohu shader-key`, and `xiaohu export-common`:
+//! standalone offline pipeline preloading, launcher cache-status reporting,
+//! common-pipeline list generation, and prebuild state stamping.
 //!
 //! Uses stock `xiaohu_gpu::pipeline` host creation and blob caching without
 //! altering any runtime shader translation or pipeline compilation behavior.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
+
+const PREBUILD_STATE_FILE: &str = "prebuild-state.txt";
+
+/// Outcome of `victory preload`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreloadOutcome {
+    Completed,
+    Cancelled,
+}
+
+/// Persisted state of the last completed prebuild in `<pipelines_dir>/prebuild-state.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrebuildState {
+    pub shader_key: String,
+    pub driver_stamp: String,
+    pub scope: String,
+    pub total: usize,
+    pub built: usize,
+    pub exe_version: String,
+}
+
+/// Disk space check result before starting an offline preload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskSpaceAdvice {
+    Ok,
+    Warn(String),
+    TooLow(String),
+}
 
 /// Resolves the cache root directory (`XIAOHU_CACHE_DIR` / `VICTORY_CACHE_DIR`
 /// / `Config::load().cache_dir`).
@@ -40,6 +70,242 @@ fn read_settings_kv(path: &Path) -> BTreeMap<String, String> {
         }
     }
     kv
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn read_prebuild_state(pipelines_dir: &Path) -> Option<PrebuildState> {
+    let text = std::fs::read_to_string(pipelines_dir.join(PREBUILD_STATE_FILE)).ok()?;
+    let mut shader_key = String::new();
+    let mut driver_stamp = String::new();
+    let mut scope = String::new();
+    let mut total = 0usize;
+    let mut built = 0usize;
+    let mut exe_version = String::new();
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if let Some((k, v)) = line.split_once('=') {
+            let val = v.trim();
+            match k.trim() {
+                "shader_key" => shader_key = val.to_ascii_lowercase(),
+                "driver_stamp" => driver_stamp = val.to_ascii_lowercase(),
+                "scope" => scope = val.to_ascii_lowercase(),
+                "total" => total = val.parse().unwrap_or(0),
+                "built" => built = val.parse().unwrap_or(0),
+                "exe_version" => exe_version = val.to_owned(),
+                _ => {}
+            }
+        }
+    }
+    if !is_hex64(&shader_key) || (scope != "all" && scope != "used") {
+        return None;
+    }
+    Some(PrebuildState {
+        shader_key,
+        driver_stamp,
+        scope,
+        total,
+        built,
+        exe_version,
+    })
+}
+
+pub fn write_prebuild_state(pipelines_dir: &Path, state: &PrebuildState) -> Result<()> {
+    if !is_hex64(&state.shader_key) {
+        return Ok(());
+    }
+    // Never downgrade an already-matching "all" stamp to "used".
+    if state.scope == "used"
+        && let Some(prev) = read_prebuild_state(pipelines_dir)
+        && prev.scope == "all"
+        && prev.shader_key == state.shader_key
+        && (state.driver_stamp.is_empty() || prev.driver_stamp == state.driver_stamp)
+    {
+        return Ok(());
+    }
+    std::fs::create_dir_all(pipelines_dir)?;
+    let path = pipelines_dir.join(PREBUILD_STATE_FILE);
+    let tmp = pipelines_dir.join("prebuild-state.txt.tmp");
+    let body = format!(
+        "shader_key={}\r\ndriver_stamp={}\r\nscope={}\r\ntotal={}\r\nbuilt={}\r\nexe_version={}\r\n",
+        state.shader_key,
+        state.driver_stamp,
+        state.scope,
+        state.total,
+        state.built,
+        state.exe_version
+    );
+    std::fs::write(&tmp, body.as_bytes())?;
+    let _ = std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, body.as_bytes()));
+    let _ = std::fs::remove_file(&tmp);
+    Ok(())
+}
+
+/// Evaluates whether the recorded `prebuild-state.txt` satisfies the current
+/// `(shader_key, driver_stamp)` and non-empty blob cache.
+pub fn effective_prebuild_scope(
+    state: Option<&PrebuildState>,
+    shader_key: &str,
+    driver_stamp: &str,
+    blob_count: usize,
+    driver_changed: bool,
+) -> &'static str {
+    if driver_changed || blob_count == 0 {
+        return "none";
+    }
+    let Some(st) = state else {
+        return "none";
+    };
+    if !st.shader_key.eq_ignore_ascii_case(shader_key) {
+        return "none";
+    }
+    if !driver_stamp.is_empty()
+        && !st.driver_stamp.is_empty()
+        && !st.driver_stamp.eq_ignore_ascii_case(driver_stamp)
+    {
+        return "none";
+    }
+    match st.scope.as_str() {
+        "all" => "all",
+        "used" => "used",
+        _ => "none",
+    }
+}
+
+/// Returns free disk space in MiB on the volume containing `path` (walking up
+/// to the first existing ancestor).
+#[cfg(windows)]
+fn free_disk_mb(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut cur = path;
+    while !cur.exists() {
+        cur = cur.parent()?;
+    }
+    let mut wide: Vec<u16> = cur.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    // SAFETY: valid NUL-terminated UTF-16 path and output pointers.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    (ok != 0).then_some(avail / (1024 * 1024))
+}
+
+#[cfg(not(windows))]
+fn free_disk_mb(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn driver_cache_root() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Evaluates whether the cache drive and graphics driver cache drive have enough
+/// free space for `preload --all` or `preload --used`.
+pub fn assess_disk_space(
+    cache_free_mb: Option<u64>,
+    driver_free_mb: Option<u64>,
+    used_only: bool,
+) -> DiskSpaceAdvice {
+    let (min_cache, warn_cache, min_drv, warn_drv) = if used_only {
+        (512u64, 1536u64, 512u64, 1536u64)
+    } else {
+        (2048u64, 6144u64, 1536u64, 4096u64)
+    };
+    let mode = if used_only {
+        "building common shaders"
+    } else {
+        "building all shaders"
+    };
+    if let Some(mb) = cache_free_mb
+        && mb < min_cache
+    {
+        return DiskSpaceAdvice::TooLow(format!(
+            "Not enough free disk space on the shader cache drive ({:.1} GB free; need at least {:.1} GB for {mode}). Free space or pick Play now.",
+            mb as f64 / 1024.0,
+            min_cache as f64 / 1024.0
+        ));
+    }
+    if let Some(mb) = driver_free_mb
+        && mb < min_drv
+    {
+        return DiskSpaceAdvice::TooLow(format!(
+            "Not enough free disk space on the Windows/driver cache drive ({:.1} GB free; need at least {:.1} GB for {mode}, because the graphics driver also keeps its own shader cache there). Free space or pick Play now.",
+            mb as f64 / 1024.0,
+            min_drv as f64 / 1024.0
+        ));
+    }
+    let mut warnings = Vec::new();
+    if let Some(mb) = cache_free_mb
+        && mb < warn_cache
+    {
+        warnings.push(format!(
+            "shader cache drive has only {:.1} GB free ({:.1} GB recommended for {mode})",
+            mb as f64 / 1024.0,
+            warn_cache as f64 / 1024.0
+        ));
+    }
+    if let Some(mb) = driver_free_mb
+        && mb < warn_drv
+    {
+        warnings.push(format!(
+            "Windows/driver cache drive has only {:.1} GB free ({:.1} GB recommended because the graphics driver also caches shaders there)",
+            mb as f64 / 1024.0,
+            warn_drv as f64 / 1024.0
+        ));
+    }
+    if warnings.is_empty() {
+        DiskSpaceAdvice::Ok
+    } else {
+        DiskSpaceAdvice::Warn(format!("Low disk space: {}.", warnings.join("; ")))
+    }
+}
+
+#[cfg(windows)]
+fn set_process_below_normal() {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: adjusts only this preload process's scheduling class.
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+#[cfg(windows)]
+static CTRL_C_FLAG: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+unsafe extern "system" fn preload_ctrl_handler(ctrl_type: u32) -> windows_sys::core::BOOL {
+    // CTRL_C_EVENT (0) or CTRL_BREAK_EVENT (1) or CTRL_CLOSE_EVENT (2)
+    if ctrl_type <= 2
+        && let Some(flag) = CTRL_C_FLAG.get()
+        && !flag.swap(true, Ordering::AcqRel)
+    {
+        eprintln!(
+            "\n[preload] Cancel requested - saving shaders built so far so the next start can resume..."
+        );
+        return 1;
+    }
+    0
+}
+
+#[cfg(windows)]
+fn install_ctrl_c_handler(flag: Arc<AtomicBool>) {
+    let _ = CTRL_C_FLAG.set(flag);
+    // SAFETY: registers static extern "system" handler.
+    unsafe {
+        let _ = windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+            Some(preload_ctrl_handler),
+            1,
+        );
+    }
 }
 
 /// Computes the deterministic 64-hex BLAKE3 fingerprint of the shader translator
@@ -77,9 +343,15 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
         if on { "1" } else { "0" }
     };
 
-    // Normalized boolean switches so unset and explicit default ("0" or "1")
-    // produce the exact same cache key.
-    let hw_rt_val = bool_on("XIAOHU_HW_RT", "VICTORY_HW_RT", false);
+    // Normalized boolean switches so unset and explicit defaults produce the
+    // exact same cache key. Hardware ray tracing uses the single policy
+    // resolver so `shader-key`, `preload`, and `run` always agree.
+    let rt_decision = xiaohu_hle::hwrt_policy::resolve_with_overrides(
+        get("XIAOHU_HW_RT").as_deref(),
+        get("VICTORY_HW_RT").as_deref(),
+        None,
+    );
+    let hw_rt_val = if rt_decision.enabled { "1" } else { "0" };
     let norm: &[(&str, &str)] = &[
         ("hw_rt", hw_rt_val),
         ("hw_rt_lift", bool_on("XIAOHU_HW_RT_LIFT", "VICTORY_HW_RT_LIFT", true)),
@@ -130,11 +402,8 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
     // so any replacement shader update invalidates `shader-key` and
     // `preloaded-keys.txt` on the very first launch.
     let _ = xiaohu_hle::modules::d3d12x::shader_replace::open();
-    let replace_digest = if settings_file.is_some() {
-        xiaohu_hle::modules::d3d12x::shader_replace::digest_for_hw_rt(hw_rt_val == "1")
-    } else {
-        xiaohu_hle::modules::d3d12x::shader_replace::digest()
-    };
+    let replace_digest =
+        xiaohu_hle::modules::d3d12x::shader_replace::digest_for_hw_rt(hw_rt_val == "1");
     hasher.update(b"shader_replace=");
     hasher.update(&replace_digest);
     hasher.update(b"\n");
@@ -146,7 +415,7 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
 /// not already recorded.
 pub fn append_preloaded_key(pipelines_dir: &Path, key: &str) -> Result<()> {
     let low = key.trim().to_ascii_lowercase();
-    if low.len() != 64 || !low.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_hex64(&low) {
         return Ok(());
     }
     std::fs::create_dir_all(pipelines_dir)?;
@@ -155,10 +424,7 @@ pub fn append_preloaded_key(pipelines_dir: &Path, key: &str) -> Result<()> {
     if let Ok(text) = std::fs::read_to_string(&path) {
         for raw in text.lines() {
             let t = raw.trim().trim_start_matches('\u{feff}').to_ascii_lowercase();
-            if t.len() == 64
-                && t.bytes().all(|b| b.is_ascii_hexdigit())
-                && !keys.iter().any(|k| k == &t)
-            {
+            if is_hex64(&t) && !keys.iter().any(|k| k == &t) {
                 keys.push(t);
             }
         }
@@ -180,6 +446,8 @@ pub fn append_preloaded_key(pipelines_dir: &Path, key: &str) -> Result<()> {
 /// `preloaded-keys.txt` the moment in-game startup shader warmup completes
 /// (`holding_input()` transitions `true -> false`), so the launcher shows
 /// `UP TO DATE` even if the user closes the window with X or crashes later.
+/// When two-tier mode is off (`VICTORY_TWO_TIER=0`), also stamps `prebuild-state.txt`
+/// as `scope=all` once startup warmup finishes.
 pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
     let settings_file = std::env::var_os("VICTORY_MENU_FILE")
         .filter(|s| !s.is_empty())
@@ -189,12 +457,18 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
     let file_rt_on = settings_file
         .as_deref()
         .map(read_settings_kv)
-        .is_some_and(|kv| {
-            kv.get("XIAOHU_HW_RT").map(String::as_str) == Some("1")
-                || kv.get("VICTORY_HW_RT").map(String::as_str) == Some("1")
-        });
-    let runtime_rt_on = std::env::var("XIAOHU_HW_RT").as_deref() == Ok("1")
-        || std::env::var("VICTORY_HW_RT").as_deref() == Ok("1");
+        .map_or_else(
+            || xiaohu_hle::hwrt_policy::decision().enabled,
+            |kv| {
+                xiaohu_hle::hwrt_policy::resolve_with_overrides(
+                    kv.get("XIAOHU_HW_RT").map(String::as_str),
+                    kv.get("VICTORY_HW_RT").map(String::as_str),
+                    None,
+                )
+                .enabled
+            },
+        );
+    let runtime_rt_on = xiaohu_shader::emit::hw_rt();
     if file_rt_on != runtime_rt_on {
         return;
     }
@@ -229,12 +503,35 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
                     "shaders: auto-stamped preloaded-keys.txt after in-game warmup"
                 );
             }
+            if !xiaohu_hle::modules::d3d12x::is_two_tier_enabled() {
+                let probe = xiaohu_hle::modules::d3d12x::probe_cache(&pipelines_dir);
+                let _ = write_prebuild_state(
+                    &pipelines_dir,
+                    &PrebuildState {
+                        shader_key: key,
+                        driver_stamp: probe.driver_stamp_hex,
+                        scope: "all".to_owned(),
+                        total: probe.listed_total,
+                        built: probe.blob_count,
+                        exe_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    },
+                );
+            }
         });
 }
 
 /// Runs `xiaohu preload`: compiles any missing cached D3D12 pipeline blobs from
 /// `created-pipelines.bin` + `created-shaders.bin` using stock `HostPipeline`.
-pub fn run(jobs: Option<usize>, again: bool, used: bool, all: bool) -> Result<()> {
+pub fn run(
+    jobs: Option<usize>,
+    again: bool,
+    used: bool,
+    all: bool,
+    cancel_file: Option<PathBuf>,
+) -> Result<PreloadOutcome> {
+    #[cfg(windows)]
+    set_process_below_normal();
+    let _ = xiaohu_hle::hwrt_policy::init(None);
     let cache_dir = resolve_cache_dir()?;
     let shaders_dir = cache_dir.join("shaders");
     let env_pipes = std::env::var_os("XIAOHU_PIPELINE_CACHE_DIR")
@@ -265,6 +562,19 @@ pub fn run(jobs: Option<usize>, again: bool, used: bool, all: bool) -> Result<()
             .ok()
             .is_some_and(|v| v.trim() == "1")
     };
+
+    let cache_free = free_disk_mb(&pipelines_dir);
+    let drv_free = driver_cache_root().and_then(|p| free_disk_mb(&p));
+    match assess_disk_space(cache_free, drv_free, used_only) {
+        DiskSpaceAdvice::Ok => {}
+        DiskSpaceAdvice::Warn(msg) => {
+            println!("[preload] WARNING: {msg}");
+        }
+        DiskSpaceAdvice::TooLow(msg) => {
+            eprintln!("[preload] ERROR: {msg}");
+            anyhow::bail!("{msg}");
+        }
+    }
 
     #[cfg(windows)]
     {
@@ -297,17 +607,23 @@ pub fn run(jobs: Option<usize>, again: bool, used: bool, all: bool) -> Result<()
         println!(
             "Launch the game once to the main menu so Xiaohu v3.0 can record the title's pipelines, then Preload Shaders can warm or rebuild them anytime."
         );
-        return Ok(());
+        return Ok(PreloadOutcome::Completed);
     }
 
     xiaohu_loader::report_crashes();
     xiaohu_hle::modules::kernel::report_host_aborts();
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    install_ctrl_c_handler(Arc::clone(&cancel_flag));
 
     let report = xiaohu_hle::modules::d3d12x::preload_pipelines(
         xiaohu_hle::modules::d3d12x::PreloadOptions {
             jobs,
             force: again,
             used_only,
+            cancel_file,
+            cancel_flag: Some(cancel_flag),
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -317,7 +633,15 @@ pub fn run(jobs: Option<usize>, again: bool, used: bool, all: bool) -> Result<()
             "Pipeline list {} had 0 entries to preload. Launch the game once to populate it.",
             listed_file.display()
         );
-        return Ok(());
+        return Ok(PreloadOutcome::Completed);
+    }
+
+    if report.cancelled {
+        println!(
+            "[preload] cancelled after {:.1}s: kept {} cached + {} newly compiled pipelines on disk (of {} total; next start will resume).",
+            report.elapsed_s, report.cached, report.compiled, report.total
+        );
+        return Ok(PreloadOutcome::Cancelled);
     }
 
     println!(
@@ -335,12 +659,45 @@ pub fn run(jobs: Option<usize>, again: bool, used: bool, all: bool) -> Result<()
         .map(PathBuf::from);
     let key = compute_shader_key(settings_file.as_deref());
     let _ = append_preloaded_key(&pipelines_dir, &key);
+    let probe = xiaohu_hle::modules::d3d12x::probe_cache(&pipelines_dir);
+    let _ = write_prebuild_state(
+        &pipelines_dir,
+        &PrebuildState {
+            shader_key: key,
+            driver_stamp: probe.driver_stamp_hex,
+            scope: if used_only { "used" } else { "all" }.to_owned(),
+            total: report.total,
+            built: report.cached + report.compiled,
+            exe_version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+    );
+    Ok(PreloadOutcome::Completed)
+}
+
+/// Runs `xiaohu export-common`: regenerates a clean, sorted, deduplicated
+/// `common-pipelines.txt` from one or more cache directories.
+pub fn export_common(caches: Vec<PathBuf>, includes: Vec<PathBuf>, out: &Path) -> Result<()> {
+    let dirs = if caches.is_empty() {
+        vec![resolve_cache_dir()?]
+    } else {
+        caches
+    };
+    let (ng, nq, bytes) =
+        xiaohu_hle::modules::d3d12x::export_common_pipelines(&dirs, &includes, out)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        "Exported {}: {} graphics/mesh keys, {} quad-mask keys ({} bytes).",
+        out.display(),
+        ng,
+        nq,
+        bytes
+    );
     Ok(())
 }
 
 /// Runs `xiaohu shader-key`: prints the deterministic 64-hex BLAKE3 fingerprint
 /// of the shader translator sources, version, and normalized shader switches.
-/// With `--probe-cache`, also reports v3.0 cache state.
+/// With `--probe-cache`, also reports v3.0 cache state, driver stamp, and disk headroom.
 pub fn shader_key(settings_file: Option<&Path>, probe_cache: bool) -> Result<()> {
     let hash = compute_shader_key(settings_file);
     println!("{hash}");
@@ -350,12 +707,126 @@ pub fn shader_key(settings_file: Option<&Path>, probe_cache: bool) -> Result<()>
     {
         let pipelines_dir = cache_dir.join("pipelines");
         let v3_listed = usize::from(pipelines_dir.join("created-pipelines.bin").is_file());
-        let v3_blobs = xiaohu_hle::modules::d3d12x::count_blobs_in_cache(&pipelines_dir);
-        let legacy_hits = v3_blobs;
+        let probe = xiaohu_hle::modules::d3d12x::probe_cache(&pipelines_dir);
+        let state = read_prebuild_state(&pipelines_dir);
+        let scope = effective_prebuild_scope(
+            state.as_ref(),
+            &hash,
+            &probe.driver_stamp_hex,
+            probe.blob_count,
+            probe.driver_changed,
+        );
+        let common_est = xiaohu_hle::modules::d3d12x::common_key_count() + 2700;
+        let common_target = if probe.listed_total > 0 {
+            common_est.min(probe.listed_total)
+        } else {
+            common_est
+        };
+        let cache_free = free_disk_mb(&pipelines_dir).unwrap_or(0);
+        let drv_free = driver_cache_root()
+            .and_then(|p| free_disk_mb(&p))
+            .unwrap_or(0);
+
         println!("v3_listed={v3_listed}");
-        println!("v3_blobs={v3_blobs}");
-        println!("legacy_hits={legacy_hits}");
+        println!("v3_blobs={}", probe.blob_count);
+        println!("legacy_hits={}", probe.blob_count);
+        println!("driver_stamp={}", probe.driver_stamp_hex);
+        println!("driver_changed={}", usize::from(probe.driver_changed));
+        println!("prebuild_scope={scope}");
+        println!("listed_total={}", probe.listed_total);
+        println!("warm_count={}", probe.warm_count);
+        println!("common_target={common_target}");
+        println!("cache_free_mb={cache_free}");
+        println!("driver_cache_free_mb={drv_free}");
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xiaohu-preload-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn prebuild_state_round_trip_and_no_downgrade() {
+        let dir = test_dir("state");
+        let key = "a".repeat(64);
+        let drv = "b".repeat(64);
+        let st_all = PrebuildState {
+            shader_key: key.clone(),
+            driver_stamp: drv.clone(),
+            scope: "all".to_owned(),
+            total: 80_000,
+            built: 80_000,
+            exe_version: "0.1.0".to_owned(),
+        };
+        write_prebuild_state(&dir, &st_all).unwrap();
+        let read_back = read_prebuild_state(&dir).unwrap();
+        assert_eq!(read_back, st_all);
+
+        // Attempting to write "used" for the same key + driver must not downgrade "all".
+        let st_used = PrebuildState {
+            scope: "used".to_owned(),
+            total: 7_500,
+            built: 7_500,
+            ..st_all.clone()
+        };
+        write_prebuild_state(&dir, &st_used).unwrap();
+        assert_eq!(read_prebuild_state(&dir).unwrap().scope, "all");
+
+        // Changing driver or shader key invalidates effective scope.
+        assert_eq!(
+            effective_prebuild_scope(Some(&st_all), &key, &drv, 1000, false),
+            "all"
+        );
+        assert_eq!(
+            effective_prebuild_scope(Some(&st_all), &"c".repeat(64), &drv, 1000, false),
+            "none"
+        );
+        assert_eq!(
+            effective_prebuild_scope(Some(&st_all), &key, &"d".repeat(64), 1000, false),
+            "none"
+        );
+        assert_eq!(
+            effective_prebuild_scope(Some(&st_all), &key, &drv, 1000, true),
+            "none"
+        );
+        assert_eq!(
+            effective_prebuild_scope(Some(&st_all), &key, &drv, 0, false),
+            "none"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_space_assessment_warns_and_blocks_plainly() {
+        assert_eq!(assess_disk_space(Some(20_000), Some(20_000), false), DiskSpaceAdvice::Ok);
+        assert!(matches!(
+            assess_disk_space(Some(4_000), Some(20_000), false),
+            DiskSpaceAdvice::Warn(_)
+        ));
+        assert!(matches!(
+            assess_disk_space(Some(1_000), Some(20_000), false),
+            DiskSpaceAdvice::TooLow(_)
+        ));
+        assert!(matches!(
+            assess_disk_space(Some(20_000), Some(1_000), false),
+            DiskSpaceAdvice::TooLow(_)
+        ));
+        assert_eq!(assess_disk_space(Some(2_000), Some(2_000), true), DiskSpaceAdvice::Ok);
+        assert!(matches!(
+            assess_disk_space(Some(300), Some(2_000), true),
+            DiskSpaceAdvice::TooLow(_)
+        ));
+    }
 }

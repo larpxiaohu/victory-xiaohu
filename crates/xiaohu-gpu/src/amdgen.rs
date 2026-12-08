@@ -97,12 +97,12 @@ pub(crate) fn amd_compiler_guard() -> bool {
 
 /// Whether stray sampler records found in CBV/SRV/UAV view heaps are replaced
 /// with a null view instead of calling `CreateSampler` into a view heap.
-/// Default: ON on AMD, OFF on NVIDIA/Intel. Override: `XIAOHU_AMD_SAMPLER_GUARD=0|1`.
+/// Default: ON on all GPUs (w22 port). Override: `XIAOHU_AMD_SAMPLER_GUARD=0|1`.
 pub(crate) fn amd_sampler_guard() -> bool {
     parse_amd_bool(
         "XIAOHU_AMD_SAMPLER_GUARD",
         "VICTORY_AMD_SAMPLER_GUARD",
-        xiaohu_shader::emit::host_is_amd(),
+        true,
     )
 }
 
@@ -156,6 +156,44 @@ pub(crate) fn log_amd_switches(is_amd: bool, device_id: u32) {
         glass_prepass = u8::from(glass_keep),
         "amd switches: effective settings"
     );
+}
+
+/// Compact summary of every `XIAOHU_AMD_*` workaround switch currently in force
+/// (`"none"` when all are off; otherwise comma-separated `name=value` pairs).
+pub(crate) fn active_amd_switches_summary() -> String {
+    let mut active: Vec<String> = Vec::new();
+    let bools = [
+        ("heap_index_split", xiaohu_shader::emit::amd_heap_index_split()),
+        ("heap_first_lane", xiaohu_shader::emit::amd_heap_first_lane()),
+        ("coherent_views", xiaohu_shader::emit::amd_coherent_views()),
+        ("bvh_fences", xiaohu_shader::emit::amd_bvh_fences()),
+        ("wave32_fallback", xiaohu_shader::emit::amd_wave32_fallback()),
+        ("wave32_lane_mask", xiaohu_shader::emit::amd_wave32_lane_mask()),
+        ("loop_exit", xiaohu_shader::emit::amd_loop_exit()),
+        ("join_edges", xiaohu_shader::emit::amd_join_edges()),
+        ("worker_cap", amd_worker_cap()),
+        ("compiler_guard", amd_compiler_guard()),
+        ("sampler_guard", amd_sampler_guard()),
+        ("compare_split", amd_compare_split()),
+    ];
+    for (name, on) in bools {
+        if on {
+            active.push(format!("{name}=1"));
+        }
+    }
+    if let Some(nlq) = xiaohu_shader::emit::amd_no_live_quads_key() {
+        let label = if nlq == "all" { "all" } else { "1" };
+        active.push(format!("no_live_quads={label}"));
+    }
+    let leave_out = crate::pipeline::amd_leave_out_summary();
+    if leave_out != "0" {
+        active.push(format!("leave_out={leave_out}"));
+    }
+    if active.is_empty() {
+        "none".to_owned()
+    } else {
+        active.join(",")
+    }
 }
 
 #[cfg(test)]

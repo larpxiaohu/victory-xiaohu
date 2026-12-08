@@ -188,7 +188,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(xiaohu_shader::emit::host_uses_wave32())]);
         // Normalized boolean switches so unset and explicit defaults share entries.
         let norm: &[(&str, u8)] = &[
-            ("hw_rt", normalized_bool("XIAOHU_HW_RT", "VICTORY_HW_RT", false)),
+            ("hw_rt", u8::from(xiaohu_shader::emit::hw_rt())),
             ("hw_rt_lift", normalized_bool("XIAOHU_HW_RT_LIFT", "VICTORY_HW_RT_LIFT", true)),
             ("hwrt_min_t", normalized_bool("XIAOHU_HWRT_MIN_T", "VICTORY_HWRT_MIN_T", true)),
             ("bvh_miss", normalized_bool("XIAOHU_BVH_MISS", "VICTORY_BVH_MISS", true)),

@@ -149,6 +149,8 @@ struct File {
     interface: Option<Interface>,
     /// Optional unoptimized (`-Od`) sidecar in `nvidia-od/<file>`.
     od: Option<Box<File>>,
+    /// Optional reduced-size `-O3` sidecar in `nvidia-small/<file>`.
+    small: Option<Box<File>>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
 }
@@ -177,6 +179,64 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 /// Lock-free fast-path: false until at least one heap-structure replacement is applied.
 static HAS_HEAP: AtomicBool = AtomicBool::new(false);
+
+/// What the folder [`open`] read holds, taken just before [`read`]: its path
+/// and every file of it and of its variant folders, by name and bytes
+/// ([`folder_identity`]).
+static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// What identifies the replacements this run uses, for the pipelines' warm-skip
+/// manifest (`pipeline::blobs`): whether they are switched off, whether and why
+/// the folder was not read, and what it holds ([`READ_IDENTITY`]).
+pub(crate) fn identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[u8::from(switched_off())]);
+    match FOLDER.get() {
+        None => {
+            hash.update(b"unopened");
+        }
+        Some(Err(why)) => {
+            hash.update(b"unread");
+            hash.update(why.as_bytes());
+        }
+        Some(Ok(_)) => {
+            hash.update(b"read");
+            hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// The folder's path and its files and those of its variant folders
+/// (`heap-2097152`, `nvidia-od`), each by its path in the folder and its bytes,
+/// in sorted order; a file that does not read counts by its error's kind.
+fn folder_identity(dir: &Path) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    part(dir.as_os_str().as_encoded_bytes());
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            part(format!("{sub}: none").as_bytes());
+            continue;
+        };
+        let mut names: Vec<_> =
+            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        names.sort();
+        part(format!("{sub}: {}", names.len()).as_bytes());
+        for name in names {
+            part(name.as_encoded_bytes());
+            match std::fs::read(at.join(&name)) {
+                Ok(bytes) => part(&bytes),
+                Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
+}
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -212,7 +272,11 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 }
 
 /// NVIDIA PCI vendor ID (`0x10DE`).
-const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+use crate::hwrt_policy::{
+    NVIDIA_VENDOR_ID, is_nvidia_blackwell,
+};
+#[cfg(test)]
+use crate::hwrt_policy::{is_nvidia_blackwell_description, is_nvidia_blackwell_device_id};
 
 /// Replacement hash affected by a native Windows NVIDIA RTX 50 (Blackwell)
 /// driver DXIL compiler OOM during compute PSO creation, on drivers `616.00`
@@ -223,11 +287,16 @@ const NVIDIA_616_OOM_STAGE: &str = "compute";
 /// Subfolder under `shader-replace/` holding the `-Od` sidecar DXIL.
 const NVIDIA_OD_SUBDIR: &str = "nvidia-od";
 
+/// Subfolder under `shader-replace/` holding the reduced-size `-O3` sidecar DXIL.
+const NVIDIA_SMALL_SUBDIR: &str = "nvidia-small";
+
 /// Selected build for `191ecaed66eea3b1.compute`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShadowReplaceBuild {
     /// Optimized (`-O3`) replacement DXIL.
     O3,
+    /// Reduced-size `-O3` sidecar DXIL (`nvidia-small/191ecaed66eea3b1.compute.dxil`).
+    Small,
     /// Unoptimized (`-Od`) sidecar DXIL (`nvidia-od/191ecaed66eea3b1.compute.dxil`).
     Od,
     /// No replacement: fall back to generic shader translation.
@@ -238,6 +307,7 @@ impl ShadowReplaceBuild {
     fn as_str(self) -> &'static str {
         match self {
             Self::O3 => "o3",
+            Self::Small => "small",
             Self::Od => "od",
             Self::None => "none",
         }
@@ -249,6 +319,7 @@ struct ShadowReplaceDecision {
     build: ShadowReplaceBuild,
     reason: &'static str,
     missing_od_sidecar: bool,
+    missing_small_sidecar: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -287,46 +358,12 @@ fn is_nvidia_616_oom_driver(version: u32) -> bool {
     version >= 61_600
 }
 
-/// Identifies NVIDIA Blackwell (RTX 50 / RTX PRO Blackwell) GPUs from the DXGI
-/// adapter description, excluding Quadro RTX 5000 and Ada workstation SKUs.
-fn is_nvidia_blackwell_description(description: &str) -> bool {
-    let upper = description.to_ascii_uppercase();
-    if upper.contains("BLACKWELL") {
-        return true;
-    }
-    if upper.contains("QUADRO")
-        || upper.contains("RTX 5000")
-        || upper
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| w == "ADA")
-    {
-        return false;
-    }
-    upper.contains("RTX 50")
-}
-
-/// Identifies NVIDIA Blackwell GeForce/workstation GPUs (`GB202`/`GB203`/
-/// `GB205`/`GB206`/`GB207`: `0x2B00..=0x2FFF`) by PCI vendor and device ID,
-/// excluding Turing (`0x1E00..=0x21FF`), Ampere (`0x2200..=0x25FF`), and
-/// Ada Lovelace (`0x2600..=0x28FF`).
-fn is_nvidia_blackwell_device_id(vendor_id: u32, device_id: u32) -> bool {
-    vendor_id == NVIDIA_VENDOR_ID && (0x2B00..=0x2FFF).contains(&device_id)
-}
-
-/// Whether an adapter is an NVIDIA Blackwell (RTX 50) GPU by PCI ID or adapter name.
-fn is_nvidia_blackwell(vendor_id: u32, device_id: u32, description: Option<&str>) -> bool {
-    if vendor_id != NVIDIA_VENDOR_ID {
-        return false;
-    }
-    is_nvidia_blackwell_device_id(vendor_id, device_id)
-        || description.is_some_and(is_nvidia_blackwell_description)
-}
-
 /// Pure decision function selecting which build of `191ecaed66eea3b1.compute`
 /// (`CS_ShadowRenderTiledCascades`) to use.
 ///
 /// Switch values (`XIAOHU_NVIDIA_SHADOW_REPLACE` / `VICTORY_NVIDIA_SHADOW_REPLACE`):
 /// - `1` | `o3` | `on` -> optimized `-O3` replacement
+/// - `small` -> deduplicated half-size `-O3` sidecar (`nvidia-small/`; falls back to `None` + warning if missing)
 /// - `od` -> unoptimized `-Od` sidecar (falls back to `None` + warning if missing)
 /// - `0` | `off` | `skip` -> `None` (generic translation)
 /// - `auto` / unset -> `force_191ecaed` selects `O3`; otherwise NVIDIA RTX 50
@@ -337,6 +374,7 @@ fn is_nvidia_blackwell(vendor_id: u32, device_id: u32, description: Option<&str>
 /// The unoptimised sidecar is never chosen by `auto`: forced on an RTX 4070 /
 /// 610.88 it gave the posterised picture in 8 shots of 8 where the optimised
 /// build gave none in 9 (6 Dec 2026). It stays reachable with `od` for tests.
+#[allow(clippy::too_many_arguments)]
 fn decide_nvidia_shadow_replace(
     vendor_id: Option<u32>,
     device_id: Option<u32>,
@@ -345,6 +383,7 @@ fn decide_nvidia_shadow_replace(
     switch: Option<&str>,
     force_191ecaed: bool,
     has_od_sidecar: bool,
+    has_small_sidecar: bool,
 ) -> ShadowReplaceDecision {
     let normalized = switch
         .map(str::trim)
@@ -356,6 +395,7 @@ fn decide_nvidia_shadow_replace(
                 build: ShadowReplaceBuild::O3,
                 reason: "switch override (o3)",
                 missing_od_sidecar: false,
+                missing_small_sidecar: false,
             };
         }
         Some("0" | "off" | "skip") => {
@@ -363,6 +403,24 @@ fn decide_nvidia_shadow_replace(
                 build: ShadowReplaceBuild::None,
                 reason: "switch override (0)",
                 missing_od_sidecar: false,
+                missing_small_sidecar: false,
+            };
+        }
+        Some("small") => {
+            return if has_small_sidecar {
+                ShadowReplaceDecision {
+                    build: ShadowReplaceBuild::Small,
+                    reason: "switch override (small)",
+                    missing_od_sidecar: false,
+                    missing_small_sidecar: false,
+                }
+            } else {
+                ShadowReplaceDecision {
+                    build: ShadowReplaceBuild::None,
+                    reason: "switch override (small) requested but nvidia-small sidecar missing; falling back to generic translation",
+                    missing_od_sidecar: false,
+                    missing_small_sidecar: true,
+                }
             };
         }
         Some("od") => {
@@ -371,12 +429,14 @@ fn decide_nvidia_shadow_replace(
                     build: ShadowReplaceBuild::Od,
                     reason: "switch override (od)",
                     missing_od_sidecar: false,
+                    missing_small_sidecar: false,
                 }
             } else {
                 ShadowReplaceDecision {
                     build: ShadowReplaceBuild::None,
                     reason: "switch override (od) requested but nvidia-od sidecar missing; falling back to generic translation",
                     missing_od_sidecar: true,
+                    missing_small_sidecar: false,
                 }
             };
         }
@@ -388,6 +448,7 @@ fn decide_nvidia_shadow_replace(
             build: ShadowReplaceBuild::O3,
             reason: "XIAOHU_FORCE_191ECAED=1 override",
             missing_od_sidecar: false,
+            missing_small_sidecar: false,
         };
     }
 
@@ -396,14 +457,16 @@ fn decide_nvidia_shadow_replace(
     if blackwell && driver_version.is_some_and(is_nvidia_616_oom_driver) {
         ShadowReplaceDecision {
             build: ShadowReplaceBuild::None,
-            reason: "auto: NVIDIA RTX 50 (Blackwell) on driver 616.00 or newer: the optimised build is left out (driver compiler fault), generic translation; XIAOHU_NVIDIA_SHADOW_REPLACE=o3 or od tries a build",
+            reason: "auto: NVIDIA RTX 50 (Blackwell) on driver 616.00 or newer: the optimised build is left out (driver compiler fault), generic translation; XIAOHU_NVIDIA_SHADOW_REPLACE=small, o3 or od tries a build",
             missing_od_sidecar: false,
+            missing_small_sidecar: false,
         }
     } else {
         ShadowReplaceDecision {
             build: ShadowReplaceBuild::O3,
             reason: "auto: optimized build",
             missing_od_sidecar: false,
+            missing_small_sidecar: false,
         }
     }
 }
@@ -512,6 +575,13 @@ fn od_sidecar_path(base_path: &Path) -> PathBuf {
     dir.join(NVIDIA_OD_SUBDIR).join(fname)
 }
 
+/// Expected path of the reduced-size `-O3` sidecar for a loaded replacement file.
+fn small_sidecar_path(base_path: &Path) -> PathBuf {
+    let dir = base_path.parent().unwrap_or(Path::new("."));
+    let fname = base_path.file_name().unwrap_or_default();
+    dir.join(NVIDIA_SMALL_SUBDIR).join(fname)
+}
+
 /// Resolves the active `File` variant for `(hash, stage)`, applying the
 /// `191ecaed66eea3b1.compute` policy and logging the decision once when
 /// `log_decision` is `true`.
@@ -534,6 +604,7 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
         switch,
         force,
         base.od.is_some(),
+        base.small.is_some(),
     );
 
     if log_decision {
@@ -555,6 +626,14 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
                     stage,
                     file = %sidecar.display(),
                     "nvidia-od sidecar missing or unreadable; falling back to generic translation"
+                );
+            } else if decision.missing_small_sidecar {
+                let sidecar = small_sidecar_path(&base.path);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    file = %sidecar.display(),
+                    "nvidia-small sidecar missing or unreadable; falling back to generic translation"
                 );
             } else if decision.build == ShadowReplaceBuild::None
                 && decision.reason == "switch override (0)"
@@ -581,6 +660,7 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
 
     match decision.build {
         ShadowReplaceBuild::O3 => Some(base),
+        ShadowReplaceBuild::Small => base.small.as_deref(),
         ShadowReplaceBuild::Od => base.od.as_deref(),
         ShadowReplaceBuild::None => None,
     }
@@ -613,7 +693,11 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             }
             match folder()? {
-                Some(dir) => read(&dir).map(compact),
+                Some(dir) => {
+                    // Before the files load: an edit while reading changes this, so it fails closed.
+                    let _ = READ_IDENTITY.set(folder_identity(&dir));
+                    read(&dir).map(compact)
+                }
                 None => Ok(HashMap::new()),
             }
         })
@@ -838,13 +922,42 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
         }
     }
+    // Attach optional reduced-size `-O3` sidecars from `nvidia-small/<file>`.
+    let small_dir = dir.join(NVIDIA_SMALL_SUBDIR);
+    if small_dir.is_dir() {
+        for base in files.values_mut() {
+            let Some(fname) = base.path.file_name() else {
+                continue;
+            };
+            let small_path = small_dir.join(fname);
+            if !small_path.is_file() {
+                continue;
+            }
+            match load(&small_path) {
+                Ok((_, mut small_file)) => {
+                    small_file.views.clone_from(&base.views);
+                    small_file.interface.clone_from(&base.interface);
+                    small_file.heap = base.heap;
+                    base.small = Some(Box::new(small_file));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(
+                        file = %small_path.display(),
+                        "nvidia-small shader replacement refused: {why}"
+                    );
+                }
+            }
+        }
+    }
     // A wide variant inherits the portable file's interface and structure views.
     // Only installed replacements qualify, so removing one also removes its variant.
-    // If a matching wide `-Od` sidecar exists under `heap-2097152/nvidia-od/`, attach
-    // it to `wide.od`; if absent, `decide_nvidia_shadow_replace` safely falls back to
-    // generic translation when `od` is explicitly requested.
+    // If matching wide `-Od` or `-O3` small sidecars exist under `heap-2097152/`,
+    // attach them to `wide.od` / `wide.small`; if absent, `decide_nvidia_shadow_replace`
+    // safely falls back to generic translation when explicitly requested.
     let wide_dir = dir.join("heap-2097152");
     let wide_od_dir = wide_dir.join(NVIDIA_OD_SUBDIR);
+    let wide_small_dir = wide_dir.join(NVIDIA_SMALL_SUBDIR);
     for file in files.values_mut() {
         let fname = file.path.file_name().expect("loaded from the folder");
         let path = wide_dir.join(fname);
@@ -874,6 +987,26 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                             }
                         }
                     }
+                    if wide_small_dir.is_dir() {
+                        let wide_small_path = wide_small_dir.join(fname);
+                        if wide_small_path.is_file() {
+                            match load(&wide_small_path) {
+                                Ok((_, mut small_file)) => {
+                                    small_file.views.clone_from(&file.views);
+                                    small_file.interface.clone_from(&file.interface);
+                                    small_file.heap = file.heap;
+                                    wide.small = Some(Box::new(small_file));
+                                }
+                                Err(why) => {
+                                    refused += 1;
+                                    tracing::warn!(
+                                        file = %wide_small_path.display(),
+                                        "wide nvidia-small shader replacement refused: {why}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     file.wide = Some(Box::new(wide));
                 }
                 Err(why) => {
@@ -890,6 +1023,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         with_od = files.values().filter(|f| f.od.is_some()).count(),
+        with_small = files.values().filter(|f| f.small.is_some()).count(),
         with_wide = files.values().filter(|f| f.wide.is_some()).count(),
         hw_rt = xiaohu_shader::emit::hw_rt(),
         refused,
@@ -1121,6 +1255,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         heap: false,
         interface: None,
         od: None,
+        small: None,
         wide: None,
     };
     Ok(((hash, stage), file))
@@ -1810,6 +1945,7 @@ mod tests {
             heap: false,
             interface: iface,
             od: None,
+            small: None,
             wide: None,
         };
         let digest_with = |iface: Option<Interface>, hw_rt: bool| {
@@ -1907,28 +2043,31 @@ mod tests {
         const RTX3080: Option<u32> = Some(0x2206);
         const RTX2080: Option<u32> = Some(0x1E82);
 
-        // auto: RTX 50 + 616.00 or newer -> None (generic), with or without the sidecar; never Od
-        for drv in [61_600, 61_664, 61_742, 62_099, 62_100, 62_140, 70_100] {
+        // auto: RTX 50 + 616.00 or newer -> None (generic), with or without sidecars; never Od or Small automatically
+        for drv in [61_600, 61_664, 61_742, 62_099, 62_100, 62_140, 62_147, 70_100] {
             let d_od = decide_nvidia_shadow_replace(
-                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(drv), None, false, true,
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(drv), None, false, true, true,
             );
             assert_eq!(d_od.build, ShadowReplaceBuild::None);
             assert!(!d_od.missing_od_sidecar);
+            assert!(!d_od.missing_small_sidecar);
 
             let d_miss = decide_nvidia_shadow_replace(
-                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(drv), Some("auto"), false, false,
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(drv), Some("auto"), false, false, false,
             );
             assert_eq!(d_miss.build, ShadowReplaceBuild::None);
             assert!(!d_miss.missing_od_sidecar);
+            assert!(!d_miss.missing_small_sidecar);
         }
 
         // auto: RTX 50 on a driver older than 616.00 (or driver unknown) -> O3
         for drv in [Some(61_599), Some(57_216), None] {
             let d = decide_nvidia_shadow_replace(
-                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), drv, None, false, true,
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), drv, None, false, true, true,
             );
             assert_eq!(d.build, ShadowReplaceBuild::O3);
             assert!(!d.missing_od_sidecar);
+            assert!(!d.missing_small_sidecar);
         }
 
         // auto: RTX 20/30/40 on 617.42 -> O3 (restored; the compiler fault only hits RTX 50)
@@ -1937,61 +2076,82 @@ mod tests {
             (RTX3080, "NVIDIA GeForce RTX 3080"),
             (RTX2080, "NVIDIA GeForce RTX 2080"),
         ] {
-            let d = decide_nvidia_shadow_replace(NV, dev, Some(name), Some(61_742), None, false, false);
+            let d = decide_nvidia_shadow_replace(NV, dev, Some(name), Some(61_742), None, false, false, false);
             assert_eq!(d.build, ShadowReplaceBuild::O3);
             assert!(!d.missing_od_sidecar);
+            assert!(!d.missing_small_sidecar);
         }
 
         // Non-NVIDIA -> O3
-        let d_amd = decide_nvidia_shadow_replace(Some(0x1002), Some(0x7550), None, None, None, false, true);
+        let d_amd = decide_nvidia_shadow_replace(Some(0x1002), Some(0x7550), None, None, None, false, true, true);
         assert_eq!(d_amd.build, ShadowReplaceBuild::O3);
 
-        // Explicit switch overrides: 1 / o3 / od / 0
+        // Explicit switch overrides: 1 / o3 / small / od / 0
         for sw in ["1", "o3", "O3", "on"] {
             let d = decide_nvidia_shadow_replace(
-                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(61_742), Some(sw), false, true,
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(61_742), Some(sw), false, true, true,
             );
             assert_eq!(d.build, ShadowReplaceBuild::O3);
             assert!(!d.missing_od_sidecar);
+            assert!(!d.missing_small_sidecar);
+        }
+        for sw in ["small", "SMALL"] {
+            let d_small = decide_nvidia_shadow_replace(
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090 Laptop GPU"), Some(62_147), Some(sw), false, false, true,
+            );
+            assert_eq!(d_small.build, ShadowReplaceBuild::Small);
+            assert!(!d_small.missing_od_sidecar);
+            assert!(!d_small.missing_small_sidecar);
+
+            let d_small_miss = decide_nvidia_shadow_replace(
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090 Laptop GPU"), Some(62_147), Some(sw), false, true, false,
+            );
+            assert_eq!(d_small_miss.build, ShadowReplaceBuild::None);
+            assert!(!d_small_miss.missing_od_sidecar);
+            assert!(d_small_miss.missing_small_sidecar);
         }
         let d_force_od = decide_nvidia_shadow_replace(
-            NV, RTX4070, Some("NVIDIA GeForce RTX 4070"), Some(61_088), Some("od"), false, true,
+            NV, RTX4070, Some("NVIDIA GeForce RTX 4070"), Some(61_088), Some("od"), false, true, true,
         );
         assert_eq!(d_force_od.build, ShadowReplaceBuild::Od);
         assert!(!d_force_od.missing_od_sidecar);
+        assert!(!d_force_od.missing_small_sidecar);
 
         let d_force_od_missing = decide_nvidia_shadow_replace(
-            NV, RTX4070, Some("NVIDIA GeForce RTX 4070"), Some(61_088), Some("od"), false, false,
+            NV, RTX4070, Some("NVIDIA GeForce RTX 4070"), Some(61_088), Some("od"), false, false, true,
         );
         assert_eq!(d_force_od_missing.build, ShadowReplaceBuild::None);
         assert!(d_force_od_missing.missing_od_sidecar);
+        assert!(!d_force_od_missing.missing_small_sidecar);
 
         for sw in ["0", "off", "skip"] {
             let d = decide_nvidia_shadow_replace(
-                NV, RTX4070, Some("NVIDIA GeForce RTX 4070"), Some(61_088), Some(sw), true, true,
+                NV, RTX4070, Some("NVIDIA GeForce RTX 4070"), Some(61_088), Some(sw), true, true, true,
             );
             assert_eq!(d.build, ShadowReplaceBuild::None);
             assert!(!d.missing_od_sidecar);
+            assert!(!d.missing_small_sidecar);
             assert_eq!(d.reason, "switch override (0)");
 
-            // Explicit skip on Blackwell 616-620 is still distinguished from auto / missing-od.
+            // Explicit skip on Blackwell 616+ is still distinguished from auto / missing-sidecar.
             let d_bw = decide_nvidia_shadow_replace(
-                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(61_742), Some(sw), false, false,
+                NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(61_742), Some(sw), false, false, false,
             );
             assert_eq!(d_bw.build, ShadowReplaceBuild::None);
             assert!(!d_bw.missing_od_sidecar);
+            assert!(!d_bw.missing_small_sidecar);
             assert_eq!(d_bw.reason, "switch override (0)");
         }
 
         // Legacy XIAOHU_FORCE_191ECAED=1 forces O3 when switch is unset/auto
         let d_legacy = decide_nvidia_shadow_replace(
-            NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(61_742), None, true, true,
+            NV, RTX5090, Some("NVIDIA GeForce RTX 5090"), Some(61_742), None, true, true, true,
         );
         assert_eq!(d_legacy.build, ShadowReplaceBuild::O3);
     }
 
     #[test]
-    fn digest_distinguishes_o3_od_and_skip_builds() {
+    fn digest_distinguishes_o3_small_od_and_skip_builds() {
         let od = File {
             path: PathBuf::from("nvidia-od/191ecaed66eea3b1.compute.dxil"),
             bytes: vec![9, 8, 7, 6, 5],
@@ -2001,6 +2161,19 @@ mod tests {
             heap: false,
             interface: None,
             od: None,
+            small: None,
+            wide: None,
+        };
+        let small = File {
+            path: PathBuf::from("nvidia-small/191ecaed66eea3b1.compute.dxil"),
+            bytes: vec![4, 3, 2, 1],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: None,
+            small: None,
             wide: None,
         };
         let o3 = File {
@@ -2012,16 +2185,21 @@ mod tests {
             heap: false,
             interface: None,
             od: Some(Box::new(od)),
+            small: Some(Box::new(small)),
             wide: None,
         };
         let mut m = HashMap::new();
         m.insert((ReplacementHash::parse(NVIDIA_616_OOM_HASH).unwrap(), NVIDIA_616_OOM_STAGE), o3);
 
         let d_o3 = hash_files_with_resolver(&m, false, |_, _, f| Some(f));
+        let d_small = hash_files_with_resolver(&m, false, |_, _, f| f.small.as_deref());
         let d_od = hash_files_with_resolver(&m, false, |_, _, f| f.od.as_deref());
         let d_skip = hash_files_with_resolver(&m, false, |_, _, _| None);
+        assert_ne!(d_o3, d_small);
         assert_ne!(d_o3, d_od);
         assert_ne!(d_o3, d_skip);
+        assert_ne!(d_small, d_od);
+        assert_ne!(d_small, d_skip);
         assert_ne!(d_od, d_skip);
     }
 
@@ -2036,6 +2214,19 @@ mod tests {
             heap: false,
             interface: None,
             od: None,
+            small: None,
+            wide: None,
+        };
+        let wide_small = File {
+            path: PathBuf::from("heap-2097152/nvidia-small/191ecaed66eea3b1.compute.dxil"),
+            bytes: vec![30, 31, 32, 33],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: None,
+            small: None,
             wide: None,
         };
         let wide = File {
@@ -2047,11 +2238,16 @@ mod tests {
             heap: false,
             interface: None,
             od: Some(Box::new(wide_od)),
+            small: Some(Box::new(wide_small)),
             wide: None,
         };
         assert_eq!(
             od_sidecar_path(&wide.path),
             PathBuf::from("heap-2097152").join(NVIDIA_OD_SUBDIR).join("191ecaed66eea3b1.compute.dxil")
+        );
+        assert_eq!(
+            small_sidecar_path(&wide.path),
+            PathBuf::from("heap-2097152").join(NVIDIA_SMALL_SUBDIR).join("191ecaed66eea3b1.compute.dxil")
         );
         let portable = File {
             path: PathBuf::from("191ecaed66eea3b1.compute.dxil"),
@@ -2062,6 +2258,7 @@ mod tests {
             heap: false,
             interface: None,
             od: None,
+            small: None,
             wide: Some(Box::new(wide)),
         };
         let mut m = HashMap::new();
@@ -2072,8 +2269,13 @@ mod tests {
         let d_wide_od = hash_files_with_resolver(&m, false, |_, _, f| {
             f.wide.as_deref().and_then(|w| w.od.as_deref())
         });
+        let d_wide_small = hash_files_with_resolver(&m, false, |_, _, f| {
+            f.wide.as_deref().and_then(|w| w.small.as_deref())
+        });
         assert_ne!(d_portable, d_wide);
         assert_ne!(d_wide, d_wide_od);
+        assert_ne!(d_wide, d_wide_small);
+        assert_ne!(d_wide_od, d_wide_small);
         assert_ne!(d_portable, d_wide_od);
     }
 }
@@ -2102,5 +2304,56 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new(r"D:\xiaohu\shader-replace")), Some(PathBuf::from(r"D:\xiaohu\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+
+    #[test]
+    fn purple_outline_shaders_sanitize_math_and_gate_has_obj() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let ps = std::fs::read_to_string(dir.join("7c649c422f6208e4.pixel.hlsl"))
+            .expect("read 7c649c422f6208e4.pixel.hlsl");
+        assert!(ps.contains("isfinite(_c3087) ? _c3087 : 0.0f"));
+        assert!(ps.contains("isfinite(_c3088) ? _c3088 : 0.0f"));
+        assert!(ps.contains("isfinite(_c3086) ? _c3086 : 0.0f"));
+        assert!(!ps.contains("max(_c3087, 0.0f)"));
+        assert!(!ps.contains("max(_c3088, 0.0f)"));
+        assert!(!ps.contains("max(_c3086, 0.0f)"));
+        assert!(ps.contains("safe_log2(_201)"));
+
+        for name in ["b96880482a17f632.compute.hlsl", "c4183d3cbee28e8e.compute.hlsl"] {
+            let cs = std::fs::read_to_string(dir.join(name)).expect("read compute shader");
+            assert!(cs.contains("has_obj = (vis.y & 0xffffu) != 0u"));
+            assert!(!cs.contains("has_obj ? uav("));
+            assert!(!cs.contains("1e-12f"));
+            assert!(cs.contains("isfinite("));
+        }
+
+        let cs_classify = std::fs::read_to_string(dir.join("b96880482a17f632.compute.hlsl"))
+            .expect("read b96880482a17f632.compute.hlsl");
+        assert!(cs_classify.contains("if (vis.y == 0u || !has_obj) return false;"));
+
+        let cs_resolve = std::fs::read_to_string(dir.join("c4183d3cbee28e8e.compute.hlsl"))
+            .expect("read c4183d3cbee28e8e.compute.hlsl");
+        assert!(cs_resolve.contains("if (has_obj) {"));
+        assert!(cs_resolve.contains("safe_rsqrt("));
+        assert!(cs_resolve.contains("safe_sqrt("));
+
+        let safe_rsqrt = |l: f32| -> f32 {
+            let r = if l > 0.0 && l.is_finite() { l.sqrt().recip() } else { 0.0 };
+            if r.is_finite() { r } else { 0.0 }
+        };
+        assert!((safe_rsqrt(1e-20_f32) - 1e10_f32).abs() < 1.0);
+        for bad in [0.0_f32, -0.0_f32, -1.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(safe_rsqrt(bad).to_bits(), 0);
+        }
+
+        let sanitize_lut_input = |v: f32| -> f32 {
+            let c = if v.is_finite() { v } else { 0.0 };
+            let x = 0.003105052_f32 + c;
+            if x > 0.0 && x.is_finite() { x.log2() } else { -126.0 }
+        };
+        assert!((sanitize_lut_input(-0.001_f32) - (0.002105052_f32).log2()).abs() < 1e-6);
+        assert_eq!(sanitize_lut_input(-0.01_f32).to_bits(), (-126.0_f32).to_bits());
+        assert!(sanitize_lut_input(f32::NAN).is_finite());
+        assert!(sanitize_lut_input(f32::INFINITY).is_finite());
     }
 }

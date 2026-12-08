@@ -691,6 +691,19 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// The title's names of `this`'s shaders (stage, hash, and entry name).
+pub(crate) fn named(this: This) -> String {
+    if this.is_null() {
+        return "null".to_owned();
+    }
+    pipeline(this).host.named()
+}
+
+/// Verbose per-pipeline drop and mid-frame heap-buffer skip logging (`XIAOHU_LOG_DROPS=1`).
+pub(crate) fn log_drops() -> bool {
+    make::log_drops()
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
@@ -1074,7 +1087,7 @@ pub(crate) mod host;
 mod make;
 pub(crate) mod samplers;
 
-pub(crate) use make::{amd_leave_out_summary, host_memory_status};
+pub(crate) use make::{amd_leave_out_summary, host_memory_status, pipelines_serialized};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1136,12 +1149,16 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    host::log_oom_refused_summary();
     blobs::end();
     blobs::save_created();
 }
 
-pub use blobs::count_blobs_in_cache;
-pub use make::{PreloadOptions, PreloadReport, preload};
+pub use blobs::{CacheProbe, count_blobs_in_cache, probe_cache};
+pub use make::{
+    PreloadOptions, PreloadReport, common_key_count, export_common_pipelines, is_two_tier_enabled,
+    preload,
+};
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
 #[cfg(feature = "diagnostics")]

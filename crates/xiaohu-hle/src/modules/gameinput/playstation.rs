@@ -111,6 +111,14 @@ pub(super) mod title_presets {
     /// 10-zone `Strength` curves (`0` = disabled, `1..=8` = resistance level).
     pub const RIFLE_SHOTGUN_SNIPER: [u8; 10] = [1, 1, 1, 1, 1, 1, 1, 2, 2, 1];
     pub const VEH_BRAKE_HEAVY: [u8; 10] = [0, 0, 0, 2, 3, 5, 5, 3, 2, 2];
+    /// Quiet two-stage driving accelerator curve on R2 (`0x21` Multi-Position Feedback):
+    /// zone 0 free at rest; Stage 1 (zones 1..=5, ~10-55% pull) light even resistance (2);
+    /// Stage 2 (zones 6..=9, ~60-100% pull) firmer resistance (5..6).
+    pub const DRIVING_ACCEL_TWO_STAGE: [u8; 10] = [0, 2, 2, 2, 2, 2, 5, 5, 6, 6];
+    /// Lighter two-stage throttle curve for aircraft (`Seat::AircraftPilot`).
+    pub const AIRCRAFT_THROTTLE_TWO_STAGE: [u8; 10] = [0, 1, 1, 1, 1, 1, 3, 4, 4, 4];
+    /// Moderate static resistance used by the `Test (Release)` menu preset (2 s on / 2 s off).
+    pub const TEST_RELEASE_RESISTANCE: [u8; 10] = [0, 3, 3, 3, 4, 4, 5, 5, 6, 6];
 
     /// Lightbar RGB colors from `<Category>lightEffects</Category>`.
     pub const LIGHTBAR_MAGENTA: [u8; 3] = [0xF3, 0x30, 0xD9];
@@ -128,12 +136,17 @@ pub(super) mod title_presets {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TriggerMode {
     Off,
-    /// Forward title adaptive-trigger effects and GameInput trigger rumble.
+    /// Quiet two-stage driving accelerator + title L2 brake & on-foot effects,
+    /// with full timeout/state-change/focus/menu/exit release (`1` / `on`).
     Active,
+    /// Previous vibration-based mapping kept for comparison, with release safety (`classic`).
+    Classic,
     /// Fixed strong resistance test on both triggers (`2` / `test`).
     Test,
     /// Title PlayStation preset demo: left = heavy brake curve, right = rifle break (`3` / `demo`).
     Demo,
+    /// Cycles 2 s moderate resistance -> 2 s clean release (`release` / `4`).
+    TestRelease,
 }
 
 fn parse_trigger_mode(raw: Option<&str>) -> TriggerMode {
@@ -147,10 +160,20 @@ fn parse_trigger_mode(raw: Option<&str>) -> TriggerMode {
         || s.eq_ignore_ascii_case("auto")
     {
         TriggerMode::Active
+    } else if s.eq_ignore_ascii_case("classic")
+        || s.eq_ignore_ascii_case("on_classic")
+        || s.eq_ignore_ascii_case("legacy")
+    {
+        TriggerMode::Classic
     } else if s.eq_ignore_ascii_case("2") || s.eq_ignore_ascii_case("test") {
         TriggerMode::Test
     } else if s.eq_ignore_ascii_case("3") || s.eq_ignore_ascii_case("demo") {
         TriggerMode::Demo
+    } else if s.eq_ignore_ascii_case("4")
+        || s.eq_ignore_ascii_case("release")
+        || s.eq_ignore_ascii_case("test_release")
+    {
+        TriggerMode::TestRelease
     } else {
         TriggerMode::Off
     }
@@ -183,6 +206,235 @@ pub(super) fn configured_trigger_mode() -> TriggerMode {
 /// `VICTORY_DUALSENSE_TRIGGERS` / `VICTORY_DS5_TRIGGERS` / `XIAOHU_DS_TRIGGERS`.
 pub(super) fn enabled() -> bool {
     configured_trigger_mode() != TriggerMode::Off
+}
+
+/// Whether `XIAOHU_TRIGGER_TRACE=1` (`VICTORY_TRIGGER_TRACE=1`) is enabled.
+pub(super) fn trace_enabled() -> bool {
+    static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        first_env(&["XIAOHU_TRIGGER_TRACE", "VICTORY_TRIGGER_TRACE"])
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                v == "1"
+                    || v.eq_ignore_ascii_case("on")
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+            })
+    });
+    *TRACE
+}
+
+mod trace {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+    use std::time::Instant;
+
+    use crate::vehicle::GameplayState;
+
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static PAD_LT: AtomicU32 = AtomicU32::new(0);
+    static PAD_RT: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn note_pad_triggers(lt: f32, rt: f32) {
+        PAD_LT.store(lt.to_bits(), Ordering::Relaxed);
+        PAD_RT.store(rt.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(super) fn pad_triggers() -> (f32, f32) {
+        (
+            f32::from_bits(PAD_LT.load(Ordering::Relaxed)),
+            f32::from_bits(PAD_RT.load(Ordering::Relaxed)),
+        )
+    }
+
+    struct Sink {
+        file: Option<std::fs::File>,
+        last_rumble: Option<[u32; 4]>,
+        last_state: Option<(GameplayState, bool, bool)>,
+        last_apply: Option<Vec<(u32, i32, [u8; 16])>>,
+    }
+
+    static SINK: LazyLock<Mutex<Sink>> = LazyLock::new(|| {
+        let logs_dir = xiaohu_core::config::Config::load()
+            .map(|c| c.logs_dir)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let path = logs_dir.join("trigger-trace.log");
+        let mut file = std::fs::File::create(&path).ok();
+        if let Some(f) = file.as_mut() {
+            let _ = writeln!(
+                f,
+                "# DualSense trigger trace (XIAOHU_TRIGGER_TRACE=1) path={}",
+                path.display()
+            );
+            let _ = f.flush();
+            tracing::info!(path = %path.display(), "trigger_trace: logging to file");
+        } else {
+            tracing::warn!(path = %path.display(), "trigger_trace: could not create file");
+        }
+        Mutex::new(Sink {
+            file,
+            last_rumble: None,
+            last_state: None,
+            last_apply: None,
+        })
+    });
+
+    fn write_line(sink: &mut Sink, line: &str) {
+        tracing::info!(target: "trigger_trace", "{line}");
+        if let Some(f) = sink.file.as_mut() {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
+
+    fn t_ms() -> u64 {
+        START.elapsed().as_millis() as u64
+    }
+
+    pub(super) fn rumble(low: f32, high: f32, lt: f32, rt: f32) {
+        if !super::trace_enabled() {
+            return;
+        }
+        let key = [
+            (low.clamp(0.0, 1.0) * 1000.0).round() as u32,
+            (high.clamp(0.0, 1.0) * 1000.0).round() as u32,
+            (lt.clamp(0.0, 1.0) * 1000.0).round() as u32,
+            (rt.clamp(0.0, 1.0) * 1000.0).round() as u32,
+        ];
+        let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
+        if sink.last_rumble == Some(key) {
+            return;
+        }
+        sink.last_rumble = Some(key);
+        let (pad_lt, pad_rt) = pad_triggers();
+        let g = crate::vehicle::gameplay_state();
+        let line = format!(
+            "t_ms={} kind=rumble low={:.3} high={:.3} lt_rumble={:.3} rt_rumble={:.3} lt_in={:.2} rt_in={:.2} valid={} in_play={} seat={:?} cin={}",
+            t_ms(),
+            low,
+            high,
+            lt,
+            rt,
+            pad_lt,
+            pad_rt,
+            g.valid as u8,
+            g.in_play as u8,
+            g.seat,
+            g.cinematic as u8,
+        );
+        write_line(&mut sink, &line);
+    }
+
+    pub(super) fn state(focused: bool, f1_open: bool) {
+        if !super::trace_enabled() {
+            return;
+        }
+        let g = crate::vehicle::gameplay_state();
+        let key = (g, focused, f1_open);
+        let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
+        if sink.last_state == Some(key) {
+            return;
+        }
+        sink.last_state = Some(key);
+        let (pad_lt, pad_rt) = pad_triggers();
+        let line = format!(
+            "t_ms={} kind=state valid={} in_play={} seat={:?} cin={} focused={} f1={} lt_in={:.2} rt_in={:.2}",
+            t_ms(),
+            g.valid as u8,
+            g.in_play as u8,
+            g.seat,
+            g.cinematic as u8,
+            focused as u8,
+            f1_open as u8,
+            pad_lt,
+            pad_rt,
+        );
+        write_line(&mut sink, &line);
+    }
+
+    pub(super) fn apply(items: &[(u32, i32, [u8; 16])]) {
+        if !super::trace_enabled() {
+            return;
+        }
+        let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
+        if sink.last_apply.as_deref() == Some(items) {
+            return;
+        }
+        sink.last_apply = Some(items.to_vec());
+        let g = crate::vehicle::gameplay_state();
+        let (pad_lt, pad_rt) = pad_triggers();
+        if items.is_empty() {
+            let line = format!(
+                "t_ms={} kind=apply count=0 lt_in={:.2} rt_in={:.2} in_play={} seat={:?}",
+                t_ms(),
+                pad_lt,
+                pad_rt,
+                g.in_play as u8,
+                g.seat,
+            );
+            write_line(&mut sink, &line);
+            return;
+        }
+        for &(target, ty, raw) in items {
+            let f0 = f32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let f1 = f32::from_le_bytes(raw[4..8].try_into().unwrap());
+            let f2 = f32::from_le_bytes(raw[8..12].try_into().unwrap());
+            let line = format!(
+                "t_ms={} kind=apply count={} target={} ty={} bytes={:02x}{:02x}{:02x}{:02x}_{:02x}{:02x}{:02x}{:02x}_{:02x}{:02x}{:02x}{:02x} f32=({:.3},{:.3},{:.3}) lt_in={:.2} rt_in={:.2} in_play={} seat={:?}",
+                t_ms(),
+                items.len(),
+                target,
+                ty,
+                raw[0], raw[1], raw[2], raw[3],
+                raw[4], raw[5], raw[6], raw[7],
+                raw[8], raw[9], raw[10], raw[11],
+                f0, f1, f2,
+                pad_lt,
+                pad_rt,
+                g.in_play as u8,
+                g.seat,
+            );
+            write_line(&mut sink, &line);
+        }
+    }
+    pub(super) fn hid(reason: &str, bluetooth: bool, outgoing: super::Triggers) {
+        if !super::trace_enabled() {
+            return;
+        }
+        let mut sink = SINK.lock().unwrap_or_else(PoisonError::into_inner);
+        let line = format!(
+            "t_ms={} kind=hid reason={} bt={} L={:02x}:{:02x}{:02x} R={:02x}:{:02x}{:02x}",
+            t_ms(),
+            reason,
+            bluetooth as u8,
+            outgoing.left[0],
+            outgoing.left[1],
+            outgoing.left[2],
+            outgoing.right[0],
+            outgoing.right[1],
+            outgoing.right[2],
+        );
+        write_line(&mut sink, &line);
+    }
+}
+
+pub(super) fn note_poll_context(lt: f32, rt: f32, focused: bool, f1_open: bool) {
+    trace::note_pad_triggers(lt, rt);
+    trace::state(focused, f1_open);
+    if enabled() {
+        let now_ms = trigger_clock_ms();
+        let g = crate::vehicle::gameplay_state();
+        let mut eng = ENGINE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        eng.note_poll(now_ms, g, focused, f1_open);
+    }
+}
+
+pub(super) fn trace_rumble(low: f32, high: f32, lt: f32, rt: f32) {
+    trace::rumble(low, high, lt, rt);
 }
 
 /// Optional DualSense lightbar override via `VICTORY_DUALSENSE_LIGHTBAR`,
@@ -326,138 +578,637 @@ fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
     effect
 }
 
-fn param_to_zone(pos: f32) -> usize {
-    (pos.clamp(0.0, 1.0) * 9.0).round() as usize
-}
-
-fn param_to_strength(val: f32) -> u8 {
-    if val <= 0.0 {
-        0
-    } else {
-        (val.clamp(0.0, 1.0) * 7.0).round() as u8 + 1
-    }
-}
-
-/// Encodes a range-based feedback/weapon/vibration effect using `start..=end`.
-fn range_effect(mode: u8, start_pos: f32, end_pos: f32, strength: f32, frequency: u8) -> Trigger {
-    let start = param_to_zone(start_pos);
-    let end = param_to_zone(end_pos).max(start);
-    let force = param_to_strength(strength);
-    if force == 0 {
-        // Sending mode 0x26 with all 10 zone bits set and packed force=0 leaves
-        // DualSense R2 latched at resistance level 1; always release cleanly.
-        return effect_off();
-    }
-    let mut strengths = [0u8; 10];
-    for s in &mut strengths[start..=end] {
-        *s = force;
-    }
-    encode_multi_position(mode, strengths, frequency)
-}
-
-/// Encodes a linear slope across `start_pos..=end_pos` into 10-zone `0x21`.
-fn slope_effect(start_pos: f32, end_pos: f32, strength: f32) -> Trigger {
-    let start = param_to_zone(start_pos);
-    let end = param_to_zone(end_pos).max(start);
-    let peak = param_to_strength(strength);
-    if peak == 0 {
-        return effect_off();
-    }
-    let span = (end - start).max(1) as f32;
-    let mut strengths = [0u8; 10];
-    for (idx, z) in (start..=end).enumerate() {
-        let t = idx as f32 / span;
-        let val = (1.0 + t * f32::from(peak - 1)).round() as u8;
-        strengths[z] = val.clamp(1, 8);
-    }
-    encode_multi_position(0x21, strengths, 0)
-}
-
 /// Raised during process shutdown (`stop_rumble`) so every DualSense releases
 /// its adaptive trigger motors cleanly, including fixed test/demo overrides.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
-static HOOKED: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
-    left: [0; 11],
-    right: [0; 11],
-});
-static LEVELS: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
-    left: [0; 11],
-    right: [0; 11],
-});
-
-fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
-    *slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Monotonic millisecond clock shared by the trigger state machine and HID driver.
+fn trigger_clock_ms() -> u64 {
+    static START: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_millis() as u64
 }
+
+/// Effect lifetime for `SetRumble` trigger levels (title cadence is ~33 ms while active).
+const RUMBLE_TTL_MS: u64 = 450;
+/// Effect lifetime for transient/on-foot `apply_hook` trigger effects without refresh.
+const HOOK_TTL_MS: u64 = 750;
+/// Poll-liveness watchdog: releases active triggers if the game input poll loop stalls.
+const POLL_LIVENESS_TTL_MS: u64 = 600;
+/// Minimum interval between non-release trigger motor changes (4 Hz max to stay quiet).
+const MIN_EFFECT_CHANGE_MS: u64 = 250;
+/// Extra release re-sends over Bluetooth (total 3 sends: 1 initial + 2 retries).
+const BT_RELEASE_RETRIES: u8 = 2;
+/// Delay between Bluetooth release re-sends.
+const BT_RELEASE_RETRY_MS: u64 = 40;
+/// Half-period of the `Test (Release)` menu cycle (2 s engaged / 2 s released).
+const TEST_RELEASE_HALF_PERIOD_MS: u64 = 2_000;
+/// Minimum scalar trigger rumble level before engaging (prevents zero-force latch).
+const RUMBLE_MIN_LEVEL: f32 = 0.08;
+
+/// Decoded title `apply_hook` adaptive-trigger payload (`target == 2` L2 or `target == 3` R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodedTitleTrigger {
+    Off,
+    Active {
+        effect: Trigger,
+        /// `true` for sustained vehicle brake curves (`ty == 7` MultiFeedback) that the
+        /// title sends once on change while driving rather than every 33 ms.
+        sustained_driving: bool,
+    },
+}
+
+/// Decodes the title's PS5 trigger object bytes at `+0x10` for `target == 2` (L2)
+/// or `target == 3` (R2). When `quiet` is `true` (`TriggerMode::Active`), vibration
+/// effects (`ty == 5`/`9`) are downgraded to quiet static `0x21` resistance and
+/// maximum strength is capped at `6/8` to avoid audible actuator clicking.
+fn decode_title_trigger_bytes(ty: i32, raw: &[u8; 16], quiet: bool) -> Option<DecodedTitleTrigger> {
+    let cap = if quiet { 6u8 } else { 8u8 };
+    let cap_s = |s: u8| s.min(cap);
+    match ty {
+        2 => Some(DecodedTitleTrigger::Off),
+        // Feedback: position (0..=9), strength (0..=8)
+        3 => {
+            let pos = raw[0].min(9) as usize;
+            let strength = cap_s(raw[1]);
+            if strength == 0 {
+                return Some(DecodedTitleTrigger::Off);
+            }
+            let mut s = [0u8; 10];
+            for z in &mut s[pos..] {
+                *z = strength;
+            }
+            Some(DecodedTitleTrigger::Active {
+                effect: encode_multi_position(0x21, s, 0),
+                sustained_driving: false,
+            })
+        }
+        // Weapon / section resistance: start (2..=7), end (start+1..=8), strength (0..=8)
+        4 => {
+            let strength = cap_s(raw[2]);
+            if strength == 0 {
+                return Some(DecodedTitleTrigger::Off);
+            }
+            let start = raw[0].clamp(2, 7);
+            let end = raw[1].clamp(start + 1, 8);
+            let mask: u16 = (1u16 << start) | (1u16 << end);
+            let mut out = [0u8; 11];
+            out[0] = 0x25;
+            out[1..3].copy_from_slice(&mask.to_le_bytes());
+            out[3] = (strength - 1) & 7;
+            Some(DecodedTitleTrigger::Active {
+                effect: out,
+                sustained_driving: false,
+            })
+        }
+        // Vibration: position (0..=9), amplitude (0..=8), frequency (Hz)
+        5 => {
+            let pos = raw[0].min(9) as usize;
+            let amp = raw[1].min(8);
+            let freq = raw[2];
+            if amp == 0 || freq == 0 {
+                return Some(DecodedTitleTrigger::Off);
+            }
+            let mut s = [0u8; 10];
+            if quiet {
+                let st = (amp.div_ceil(2)).clamp(1, 5);
+                for z in &mut s[pos.max(1)..] {
+                    *z = st;
+                }
+                Some(DecodedTitleTrigger::Active {
+                    effect: encode_multi_position(0x21, s, 0),
+                    sustained_driving: false,
+                })
+            } else {
+                for z in &mut s[pos..] {
+                    *z = amp;
+                }
+                Some(DecodedTitleTrigger::Active {
+                    effect: encode_multi_position(0x26, s, freq),
+                    sustained_driving: false,
+                })
+            }
+        }
+        // MultiFeedback: 10 per-zone strengths (0..=8)
+        7 => {
+            let mut s = [0u8; 10];
+            for (dst, &src) in s.iter_mut().zip(&raw[..10]) {
+                *dst = cap_s(src);
+            }
+            // The title sends uniform `[1; 10]` when sitting idle in a car;
+            // keep zone 0 free so the trigger never feels preloaded at rest.
+            if s.iter().all(|&v| v == 1) {
+                s[0] = 0;
+            }
+            if s.iter().all(|&v| v == 0) {
+                return Some(DecodedTitleTrigger::Off);
+            }
+            Some(DecodedTitleTrigger::Active {
+                effect: encode_multi_position(0x21, s, 0),
+                sustained_driving: true,
+            })
+        }
+        // Slope: start (0..=8), end (start+1..=9), start_strength, end_strength
+        8 => {
+            let start = raw[0].min(8);
+            let end = raw[1].clamp(start + 1, 9);
+            let s0 = cap_s(raw[2]);
+            let s1 = cap_s(raw[3]);
+            if s0 == 0 && s1 == 0 {
+                return Some(DecodedTitleTrigger::Off);
+            }
+            let span = f32::from(end - start);
+            let mut s = [0u8; 10];
+            for (i, z) in s.iter_mut().enumerate() {
+                let i = i as u8;
+                if i >= start {
+                    *z = if i <= end {
+                        (f32::from(s0) + (f32::from(s1) - f32::from(s0)) * f32::from(i - start) / span)
+                            .round()
+                            .clamp(0.0, f32::from(cap)) as u8
+                    } else {
+                        s1
+                    };
+                }
+            }
+            if s.iter().all(|&v| v == 0) {
+                return Some(DecodedTitleTrigger::Off);
+            }
+            Some(DecodedTitleTrigger::Active {
+                effect: encode_multi_position(0x21, s, 0),
+                sustained_driving: false,
+            })
+        }
+        // MultiVibration: frequency at raw[0], 10 zone amplitudes at raw[1..11]
+        9 => {
+            let freq = raw[0];
+            if freq == 0 {
+                return Some(DecodedTitleTrigger::Off);
+            }
+            let mut s = [0u8; 10];
+            for (i, (dst, &src)) in s.iter_mut().zip(&raw[1..11]).enumerate() {
+                let amp = src.min(8);
+                *dst = if quiet {
+                    if amp == 0 || i == 0 {
+                        0
+                    } else {
+                        amp.div_ceil(2).clamp(1, 5)
+                    }
+                } else {
+                    amp
+                };
+            }
+            if s.iter().all(|&v| v == 0) {
+                return Some(DecodedTitleTrigger::Off);
+            }
+            let effect = if quiet {
+                encode_multi_position(0x21, s, 0)
+            } else {
+                encode_multi_position(0x26, s, freq)
+            };
+            Some(DecodedTitleTrigger::Active {
+                effect,
+                sustained_driving: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Quiet static resistance (`0x21`, zone 0 free, strength 1..=5) for scalar trigger rumble.
+fn quiet_rumble_resistance(level: f32) -> Trigger {
+    if !level.is_finite() || level < RUMBLE_MIN_LEVEL {
+        return [0u8; 11];
+    }
+    let clamped = level.clamp(0.0, 1.0);
+    let strength = (1.0 + clamped * 4.0).round().clamp(1.0, 5.0) as u8;
+    let mut s = [0u8; 10];
+    for z in &mut s[1..] {
+        *z = strength;
+    }
+    encode_multi_position(0x21, s, 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HookedSlot {
+    effect: Trigger,
+    sustained_driving: bool,
+    updated_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RumbleSlot {
+    level: f32,
+    updated_ms: u64,
+}
+
+/// Pure, clock-injectable adaptive-trigger state machine. Tracks effect lifetimes,
+/// vehicle/gameplay/focus/menu transitions, and exit release cleanly.
+#[derive(Clone, Debug)]
+struct TriggerEngine {
+    mode: TriggerMode,
+    stopping: bool,
+    focused: bool,
+    f1_open: bool,
+    gameplay: crate::vehicle::GameplayState,
+    last_poll_ms: Option<u64>,
+    hooked_left: Option<HookedSlot>,
+    hooked_right: Option<HookedSlot>,
+    rumble_left: Option<RumbleSlot>,
+    rumble_right: Option<RumbleSlot>,
+}
+
+impl TriggerEngine {
+    const fn new(mode: TriggerMode) -> Self {
+        Self {
+            mode,
+            stopping: false,
+            focused: true,
+            f1_open: false,
+            gameplay: crate::vehicle::GameplayState {
+                valid: false,
+                in_play: true,
+                seat: crate::vehicle::Seat::None,
+                cinematic: false,
+            },
+            last_poll_ms: None,
+            hooked_left: None,
+            hooked_right: None,
+            rumble_left: None,
+            rumble_right: None,
+        }
+    }
+
+    fn clear_latched(&mut self) {
+        self.hooked_left = None;
+        self.hooked_right = None;
+        self.rumble_left = None;
+        self.rumble_right = None;
+    }
+
+    fn note_stopping(&mut self) {
+        self.stopping = true;
+        self.clear_latched();
+    }
+
+    fn reset(&mut self) {
+        self.clear_latched();
+    }
+
+    fn blocked(&self) -> bool {
+        self.stopping
+            || !self.focused
+            || self.f1_open
+            || (self.gameplay.valid && (!self.gameplay.in_play || self.gameplay.cinematic))
+    }
+
+    fn note_poll(
+        &mut self,
+        now_ms: u64,
+        gameplay: crate::vehicle::GameplayState,
+        focused: bool,
+        f1_open: bool,
+    ) {
+        let seat_changed = self.gameplay.valid && gameplay.valid && self.gameplay.seat != gameplay.seat;
+        self.gameplay = gameplay;
+        self.focused = focused;
+        self.f1_open = f1_open;
+        self.last_poll_ms = Some(now_ms);
+        if seat_changed || self.blocked() {
+            self.clear_latched();
+        }
+    }
+
+    fn note_rumble_triggers(&mut self, now_ms: u64, left: f32, right: f32) {
+        if self.stopping {
+            return;
+        }
+        let update = |slot: &mut Option<RumbleSlot>, level: f32| {
+            if level.is_finite() && level >= RUMBLE_MIN_LEVEL {
+                *slot = Some(RumbleSlot {
+                    level: level.clamp(0.0, 1.0),
+                    updated_ms: now_ms,
+                });
+            } else {
+                *slot = None;
+            }
+        };
+        update(&mut self.rumble_left, left);
+        update(&mut self.rumble_right, right);
+    }
+
+    fn note_hooked_trigger(&mut self, now_ms: u64, target: u32, ty: i32, raw: &[u8; 16]) {
+        if self.stopping {
+            return;
+        }
+        let slot = match target {
+            2 => &mut self.hooked_left,
+            3 => &mut self.hooked_right,
+            _ => return,
+        };
+        let quiet = self.mode == TriggerMode::Active;
+        let Some(decoded) = decode_title_trigger_bytes(ty, raw, quiet) else {
+            return;
+        };
+        match decoded {
+            DecodedTitleTrigger::Off => *slot = None,
+            DecodedTitleTrigger::Active {
+                effect,
+                sustained_driving,
+            } => {
+                *slot = Some(HookedSlot {
+                    effect,
+                    sustained_driving,
+                    updated_ms: now_ms,
+                });
+            }
+        }
+    }
+
+    fn poll_stale(&self, now_ms: u64) -> bool {
+        self.last_poll_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) > POLL_LIVENESS_TTL_MS)
+    }
+
+    fn fresh_rumble(&self, slot: Option<RumbleSlot>, now_ms: u64, quiet: bool) -> Trigger {
+        let Some(r) = slot else {
+            return [0u8; 11];
+        };
+        if now_ms.saturating_sub(r.updated_ms) > RUMBLE_TTL_MS {
+            return [0u8; 11];
+        }
+        if quiet {
+            quiet_rumble_resistance(r.level)
+        } else {
+            vibration(r.level)
+        }
+    }
+
+    fn fresh_hook(&self, slot: Option<HookedSlot>, now_ms: u64, allow_sustained: bool) -> Trigger {
+        let Some(h) = slot else {
+            return [0u8; 11];
+        };
+        if h.sustained_driving && allow_sustained {
+            return h.effect;
+        }
+        if now_ms.saturating_sub(h.updated_ms) > HOOK_TTL_MS {
+            return [0u8; 11];
+        }
+        h.effect
+    }
+
+    fn evaluate(&self, now_ms: u64) -> Triggers {
+        if self.mode == TriggerMode::Off || self.stopping {
+            return Triggers::default();
+        }
+        match self.mode {
+            TriggerMode::Off => return Triggers::default(),
+            TriggerMode::Test => return test_effect(),
+            TriggerMode::Demo => return title_demo_effect(),
+            TriggerMode::TestRelease => {
+                let on = (now_ms / TEST_RELEASE_HALF_PERIOD_MS) % 2 == 0;
+                return if on {
+                    let t = title_presets::resistance(title_presets::TEST_RELEASE_RESISTANCE);
+                    Triggers { left: t, right: t }
+                } else {
+                    Triggers::default()
+                };
+            }
+            TriggerMode::Active | TriggerMode::Classic => {}
+        }
+        if self.blocked() || self.poll_stale(now_ms) {
+            return Triggers::default();
+        }
+        let driving = self.gameplay.valid && self.gameplay.seat == crate::vehicle::Seat::Driver;
+        let flying =
+            self.gameplay.valid && self.gameplay.seat == crate::vehicle::Seat::AircraftPilot;
+        if self.mode == TriggerMode::Active {
+            let left = {
+                let hooked = self.fresh_hook(self.hooked_left, now_ms, driving);
+                if hooked[0] != 0 {
+                    hooked
+                } else {
+                    self.fresh_rumble(self.rumble_left, now_ms, true)
+                }
+            };
+            let right = if driving {
+                title_presets::resistance(title_presets::DRIVING_ACCEL_TWO_STAGE)
+            } else if flying {
+                title_presets::resistance(title_presets::AIRCRAFT_THROTTLE_TWO_STAGE)
+            } else {
+                let hooked = self.fresh_hook(self.hooked_right, now_ms, false);
+                if hooked[0] != 0 {
+                    hooked
+                } else {
+                    self.fresh_rumble(self.rumble_right, now_ms, true)
+                }
+            };
+            return Triggers { left, right };
+        }
+        // `TriggerMode::Classic`: previous vibration-based mapping with release safety.
+        let pick = |hooked: Trigger, rumble: Trigger| if hooked[0] != 0 { hooked } else { rumble };
+        Triggers {
+            left: pick(
+                self.fresh_hook(self.hooked_left, now_ms, driving),
+                self.fresh_rumble(self.rumble_left, now_ms, false),
+            ),
+            right: pick(
+                self.fresh_hook(self.hooked_right, now_ms, driving),
+                self.fresh_rumble(self.rumble_right, now_ms, false),
+            ),
+        }
+    }
+}
+
+/// Per-controller HID output scheduler for DualSense adaptive triggers.
+///
+/// Guarantees:
+/// - When triggers are disabled (`enabled == false`), emits zero trigger payloads.
+/// - Never sets DualSense trigger enable bits (`0x04`/`0x08`) on ordinary rumble
+///   reports when the trigger effect has not changed (eliminates re-send clicking).
+/// - Rate-limits non-release motor changes (`MIN_EFFECT_CHANGE_MS = 250 ms`), while
+///   releasing (`0x05`) immediately with zero delay.
+/// - Re-sends release (`0x05`) 3 times over Bluetooth (`40 ms` apart) to survive
+///   dropped packets, and never marks a failed HID write as sent.
+#[derive(Clone, Debug)]
+struct PadTriggerDriver {
+    enabled: bool,
+    bluetooth: bool,
+    sent: Triggers,
+    needs_initial_release: bool,
+    last_change_ms: Option<u64>,
+    bt_release_left: (u8, u64),
+    bt_release_right: (u8, u64),
+}
+
+impl PadTriggerDriver {
+    fn new(enabled: bool, bluetooth: bool) -> Self {
+        Self {
+            enabled,
+            bluetooth,
+            sent: Triggers::default(),
+            needs_initial_release: enabled,
+            last_change_ms: None,
+            bt_release_left: (0, 0),
+            bt_release_right: (0, 0),
+        }
+    }
+
+    fn any_active(&self) -> bool {
+        self.sent.any_active()
+    }
+
+    fn plan_side(
+        now_ms: u64,
+        sent: Trigger,
+        wanted: Trigger,
+        initial_release: bool,
+        bt_retry: (u8, u64),
+        can_change: bool,
+    ) -> Trigger {
+        if initial_release {
+            return if wanted[0] != 0 { wanted } else { effect_off() };
+        }
+        if wanted[0] == 0 {
+            if sent[0] != 0 && sent[0] != 0x05 {
+                return effect_off();
+            }
+            if bt_retry.0 > 0 && now_ms >= bt_retry.1 {
+                return effect_off();
+            }
+            return [0u8; 11];
+        }
+        if wanted == sent {
+            // Steady active effect: omit trigger valid flags so ordinary rumble
+            // updates never re-engage or click the trigger motor.
+            return [0u8; 11];
+        }
+        if can_change { wanted } else { [0u8; 11] }
+    }
+
+    /// Returns `Some(outgoing_triggers)` when a HID report should be written now.
+    fn plan(
+        &self,
+        now_ms: u64,
+        wanted: Triggers,
+        rumble_changed: bool,
+        lightbar_needed: bool,
+    ) -> Option<Triggers> {
+        if !self.enabled {
+            return (rumble_changed || lightbar_needed).then_some(Triggers::default());
+        }
+        let can_change = self
+            .last_change_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= MIN_EFFECT_CHANGE_MS);
+        let outgoing = Triggers {
+            left: Self::plan_side(
+                now_ms,
+                self.sent.left,
+                wanted.left,
+                self.needs_initial_release,
+                self.bt_release_left,
+                can_change,
+            ),
+            right: Self::plan_side(
+                now_ms,
+                self.sent.right,
+                wanted.right,
+                self.needs_initial_release,
+                self.bt_release_right,
+                can_change,
+            ),
+        };
+        let trigger_work = outgoing.left[0] != 0 || outgoing.right[0] != 0;
+        (trigger_work || rumble_changed || lightbar_needed).then_some(outgoing)
+    }
+
+    /// Records the result of writing `outgoing`. Failed writes leave state pending
+    /// so the next cycle retries cleanly.
+    fn commit(&mut self, now_ms: u64, outgoing: Triggers, write_ok: bool) {
+        if !self.enabled || !write_ok {
+            return;
+        }
+        let was_initial = self.needs_initial_release;
+        if was_initial && outgoing.left[0] != 0 && outgoing.right[0] != 0 {
+            self.needs_initial_release = false;
+        }
+        let bt = self.bluetooth;
+        let mut engaged_any = false;
+        let mut commit_side = |sent: &mut Trigger, retry: &mut (u8, u64), out: Trigger| {
+            if out[0] == 0 {
+                return;
+            }
+            if out == effect_off() {
+                let was_active = sent[0] != 0 && sent[0] != 0x05;
+                *sent = [0u8; 11];
+                if was_active || was_initial {
+                    if bt {
+                        *retry = (BT_RELEASE_RETRIES, now_ms + BT_RELEASE_RETRY_MS);
+                    } else {
+                        *retry = (0, 0);
+                    }
+                } else if retry.0 > 0 {
+                    retry.0 -= 1;
+                    retry.1 = now_ms + BT_RELEASE_RETRY_MS;
+                }
+            } else {
+                *sent = out;
+                *retry = (0, 0);
+                engaged_any = true;
+            }
+        };
+        commit_side(&mut self.sent.left, &mut self.bt_release_left, outgoing.left);
+        commit_side(&mut self.sent.right, &mut self.bt_release_right, outgoing.right);
+        if engaged_any {
+            self.last_change_ms = Some(now_ms);
+        }
+    }
+}
+
+static ENGINE: std::sync::LazyLock<std::sync::Mutex<TriggerEngine>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(TriggerEngine::new(configured_trigger_mode())));
 
 /// Clears all desired trigger effects and marks shutdown so readers send
 /// `effect_off()` (`0x05`) for any active trigger.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn clear_triggers_for_exit() {
     STOPPING.store(true, Ordering::Release);
-    *HOOKED
+    ENGINE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
-    *LEVELS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .note_stopping();
 }
 
 /// Clears active title/rumble trigger effects without locking shutdown
 /// (for soft resets / restarts within the same process).
 pub(super) fn reset_triggers() {
-    *HOOKED
+    ENGINE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
-    *LEVELS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset();
 }
 
-/// Pure selection of the desired triggers given mode, shutdown state,
-/// hooked title effects and `SetRumble` levels.
-fn effective_triggers(
-    mode: TriggerMode,
-    stopping: bool,
-    hooked: Triggers,
-    levels: Triggers,
-) -> Triggers {
-    if mode == TriggerMode::Off || stopping {
-        return Triggers::default();
-    }
-    match mode {
-        TriggerMode::Off => return Triggers::default(),
-        TriggerMode::Test => return test_effect(),
-        TriggerMode::Demo => return title_demo_effect(),
-        TriggerMode::Active => {}
-    }
-    if hooked != Triggers::default() {
-        return hooked;
-    }
-    levels
-}
-
-/// The effects to send: none when disabled or shutting down, otherwise the
-/// override (`test`/`demo`), the title's own effects (from the hook) when it
-/// built any this frame, or the trigger levels GameInput's `SetRumble` carries.
+/// The desired trigger effects right now from the state machine.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn triggers() -> Triggers {
-    effective_triggers(
-        configured_trigger_mode(),
-        STOPPING.load(Ordering::Acquire),
-        lock_triggers(&HOOKED),
-        lock_triggers(&LEVELS),
-    )
+    if !enabled() || STOPPING.load(Ordering::Acquire) {
+        return Triggers::default();
+    }
+    let now_ms = trigger_clock_ms();
+    ENGINE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .evaluate(now_ms)
 }
 
-/// Resolves the hardware report triggers from the previous sent state and the
-/// newly desired state: if a previously active trigger (`mode != 0 && mode != 0x05`)
-/// drops to zero, emit `effect_off()` (`0x05`) so the hardware releases it.
+/// Pure single-step transition helper: emits `effect_off()` (`0x05`) when an
+/// active trigger drops to zero, omits trigger flags when unchanged.
+#[cfg(test)]
 pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Triggers {
     let transition = |prev: Trigger, next: Trigger| -> Trigger {
-        if next[0] != 0 {
+        if next == prev {
+            [0u8; 11]
+        } else if next[0] != 0 {
             next
         } else if prev[0] != 0 && prev[0] != 0x05 {
             effect_off()
@@ -476,24 +1227,27 @@ pub(super) fn set_levels(left: f32, right: f32) {
     if STOPPING.load(Ordering::Acquire) {
         return;
     }
-    let mut levels = LEVELS
+    let now_ms = trigger_clock_ms();
+    ENGINE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *levels = Triggers {
-        left: vibration(left),
-        right: vibration(right),
-    };
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .note_rumble_triggers(now_ms, left, right);
 }
 
 /// Maps a scalar trigger rumble level (`0.0..=1.0`) to DualSense adaptive-trigger
 /// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), or `0x21` rigid wall
 /// when `VICTORY_DUALSENSE_TRIGGER_RUMBLE=wall` (`VICTORY_DS5_TRIGGER_RUMBLE` / `XIAOHU_DS_TRIGGER_RUMBLE`).
+/// Used by `TriggerMode::Classic`; sub-threshold levels that round to force 0
+/// return `[0; 11]` so the DualSense never latches strength 1 across all zones.
 fn vibration(level: f32) -> Trigger {
-    if level <= 0.0 {
+    if !level.is_finite() || level < RUMBLE_MIN_LEVEL {
         return [0u8; 11];
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
+    if force == 0 {
+        return [0u8; 11];
+    }
     let wall = first_env(&[
         "VICTORY_DUALSENSE_TRIGGER_RUMBLE",
         "VICTORY_DS5_TRIGGER_RUMBLE",
@@ -506,49 +1260,6 @@ fn vibration(level: f32) -> Trigger {
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
         zone_effect(0x26, force, freq)
-    }
-}
-
-// The title's effect type is the DualSense mode for the low values (3 slope,
-// 4 vibration, 6 weapon); the high ones are its own enum and go to the modes
-// the PS5 dispatcher uses for them. 10 is a vibration strength the original
-// method still applies, so it is left alone here.
-fn trigger_mode(ty: i32) -> u8 {
-    match ty {
-        1 => 0x01,
-        3 => 0x03,
-        4 => 0x04,
-        5 => 0x05,
-        6 => 0x06,
-        7 => 0x21,  // feedback
-        8 => 0x08,
-        9 => 0x09,
-        11 => 0x0b,
-        59 => 0x25, // bow
-        68 => 0x26, // galloping
-        79 => 0x21, // feedback
-        _ => 0,
-    }
-}
-
-fn effect(ty: i32, params: [f32; 3]) -> Trigger {
-    let start = params[0];
-    let end = if params[1] > 0.0 { params[1] } else { 1.0 };
-    let strength = params[2];
-    match trigger_mode(ty) {
-        0 | 0x12 => [0u8; 11],
-        0x05 => effect_off(),
-        0x03 => slope_effect(start, end, strength),
-        0x04 | 0x26 => {
-            let freq = if params[1] > 1.0 {
-                params[1].clamp(1.0, 250.0).round() as u8
-            } else {
-                0x40
-            };
-            range_effect(0x26, start, 1.0, strength, freq)
-        }
-        0x06 | 0x25 => range_effect(0x25, start, end, strength, 0),
-        _ => range_effect(0x21, start, end, strength, 0),
     }
 }
 
@@ -578,7 +1289,7 @@ pub(super) fn install_hook() {
         return;
     }
     let mode = configured_trigger_mode();
-    if mode == TriggerMode::Off {
+    if mode == TriggerMode::Off && !trace_enabled() {
         return;
     }
     host::register_exit_cleanup();
@@ -658,15 +1369,16 @@ unsafe extern "system" fn apply_hook(
     result
 }
 
-/// Reads the effect objects the title built and keeps the last one of each
-/// trigger. The list is `{ pointer, count }` at `list`.
+/// Reads the effect objects the title built and forwards actual adaptive-trigger
+/// targets (`target == 2` L2, `target == 3` R2) to the trigger state machine.
+/// Rumble motors (`0`, `1`) and light bar (`4`) are ignored here.
+/// The list is `{ pointer, count }` at `list`.
 #[cfg(windows)]
 unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
-    let empty = Triggers::default();
     if list.is_null() {
-        *HOOKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = empty;
+        if trace_enabled() {
+            trace::apply(&[]);
+        }
         return;
     }
     // SAFETY: the title passes this layout.
@@ -674,15 +1386,18 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         unsafe { std::ptr::read_unaligned(list.cast::<*const *const std::ffi::c_void>()) };
     let count = unsafe { std::ptr::read_unaligned((list as *const u8).add(8).cast::<u32>()) };
     if objects.is_null() || count == 0 || count > 64 {
-        *HOOKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = empty;
+        if trace_enabled() {
+            trace::apply(&[]);
+        }
         return;
     }
     let in_image = |address: usize, size: usize| {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
-    let mut found = empty;
+    let mut traced = Vec::new();
+    let do_trace = trace_enabled();
+    let now_ms = trigger_clock_ms();
+    let mut trigger_updates: Vec<(u32, i32, [u8; 16])> = Vec::new();
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -705,37 +1420,29 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             unsafe { std::mem::transmute(getter) };
         // SAFETY: a method of this object's vtable.
         let ty = unsafe { getter(object) };
-        // SAFETY: the object has a subtype and parameters at these offsets.
-        let subtype = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
-        let params = unsafe {
-            let p = (object as *const u8).add(0x10);
-            [
-                f32::from_bits(std::ptr::read_unaligned(p.cast::<u32>())),
-                f32::from_bits(std::ptr::read_unaligned(p.add(4).cast::<u32>())),
-                f32::from_bits(std::ptr::read_unaligned(p.add(8).cast::<u32>())),
-            ]
-        };
-        // The title's own effect types 0 and 10 are the two trigger
-        // strengths (0x10 is the same level as a byte); type 2 resets one.
-        // The other types are the adaptive effects the PS5 dispatcher names.
-        let built = match ty {
-            0 => vibration(params[0]),
-            10 => vibration(unsafe { *(object as *const u8).add(0x10) } as f32 / 255.0),
-            2 => effect_off(),
-            _ => effect(ty, params),
-        };
-        if built[0] == 0 {
-            continue;
+        // SAFETY: the object has its target at +8 (0/1 rumble motors, 2 L2, 3 R2, 4 lightbar)
+        // and its raw PS5 effect bytes from +0x10.
+        let target = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
+        let raw_bytes =
+            unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
+        if do_trace {
+            traced.push((target, ty, raw_bytes));
         }
-        if subtype == 0 {
-            found.left = built;
-        } else {
-            found.right = built;
+        if matches!(target, 2 | 3) {
+            trigger_updates.push((target, ty, raw_bytes));
         }
     }
-    *HOOKED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+    if do_trace {
+        trace::apply(&traced);
+    }
+    if !trigger_updates.is_empty() && enabled() {
+        let mut eng = ENGINE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (target, ty, raw) in trigger_updates {
+            eng.note_hooked_trigger(now_ms, target, ty, &raw);
+        }
+    }
 }
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
@@ -1071,9 +1778,9 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, Triggers, clear_triggers_for_exit, configured_lightbar,
-        dongle_empty, mac, parse, resolve_trigger_transition, rumble_report_with_lightbar,
-        serial_mac, triggers,
+        BT_RELEASE_RETRIES, DONGLE, PadState, PadTriggerDriver, SONY, STOPPING, Sony, Triggers,
+        clear_triggers_for_exit, configured_lightbar, dongle_empty, effect_off, enabled, mac,
+        parse, rumble_report_with_lightbar, serial_mac, trace, trigger_clock_ms, triggers,
     };
 
     unsafe extern "C" {
@@ -1113,6 +1820,8 @@ mod host {
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
         id: u64,
+        /// Open HID handle (as usize) so shutdown can cancel a blocked `ReadFile`.
+        handle: usize,
         path: Vec<u16>,
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
         /// one pad seen through both is opened once.
@@ -1125,7 +1834,7 @@ mod host {
         /// Whether the pad's hardware motors were last sent non-zero speeds.
         rumble_active: bool,
         /// Whether this pad currently has an active DualSense adaptive-trigger
-        /// effect that needs an `effect_off()` report on shutdown.
+        /// effect (or pending release) that needs flushing on shutdown.
         triggers_active: bool,
     }
 
@@ -1176,29 +1885,42 @@ mod host {
     }
 
     /// Asks every open pad to stop its motors and release any active
-    /// DualSense adaptive-trigger effects, then waits briefly (up to 120 ms)
-    /// for their reader threads to flush the `effect_off()` (`0x05`) report.
+    /// DualSense adaptive-trigger effects, cancelling blocked HID reads so
+    /// reader threads flush `effect_off()` (`0x05`) immediately (with retries
+    /// over Bluetooth), and waits briefly (up to 200 ms) for them to finish.
     pub(in super::super) fn stop_rumble_and_wait() {
         clear_triggers_for_exit();
-        let any_active = {
+        let handles_to_wake: Vec<usize> = {
             let mut pads = lock();
-            let any = pads
-                .iter()
-                .any(|pad| pad.rumble != (0, 0) || pad.rumble_active || pad.triggers_active);
+            let mut wake = Vec::new();
+            let trig_on = enabled();
             for pad in pads.iter_mut() {
+                let needs_flush =
+                    pad.rumble != (0, 0) || pad.rumble_active || pad.triggers_active || trig_on;
                 pad.rumble = (0, 0);
+                if needs_flush && pad.handle != 0 {
+                    wake.push(pad.handle);
+                }
             }
-            any
+            wake
         };
-        if !any_active {
+        if handles_to_wake.is_empty() {
             return;
         }
-        let deadline = Instant::now() + Duration::from_millis(120);
+        for handle in handles_to_wake {
+            // SAFETY: open HID handle owned by the reader thread; cancelling
+            // pending I/O wakes a blocked `ReadFile` so the reader writes its
+            // exit release report without racing on the handle.
+            unsafe {
+                CancelIoEx(handle as HANDLE, std::ptr::null());
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
-            let still_active = lock()
+            let still_open = lock()
                 .iter()
-                .any(|pad| pad.rumble_active || pad.triggers_active);
-            if !still_active {
+                .any(|pad| pad.handle != 0 && (pad.rumble_active || pad.triggers_active || enabled()));
+            if !still_open {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -1378,6 +2100,7 @@ mod host {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                     pads.push(Pad {
                         id,
+                        handle: handle as usize,
                         path: path.clone(),
                         mac,
                         state: None,
@@ -1453,7 +2176,8 @@ mod host {
         // The speeds and effects the pad was sent last (a new connection's
         // motors are still) and the ones the title wants.
         let (mut sent, mut wanted) = ((0, 0), (0, 0));
-        let mut sent_triggers = Triggers::default();
+        let ds_triggers_on = kind == Sony::DualSense && enabled();
+        let mut driver = PadTriggerDriver::new(ds_triggers_on, bluetooth);
         let lightbar = if kind == Sony::DualSense {
             configured_lightbar()
         } else {
@@ -1462,23 +2186,24 @@ mod host {
         let mut sent_lightbar = false;
         let mut write_failed = false;
         let why = 'pad: loop {
+            if STOPPING.load(Ordering::Acquire) {
+                break 'pad "exiting";
+            }
             if event.is_null() {
                 break 'pad "no event";
             }
-            let wanted_triggers = if kind == Sony::DualSense {
+            let now_ms = trigger_clock_ms();
+            let wanted_triggers = if ds_triggers_on {
                 triggers()
             } else {
                 Triggers::default()
             };
             let need_lightbar = lightbar.is_some() && !sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            if let Some(outgoing_triggers) =
+                driver.plan(now_ms, wanted_triggers, wanted != sent, need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
             {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = true;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1488,7 +2213,11 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed {
+                let ok = write(handle, wrote, &report);
+                if ok {
+                    sent = wanted;
+                    sent_lightbar = true;
+                } else if !write_failed && !STOPPING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -1496,12 +2225,19 @@ mod host {
                         "a PlayStation pad rumble report did not go out"
                     );
                 }
+                driver.commit(now_ms, outgoing_triggers, ok);
+                if ok && (outgoing_triggers.left[0] != 0 || outgoing_triggers.right[0] != 0) {
+                    trace::hid("update", bluetooth, outgoing_triggers);
+                }
                 if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
                     pad.rumble_active = sent != (0, 0);
                     if kind == Sony::DualSense {
-                        pad.triggers_active = sent_triggers.any_active();
+                        pad.triggers_active = driver.any_active();
                     }
                 }
+            }
+            if STOPPING.load(Ordering::Acquire) {
+                break 'pad "exiting";
             }
             // SAFETY: plain data; only the event is set.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -1520,7 +2256,11 @@ mod host {
             };
             // SAFETY: plain query.
             if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
-                break 'pad "read failed";
+                break 'pad if STOPPING.load(Ordering::Acquire) {
+                    "exiting"
+                } else {
+                    "read failed"
+                };
             }
             loop {
                 // SAFETY: the read started above.
@@ -1534,7 +2274,19 @@ mod host {
                 }
                 // SAFETY: plain query.
                 if unsafe { GetLastError() } != WAIT_TIMEOUT {
-                    break 'pad "read failed";
+                    break 'pad if STOPPING.load(Ordering::Acquire) {
+                        "exiting"
+                    } else {
+                        "read failed"
+                    };
+                }
+                if STOPPING.load(Ordering::Acquire) {
+                    // SAFETY: cancel the read and wait for it to end before leaving.
+                    unsafe {
+                        CancelIoEx(handle, &overlapped);
+                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                    }
+                    break 'pad "exiting";
                 }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
@@ -1562,6 +2314,53 @@ mod host {
                 wanted = asked;
             }
         };
+        // Cleanly release motors and any active DualSense adaptive triggers on
+        // exit or disconnect. Over Bluetooth re-send the release report so a
+        // dropped packet never leaves the pad stiff.
+        if reports.output > 0 && !wrote.is_null() {
+            let need_trigger_release =
+                ds_triggers_on && (STOPPING.load(Ordering::Acquire) || driver.any_active());
+            if need_trigger_release {
+                let off = Triggers {
+                    left: effect_off(),
+                    right: effect_off(),
+                };
+                let report = rumble_report_with_lightbar(
+                    kind,
+                    bluetooth,
+                    reports.output,
+                    0,
+                    0,
+                    off,
+                    None,
+                );
+                let attempts = if bluetooth {
+                    usize::from(BT_RELEASE_RETRIES) + 1
+                } else {
+                    1
+                };
+                for attempt in 0..attempts {
+                    let _ = write(handle, wrote, &report);
+                    if attempt == 0 {
+                        trace::hid("exit_release", bluetooth, off);
+                    }
+                    if attempt + 1 < attempts {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            } else if STOPPING.load(Ordering::Acquire) && sent != (0, 0) {
+                let report = rumble_report_with_lightbar(
+                    kind,
+                    bluetooth,
+                    reports.output,
+                    0,
+                    0,
+                    Triggers::default(),
+                    None,
+                );
+                let _ = write(handle, wrote, &report);
+            }
+        }
         tracing::info!(
             why,
             pad = kind.name(),
@@ -2012,40 +2811,35 @@ mod tests {
         assert!(r[2..].iter().all(|&b| b == 0));
     }
 
+    fn gameplay(in_play: bool, seat: crate::vehicle::Seat, cinematic: bool) -> crate::vehicle::GameplayState {
+        crate::vehicle::GameplayState {
+            valid: true,
+            in_play,
+            seat,
+            cinematic,
+        }
+    }
+
     #[test]
     fn shutdown_releases_triggers_even_under_override_modes() {
-        let hooked = Triggers {
-            left: effect(6, [0.2, 0.8, 1.0]),
-            right: [0; 11],
-        };
-        let levels = Triggers {
-            left: [0; 11],
-            right: vibration(0.75),
-        };
-        assert_eq!(
-            effective_triggers(TriggerMode::Off, false, hooked, levels),
-            Triggers::default()
-        );
-        assert_eq!(
-            effective_triggers(TriggerMode::Active, false, hooked, levels),
-            hooked
-        );
-        assert_eq!(
-            effective_triggers(TriggerMode::Active, false, Triggers::default(), levels),
-            levels
-        );
-        let fixed = effective_triggers(TriggerMode::Test, false, hooked, levels);
-        assert!(fixed.any_active());
-        let demo = effective_triggers(TriggerMode::Demo, false, hooked, levels);
-        assert!(demo.any_active());
-
-        for (mode, active) in [
-            (TriggerMode::Test, fixed),
-            (TriggerMode::Demo, demo),
-            (TriggerMode::Active, hooked),
+        for mode in [
+            TriggerMode::Test,
+            TriggerMode::Demo,
+            TriggerMode::TestRelease,
+            TriggerMode::Active,
+            TriggerMode::Classic,
         ] {
-            let wanted = effective_triggers(mode, true, active, levels);
-            assert_eq!(wanted, Triggers::default());
+            let mut eng = TriggerEngine::new(mode);
+            eng.note_poll(100, gameplay(true, crate::vehicle::Seat::Driver, false), true, false);
+            if mode == TriggerMode::Classic {
+                eng.note_rumble_triggers(100, 0.75, 0.75);
+            }
+            let active = eng.evaluate(100);
+            assert!(active.any_active(), "{mode:?} should be active before shutdown");
+
+            eng.note_stopping();
+            let wanted = eng.evaluate(100);
+            assert_eq!(wanted, Triggers::default(), "{mode:?} must release on shutdown");
             let release = resolve_trigger_transition(active, wanted);
             if active.left[0] != 0 {
                 assert_eq!(release.left, effect_off());
@@ -2057,6 +2851,11 @@ mod tests {
             let crc = crc32(&[&[0xA2], &bt[..74]]);
             assert_eq!(&bt[74..78], &crc.to_le_bytes());
         }
+
+        let mut off = TriggerEngine::new(TriggerMode::Off);
+        off.note_poll(100, gameplay(true, crate::vehicle::Seat::Driver, false), true, false);
+        off.note_rumble_triggers(100, 1.0, 1.0);
+        assert_eq!(off.evaluate(100), Triggers::default());
     }
 
     #[test]
@@ -2066,10 +2865,14 @@ mod tests {
         assert_eq!(parse_trigger_mode(Some("off")), TriggerMode::Off);
         assert_eq!(parse_trigger_mode(Some("1")), TriggerMode::Active);
         assert_eq!(parse_trigger_mode(Some("ON")), TriggerMode::Active);
+        assert_eq!(parse_trigger_mode(Some("classic")), TriggerMode::Classic);
+        assert_eq!(parse_trigger_mode(Some("CLASSIC")), TriggerMode::Classic);
         assert_eq!(parse_trigger_mode(Some("2")), TriggerMode::Test);
         assert_eq!(parse_trigger_mode(Some("TEST")), TriggerMode::Test);
         assert_eq!(parse_trigger_mode(Some("3")), TriggerMode::Demo);
         assert_eq!(parse_trigger_mode(Some("DEMO")), TriggerMode::Demo);
+        assert_eq!(parse_trigger_mode(Some("4")), TriggerMode::TestRelease);
+        assert_eq!(parse_trigger_mode(Some("release")), TriggerMode::TestRelease);
 
         assert!(icons_selected(Some("1"), || panic!("must not probe HID")));
         assert!(icons_selected(Some("on"), || panic!("must not probe HID")));
@@ -2085,28 +2888,91 @@ mod tests {
     }
 
     #[test]
-    fn trigger_modes_map_the_title_effect_types() {
-        assert_eq!(effect(3, [0.0, 1.0, 0.5])[0], 0x21); // slope -> 10-zone ramp
-        assert_eq!(effect(4, [0.5, 40.0, 0.5])[0], 0x26); // vibration (non-zero strength)
-        assert_eq!(effect(4, [0.5, 0.0, 0.0])[0], 0x05); // vibration (zero strength -> off)
-        assert_eq!(effect(6, [0.2, 0.8, 1.0])[0], 0x25); // weapon
-        assert_eq!(effect(7, [0.2, 0.8, 1.0])[0], 0x21);
-        assert_eq!(effect(59, [0.0, 0.0, 0.0])[0], 0x05); // zero strength -> off
-        assert_eq!(effect(10, [0.0; 3])[0], 0);
-        // Range-aware weapon (0.5..=1.0 -> zones 5..=9): mask 0b11_1110_0000 = 0x03E0.
-        let weapon = effect(6, [0.5, 1.0, 1.0]);
-        assert_eq!(weapon[0], 0x25);
-        assert_eq!(&weapon[1..3], &[0xE0, 0x03]);
+    fn title_trigger_bytes_decode_and_stay_quiet_in_active_mode() {
+        // Explicit Off (ty=2)
+        assert_eq!(
+            decode_title_trigger_bytes(2, &[0; 16], true),
+            Some(DecodedTitleTrigger::Off)
+        );
+        // Zero-strength Feedback (ty=3, strength=0) -> Off (observed in driving trace)
+        assert_eq!(
+            decode_title_trigger_bytes(3, &[0, 0, 0xf4, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], true),
+            Some(DecodedTitleTrigger::Off)
+        );
+        // Real driving brake curve from trace: [0,0,0,0,0,0,2,3,2,2] (ty=7 MultiFeedback)
+        let mut brake_raw = [0u8; 16];
+        brake_raw[..10].copy_from_slice(&[0, 0, 0, 0, 0, 0, 2, 3, 2, 2]);
+        let Some(DecodedTitleTrigger::Active {
+            effect: brake,
+            sustained_driving,
+        }) = decode_title_trigger_bytes(7, &brake_raw, true)
+        else {
+            panic!("expected active brake curve");
+        };
+        assert!(sustained_driving);
+        assert_eq!(brake[0], 0x21);
+        assert_eq!(&brake[1..3], &[0xC0, 0x03]); // zones 6..=9 = 0b11_1100_0000 = 0x03C0
+
+        // Weapon section resistance (ty=4): start=2, end=6, strength=8 -> capped to 6 in quiet mode
+        let mut weap_raw = [0u8; 16];
+        weap_raw[..3].copy_from_slice(&[2, 6, 8]);
+        let Some(DecodedTitleTrigger::Active { effect: weap_q, .. }) =
+            decode_title_trigger_bytes(4, &weap_raw, true)
+        else {
+            panic!("expected weapon");
+        };
+        assert_eq!(weap_q, [0x25, 0x44, 0x00, 0x05, 0, 0, 0, 0, 0, 0, 0]);
+        let Some(DecodedTitleTrigger::Active { effect: weap_c, .. }) =
+            decode_title_trigger_bytes(4, &weap_raw, false)
+        else {
+            panic!("expected classic weapon");
+        };
+        assert_eq!(weap_c, [0x25, 0x44, 0x00, 0x07, 0, 0, 0, 0, 0, 0, 0]);
+
+        // Vibration (ty=5) is downgraded to quiet 0x21 in Active mode (no clicking!),
+        // and stays 0x26 in Classic mode.
+        let mut vib_raw = [0u8; 16];
+        vib_raw[..3].copy_from_slice(&[0, 6, 40]);
+        let Some(DecodedTitleTrigger::Active { effect: vq, .. }) =
+            decode_title_trigger_bytes(5, &vib_raw, true)
+        else {
+            panic!("expected quiet downgrade");
+        };
+        assert_eq!(vq[0], 0x21);
+        assert_eq!(vq[9], 0);
+        assert_eq!(vq[1] & 1, 0, "zone 0 stays free in quiet mode");
+        let Some(DecodedTitleTrigger::Active { effect: vc, .. }) =
+            decode_title_trigger_bytes(5, &vib_raw, false)
+        else {
+            panic!("expected classic vibration");
+        };
+        assert_eq!(vc[0], 0x26);
+        assert_eq!(vc[9], 40);
+
+        // Rumble motor ty=0 is ignored by trigger decoder.
+        assert_eq!(decode_title_trigger_bytes(0, &[0; 16], true), None);
     }
 
     #[test]
-    fn trigger_levels_use_the_vibration_form_and_release_cleanly() {
+    fn trigger_levels_guard_zero_force_and_release_cleanly() {
+        // Sub-threshold levels (like the 0.004 rumble tail seen in trace) must NEVER
+        // latch DualSense strength 1 across all 10 zones.
+        assert_eq!(vibration(0.0), [0u8; 11]);
+        assert_eq!(vibration(0.004), [0u8; 11]);
+        assert_eq!(vibration(0.05), [0u8; 11]);
+        assert_eq!(quiet_rumble_resistance(0.004), [0u8; 11]);
+        assert_eq!(quiet_rumble_resistance(0.05), [0u8; 11]);
+
+        let q = quiet_rumble_resistance(0.5);
+        assert_eq!(q[0], 0x21);
+        assert_eq!(q[1] & 1, 0, "zone 0 free at rest");
+        assert_eq!(q[9], 0, "no vibration frequency");
+
         let eff = vibration(1.0);
         assert_eq!(eff[0], 0x26);
         assert_eq!(&eff[1..3], &[0xFF, 0x03]);
         assert_eq!(&eff[3..7], &[0xFF, 0xFF, 0xFF, 0x3F]);
         assert_eq!(eff[9], 80);
-        assert_eq!(vibration(0.0), [0u8; 11]);
 
         let active = Triggers {
             left: eff,
@@ -2115,6 +2981,268 @@ mod tests {
         let released = resolve_trigger_transition(active, Triggers::default());
         assert_eq!(released.left, effect_off());
         assert_eq!(released.right, [0u8; 11]);
+        // Unchanged active effect emits zero trigger bytes so normal rumble never re-sends it.
+        assert_eq!(resolve_trigger_transition(active, active), Triggers::default());
+    }
+
+    #[test]
+    fn state_machine_releases_every_stiff_path_with_simulated_clock() {
+        use crate::vehicle::Seat;
+
+        let mut eng = TriggerEngine::new(TriggerMode::Active);
+        let on_foot = gameplay(true, Seat::None, false);
+        let driving = gameplay(true, Seat::Driver, false);
+
+        // 1. On foot idle: triggers completely free, and rumble motors (target 0/1)
+        //    plus light bar (target 4) are NEVER routed to triggers.
+        eng.note_poll(1_000, on_foot, true, false);
+        eng.note_hooked_trigger(1_000, 0, 0, &[0x00, 0x00, 0x80, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        eng.note_hooked_trigger(1_000, 1, 0, &[0x00, 0x00, 0x80, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        eng.note_hooked_trigger(1_000, 4, 1, &[0xff, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(eng.evaluate(1_000), Triggers::default());
+
+        // 2. Title sends SetRumble trigger level and stops without sending zero ->
+        //    re-arms while refreshed, then releases within RUMBLE_TTL_MS (450 ms).
+        eng.note_rumble_triggers(1_000, 0.6, 0.0);
+        assert_eq!(eng.evaluate(1_200).left[0], 0x21);
+        eng.note_poll(1_300, on_foot, true, false);
+        eng.note_rumble_triggers(1_300, 0.6, 0.0); // re-armed!
+        assert_eq!(eng.evaluate(1_700).left[0], 0x21);
+        eng.note_poll(1_751, on_foot, true, false);
+        assert_eq!(eng.evaluate(1_751), Triggers::default());
+
+        // 3. Title sends on-foot apply_hook weapon effect on R2 (target=3) and stops
+        //    without sending ty=2 -> releases within HOOK_TTL_MS (750 ms).
+        let mut weapon = [0u8; 16];
+        weapon[..3].copy_from_slice(&[2, 6, 6]);
+        eng.note_poll(2_000, on_foot, true, false);
+        eng.note_hooked_trigger(2_000, 3, 4, &weapon);
+        assert_eq!(eng.evaluate(2_500).right[0], 0x25);
+        eng.note_poll(2_751, on_foot, true, false);
+        assert_eq!(eng.evaluate(2_751), Triggers::default());
+
+        // 4. Driving: R2 gets quiet two-stage 0x21 accelerator, L2 gets title brake curve;
+        //    leaving the vehicle releases BOTH immediately!
+        eng.note_poll(3_000, driving, true, false);
+        let mut brake = [0u8; 16];
+        brake[..10].copy_from_slice(&[0, 0, 0, 0, 0, 0, 2, 3, 2, 2]);
+        eng.note_hooked_trigger(3_000, 2, 7, &brake);
+        let drv = eng.evaluate(3_100);
+        assert_eq!(drv.right, title_presets::resistance(title_presets::DRIVING_ACCEL_TWO_STAGE));
+        assert_eq!(drv.left, title_presets::resistance([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]));
+        // Sustained brake holds while driving as long as poll stays alive.
+        eng.note_poll(5_000, driving, true, false);
+        assert_eq!(eng.evaluate(5_100).left, drv.left);
+        // Exit vehicle -> immediate release on both triggers!
+        eng.note_poll(5_200, on_foot, true, false);
+        assert_eq!(eng.evaluate(5_200), Triggers::default());
+
+        // 5. Cutscene -> immediate release.
+        eng.note_poll(6_000, driving, true, false);
+        assert!(eng.evaluate(6_000).right[0] == 0x21);
+        eng.note_poll(6_050, gameplay(true, Seat::Driver, true), true, false);
+        assert_eq!(eng.evaluate(6_050), Triggers::default());
+
+        // 6. Pause / loading / death / map (`in_play = false`) -> immediate release.
+        eng.note_poll(7_000, driving, true, false);
+        assert!(eng.evaluate(7_000).right[0] == 0x21);
+        eng.note_poll(7_050, gameplay(false, Seat::None, false), true, false);
+        assert_eq!(eng.evaluate(7_050), Triggers::default());
+
+        // 7. F1 settings menu open -> immediate release.
+        eng.note_poll(8_000, driving, true, false);
+        assert!(eng.evaluate(8_000).right[0] == 0x21);
+        eng.note_poll(8_050, driving, true, true);
+        assert_eq!(eng.evaluate(8_050), Triggers::default());
+
+        // 8. Window loses focus -> immediate release.
+        eng.note_poll(9_000, driving, true, false);
+        assert!(eng.evaluate(9_000).right[0] == 0x21);
+        eng.note_poll(9_050, driving, false, false);
+        assert_eq!(eng.evaluate(9_050), Triggers::default());
+
+        // 9. Poll loop stalls (freeze / hang) -> watchdog releases within POLL_LIVENESS_TTL_MS.
+        eng.note_poll(10_000, driving, true, false);
+        assert!(eng.evaluate(10_500).right[0] == 0x21);
+        assert_eq!(eng.evaluate(10_601), Triggers::default());
+
+        // 10. TestRelease cycles cleanly 2 s on / 2 s off.
+        let tr = TriggerEngine::new(TriggerMode::TestRelease);
+        assert!(tr.evaluate(500).any_active());
+        assert_eq!(tr.evaluate(2_500), Triggers::default());
+        assert!(tr.evaluate(4_500).any_active());
+    }
+
+    #[test]
+    fn pad_driver_handles_bt_retries_rate_limit_failed_writes_and_second_pad() {
+        let accel = title_presets::resistance(title_presets::DRIVING_ACCEL_TWO_STAGE);
+        let brake_lo = title_presets::resistance([0, 0, 0, 0, 0, 0, 0, 2, 1, 1]);
+        let brake_hi = title_presets::resistance([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]);
+        let off_both = Triggers {
+            left: effect_off(),
+            right: effect_off(),
+        };
+
+        // Disabled mode: NEVER sends trigger payloads on connect, rumble, or idle.
+        let off_driver = PadTriggerDriver::new(false, true);
+        assert_eq!(off_driver.plan(0, Triggers::default(), false, false), None);
+        assert_eq!(
+            off_driver.plan(10, Triggers::default(), true, false),
+            Some(Triggers::default())
+        );
+
+        // Bluetooth pad: initial connect sends effect_off() + 2 retries spaced 40 ms apart.
+        let mut bt = PadTriggerDriver::new(true, true);
+        assert_eq!(bt.plan(0, Triggers::default(), false, false), Some(off_both));
+        // Failed write must NOT advance state -> retries on next tick!
+        bt.commit(0, off_both, false);
+        assert_eq!(bt.plan(10, Triggers::default(), false, false), Some(off_both));
+        bt.commit(10, off_both, true);
+        // Retry 1 due at 50 ms, not before.
+        assert_eq!(bt.plan(40, Triggers::default(), false, false), None);
+        assert_eq!(bt.plan(50, Triggers::default(), false, false), Some(off_both));
+        bt.commit(50, off_both, true);
+        // Retry 2 due at 90 ms.
+        assert_eq!(bt.plan(90, Triggers::default(), false, false), Some(off_both));
+        bt.commit(90, off_both, true);
+        // After 3 total sends, completely quiet.
+        assert_eq!(bt.plan(150, Triggers::default(), false, false), None);
+
+        // Engage driving triggers at t=500.
+        let wanted1 = Triggers {
+            left: brake_lo,
+            right: accel,
+        };
+        assert_eq!(bt.plan(500, wanted1, false, false), Some(wanted1));
+        bt.commit(500, wanted1, true);
+
+        // Ordinary motor rumble while triggers are steady -> ZERO trigger flags!
+        assert_eq!(bt.plan(533, wanted1, true, false), Some(Triggers::default()));
+        bt.commit(533, Triggers::default(), true);
+
+        // Rate limiting: changing brake_lo -> brake_hi at t=550 (50 ms later) is deferred
+        // until MIN_EFFECT_CHANGE_MS (250 ms), and R2 stays omitted since R2 is unchanged.
+        let wanted2 = Triggers {
+            left: brake_hi,
+            right: accel,
+        };
+        assert_eq!(bt.plan(550, wanted2, false, false), None);
+        assert_eq!(
+            bt.plan(750, wanted2, false, false),
+            Some(Triggers {
+                left: brake_hi,
+                right: [0; 11],
+            })
+        );
+        bt.commit(
+            750,
+            Triggers {
+                left: brake_hi,
+                right: [0; 11],
+            },
+            true,
+        );
+
+        // Release bypasses the 250 ms rate limit and fires IMMEDIATELY at t=760,
+        // then re-sends twice more on Bluetooth (at 800 ms and 840 ms).
+        assert_eq!(bt.plan(760, Triggers::default(), false, false), Some(off_both));
+        bt.commit(760, off_both, true);
+        assert!(!bt.any_active());
+        assert_eq!(bt.plan(800, Triggers::default(), false, false), Some(off_both));
+        bt.commit(800, off_both, true);
+        assert_eq!(bt.plan(840, Triggers::default(), false, false), Some(off_both));
+        bt.commit(840, off_both, true);
+        assert_eq!(bt.plan(900, Triggers::default(), false, false), None);
+
+        // Second controller (USB) + reconnect: tracks state independently, 1 release send on USB.
+        let mut usb = PadTriggerDriver::new(true, false);
+        assert_eq!(usb.plan(1_000, Triggers::default(), false, false), Some(off_both));
+        usb.commit(1_000, off_both, true);
+        assert_eq!(usb.plan(1_050, Triggers::default(), false, false), None);
+        assert_eq!(usb.plan(1_100, wanted1, false, false), Some(wanted1));
+        usb.commit(1_100, wanted1, true);
+        assert_eq!(usb.plan(1_110, Triggers::default(), false, false), Some(off_both));
+        usb.commit(1_110, off_both, true);
+        assert_eq!(usb.plan(1_200, Triggers::default(), false, false), None);
+    }
+
+    #[test]
+    fn usb_and_bluetooth_output_report_bytes_match_dualsense_layout_for_each_state() {
+        let accel = title_presets::resistance(title_presets::DRIVING_ACCEL_TWO_STAGE);
+        let brake = title_presets::resistance([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]);
+        let off = effect_off();
+
+        // Verify two-stage driving accelerator payload bytes explicitly:
+        // mode 0x21, zones 1..=9 active (mask 0x03FE), z1..=5 = 2 (enc 1), z6..=7 = 5 (enc 4), z8..=9 = 6 (enc 5).
+        assert_eq!(accel[0], 0x21);
+        assert_eq!(&accel[1..3], &[0xFE, 0x03]);
+        let packed = u32::from_le_bytes(accel[3..7].try_into().unwrap());
+        assert_eq!(packed & 0x7, 0); // z0 unused
+        for z in 1..=5 {
+            assert_eq!((packed >> (3 * z)) & 0x7, 1, "stage 1 zone {z}");
+        }
+        for z in 6..=7 {
+            assert_eq!((packed >> (3 * z)) & 0x7, 4, "stage 2 zone {z}");
+        }
+        for z in 8..=9 {
+            assert_eq!((packed >> (3 * z)) & 0x7, 5, "stage 2 zone {z}");
+        }
+        assert_eq!(accel[9], 0); // no vibration frequency
+
+        let cases = [
+            (
+                "released",
+                Triggers {
+                    left: off,
+                    right: off,
+                },
+                0x03 | 0x04 | 0x08,
+            ),
+            (
+                "driving_two_stage_and_brake",
+                Triggers {
+                    left: brake,
+                    right: accel,
+                },
+                0x03 | 0x04 | 0x08,
+            ),
+            (
+                "driving_accel_only",
+                Triggers {
+                    left: [0; 11],
+                    right: accel,
+                },
+                0x03 | 0x04,
+            ),
+            (
+                "ordinary_rumble_steady_triggers",
+                Triggers::default(),
+                0x03,
+            ),
+        ];
+
+        for (name, tr, expected_flags) in cases {
+            // USB 0x02 report (48 bytes)
+            let usb = rumble_report(Sony::DualSense, false, 48, 0x8000, 0x4000, tr);
+            assert_eq!(usb.len(), 48, "{name} usb len");
+            assert_eq!(usb[0], 0x02, "{name} usb id");
+            assert_eq!(usb[1], expected_flags, "{name} usb valid_flag0");
+            assert_eq!((usb[3], usb[4]), (0x40, 0x80), "{name} usb motors");
+            assert_eq!(&usb[11..22], &tr.right, "{name} usb R2");
+            assert_eq!(&usb[22..33], &tr.left, "{name} usb L2");
+
+            // Bluetooth 0x31 report (547 bytes padded, CRC-32 at 74..78 seeded with 0xA2)
+            let bt = rumble_report(Sony::DualSense, true, 547, 0x8000, 0x4000, tr);
+            assert_eq!(bt.len(), 547, "{name} bt len");
+            assert_eq!(&bt[..3], &[0x31, 0x00, 0x10], "{name} bt header");
+            assert_eq!(bt[3], expected_flags, "{name} bt valid_flag0");
+            assert_eq!((bt[5], bt[6]), (0x40, 0x80), "{name} bt motors");
+            assert_eq!(&bt[13..24], &tr.right, "{name} bt R2");
+            assert_eq!(&bt[24..35], &tr.left, "{name} bt L2");
+            let crc = crc32(&[&[0xA2], &bt[..74]]);
+            assert_eq!(&bt[74..78], &crc.to_le_bytes(), "{name} bt crc32");
+            assert!(bt[78..].iter().all(|&b| b == 0), "{name} bt zero pad");
+        }
     }
 
     #[test]

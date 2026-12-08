@@ -36,10 +36,15 @@ PowerShell and WPF.
   headroom, Hardware-Accelerated GPU Scheduling (HAGS), CPU AVX2 / x86-64-v3
   support (`scripts\cpu-check.ps1`), game folder (`game_dir.txt`), DLSS/FSR
   SDKs, and the built Xiaohu v3.0 engine (`victory.exe` / `victory.exe`).
+- **Mods:** Open the **Mods** tab to install `.dll`, `.asi`, or `.zip` mods,
+  switch individual mods or all mods off (`XIAOHU_NO_MODS=1`), move unused mods
+  out of the way, and see plain-English load errors from the last run.
 - **Settings Editor (`victory-settings.txt`):** Safely edit `VICTORY_*` and
   `XIAOHU_*` switches without ever creating a stray `victory-settings.txt.txt`.
   Enabling `VICTORY_MNK=1` automatically wires `%LOCALAPPDATA%\victory\bindings.ini`
-  (`VICTORY_MNK_BINDINGS` and `XIAOHU_CONTROLS_INI`) and `XIAOHU_CONTROLS=mnk`.
+  (`VICTORY_MNK_BINDINGS` and `XIAOHU_CONTROLS_INI`) and `XIAOHU_CONTROLS=mnk`;
+  you can pick the **Default** or **Suggested** keyboard-and-mouse preset in the
+  launcher, `F1 -> Controls`, or with `XIAOHU_MNK_PRESET=suggested`.
 - **Report:** Runs **`REPORT.cmd`** (`scripts\report.ps1`) to generate a
   privacy-safe diagnostic summary (`victory-report.txt`, also copied to the
   clipboard) with no usernames, computer names, or local paths.
@@ -89,6 +94,11 @@ loading screen. Run once from an **Administrator PowerShell** (using
 | **AMD Radeon RDNA 2 / 3 / 3.5** (RX 6000 / 7000, 8060S / 890M) | **AMD FidelityFX FSR 3.1** | **FSR 3 FG (2x max)** | Run `Get-AMD-FSR.cmd` once (~85 MB). |
 | **Other GPUs (GTX / Intel)** | Title Series S upscaler | Off | Runs automatically in Series S mode. |
 
+### Low Latency (NVIDIA Reflex & AMD Radeon Anti-Lag 2)
+
+- **NVIDIA Reflex** is enabled by default on NVIDIA GPUs (configurable in the `F1` menu or via `XIAOHU_REFLEX` / `VICTORY_REFLEX`: `off`, `on`, `boost`).
+- **AMD Radeon Anti-Lag 2** (DirectX 12, Adrenalin 24.7.1+ on RDNA 1 and newer) is available opt-in (off by default) via the **Radeon Anti-Lag 2** toggle in the `F1` menu / Launcher Settings, `antilag2 = on` in `settings.ini`, or `XIAOHU_ANTILAG2=1` (`VICTORY_ANTILAG2=1`). It paces the game tick right before input polling so queued work stays short. On non-AMD GPUs it performs no library probes and stays inactive.
+
 ---
 
 ## 8 GB VRAM & 16 GB RAM Profiles
@@ -103,6 +113,27 @@ loading screen. Run once from an **Administrator PowerShell** (using
   ignores stale `VICTORY_MENU_FRAMEGEN` entries in `victory-settings.txt` on a
   fresh `PLAY_16GB.cmd` launch. Keep a **24-32 GB Windows page file on an SSD**
   and close heavy background browsers before starting.
+
+---
+
+## Mods
+
+Native `.dll` and `.asi` mods are supported. Mods are other people's programs
+that run inside the game; install only what you trust, use them in story mode,
+offline, and if something breaks, switch mods off first and try again.
+
+- **Folder:** Put mods in the `mods\` folder beside `PLAY_FRAMEGEN.cmd`
+  (or click **Open mods folder** on the **Mods** tab in `Xiaohu-Launcher.cmd`).
+  At start the loader also checks `<exe parent>\mods`, `<exe folder>\mods`,
+  `%LOCALAPPDATA%\victory\mods`, and `%LOCALAPPDATA%\xiaohu\mods` (top-level
+  `.dll` / `.asi` files; first filename wins).
+- **Add:** Open `Xiaohu-Launcher.cmd` -> **Mods** -> **Add a mod...** and pick
+  a `.dll`, `.asi`, or `.zip` file. Replaced files are kept in
+  `mods\replaced-<date>\`.
+- **Switch off or remove:** Click **Switch off** on any mod row (renames it to
+  `.off` so the loader skips it) or toggle **Load mods** off to disable all mods
+  (`XIAOHU_NO_MODS=1` in `victory-settings.txt`). **Remove** moves the file into
+  `mods\removed-<date>\` rather than deleting it.
 
 ---
 
@@ -128,8 +159,10 @@ loading screen. Run once from an **Administrator PowerShell** (using
   `VICTORY_*` and `XIAOHU_*` lines.
 - **Logs:** Written per run to `%LOCALAPPDATA%\victory\logs\victory-nvidia-<date>-<time>-<pid>.log`
   (falling back automatically to `%TEMP%\victory-logs` if Controlled Folder
-  Access blocks `%LOCALAPPDATA%`). You can also bundle sanitized logs via
-  `victory.exe zip-logs` or `REPORT.cmd`.
+  Access blocks `%LOCALAPPDATA%`). You can also bundle logs via
+  `victory.exe zip-logs` or `REPORT.cmd` (common Windows and Linux profile
+  paths in text are masked; review file names and contents for personal
+  information before sharing).
 
 ---
 

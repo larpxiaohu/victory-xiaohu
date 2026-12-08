@@ -6,7 +6,9 @@
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<xiaohu-root>\mods`, `<exe-dir>\mods`,
-//!   and `%LOCALAPPDATA%\xiaohu\mods` (deduplicated by filename). Set `XIAOHU_NO_MODS=1` to disable.
+//!   `%LOCALAPPDATA%\victory\mods` (this program's home folder: where installers of mods made for
+//!   that folder put their files) and `%LOCALAPPDATA%\xiaohu\mods` (deduplicated by filename).
+//!   Set `XIAOHU_NO_MODS=1` to disable.
 //! - A `winmm.dll` proxy beside `victory.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
 //!   loaded here, first, by its full path, instead of while Windows starts the process (the
 //!   log and the run summary say which `winmm.dll` was loaded and from where).
@@ -294,7 +296,10 @@ fn warn_ampere_external_unlocker_dlss() {
     );
 }
 
-/// Loads `.dll` and `.asi` mods from `<xiaohu-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\xiaohu\mods`.
+/// Loads `.dll` and `.asi` mods from `<xiaohu-root>\mods`, `<exe-dir>\mods`, the release
+/// folder's own `mods` (two above `target\release`), `%LOCALAPPDATA%\victory\mods` and
+/// `%LOCALAPPDATA%\xiaohu\mods`. Says in the log which folders were looked in when none
+/// holds a mod, so a mod put in the wrong folder shows at once.
 pub fn load_mods() {
     if std::env::var("XIAOHU_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         return;
@@ -306,14 +311,25 @@ pub fn load_mods() {
                 dirs.push(root.join("mods"));
             }
             dirs.push(bin_dir.join("mods"));
+            // A release keeps the program in `<folder>\target\release`: the folder a player
+            // sees, the one with the start scripts, is two above, and `mods` there is found too.
+            if bin_dir.ends_with(Path::new("target").join("release"))
+                && let Some(top) = bin_dir.parent().and_then(Path::parent)
+            {
+                dirs.push(top.join("mods"));
+            }
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        // This program's home is `%LOCALAPPDATA%\victory` (settings, logs, cache): mods kept there
+        // are found too, as the installers of mods made for that folder expect.
+        dirs.push(local.join("victory").join("mods"));
         dirs.push(local.join("xiaohu").join("mods"));
     }
 
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut dlls: Vec<PathBuf> = Vec::new();
+    let looked_in = folders(&dirs);
 
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -339,6 +355,9 @@ pub fn load_mods() {
         }
     }
 
+    if dlls.is_empty() {
+        tracing::info!(looked_in = %looked_in, "mods: none found");
+    }
     for dll in dlls {
         let name = dll
             .file_stem()

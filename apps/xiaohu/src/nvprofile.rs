@@ -103,6 +103,14 @@ pub fn bytes_of(mb: u32) -> u32 {
     mb << 20
 }
 
+/// Capture the real executable before `XIAOHU_HOST_NAME` masks it for mods.
+pub fn own_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "victory.exe".to_owned())
+}
+
 /// The exe names a profile is made for: `xiaohu.exe`, `victory.exe`, `victory.exe`,
 /// this program's own name, and any extras given, each once (case-insensitive), file names only.
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {

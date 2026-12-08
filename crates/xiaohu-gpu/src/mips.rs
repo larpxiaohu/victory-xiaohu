@@ -1765,11 +1765,16 @@ impl Store {
         self.looked = Some(frame);
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = figures else {
-            premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            self.limit = 0;
+            premise(KEPT_NO_BUDGET, || {
+                "the system reports no budget for the card's memory: nothing is kept, or up to XIAOHU_KEPT_CAP_MB if set"
+                    .into()
+            });
+            let (cap, override_env) = effective_kept_bytes_cap_info();
+            self.limit = kept_limit_for_budget(false, cap, override_env);
             return self.trim_to_limit(frame, usize::MAX);
         };
-        self.limit = effective_kept_bytes_cap();
+        let (cap, override_env) = effective_kept_bytes_cap_info();
+        self.limit = kept_limit_for_budget(true, cap, override_env);
         let critical = f.used.saturating_add(CRITICAL_BUDGET_HEADROOM) >= f.budget;
         let cap = if critical {
             emergency_trim_cap_for(f.budget)
@@ -1881,9 +1886,38 @@ fn resolve_kept_bytes_cap(env_val: Option<&str>, total_phys: u64) -> (u64, bool)
     (kept_bytes_cap_for(total_phys), false)
 }
 
-/// Effective kept-texture cache cap in bytes, logged once at `INFO`.
-fn effective_kept_bytes_cap() -> u64 {
-    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// Resolves the kept-texture limit for [`Store::trim`] given whether the host
+/// reported a card memory budget. When no budget is reported, nothing is kept
+/// unless the user set an explicit finite `XIAOHU_KEPT_CAP_MB` /
+/// `VICTORY_KEPT_CAP_MB` limit (preserving the RAM-scaled cap whenever a budget
+/// is available).
+fn kept_limit_for_budget(has_budget: bool, cap: u64, override_env: bool) -> u64 {
+    if has_budget {
+        cap
+    } else if override_env && cap != u64::MAX {
+        cap
+    } else {
+        0
+    }
+}
+
+/// Kept-texture cache cap under the 12 GB Series X profile: `256 MiB` of
+/// already-streamed-out mips (live streamed textures remain untouched).
+const CARD12_KEPT_CAP: u64 = 256 << 20;
+
+fn resolve_kept_bytes_cap_for_profile(env_val: Option<&str>, total_phys: u64, card12: bool) -> (u64, bool) {
+    let (base, override_env) = resolve_kept_bytes_cap(env_val, total_phys);
+    if !override_env && card12 {
+        (base.min(CARD12_KEPT_CAP), false)
+    } else {
+        (base, override_env)
+    }
+}
+
+/// Effective kept-texture cache cap in bytes and whether an explicit env
+/// override is active, logged once at `INFO`.
+fn effective_kept_bytes_cap_info() -> (u64, bool) {
+    static CAP: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let raw = std::env::var("XIAOHU_KEPT_CAP_MB")
             .ok()
@@ -1894,16 +1928,18 @@ fn effective_kept_bytes_cap() -> u64 {
                     .filter(|v| !v.trim().is_empty())
             });
         let total_phys = total_physical_ram();
-        let (cap, override_env) = resolve_kept_bytes_cap(raw.as_deref(), total_phys);
+        let card12 = crate::cardmem::card12_profile();
+        let (cap, override_env) = resolve_kept_bytes_cap_for_profile(raw.as_deref(), total_phys, card12);
         let unlimited = cap == u64::MAX;
         tracing::info!(
             cap_mb = if unlimited { 0 } else { cap >> 20 },
             unlimited,
             ram_mb = total_phys >> 20,
+            card12,
             override_env,
             "mips: kept texture cache cap configured (XIAOHU_KEPT_CAP_MB / VICTORY_KEPT_CAP_MB)"
         );
-        cap
+        (cap, override_env)
     })
 }
 
@@ -2996,5 +3032,28 @@ mod tests {
         assert_eq!(emergency_trim_cap_for(10 * GIB), 96);
         assert_eq!(emergency_trim_cap_for(12 * GIB), 128);
         assert_eq!(emergency_trim_cap_for(24 * GIB), 128);
+
+        // 12 GB Series X profile caps kept mip cache at 256 MiB unless explicitly overridden.
+        assert_eq!(resolve_kept_bytes_cap_for_profile(None, 32 * GIB, false), (1024 << 20, false));
+        assert_eq!(resolve_kept_bytes_cap_for_profile(None, 32 * GIB, true), (256 << 20, false));
+        assert_eq!(resolve_kept_bytes_cap_for_profile(Some("512"), 32 * GIB, true), (512 << 20, true));
+        assert_eq!(resolve_kept_bytes_cap_for_profile(Some("0"), 32 * GIB, true), (u64::MAX, true));
+    }
+
+    #[test]
+    fn with_no_card_budget_only_an_explicit_limit_keeps_anything() {
+        const GIB: u64 = 1 << 30;
+        let (default_cap, default_override) = resolve_kept_bytes_cap(None, 32 * GIB);
+        assert_eq!(kept_limit_for_budget(true, default_cap, default_override), 1024 << 20);
+        assert_eq!(kept_limit_for_budget(false, default_cap, default_override), 0);
+
+        let (explicit_cap, explicit_override) = resolve_kept_bytes_cap(Some("256"), 32 * GIB);
+        assert_eq!(kept_limit_for_budget(false, explicit_cap, explicit_override), 256 << 20);
+        assert_eq!(kept_limit_for_budget(true, explicit_cap, explicit_override), 256 << 20);
+
+        // `0` disables the cap only when DXGI card budget trimming is available.
+        let (unlim_cap, unlim_override) = resolve_kept_bytes_cap(Some("0"), 32 * GIB);
+        assert_eq!(kept_limit_for_budget(true, unlim_cap, unlim_override), u64::MAX);
+        assert_eq!(kept_limit_for_budget(false, unlim_cap, unlim_override), 0);
     }
 }

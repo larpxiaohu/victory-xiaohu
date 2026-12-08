@@ -32,11 +32,13 @@ pub mod firstperson;
 mod host;
 pub mod mousehook;
 pub mod modules;
+pub mod inputnames;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
+pub mod spatial_fallback;
 pub mod vehicle;
 
 pub use host::HostPolicy;
@@ -44,6 +46,7 @@ pub use registry::{HleExport, HleModule, registry};
 pub use xiaohu_gpu::bvh;
 pub use xiaohu_gpu::cardmem;
 pub use xiaohu_gpu::cardzones;
+pub use xiaohu_gpu::hwrt_policy;
 pub use xiaohu_gpu::dlss;
 pub use xiaohu_gpu::dlssfg;
 pub use xiaohu_gpu::mfg;
@@ -54,6 +57,7 @@ pub use xiaohu_gpu::slfg;
 pub use xiaohu_gpu::console;
 pub use xiaohu_gpu::copyback;
 pub use xiaohu_gpu::descriptor::translate_as_host;
+pub use xiaohu_gpu::antilag2;
 pub use xiaohu_gpu::reflex;
 pub use modules::xmem::alias_pool_pages;
 pub use xiaohu_gpu::title_wc_heap;
@@ -112,5 +116,37 @@ impl ImportResolver for HleResolver {
             },
             None => Resolution::Missing,
         }
+    }
+}
+
+/// A hook's after stub (`mapmouse`, `vehicle`, `mousehook`) ran on a thread
+/// with no call of the hooked function pending: the return address it would
+/// put back is lost, so the title cannot go on. Said in the log and the
+/// crash log before the process ends (`abort` runs no handler that would
+/// write either, and a report of a silent exit has nothing to go on).
+pub(crate) fn hook_return_lost(hook: &str) -> ! {
+    let text = hook_return_lost_text(hook, std::thread::current().name());
+    tracing::error!("{text}");
+    xiaohu_loader::log_crash(&text);
+    std::process::abort();
+}
+
+fn hook_return_lost_text(hook: &str, thread: Option<&str>) -> String {
+    format!(
+        "xiaohu: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
+        thread.unwrap_or("?")
+    )
+}
+
+#[cfg(test)]
+mod hook_return_lost_tests {
+    #[test]
+    fn the_crash_log_names_the_hook_and_the_thread() {
+        let text = super::hook_return_lost_text("the map camera hook", Some("title 7"));
+        assert!(
+            text.starts_with("xiaohu: the map camera hook returned on thread title 7 "),
+            "{text}"
+        );
+        assert!(super::hook_return_lost_text("x", None).contains("thread ?"));
     }
 }

@@ -65,6 +65,11 @@ $checkFreeMB = 10240
 # Shown when this PC has no pipeline library yet (the first start, or the cache folder emptied); kept here only. The
 # times are from the new-user runs on a 32 GB PC with an RTX 4070.
 $coldStartLine = 'First start on this PC: the first load takes longer (here it took about 2 minutes to the world, with one pause of up to a minute while shaders and pipelines are made). Later starts are faster; brief pauses can still come the first time you see new places.'
+# Minimum NVIDIA driver version (dotted NVIDIA numbering).
+# 8 Dec 2026: flickering textures on Windows 10 with 610.88, cured by a driver update.
+$nvidiaMinDriverVersion = '621.47'
+# Official NVIDIA driver download page (opened only on click in the launcher; printed in the console path).
+$nvidiaDriverDownloadUrl = 'https://www.nvidia.com/Download/index.aspx'
 
 function Test-SmallRamWindows([double]$RamGiB) {
     $RamGiB -gt 0 -and $RamGiB -le 16.5
@@ -278,6 +283,108 @@ function Test-AmdCard([string]$Name) {
     return [bool]($Name -and ($Name -match 'Radeon|^AMD\s|\bAMD\b'))
 }
 
+# An NVIDIA card, by adapter name or vendor string.
+function Test-NvidiaCard([string]$Name) {
+    if (-not $Name) { return $false }
+    if (Test-AmdCard $Name) { return $false }
+    if ($Name -match '\bIntel\b') { return $false }
+    return [bool]($Name -match 'NVIDIA|GeForce|Quadro|RTX|GTX|TITAN|Tesla')
+}
+
+# Windows OS build number (e.g. 19045 on Windows 10, 22631 on Windows 11), or 0 when unreadable.
+function Get-WindowsBuildNumber {
+    try {
+        $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        if ($cv -and "$($cv.CurrentBuild)" -match '^\d+$') { return [int]$cv.CurrentBuild }
+        if ($cv -and "$($cv.CurrentBuildNumber)" -match '^\d+$') { return [int]$cv.CurrentBuildNumber }
+    }
+    catch { }
+    try {
+        $b = [int][Environment]::OSVersion.Version.Build
+        if ($b -gt 0) { return $b }
+    }
+    catch { }
+    return 0
+}
+
+# Parses an NVIDIA driver version string in either Windows WDDM form (`32.0.16.2147` -> last 5 digits `621.47`)
+# or NVIDIA dotted form (`621.47`). Returns @{ Value; Major; Minor; Text } or $null when unreadable.
+function ConvertTo-NvidiaDriverVersion([string]$Raw) {
+    $s = if ($null -ne $Raw) { "$Raw".Trim() } else { '' }
+    if (-not $s) { return $null }
+    if ($s -match '^\d+\.\d+\.(\d+)\.(\d+)$') {
+        $c = [int]$Matches[1]
+        $d = [int]$Matches[2]
+        if ($c -lt 10 -or $c -gt 99 -or $d -lt 0 -or $d -ge 10000) { return $null }
+        $val = ($c - 10) * 10000 + $d
+        if ($val -lt 10000) { return $null }
+        $major = [int][math]::Floor($val / 100)
+        $minor = $val % 100
+        return @{ Value = $val; Major = $major; Minor = $minor; Text = ('{0}.{1:D2}' -f $major, $minor) }
+    }
+    if ($s -match '^(\d{3,4})\.(\d{2})$') {
+        $major = [int]$Matches[1]
+        $minor = [int]$Matches[2]
+        $val = $major * 100 + $minor
+        return @{ Value = $val; Major = $major; Minor = $minor; Text = ('{0}.{1:D2}' -f $major, $minor) }
+    }
+    return $null
+}
+
+# Pure check for NVIDIA driver update advice as a function of (WindowsBuild, CardName, DriverVersion).
+# Windows 10 (< 22000) + NVIDIA < $MinVersion -> Kind='ask' (launcher notice, console prompt, readiness line, report line).
+# Windows 11 (>= 22000) + NVIDIA < $MinVersion -> Kind='soft' (readiness line only).
+# AMD/Intel, up-to-date drivers, or unreadable build/version -> Kind='none'.
+function Get-NvidiaDriverAdvice([int]$WindowsBuild, [string]$CardName, [string]$DriverVersion, [string]$MinVersion = '') {
+    $minRaw = if ($MinVersion) { $MinVersion } else { $nvidiaMinDriverVersion }
+    $minParsed = ConvertTo-NvidiaDriverVersion $minRaw
+    $minText = if ($minParsed) { $minParsed.Text } else { $minRaw }
+    $url = $nvidiaDriverDownloadUrl
+    $out = @{
+        Kind          = 'none'
+        DriverVersion = ''
+        MinVersion    = $minText
+        WindowsBuild  = $WindowsBuild
+        IsWindows10   = ($WindowsBuild -gt 0 -and $WindowsBuild -lt 22000)
+        NoticeText    = ''
+        ReadinessLine = ''
+        ReportLine    = ''
+        DownloadUrl   = $url
+    }
+    if ($WindowsBuild -le 0 -or -not $minParsed) { return $out }
+    if (-not (Test-NvidiaCard $CardName)) { return $out }
+    $parsed = ConvertTo-NvidiaDriverVersion $DriverVersion
+    if (-not $parsed) { return $out }
+    $out.DriverVersion = $parsed.Text
+    if ($parsed.Value -ge $minParsed.Value) { return $out }
+    if ($out.IsWindows10) {
+        $msg = "Your NVIDIA driver is $($parsed.Text). On Windows 10 drivers older than $minText cause flickering textures in this game. Please update your driver."
+        $out.Kind = 'ask'
+        $out.NoticeText = $msg
+        $out.ReadinessLine = $msg
+        $out.ReportLine = "Advice: NVIDIA driver $($parsed.Text) on Windows 10 is older than ${minText}: update it (flickering textures)"
+    } else {
+        $out.Kind = 'soft'
+        $out.ReadinessLine = "NVIDIA driver $($parsed.Text): a newer one ($minText or later) is recommended"
+    }
+    return $out
+}
+
+# Prints the Windows 10 NVIDIA driver notice once in the console path and waits for Enter when interactive.
+function Show-ConsoleNvidiaDriverAdvice($Advice) {
+    if (-not $Advice -or $Advice.Kind -ne 'ask') { return $false }
+    Write-Host ''
+    Write-Host $Advice.NoticeText -ForegroundColor Yellow
+    Write-Host "Download: $($Advice.DownloadUrl)" -ForegroundColor Yellow
+    Write-Host ''
+    $interactive = $false
+    try { $interactive = [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected) } catch { }
+    if ($interactive) {
+        try { $null = Read-Host 'Press Enter to continue' } catch { }
+    }
+    return $true
+}
+
 # An AMD RDNA 2 / 3 / 3.5 (e.g. Radeon 8060S, 890M) / 4 card that can use AMD's
 # PC FidelityFX FSR 4 / FSR 3.1 upscaler and FSR 4 / FSR 3 frame generation
 # (Darner PR #53 `5345be7`/`295621e`, GPL-3.0-or-later).
@@ -386,7 +493,7 @@ function Get-HagsState {
 # its storage WMI classes, over a second a drive, or a compiled call, a third of a second and more.)
 function Get-LaunchReadings([string]$GameDir, [string]$CacheDir) {
     $r = @{ RamMB = [int64]0; CommitMB = [int64]0; TotalCommitMB = [int64]0; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = ''
-        Cold = $null; OnBattery = $false; PowerSaver = $false }
+        WindowsBuild = (Get-WindowsBuildNumber); DriverAdvice = $null; Cold = $null; OnBattery = $false; PowerSaver = $false }
     $free = {
         param($d)
         if (-not $r.FreeMB.ContainsKey($d)) {
@@ -526,6 +633,9 @@ function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On
         if ($R.NvHeap -and $R.NvHeap.NeedsFix -and $R.NvHeap.Detail) {
             $lines += [string]$R.NvHeap.Detail
         }
+        if ($R.DriverAdvice -and $R.DriverAdvice.ReadinessLine) {
+            $lines += [string]$R.DriverAdvice.ReadinessLine
+        }
         if ($R.Cold -eq $true) { $lines += $coldStartLine }
     }
     catch { }
@@ -571,9 +681,15 @@ function Get-FallbackShaderKey([string]$ExePath, [string]$SettingsFile) {
 }
 
 # Queries `<engine> shader-key` (no game launch) if supported, else computes a deterministic Xiaohu v3.0 key.
-# Never throws; returns @{ Ok; Hash; Short; LegacyHits; V3Blobs; V3Listed; Error }.
+# Never throws; returns @{ Ok; Hash; Short; LegacyHits; V3Blobs; V3Listed; DriverStamp; DriverChanged; PrebuildScope; ListedTotal; WarmCount; CommonTarget; CacheFreeMB; DriverCacheFreeMB; Error }.
 function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo = '', [string]$CacheDir = '', [switch]$ProbeCache) {
-    $out = @{ Ok = $false; Hash = ''; Short = ''; LegacyHits = 0; V3Blobs = 0; V3Listed = 0; Error = '' }
+    $out = @{
+        Ok = $false; Hash = ''; Short = ''; LegacyHits = 0; V3Blobs = 0; V3Listed = 0
+        DriverStamp = ''; DriverChanged = $false; PrebuildScope = 'none'
+        ListedTotal = 0; WarmCount = 0; CommonTarget = 0
+        CacheFreeMB = [int64]0; DriverCacheFreeMB = [int64]0
+        Error = ''
+    }
     try {
         if (-not $VictoryExe -or -not (Test-Path -LiteralPath $VictoryExe -PathType Leaf)) {
             $out.Error = 'Xiaohu engine (victory.exe) not built yet'
@@ -616,6 +732,30 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
             }
             elseif ($t -match '^v3_listed=(\d+)$') {
                 $out.V3Listed = [int]$Matches[1]
+            }
+            elseif ($t -match '^driver_stamp=([0-9a-fA-F]{64})$') {
+                $out.DriverStamp = $Matches[1].ToLowerInvariant()
+            }
+            elseif ($t -match '^driver_changed=(\d+)$') {
+                $out.DriverChanged = ([int]$Matches[1] -ne 0)
+            }
+            elseif ($t -match '^prebuild_scope=(all|used|none)$') {
+                $out.PrebuildScope = $Matches[1]
+            }
+            elseif ($t -match '^listed_total=(\d+)$') {
+                $out.ListedTotal = [int]$Matches[1]
+            }
+            elseif ($t -match '^warm_count=(\d+)$') {
+                $out.WarmCount = [int]$Matches[1]
+            }
+            elseif ($t -match '^common_target=(\d+)$') {
+                $out.CommonTarget = [int]$Matches[1]
+            }
+            elseif ($t -match '^cache_free_mb=(\d+)$') {
+                $out.CacheFreeMB = [int64]$Matches[1]
+            }
+            elseif ($t -match '^driver_cache_free_mb=(\d+)$') {
+                $out.DriverCacheFreeMB = [int64]$Matches[1]
             }
         }
         if ($p.ExitCode -eq 0 -and $out.Hash) {
@@ -728,19 +868,28 @@ function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [strin
     catch { }
     $cacheDir = Get-CacheDir $cacheEff $Repo
     $exePath = if ($VictoryExe) { $VictoryExe } elseif ($Repo) { Resolve-XiaohuExe $Repo 'release' } else { '' }
-    $needProbe = $false
-    if ($cacheDir) {
-        $createdList = Join-Path $cacheDir 'pipelines\created-pipelines.bin'
-        $blobsDir = Join-Path $cacheDir 'pipelines\blobs'
-        $knownShaders = Join-Path $cacheDir 'pipelines\known-shaders.bin'
-        if ((Test-Path -LiteralPath $createdList -PathType Leaf) -or (Test-Path -LiteralPath $blobsDir -PathType Container) -or (Test-Path -LiteralPath $knownShaders -PathType Leaf)) {
-            $needProbe = $true
-        }
-    }
+    $needProbe = [bool]$cacheDir
     $k = Get-ShaderKey -VictoryExe $exePath -SettingsFile $SettingsFile -Repo $Repo -CacheDir $cacheDir -ProbeCache:$needProbe
     $st = Get-ShaderPreloadStatus -Hash $k.Hash -CacheDir $cacheDir -LegacyHits $k.LegacyHits -Reason $k.Error -V3Blobs $k.V3Blobs
     $st.CacheDir = $cacheDir
     $st.Error = $k.Error
+    $st.V3Listed = $k.V3Listed
+    $st.V3Blobs = $k.V3Blobs
+    $st.DriverStamp = $k.DriverStamp
+    $st.DriverChanged = $k.DriverChanged
+    $st.PrebuildScope = $k.PrebuildScope
+    $st.ListedTotal = $k.ListedTotal
+    $st.WarmCount = $k.WarmCount
+    $st.CommonTarget = $k.CommonTarget
+    $st.CacheFreeMB = $k.CacheFreeMB
+    $st.DriverCacheFreeMB = $k.DriverCacheFreeMB
+    if ($k.DriverChanged -and $st.State -eq 'UpToDate') {
+        $st.State = 'Changed'
+        $st.Summary = "GPU driver changed since last shader build (hash $($st.Short))"
+        $st.Detail = 'Your GPU or graphics driver changed - rebuild shaders when you press Play to avoid stutters.'
+    } elseif ($k.PrebuildScope -eq 'all' -and -not $k.DriverChanged -and $st.State -eq 'UpToDate') {
+        $st.Detail = "All shaders built for this GPU, driver, and version ($($k.V3Blobs) cached pipelines)."
+    }
     return $st
 }
 
@@ -837,5 +986,341 @@ function Get-NvidiaShaderHeapStatus([string]$VictoryExe, [string]$GpuName = '') 
     }
     catch {
         return $fallback
+    }
+}
+
+# ---- Shader prebuild choice, time estimation, and progress parsing (shared by GUI and console) ------------------
+
+# Mirrors Rust default_preload_workers(): leaves 2 logical threads free on >=8-thread CPUs (1 on 3-7).
+function Get-PolitePreloadWorkers([int]$LogicalThreads) {
+    if ($LogicalThreads -le 0) { $LogicalThreads = [Environment]::ProcessorCount }
+    if ($LogicalThreads -ge 8) { return [Math]::Min(30, $LogicalThreads - 2) }
+    if ($LogicalThreads -ge 3) { return ($LogicalThreads - 1) }
+    return 1
+}
+
+function Format-ApproxDuration([double]$Seconds, [switch]$Left) {
+    $suffix = if ($Left) { ' left' } else { '' }
+    if ($Seconds -le 0) { return if ($Left) { 'almost done' } else { 'under 1 minute' } }
+    if ($Seconds -lt 45) {
+        if ($Left) {
+            $s = [Math]::Max(5, [int]([Math]::Ceiling($Seconds / 5.0) * 5))
+            return "about $s seconds$suffix"
+        }
+        return 'under 1 minute'
+    }
+    $mins = [Math]::Max(1, [int][Math]::Round($Seconds / 60.0))
+    if ($mins -eq 1) { return "about 1 minute$suffix" }
+    return "about $mins minutes$suffix"
+}
+
+# Calibration constants (measured on Ryzen 7 9800X3D 16T / 14 polite workers + RTX 4070,
+# with a 1.15x realism margin so typical desktop CPUs are not under-promised):
+# - preload --all: 83,604 pipelines in 332.3s build + 18.3s extra translate (251.6/s raw -> 205/s polite baseline)
+# - preload --used (shipped common list): 6,545 pipelines in 55.1s build (118.8/s raw -> 85/s conservative cold-driver baseline)
+# - Tier-1 unique shader translation: 138.3s (4,337 shaders) + 4.6s (1,839 extra common) + 18.3s (~12,944 extra all)
+$script:PrebuildCalibWorkers = 14.0
+$script:PrebuildCalibAllRate = 205.0
+$script:PrebuildCalibCommonRate = 85.0
+$script:PrebuildCalibAllTotal = 83604
+$script:PrebuildCalibCommonTotal = 6545
+$script:PrebuildCalibTranslateCommonSec = 145.0
+$script:PrebuildCalibTranslateAllExtraSec = 20.0
+
+# Honest duration estimate for prebuilding shaders on the player's PC.
+# Scales sub-linearly with polite worker count (exponent 0.80) before live measurements arrive,
+# then refines directly from the measured pipelines/sec once the build is running.
+function Get-PrebuildTimeEstimate {
+    param(
+        [int]$LogicalThreads = 0,
+        [int]$RemainingPipelines = 0,
+        [bool]$UsedOnly = $false,
+        [bool]$HasTranslatedShaders = $true,
+        [double]$MeasuredRate = 0.0
+    )
+    if ($LogicalThreads -le 0) { $LogicalThreads = [Environment]::ProcessorCount }
+    $workers = [double](Get-PolitePreloadWorkers $LogicalThreads)
+    $scale = [Math]::Pow(($workers / $script:PrebuildCalibWorkers), 0.80)
+    $scale = [Math]::Max(0.20, [Math]::Min(2.20, $scale))
+
+    $rem = if ($RemainingPipelines -gt 0) {
+        $RemainingPipelines
+    } elseif ($UsedOnly) {
+        $script:PrebuildCalibCommonTotal
+    } else {
+        $script:PrebuildCalibAllTotal
+    }
+
+    if ($MeasuredRate -gt 0.1) {
+        $sec = $rem / $MeasuredRate
+        return @{
+            Seconds = [Math]::Round($sec, 1)
+            Minutes = [Math]::Max(1, [int][Math]::Round($sec / 60.0))
+            Rate    = $MeasuredRate
+            Text    = (Format-ApproxDuration $sec -Left)
+            Refined = $true
+        }
+    }
+
+    $baseRate = if ($UsedOnly) { $script:PrebuildCalibCommonRate } else { $script:PrebuildCalibAllRate }
+    $estRate = [Math]::Max(5.0, $baseRate * $scale)
+    $buildSec = $rem / $estRate
+    $xlateSec = 0.0
+    if (-not $HasTranslatedShaders) {
+        $xlateBase = if ($UsedOnly) { $script:PrebuildCalibTranslateCommonSec } else { $script:PrebuildCalibTranslateCommonSec + $script:PrebuildCalibTranslateAllExtraSec }
+        $xlateSec = $xlateBase / $scale
+    }
+    $totalSec = $buildSec + $xlateSec
+    return @{
+        Seconds = [Math]::Round($totalSec, 1)
+        Minutes = [Math]::Max(1, [int][Math]::Round($totalSec / 60.0))
+        Rate    = [Math]::Round($estRate, 1)
+        Text    = (Format-ApproxDuration $totalSec)
+        Refined = $false
+    }
+}
+
+# Plain-English disk space warning if cache drive or Windows/driver cache drive (C:) is short.
+function Get-PrebuildDiskWarning([int64]$CacheFreeMB, [int64]$DriverFreeMB, [bool]$UsedOnly = $false) {
+    $warnCache = if ($UsedOnly) { 1536 } else { 6144 }
+    $warnDrv   = if ($UsedOnly) { 1536 } else { 4096 }
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($CacheFreeMB -gt 0 -and $CacheFreeMB -lt $warnCache) {
+        $parts.Add(("shader cache drive has only {0:N1} GB free ({1:N1} GB recommended)" -f ($CacheFreeMB / 1024.0), ($warnCache / 1024.0)))
+    }
+    if ($DriverFreeMB -gt 0 -and $DriverFreeMB -lt $warnDrv) {
+        $parts.Add(("Windows/driver drive has only {0:N1} GB free ({1:N1} GB recommended for the GPU driver cache)" -f ($DriverFreeMB / 1024.0), ($warnDrv / 1024.0)))
+    }
+    if ($parts.Count -eq 0) { return '' }
+    return 'Low disk space: ' + ($parts -join '; ') + '.'
+}
+
+# Pure decision engine for whether to show the shader prebuild choice after pressing Play.
+# SavedChoice: ask | all | common | now.
+function Resolve-PrebuildDecision($Status, [string]$SavedChoice = 'ask') {
+    $choice = "$SavedChoice".Trim().ToLowerInvariant()
+    if ($choice -notin @('ask', 'all', 'common', 'now')) { $choice = 'ask' }
+
+    $scope = if ($Status -and $Status.PrebuildScope) { [string]$Status.PrebuildScope } else { 'none' }
+    $drvChanged = [bool]($Status -and $Status.DriverChanged)
+    $warmCount = if ($Status -and $null -ne $Status.WarmCount) { [int]$Status.WarmCount } else { 0 }
+    $listedTotal = if ($Status -and $null -ne $Status.ListedTotal) { [int]$Status.ListedTotal } else { 0 }
+    $commonTarget = if ($Status -and $null -ne $Status.CommonTarget -and [int]$Status.CommonTarget -gt 0) { [int]$Status.CommonTarget } else { $script:PrebuildCalibCommonTotal }
+    $v3Listed = if ($Status -and $null -ne $Status.V3Listed) { [int]$Status.V3Listed } else { 0 }
+
+    if ($scope -eq 'all' -and -not $drvChanged) {
+        return @{
+            Action = 'launch'; ShowChoice = $false; Choice = 'all'; Resuming = $false
+            RemainingAll = 0; RemainingCommon = 0
+            Reason = 'All shaders are already built for this GPU, driver, and version.'
+        }
+    }
+
+    $effWarm = if ($drvChanged) { 0 } else { $warmCount }
+    $effAllTotal = if ($listedTotal -gt 0) { $listedTotal } else { $script:PrebuildCalibAllTotal }
+    $remAll = [Math]::Max(0, $effAllTotal - $effWarm)
+    if ($remAll -eq 0) { $remAll = $effAllTotal }
+    $remCommon = if ($scope -eq 'used' -and -not $drvChanged) { 0 } else { [Math]::Max(0, $commonTarget - [Math]::Min($effWarm, $commonTarget)) }
+    if ($remCommon -eq 0 -and ($scope -ne 'used' -or $drvChanged)) { $remCommon = $commonTarget }
+    $resuming = ($effWarm -gt 0 -and $scope -eq 'none' -and -not $drvChanged)
+
+    if ($choice -eq 'now') {
+        return @{
+            Action = 'launch_now'; ShowChoice = $false; Choice = 'now'; Resuming = $resuming
+            RemainingAll = $remAll; RemainingCommon = $remCommon
+            Reason = 'Remembered choice: Play now.'
+        }
+    }
+    if ($choice -eq 'common' -and $scope -eq 'used' -and -not $drvChanged) {
+        return @{
+            Action = 'launch'; ShowChoice = $false; Choice = 'common'; Resuming = $false
+            RemainingAll = $remAll; RemainingCommon = 0
+            Reason = 'Common shaders are already built for this GPU, driver, and version.'
+        }
+    }
+    if ($choice -eq 'all') {
+        return @{
+            Action = 'build_all'; ShowChoice = $false; Choice = 'all'; Resuming = $resuming
+            RemainingAll = $remAll; RemainingCommon = $remCommon
+            Reason = if ($resuming) { "Resuming remembered choice: Build all shaders first ($effWarm already built)." } else { 'Remembered choice: Build all shaders first.' }
+        }
+    }
+    if ($choice -eq 'common') {
+        return @{
+            Action = 'build_common'; ShowChoice = $false; Choice = 'common'; Resuming = $resuming
+            RemainingAll = $remAll; RemainingCommon = $remCommon
+            Reason = if ($resuming) { "Resuming remembered choice: Build the common ones ($effWarm already built)." } else { 'Remembered choice: Build the common ones.' }
+        }
+    }
+
+    $why = if ($drvChanged) {
+        'Your graphics card or driver changed since shaders were last built.'
+    } elseif ($resuming) {
+        "Previous build stopped with $effWarm of $effAllTotal shaders saved on disk (resumable)."
+    } elseif ($scope -eq 'used') {
+        'Common shaders are built, but the remaining shaders have not been prebuilt yet.'
+    } elseif ($v3Listed -eq 0) {
+        'First start on this install: choose how many shaders to build before playing.'
+    } else {
+        'Shaders are not fully built yet for this GPU, driver, and version.'
+    }
+    return @{
+        Action = 'prompt'; ShowChoice = $true; Choice = 'common'; DefaultChoice = 'common'
+        Resuming = $resuming; WarmCount = $effWarm; ListedTotal = $effAllTotal
+        RemainingAll = $remAll; RemainingCommon = $remCommon; Reason = $why
+    }
+}
+
+# Pure parser for stdout progress lines emitted by `victory.exe preload`.
+# Whether a victory.exe / xiaohu.exe command line is the GAME, and not one of the program's short helper runs
+# (shader key, settings list, ...) or a shader build. The launcher starts such helpers itself: counting them as
+# "the game is already running" stopped the game from starting after a shader build (v3.1.0).
+# A command line that cannot be read counts as the game.
+function Test-GameCommandLine([string]$CommandLine, [switch]$IncludeBuilds) {
+    if (-not $CommandLine -or -not $CommandLine.Trim()) { return $true }
+    $rest = $CommandLine.Trim() -replace '^("[^"]*"|\S+)\s*', ''
+    $verb = (($rest -split '\s+') | Where-Object { $_ } | Select-Object -First 1)
+    if (-not $verb) { return $true }
+    $helpers = @('shader-key', 'settings-schema', 'zip-logs', 'get-fsr', 'export-common', 'nv-profile', 'config', 'help', '--help', '-h', '--version', '-V')
+    if ($helpers -contains $verb.ToLowerInvariant()) { return $false }
+    if ($verb -ieq 'preload') { return [bool]$IncludeBuilds }
+    return $true
+}
+
+# The running game processes (see Test-GameCommandLine). -IncludeBuilds: shader builds count too.
+function Get-GameProcesses([switch]$IncludeBuilds) {
+    if (-not (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue)) { return @() }
+    try {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe' OR Name='xiaohu.exe'" -ErrorAction Stop)
+    } catch {
+        return @(Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue)
+    }
+    return @($procs | Where-Object { Test-GameCommandLine ([string]$_.CommandLine) -IncludeBuilds:$IncludeBuilds })
+}
+
+# Reading a child process' output from a window's timer, without event handlers: a script block as an
+# OutputDataReceived handler is called on a thread-pool thread, where PowerShell has no runspace, and that
+# ends the whole program ("There is no Runspace available to run scripts in this thread"). Instead each
+# stream has one pending ReadLineAsync task; Read-ProcessLines takes the finished ones and starts the next.
+# Start-ProcessLineReads: call once after Process.Start() (output and error redirected); gives the table of
+# pending reads that Read-ProcessLines keeps up to date.
+function Start-ProcessLineReads($Process) {
+    return @{ Out = $Process.StandardOutput.ReadLineAsync(); Err = $Process.StandardError.ReadLineAsync() }
+}
+
+# Puts every line written so far into $Queue (anything with Enqueue). -ToEnd: also waits shortly for the rest,
+# for use once the process has ended. Returns the number of lines taken.
+function Read-ProcessLines($Process, [hashtable]$Reads, $Queue, [switch]$ToEnd) {
+    $taken = 0
+    if (-not $Process -or -not $Reads) { return $taken }
+    foreach ($name in 'Out', 'Err') {
+        $task = $Reads[$name]
+        $reader = $null
+        try { $reader = if ($name -eq 'Out') { $Process.StandardOutput } else { $Process.StandardError } } catch { $reader = $null }
+        $n = 0
+        while ($task -and $reader -and $n -lt 2000) {
+            if (-not $task.IsCompleted) {
+                if (-not $ToEnd) { break }
+                try { if (-not $task.Wait(1500)) { break } } catch { $task = $null; break }
+            }
+            $text = $null
+            try { $text = $task.Result } catch { $task = $null; break }
+            if ($null -eq $text) { $task = $null; break }
+            $Queue.Enqueue([string]$text)
+            $taken++
+            try { $task = $reader.ReadLineAsync() } catch { $task = $null }
+            $n++
+        }
+        $Reads[$name] = $task
+    }
+    return $taken
+}
+
+function ConvertFrom-PreloadProgressLine([string]$Line) {
+    if (-not $Line) { return $null }
+    $t = $Line.Trim()
+    if ($t -match '^\[preload\]\s+phase=translate\s+(\d+)\s*/\s*(\d+)\s+\(([\d.]+)%\)\s+\|\s+([\d.]+)/s\s+\|\s+(\d+)s') {
+        return @{
+            Kind = 'translate'; Done = [int]$Matches[1]; Total = [int]$Matches[2]
+            Percent = [double]$Matches[3]; Rate = [double]$Matches[4]; ElapsedSec = [int]$Matches[5]
+            EtaSec = -1
+        }
+    }
+    if ($t -match '^\[preload\]\s+(\d+)\s*/\s*(\d+)\s+\(([\d.]+)%\)\s+\|\s+cached:\s*(\d+)\s+\|\s+compiled:\s*(\d+)\s+\|\s+failed:\s*(\d+)\s+\|\s+([\d.]+)/s\s+\|\s+(\d+)s(?:\s+\|\s+eta:\s*(\d+)s)?') {
+        return @{
+            Kind = 'compile'; Done = [int]$Matches[1]; Total = [int]$Matches[2]
+            Percent = [double]$Matches[3]; Cached = [int]$Matches[4]; Compiled = [int]$Matches[5]
+            Failed = [int]$Matches[6]; Rate = [double]$Matches[7]; ElapsedSec = [int]$Matches[8]
+            EtaSec = if ($Matches[9]) { [int]$Matches[9] } else { -1 }
+        }
+    }
+    if ($t -match '^\[preload\]\s+resuming:\s*(\d+)\s*/\s*(\d+)\s+already cached') {
+        return @{ Kind = 'resuming'; Cached = [int]$Matches[1]; Total = [int]$Matches[2] }
+    }
+    if ($t -match '^\[preload\]\s+WARNING:\s*(.+)$') {
+        return @{ Kind = 'warning'; Message = $Matches[1].Trim() }
+    }
+    if ($t -match '^\[preload\]\s+ERROR:\s*(.+)$') {
+        return @{ Kind = 'error'; Message = $Matches[1].Trim() }
+    }
+    if ($t -match '^Preload complete in\s+([\d.]+)s:\s*(\d+)\s+total\s+\((\d+)\s+cached,\s*(\d+)\s+compiled,\s*(\d+)\s+failed\)') {
+        return @{
+            Kind = 'complete'; ElapsedSec = [double]$Matches[1]; Total = [int]$Matches[2]
+            Cached = [int]$Matches[3]; Compiled = [int]$Matches[4]; Failed = [int]$Matches[5]
+        }
+    }
+    if ($t -match '^\[preload\]\s+cancelled after\s+([\d.]+)s:\s+kept\s+(\d+)\s+cached\s+\+\s+(\d+)\s+newly compiled') {
+        return @{
+            Kind = 'cancelled'; ElapsedSec = [double]$Matches[1]
+            Cached = [int]$Matches[2]; Compiled = [int]$Matches[3]
+        }
+    }
+    return $null
+}
+
+# Reads/writes prebuild_choice in launcher.ini (ask | all | common | now), keeping all other keys intact.
+function Get-SavedPrebuildChoice([string]$RepoRoot) {
+    try {
+        $p = Join-Path $RepoRoot 'launcher.ini'
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            foreach ($l in [IO.File]::ReadAllLines($p)) {
+                if ($l -match '^\s*prebuild_choice\s*=(.*)$') {
+                    $v = $Matches[1].Trim().ToLowerInvariant()
+                    if ($v -in @('ask', 'all', 'common', 'now')) { return $v }
+                }
+            }
+        }
+    } catch { }
+    return 'ask'
+}
+
+function Save-PrebuildChoice([string]$RepoRoot, [string]$Choice) {
+    $v = "$Choice".Trim().ToLowerInvariant()
+    if ($v -notin @('ask', 'all', 'common', 'now')) { $v = 'ask' }
+    $p = Join-Path $RepoRoot 'launcher.ini'
+    $h = @{}
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
+        foreach ($l in [IO.File]::ReadAllLines($p)) {
+            if ($l -match '^\s*([A-Za-z0-9_]+)\s*=(.*)$') { $h[$Matches[1].ToLowerInvariant()] = $Matches[2].Trim() }
+        }
+    }
+    $h['prebuild_choice'] = $v
+    $lines = @("# Xiaohu-Launcher.cmd's own choices. The game does not read this file; victory-settings.txt is the game's.")
+    foreach ($k in ($h.Keys | Sort-Object)) { $lines += "$k=$($h[$k])" }
+    [IO.File]::WriteAllText($p, (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+}
+
+# Exact shared option texts for both the WPF launcher dialog and the console prompt.
+function Get-PrebuildOptionTexts($AllEst, $CommonEst) {
+    $allTxt = if ($AllEst -and $AllEst.Text) { [string]$AllEst.Text } else { 'about 7 minutes' }
+    $comTxt = if ($CommonEst -and $CommonEst.Text) { [string]$CommonEst.Text } else { 'about 2 minutes' }
+    $comCap = if ($comTxt.Length -gt 0) { $comTxt.Substring(0, 1).ToUpperInvariant() + $comTxt.Substring(1) } else { $comTxt }
+    return @{
+        AllTitle    = 'Build all shaders first'
+        AllDesc     = "Smoothest: nothing is built while you play; $allTxt on this PC, once per driver or version change."
+        CommonTitle = 'Build the common ones'
+        CommonDesc  = "${comCap}: what a normal session uses; the rest when first seen."
+        NowTitle    = 'Play now'
+        NowDesc     = 'Shortest wait; some things appear late the first time.'
     }
 }

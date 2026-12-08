@@ -172,6 +172,73 @@ fn merge_sets<T: Eq + std::hash::Hash>(target: &mut HashSet<T>, mut incoming: Ha
     target.extend(incoming);
 }
 
+/// A catalog file as it was read, to tell later whether it still holds the
+/// exact same bytes without re-parsing its records: missing, or its length
+/// and BLAKE3 content hash. Using a content digest instead of filesystem
+/// metadata avoids timestamp-resolution and delayed-write-time holes (such as
+/// FAT's 2 s granularity or same-length in-place overwrites with an unchanged
+/// mtime).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileFingerprint {
+    Missing,
+    Present { len: u64, hash: blake3::Hash },
+}
+
+impl FileFingerprint {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            Self::Missing
+        } else {
+            Self::Present {
+                len: bytes.len() as u64,
+                hash: blake3::hash(bytes),
+            }
+        }
+    }
+
+    /// Whether the file at `path` still matches `self` and ends at `whole`
+    /// (no torn trailing bytes). Checks length before streaming the digest so
+    /// grown, truncated, missing, or torn files reject without hashing.
+    fn matches_at(self, path: &Path, whole: u64) -> bool {
+        match self {
+            Self::Missing => {
+                whole == 0
+                    && matches!(
+                        std::fs::File::open(path),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    )
+            }
+            Self::Present { len, hash } => {
+                if len != whole {
+                    return false;
+                }
+                let Ok(file) = std::fs::File::open(path) else {
+                    return false;
+                };
+                if file.metadata().map_or(true, |m| m.len() != len) {
+                    return false;
+                }
+                let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+                let mut hasher = blake3::Hasher::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut read_total = 0u64;
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            read_total += n as u64;
+                            hasher.update(&buf[..n]);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return false,
+                    }
+                }
+                read_total == len && hasher.finalize() == hash
+            }
+        }
+    }
+}
+
 /// Consolidated deduplicated tracking table for this run's creations and on-disk
 /// keys (avoiding redundant duplicate `String` sets between `NOTED` and `DISK`).
 ///
@@ -186,11 +253,13 @@ struct Noted {
     seeded_pipelines: bool,
     seeded_whole: u64,
     seeded_pipeline_count: usize,
+    seeded_pipelines_fp: Option<FileFingerprint>,
 
     shaders: HashSet<u64>,
     fresh_shaders: Vec<(u64, Vec<u8>)>,
     seeded_shaders: bool,
     seeded_shaders_whole: u64,
+    seeded_shaders_fp: Option<FileFingerprint>,
 
     quads: HashSet<[u8; 16]>,
     fresh_quads: Vec<String>,
@@ -319,30 +388,58 @@ impl Disk {
     }
 }
 
-fn seed_pipelines_in(noted_lock: &Mutex<Option<Noted>>, disk_keys: HashSet<[u8; 16]>, whole: u64) {
+fn seed_pipelines_in(
+    noted_lock: &Mutex<Option<Noted>>,
+    disk_keys: HashSet<[u8; 16]>,
+    whole: u64,
+    fp: FileFingerprint,
+    force: bool,
+) {
     let mut guard = noted_lock.lock().unwrap_or_else(|e| e.into_inner());
     let noted = guard.get_or_insert_with(Noted::default);
-    if noted.seeded_pipelines {
+    if noted.seeded_pipelines && !force {
         return;
     }
     let on_disk_count = disk_keys.len();
     noted.fresh.retain(|(k, _)| !disk_keys.contains(k));
-    merge_sets(&mut noted.keys, disk_keys);
+    if force {
+        noted.keys = disk_keys;
+        for (k, _) in &noted.fresh {
+            noted.keys.insert(*k);
+        }
+    } else {
+        merge_sets(&mut noted.keys, disk_keys);
+    }
     noted.seeded_pipelines = true;
     noted.seeded_whole = whole;
     noted.seeded_pipeline_count = on_disk_count;
+    noted.seeded_pipelines_fp = Some(fp);
 }
 
-fn seed_shaders_in(noted_lock: &Mutex<Option<Noted>>, disk_shaders: HashSet<u64>, shaders_whole: u64) {
+fn seed_shaders_in(
+    noted_lock: &Mutex<Option<Noted>>,
+    disk_shaders: HashSet<u64>,
+    shaders_whole: u64,
+    fp: FileFingerprint,
+    force: bool,
+) {
     let mut guard = noted_lock.lock().unwrap_or_else(|e| e.into_inner());
     let noted = guard.get_or_insert_with(Noted::default);
-    if noted.seeded_shaders {
+    if noted.seeded_shaders && !force {
         return;
     }
     noted.fresh_shaders.retain(|(h, _)| !disk_shaders.contains(h));
-    merge_sets(&mut noted.shaders, disk_shaders);
+    if force {
+        noted.shaders = disk_shaders;
+        for (h, _) in &noted.fresh_shaders {
+            noted.shaders.insert(*h);
+        }
+    } else {
+        merge_sets(&mut noted.shaders, disk_shaders);
+    }
     noted.seeded_shaders = true;
     noted.seeded_shaders_whole = shaders_whole;
+    noted.seeded_shaders_fp = Some(fp);
 }
 
 fn seed_quads_in(noted_lock: &Mutex<Option<Noted>>, quad_keys: &HashSet<String>) {
@@ -383,11 +480,12 @@ fn seed_drawn_in(noted_lock: &Mutex<Option<Noted>>, drawn_keys: &HashSet<String>
     noted.seeded_drawn = true;
 }
 
-/// Hands the pipeline keys and valid byte length scanned at startup directly
-/// into [`NOTED`] so `note()` skips already-stored creations immediately and
-/// the first `save()` never re-reads `created-pipelines.bin`.
-pub(crate) fn cache_scanned_pipeline_keys(keys: HashSet<[u8; 16]>, whole: u64) {
-    seed_pipelines_in(&NOTED, keys, whole);
+/// Hands the pipeline keys, valid byte length, and raw bytes scanned at startup
+/// directly into [`NOTED`] so `note()` skips already-stored creations
+/// immediately and the first `save()` avoids re-parsing `created-pipelines.bin`
+/// unless the file changed on disk meanwhile.
+pub(crate) fn cache_scanned_pipeline_keys(keys: HashSet<[u8; 16]>, whole: u64, raw: &[u8]) {
+    seed_pipelines_in(&NOTED, keys, whole, FileFingerprint::from_bytes(raw), false);
 }
 
 /// Hands the quad-mask keys read at startup into [`NOTED`] so `save()` never
@@ -440,7 +538,15 @@ fn save_to(
     disk_guard: &mut Option<Disk>,
     noted_lock: &Mutex<Option<Noted>>,
 ) -> Option<std::io::Result<(usize, usize)>> {
-    let (has_work, need_pipelines, need_shaders, need_quads, need_drawn) = {
+    let (
+        has_work,
+        mut need_pipelines,
+        mut need_shaders,
+        need_quads,
+        need_drawn,
+        pipelines_check,
+        shaders_check,
+    ) = {
         let guard = noted_lock.lock().unwrap_or_else(|e| e.into_inner());
         let noted = guard.as_ref()?;
         let has_work = !noted.fresh.is_empty()
@@ -453,14 +559,44 @@ fn save_to(
             !noted.seeded_shaders,
             !noted.seeded_quads,
             !noted.seeded_drawn,
+            (noted.seeded_pipelines_fp, noted.seeded_whole),
+            (noted.seeded_shaders_fp, noted.seeded_shaders_whole),
         )
     };
     if !has_work {
         return None;
     }
 
+    // On the first save, verify that files seeded at startup still match what
+    // was read (no external append, truncation, torn tail, or same-length
+    // replacement); if either changed, re-read it so `append` never truncates
+    // another instance's records or misses containers.
+    let mut force_pipelines = false;
+    let mut force_shaders = false;
+    if disk_guard.is_none() {
+        if !need_pipelines {
+            let still_matches = pipelines_check
+                .0
+                .is_some_and(|fp| fp.matches_at(&dir.join(FILE), pipelines_check.1));
+            if !still_matches {
+                need_pipelines = true;
+                force_pipelines = true;
+            }
+        }
+        if !need_shaders {
+            let still_matches = shaders_check
+                .0
+                .is_some_and(|fp| fp.matches_at(&dir.join(SHADERS_FILE), shaders_check.1));
+            if !still_matches {
+                need_shaders = true;
+                force_shaders = true;
+            }
+        }
+    }
+
     if need_pipelines {
         let raw = std::fs::read(dir.join(FILE)).unwrap_or_default();
+        let fp = FileFingerprint::from_bytes(&raw);
         let mut disk_keys = HashSet::new();
         let mut states = GraphicsStates::default();
         let whole = visit_listed(&raw, |rec| {
@@ -470,19 +606,18 @@ fn save_to(
         });
         drop(states);
         drop(raw);
-        seed_pipelines_in(noted_lock, disk_keys, whole);
+        seed_pipelines_in(noted_lock, disk_keys, whole, fp, force_pipelines);
     }
     if need_shaders {
+        let raw = std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default();
+        let fp = FileFingerprint::from_bytes(&raw);
         let mut disk_shaders = HashSet::new();
-        let shaders_whole = visit_shaders(
-            &std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default(),
-            |hash, _| {
-                if let Some(sh) = parse_shader_hash(&hash.to_hex()[..16]) {
-                    disk_shaders.insert(sh);
-                }
-            },
-        );
-        seed_shaders_in(noted_lock, disk_shaders, shaders_whole);
+        let shaders_whole = visit_shaders(&raw, |hash, _| {
+            if let Some(sh) = parse_shader_hash(&hash.to_hex()[..16]) {
+                disk_shaders.insert(sh);
+            }
+        });
+        seed_shaders_in(noted_lock, disk_shaders, shaders_whole, fp, force_shaders);
     }
     if need_quads {
         seed_quads_in(noted_lock, &read_key_file(dir, QUADS_FILE));
@@ -750,7 +885,7 @@ impl<'a> ListedShaders<'a> {
             disk_shaders.insert(short);
             entries.insert(short, (full, container, None, offset));
         }
-        seed_shaders_in(&NOTED, disk_shaders, whole);
+        seed_shaders_in(&NOTED, disk_shaders, whole, FileFingerprint::from_bytes(bytes), false);
         Self(entries)
     }
 
@@ -1134,6 +1269,40 @@ pub(crate) fn scan_record_ranges(bytes: &[u8]) -> (Vec<(usize, usize)>, u64) {
 /// Decodes a single recipe from `bytes[start..end]`.
 pub(crate) fn decode_record<'a>(bytes: &'a [u8], start: usize, end: usize) -> Option<Listed<'a>> {
     listed(bytes, start, end)
+}
+
+/// Counts valid framed records in `<pipelines_dir>/created-pipelines.bin` without
+/// decoding their graphics state subobjects (fast offline cache probe).
+pub(crate) fn count_listed_records(pipelines_dir: &Path) -> usize {
+    let Ok(mut file) = std::fs::File::open(pipelines_dir.join(FILE)) else {
+        return 0;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return 0;
+    };
+    let mut tag = [0u8; 8];
+    if file.read_exact(&mut tag).is_err() || &tag != TAG {
+        return 0;
+    }
+    let mut pos = TAG.len() as u64;
+    let mut count = 0usize;
+    let mut len_buf = [0u8; 4];
+    while pos + 4 <= file_len {
+        if file.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(len_buf) as u64;
+        pos += 4;
+        if pos + len > file_len {
+            break;
+        }
+        pos += len;
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        count += 1;
+    }
+    count
 }
 
 #[cfg(test)]
@@ -1670,6 +1839,111 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         append_quads(&path, &keys).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+    }
+
+    #[test]
+    fn a_first_save_keeps_records_appended_since_the_seed() {
+        let scratch = DrawnTestDir::new();
+        let dir = &scratch.0;
+        let path = dir.join(FILE);
+        let s1 = super::super::shader("compute", b"seed shader container 1");
+        let s2 = super::super::shader("compute", b"seed shader container 2");
+        let s3 = super::super::shader("compute", b"seed shader container 3");
+        let make_rec = |s: &Arc<Shader>| {
+            let mut r = Record::new(false);
+            r.shader(s);
+            let k = super::super::make::key_of(std::iter::once((s.stage, s.hash.as_str())), None);
+            (parse_hex16(&k).unwrap(), r.body())
+        };
+        let (k1, b1) = make_rec(&s1);
+        let (k2, b2) = make_rec(&s2);
+        let (k3, b3) = make_rec(&s3);
+
+        // Seed from a file holding record 1.
+        let initial = append(&path, 0, TAG, &[(k1, b1.clone())]).unwrap();
+        let raw_initial = std::fs::read(&path).unwrap();
+        let noted = Mutex::new(Some(Noted::default()));
+        seed_pipelines_in(
+            &noted,
+            HashSet::from([k1]),
+            initial,
+            FileFingerprint::from_bytes(&raw_initial),
+            false,
+        );
+
+        // Another instance appends record 2 before our first save.
+        let grown = append(&path, initial, TAG, &[(k2, b2.clone())]).unwrap();
+        assert!(grown > initial);
+
+        // Queue record 3 and run our first save: must re-read and preserve record 2.
+        noted.lock().unwrap().as_mut().unwrap().fresh.push((k3, b3.clone()));
+        let mut disk = None;
+        assert!(matches!(save_to(dir, &mut disk, &noted), Some(Ok((1, 3)))));
+
+        let final_raw = std::fs::read(&path).unwrap();
+        let (recs, whole) = parse(&final_raw);
+        assert_eq!(whole as usize, final_raw.len());
+        assert_eq!(recs.len(), 3, "seeded record, externally appended record, and ours all kept");
+    }
+
+    #[test]
+    fn a_first_save_rereads_when_a_file_is_replaced_with_same_length_contents() {
+        let a = super::super::shader("pixel", b"stored shader container A");
+        let b = super::super::shader("pixel", b"stored shader container B");
+        assert_eq!(a.container.len(), b.container.len());
+        assert_ne!(a.hash, b.hash);
+        let hash_a = parse_shader_hash(&a.hash).unwrap();
+        let hash_b = parse_shader_hash(&b.hash).unwrap();
+
+        for mode in ["renamed", "in-place", "in-place-same-mtime"] {
+            let scratch = DrawnTestDir::new();
+            let dir = &scratch.0;
+            let path = dir.join(SHADERS_FILE);
+            let whole = append(&path, 0, SHADERS_TAG, &[(hash_a, a.container.clone())]).unwrap();
+            let seeded_raw = std::fs::read(&path).unwrap();
+            let fp = FileFingerprint::from_bytes(&seeded_raw);
+            assert!(fp.matches_at(&path, whole), "mode={mode}: untouched seed matches");
+
+            let replaced_path = dir.join("staged.bin");
+            let replaced_whole = append(&replaced_path, 0, SHADERS_TAG, &[(hash_b, b.container.clone())]).unwrap();
+            let replaced = std::fs::read(&replaced_path).unwrap();
+            let _ = std::fs::remove_file(&replaced_path);
+            assert_eq!(replaced.len(), seeded_raw.len());
+            assert_eq!(replaced_whole, whole);
+
+            match mode {
+                "renamed" => {
+                    let staged = dir.join("staged-rename.bin");
+                    std::fs::write(&staged, &replaced).unwrap();
+                    std::fs::rename(&staged, &path).unwrap();
+                }
+                "in-place" => {
+                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+                    file.write_all(&replaced).unwrap();
+                    file.set_modified(then + std::time::Duration::from_secs(2)).unwrap();
+                }
+                "in-place-same-mtime" => {
+                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+                    file.write_all(&replaced).unwrap();
+                    file.set_modified(then).unwrap();
+                    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), then);
+                }
+                _ => unreachable!(),
+            }
+            assert!(!fp.matches_at(&path, whole), "mode={mode}: same-length replacement detected");
+
+            let noted = Mutex::new(Some(Noted::default()));
+            seed_shaders_in(&noted, HashSet::from([hash_a]), whole, fp, false);
+            noted.lock().unwrap().as_mut().unwrap().fresh_shaders.push((hash_a, a.container.clone()));
+            let mut disk = None;
+            assert!(matches!(save_to(dir, &mut disk, &noted), Some(Ok((0, 0)))), "mode={mode}");
+
+            let mut stored = Vec::new();
+            visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
+            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+        }
     }
 
     #[test]

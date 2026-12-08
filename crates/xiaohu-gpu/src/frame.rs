@@ -41,13 +41,17 @@ pub fn parse_ms(spec: &str) -> Option<Duration> {
     Some(Duration::from_nanos((ms * 1e6).round() as u64))
 }
 
-/// Parses an FPS cap (`1.0..=1000.0`) into a frame interval (`0` = uncapped -> `None`).
+/// Minimum FPS cap allowed via env or runtime API (`VICTORY_FPS_CAP` / `XIAOHU_FPS_CAP` / `set_fps_cap`).
+/// Caps below 10 FPS are rejected so a typo or mis-wired mode number (e.g. `3`) cannot lock the game to 3 FPS.
+pub const MIN_FPS_CAP: f64 = 10.0;
+
+/// Parses an FPS cap (`10.0..=1000.0`) into a frame interval (`0` = uncapped -> `None`).
 pub fn parse_fps_cap(spec: &str) -> Option<Duration> {
     let fps = spec
         .trim()
         .parse::<f64>()
         .ok()
-        .filter(|fps| fps.is_finite() && (1.0..=1000.0).contains(fps))?;
+        .filter(|fps| fps.is_finite() && (MIN_FPS_CAP..=1000.0).contains(fps))?;
     Some(Duration::from_nanos((1e9 / fps).round() as u64))
 }
 
@@ -60,10 +64,20 @@ fn asked_ms() -> Option<Duration> {
             .ok()?;
         let ms = parse_ms(&spec);
         match ms {
-            Some(d) => tracing::info!(
-                interval = ?d,
-                "frame interval overridden (VICTORY_FRAME_INTERVAL_MS / XIAOHU_FRAME_INTERVAL_MS)"
-            ),
+            Some(d) => {
+                if d > Duration::from_millis(100) {
+                    tracing::warn!(
+                        interval = ?d,
+                        fps = format_args!("{:.1}", 1e9 / d.as_nanos() as f64),
+                        "VICTORY_FRAME_INTERVAL_MS / XIAOHU_FRAME_INTERVAL_MS sets an absurdly low frame rate (<10 fps)"
+                    );
+                } else {
+                    tracing::info!(
+                        interval = ?d,
+                        "frame interval overridden (VICTORY_FRAME_INTERVAL_MS / XIAOHU_FRAME_INTERVAL_MS)"
+                    );
+                }
+            }
             None => tracing::warn!(
                 spec,
                 "VICTORY_FRAME_INTERVAL_MS / XIAOHU_FRAME_INTERVAL_MS: expected 0..=1000 ms; ignored"
@@ -85,10 +99,20 @@ fn interval_override_us() -> Option<Duration> {
             .contains(&us)
             .then(|| Duration::from_micros(us));
         match interval {
-            Some(interval) => tracing::info!(
-                ?interval,
-                "frame interval overridden (VICTORY_FRAME_INTERVAL_US / XIAOHU_FRAME_INTERVAL_US)"
-            ),
+            Some(interval) => {
+                if interval > Duration::from_millis(100) {
+                    tracing::warn!(
+                        ?interval,
+                        fps = format_args!("{:.1}", 1e9 / interval.as_nanos() as f64),
+                        "VICTORY_FRAME_INTERVAL_US / XIAOHU_FRAME_INTERVAL_US sets an absurdly low frame rate (<10 fps)"
+                    );
+                } else {
+                    tracing::info!(
+                        ?interval,
+                        "frame interval overridden (VICTORY_FRAME_INTERVAL_US / XIAOHU_FRAME_INTERVAL_US)"
+                    );
+                }
+            }
             None => tracing::warn!(
                 us,
                 "VICTORY_FRAME_INTERVAL_US / XIAOHU_FRAME_INTERVAL_US outside 1000..=1000000: ignored"
@@ -124,10 +148,22 @@ fn init_fps_cap_from_env() -> u64 {
                 ns
             }
             None => {
-                tracing::warn!(
-                    spec,
-                    "VICTORY_FPS_CAP / XIAOHU_FPS_CAP: expected 1..=1000 (or 0/off); ignored"
-                );
+                if let Ok(v) = trimmed.parse::<f64>()
+                    && v.is_finite()
+                    && v > 0.0
+                    && v < MIN_FPS_CAP
+                {
+                    tracing::warn!(
+                        spec,
+                        min_fps = MIN_FPS_CAP,
+                        "VICTORY_FPS_CAP / XIAOHU_FPS_CAP refused: absurdly low FPS cap (<10 fps); ignored"
+                    );
+                } else {
+                    tracing::warn!(
+                        spec,
+                        "VICTORY_FPS_CAP / XIAOHU_FPS_CAP: expected 10..=1000 (or 0/off); ignored"
+                    );
+                }
                 0
             }
         }
@@ -152,10 +188,21 @@ pub fn fps_cap() -> Option<f64> {
     fps_cap_interval().map(|d| 1e9 / d.as_nanos() as f64)
 }
 
-/// Updates the runtime FPS cap (`None` or `<= 0.0` disables the cap).
+/// Updates the runtime FPS cap (`None`, `<= 0.0`, or `< 10.0` disables the cap).
 pub fn set_fps_cap(fps: Option<f64>) {
+    if let Some(v) = fps
+        && v.is_finite()
+        && v > 0.0
+        && v < MIN_FPS_CAP
+    {
+        tracing::warn!(
+            fps = v,
+            min_fps = MIN_FPS_CAP,
+            "set_fps_cap refused: absurdly low FPS cap (<10 fps); leaving uncapped"
+        );
+    }
     let ns = fps
-        .filter(|v| v.is_finite() && (1.0..=1000.0).contains(v))
+        .filter(|v| v.is_finite() && (MIN_FPS_CAP..=1000.0).contains(v))
         .map_or(0, |v| (1e9 / v).round() as u64);
     FPS_CAP_NS.store(ns, Ordering::Relaxed);
 }
@@ -299,13 +346,6 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-/// The clock's interval now (a sixtieth before the title set one).
-fn clock_interval() -> Duration {
-    clock()
-        .as_ref()
-        .map_or_else(|| effective_interval(SIXTIETH), |c| c.interval)
-}
-
 /// Device method: events are scheduled at every tick.
 pub(crate) extern "system" fn schedule(
     _: This,
@@ -333,7 +373,7 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration) {
+fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -343,16 +383,18 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     if c.interval.is_zero() {
         // No wait: every wait ends at once, on a tick of its own.
         let tick = last(kind).load(Ordering::Relaxed) + 1;
-        return (tick, Duration::ZERO);
+        return (tick, Duration::ZERO, Duration::ZERO);
     }
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
+    let interval = c.interval;
+    let interval_ns = interval.as_nanos().max(1);
     let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval;
+        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+    let at = u128::from(tick - c.first) * interval_ns;
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+        interval,
     )
 }
 
@@ -371,10 +413,10 @@ pub(crate) extern "system" fn wait(
     xiaohu_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -1351,6 +1393,9 @@ mod tests {
 
         assert_eq!(parse_fps_cap("60"), Some(Duration::from_nanos(16_666_667)));
         assert_eq!(parse_fps_cap("120"), Some(Duration::from_nanos(8_333_333)));
+        assert_eq!(parse_fps_cap("10"), Some(Duration::from_nanos(100_000_000)));
+        assert_eq!(parse_fps_cap("9.9"), None);
+        assert_eq!(parse_fps_cap("3"), None);
         assert_eq!(parse_fps_cap("0"), None);
         assert_eq!(parse_fps_cap("-60"), None);
         assert_eq!(parse_fps_cap("2000"), None);

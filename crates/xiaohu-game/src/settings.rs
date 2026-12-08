@@ -33,6 +33,9 @@ pub enum Target {
     /// The driver's low latency mode (`xiaohu_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Radeon Anti-Lag 2 DX12 low latency mode (`xiaohu_gpu::antilag2`):
+    /// 0 off (default), 1 on.
+    AntiLag2,
     /// What answers the title's upscaler (`xiaohu_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -76,6 +79,7 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Reflex => Some("on"),
+            Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -92,6 +96,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -258,6 +263,7 @@ pub const SETTINGS: &[Setting] = &[
             c("es", 7.0),
             c("pt-BR", 8.0),
             c("ru", 9.0),
+            c("it", 10.0),
         ],
         when: When::Now,
         env: Some("XIAOHU_LANGUAGE"),
@@ -401,6 +407,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("XIAOHU_REFLEX"),
+    },
+    Setting {
+        key: "antilag2",
+        page: Page::Picture,
+        label: "Radeon Anti-Lag 2",
+        about: "AMD driver-paced low latency mode that delays each game tick until the card can take the frame, reducing input lag (including with FSR frame generation). AMD Radeon DX12 cards (Adrenalin 24.7.1+).",
+        target: Target::AntiLag2,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("XIAOHU_ANTILAG2"),
     },
     Setting {
         key: "texture_detail",

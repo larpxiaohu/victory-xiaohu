@@ -142,6 +142,10 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Placed in a reused (non-fresh) pooled card heap block: bytes beyond
+    /// `len` up to the 64 KiB host buffer width (and the whole buffer on
+    /// staging OOM) must be zeroed on the copy queue on first upload.
+    needs_zero: bool,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -327,13 +331,44 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+fn card_most_for_profile(total_phys: u64, vram_budget: Option<u64>, card12: bool) -> u64 {
+    const LOW_CARD_MOST: u64 = 384 << 20;
+    let base = card_most_for(total_phys, vram_budget);
+    if card12 { base.min(LOW_CARD_MOST) } else { base }
+}
+
+/// Optional environment override (`XIAOHU_CARD_COPIES_MB` /
+/// `VICTORY_CARD_COPIES_MB`, in MiB) for the card-side buffer copies cap.
+fn card_most_override() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let mb = std::env::var("XIAOHU_CARD_COPIES_MB")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_CARD_COPIES_MB")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .and_then(|v| v.trim().parse::<u64>().ok())?;
+        let bytes = mb.min(4_096) << 20;
+        tracing::info!(
+            "shadow: card-side buffer copy cap {} MiB (XIAOHU_CARD_COPIES_MB / VICTORY_CARD_COPIES_MB)",
+            bytes >> 20
+        );
+        Some(bytes)
+    })
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
     let vram_budget = crate::cardmem::figures().map(|f| f.budget);
-    let (least, most) = (CARD_LEAST, card_most_for(total_physical_ram(), vram_budget));
+    let most = card_most_override()
+        .unwrap_or_else(|| card_most_for_profile(total_physical_ram(), vram_budget, crate::cardmem::card12_profile()));
+    let least = CARD_LEAST;
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -388,16 +423,22 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 
-/// Optional environment override (`VICTORY_WINDOWS_BAR_MB`, in MiB) for the
-/// mapped-window BAR cap.
+/// Optional environment override (`VICTORY_WINDOWS_BAR_MB` /
+/// `XIAOHU_WINDOWS_BAR_MB`, in MiB) for the mapped-window BAR cap.
 fn window_mapped_override() -> Option<u64> {
     static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
         let mb = std::env::var("VICTORY_WINDOWS_BAR_MB")
             .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("XIAOHU_WINDOWS_BAR_MB")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
             .and_then(|v| v.trim().parse::<u64>().ok())?;
         let bytes = mb.min(16_384) << 20;
-        tracing::info!("shadow: mapped window cap {} MiB (VICTORY_WINDOWS_BAR_MB)", bytes >> 20);
+        tracing::info!("shadow: mapped window cap {} MiB (VICTORY_WINDOWS_BAR_MB / XIAOHU_WINDOWS_BAR_MB)", bytes >> 20);
         Some(bytes)
     })
 }
@@ -416,9 +457,18 @@ fn window_mapped_most_for(budget: Option<u64>) -> u64 {
     }
 }
 
+fn window_mapped_most_for_profile(budget: Option<u64>, card12: bool) -> u64 {
+    let base = window_mapped_most_for(budget);
+    if card12 { base.min(256 << 20) } else { base }
+}
+
 fn window_mapped_most() -> u64 {
-    window_mapped_override()
-        .unwrap_or_else(|| window_mapped_most_for(crate::cardmem::figures().map(|f| f.budget)))
+    window_mapped_override().unwrap_or_else(|| {
+        window_mapped_most_for_profile(
+            crate::cardmem::figures().map(|f| f.budget),
+            crate::cardmem::card12_profile(),
+        )
+    })
 }
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
@@ -2217,7 +2267,7 @@ impl Shadow {
             window: false,
             mapped: false,
             owned: false,
-            skip_taken: false,
+            skip_taken: true,
             taken: false,
             pieces: false,
             fed: false,
@@ -2226,6 +2276,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            needs_zero: false,
         }
     }
 
@@ -2463,20 +2514,31 @@ impl Shadow {
         let host = host()?;
         // Placed in a pooled card heap (up to 32 MiB) so streaming bursts of
         // buffer objects avoid per-buffer CreateCommittedResource kernel stalls.
-        // Upload::First writes all `len` bytes and zeroes the up-to-255-byte
-        // alignment tail before any shader reads the copy.
-        let buffer = if crate::perf_flags::opt_uploaded_copy_pooled() {
-            crate::heaps::buffer(
+        // Fresh heap slices are already zeroed by D3D12; reused slices zero the
+        // exposed tail [len, size) (or all of [0, size) on staging OOM) on the
+        // copy queue via `Host::zero_card_buffer` before any shader reads them.
+        let zero_on = crate::perf_flags::opt_pooled_copy_zero();
+        let (buffer, needs_zero) = if crate::perf_flags::opt_uploaded_copy_pooled() {
+            match crate::heaps::buffer_tracked(
                 &host.device,
                 crate::heaps::Kind::Card,
                 crate::hostmem::Pool::Copies,
                 size,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            )
-            .or_else(|| host.uav_buffer(crate::hostmem::Pool::Copies, size))?
+            ) {
+                Some((buffer, fresh)) => {
+                    if !fresh && zero_on && host.zero_card_buffer().is_none() {
+                        drop(buffer);
+                        (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, false)
+                    } else {
+                        (buffer, !fresh && zero_on)
+                    }
+                }
+                None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, false),
+            }
         } else {
-            host.uav_buffer(crate::hostmem::Pool::Copies, size)?
+            (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, false)
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2485,6 +2547,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.needs_zero = needs_zero;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3778,6 +3841,42 @@ impl BufferIndex {
         let until = self.keys.get(below).map_or(u64::MAX, |k| k.0);
         Some((self.keys[idx], from.max(passed), until))
     }
+
+    /// All keys `(k_start, k_res)` with `k_start < end` and `entry.end > start`,
+    /// visiting only subtrees whose maximum `end` exceeds `start`.
+    fn overlapping(&self, start: u64, end: u64) -> Vec<(u64, usize)> {
+        let below = self.keys.partition_point(|key| *key < (end, 0));
+        let mut out = Vec::new();
+        if below == 0 {
+            return out;
+        }
+        self.collect_overlapping(1, 0, self.size, below, start, &mut out);
+        out
+    }
+
+    fn collect_overlapping(
+        &self,
+        node: usize,
+        lo: usize,
+        hi: usize,
+        below: usize,
+        start: u64,
+        out: &mut Vec<(u64, usize)>,
+    ) {
+        if lo >= below || self.ends[node] <= start {
+            return;
+        }
+        if node >= self.size {
+            let idx = node - self.size;
+            if idx < self.keys.len() {
+                out.push(self.keys[idx]);
+            }
+            return;
+        }
+        let mid = lo + (hi - lo) / 2;
+        self.collect_overlapping(2 * node, lo, mid, below, start, out);
+        self.collect_overlapping(2 * node + 1, mid, hi, below, start, out);
+    }
 }
 
 struct Buffers {
@@ -3795,6 +3894,19 @@ impl Buffers {
 
     fn index(&self) -> &BufferIndex {
         self.index.get_or_init(|| BufferIndex::of(&self.map))
+    }
+
+    /// All keys whose `[k.0, e.end)` overlaps `[start, end)`: O(k log n) via
+    /// [`BufferIndex`] when already built, otherwise an exact scan of `..(end, 0)`.
+    fn overlapping(&self, start: u64, end: u64) -> Vec<(u64, usize)> {
+        if let Some(idx) = self.index.get() {
+            return idx.overlapping(start, end);
+        }
+        self.map
+            .range(..(end, 0))
+            .filter(|(_, e)| e.end > start)
+            .map(|(k, _)| *k)
+            .collect()
     }
 
     fn invalidate(&mut self) {
@@ -4044,11 +4156,9 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         }
         if take.is_some() || uploaded {
             let over: Vec<(u64, usize)> = map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .filter(|(k, e)| e.end > start && (k.1 != resource || uploaded))
-                .map(|(k, _)| *k)
+                .overlapping(start, end)
+                .into_iter()
+                .filter(|k| k.1 != resource || uploaded)
                 .collect();
             for key in over {
                 let gone = map.remove(&key);
@@ -4069,6 +4179,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         };
         if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
             told = told.max(old.end);
+            stale.extend(old.shadow);
         }
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
@@ -4079,14 +4190,38 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         crate::host::retire(shadow);
     }
     if take.is_some() {
-        let windows = {
-            let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-            loose.range((start.saturating_sub(WINDOW), 0)..(end, 0)).filter(|(k, _)| k.0 + k.1 > start).count()
+        let evicted: Vec<Arc<Shadow>> = {
+            let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            take_overlapping_windows(&mut loose, start, end, |s| s.owned)
+                .into_iter()
+                .map(|((w_start, w_len), shadow)| {
+                    crate::descriptor::stage::changed(w_start, w_start.saturating_add(w_len));
+                    shadow
+                })
+                .collect()
         };
-        for _ in 0..windows {
-            crate::regions::refused(crate::regions::Refused::WindowBefore, start as usize, len as usize);
+        for shadow in evicted {
+            crate::host::retire(shadow);
         }
     }
+}
+
+/// Removes and returns all loose-window entries `(w_start, w_len)` whose
+/// range overlaps `[start, end)` unless `keep(value)` is true.
+fn take_overlapping_windows<T>(
+    loose: &mut BTreeMap<(u64, u64), T>,
+    start: u64,
+    end: u64,
+    keep: impl Fn(&T) -> bool,
+) -> Vec<((u64, u64), T)> {
+    let keys: Vec<(u64, u64)> = loose
+        .range(..(end, 0))
+        .filter(|(k, v)| !keep(v) && k.0.saturating_add(k.1) > start)
+        .map(|(k, _)| *k)
+        .collect();
+    keys.into_iter()
+        .filter_map(|k| loose.remove(&k).map(|v| (k, v)))
+        .collect()
 }
 
 /// The buffer object `object` (`crate::bufobj`) is released, or another
@@ -4230,12 +4365,15 @@ pub(crate) enum Upload {
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
 /// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// submission's lists, and (when `zero_len > 0`) zeroes
+/// `[zero_at, zero_at + zero_len)` on the card from `Host::zero_card_buffer`.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
-    pub(crate) upload: ID3D12Resource,
+    pub(crate) upload: Option<ID3D12Resource>,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    pub(crate) zero_at: u64,
+    pub(crate) zero_len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -4244,7 +4382,7 @@ pub(crate) struct OwnedSend {
 impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
-        self.arena.is_none()
+        self.arena.is_none() && self.upload.is_some()
     }
 }
 
@@ -4317,6 +4455,14 @@ fn first_sends(
     Ok((sends, piece))
 }
 
+/// Acquires [`OWNED_SENDS`] under the table's write lock for a zero-only send
+/// when staging memory could not be allocated for a reused pooled copy.
+fn first_zero_sends() -> std::sync::MutexGuard<'static, Sends> {
+    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    OWNED_WAITING.store(true, Ordering::Release);
+    sends
+}
+
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
@@ -4364,29 +4510,31 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
-/// Bytes uploaded on a copy's first upload: for placed buffer-object copies,
-/// round up to 256 bytes (clamped to the 64 KiB host buffer size) so 16-byte
-/// padded vertex/index views and 256-byte CBVs read zeroes past `len`.
-fn first_upload_len_for(len: u64, uploaded: bool, pooled: bool) -> u64 {
-    if uploaded && pooled {
-        let size = len.next_multiple_of(1 << 16);
-        len.next_multiple_of(256).min(size)
-    } else {
-        len
+/// Byte range `(zero_at, zero_len)` of a copy that must be zero-filled on the
+/// card during its first upload:
+/// - When `!needs_zero` (committed buffer, fresh never-allocated heap block, or
+///   `XIAOHU_POOLED_COPY_ZERO=0`): `(0, 0)`.
+/// - When `needs_zero && uploaded`: the full exposed tail `[len, host_width)`
+///   past the uploaded title bytes, up to the 64 KiB host buffer width
+///   (`(0, 0)` if `len` is already 64 KiB-aligned).
+/// - When `needs_zero && !uploaded` (staging OOM): the entire exposed buffer
+///   `[0, host_width)`.
+pub(crate) fn first_zero_range_for(len: u64, needs_zero: bool, uploaded: bool) -> (u64, u64) {
+    if !needs_zero {
+        return (0, 0);
     }
-}
-
-fn first_upload_len(shadow: &Shadow) -> u64 {
-    first_upload_len_for(
-        shadow.len,
-        shadow.uploaded.is_some(),
-        crate::perf_flags::opt_uploaded_copy_pooled(),
-    )
+    let host_width = len.next_multiple_of(1 << 16).max(1);
+    if uploaded {
+        let tail = host_width.saturating_sub(len);
+        if tail > 0 { (len, tail) } else { (0, 0) }
+    } else {
+        (0, host_width)
+    }
 }
 
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least, or `first_upload_len(shadow)` for `Upload::First`).
+/// `shadow.len` bytes at least).
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
@@ -4394,15 +4542,14 @@ fn owned_upload_held(
     why: Upload,
 ) {
     let copy_len = shadow.len;
-    let send_len = if matches!(why, Upload::First) {
-        first_upload_len(shadow)
+    let (zero_at, zero_len) = if matches!(why, Upload::First) {
+        first_zero_range_for(copy_len, shadow.needs_zero, true)
     } else {
-        copy_len
+        (0, 0)
     };
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `send_len` bytes at least.
-    let all = unsafe { std::slice::from_raw_parts_mut(data, send_len as usize) };
-    let (into, tail) = all.split_at_mut(copy_len as usize);
+    // SAFETY: the upload memory's mapping, `copy_len` bytes at least.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, copy_len as usize) };
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4427,9 +4574,6 @@ fn owned_upload_held(
                 }
                 crate::bufobj::sent(object, why, into);
             }
-            if !tail.is_empty() {
-                tail.fill(0);
-            }
         }
         None => {
             // A readback object: what goes up is what the layer left on the
@@ -4452,8 +4596,36 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: send_len, arena });
+    sends.sends.push(OwnedSend {
+        copy: shadow.clone(),
+        upload: Some(upload),
+        offset,
+        len: copy_len,
+        zero_at,
+        zero_len,
+        arena,
+    });
     OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// Queues a card-side full zero-fill when staging memory could not be
+/// allocated for a reused pooled copy's first upload.
+fn owned_zero_held(mut sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Shadow>) {
+    let (zero_at, zero_len) = first_zero_range_for(shadow.len, shadow.needs_zero, false);
+    if zero_len > 0 {
+        sends.sends.push(OwnedSend {
+            copy: shadow.clone(),
+            upload: None,
+            offset: 0,
+            len: 0,
+            zero_at,
+            zero_len,
+            arena: None,
+        });
+        OWNED_WAITING.store(true, Ordering::Release);
+    }
+    drop(sends);
+    no_upload(shadow);
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4477,13 +4649,21 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
+/// The title released it; lists that still hold its copy keep it alive, and
+/// any copy stored in the table is retired through [`crate::host::retire`] so
+/// pooled card blocks cannot be reused while in-flight submissions may read it.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+    let gone = {
+        let mut map = buffers_mut();
+        // Another buffer or a window answers for its range from now on (told
+        // under the lock).
+        map.remove(&(start, resource)).and_then(|entry| {
+            crate::descriptor::stage::changed(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = gone {
+        crate::host::retire(shadow);
     }
 }
 
@@ -5035,10 +5215,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // buffer object: their bytes go up once, ahead of the next
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
+            enum FirstSend {
+                Upload(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece),
+                ZeroOnly(std::sync::MutexGuard<'static, Sends>),
+                None,
+            }
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(first_upload_len(&copy), &mut upload) {
-                    Ok(sends) => Some(sends),
+                match first_sends(copy.len, &mut upload) {
+                    Ok((sends, piece)) => FirstSend::Upload(sends, piece),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
                         drop(map);
@@ -5050,8 +5235,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         continue;
                     }
                 }
+            } else if first && copy.needs_zero {
+                FirstSend::ZeroOnly(first_zero_sends())
             } else {
-                None
+                FirstSend::None
             };
             if let Some(object) = &copy.uploaded {
                 object.first_use();
@@ -5069,9 +5256,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
-                None => {}
+                FirstSend::Upload(sends, piece) => owned_upload_held(sends, piece, &copy, Upload::First),
+                FirstSend::ZeroOnly(sends) => owned_zero_held(sends, &copy),
+                FirstSend::None if first => no_upload(&copy),
+                FirstSend::None => {}
             }
             if let Some(old) = old {
                 crate::host::retire(old);
@@ -5261,6 +5449,7 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 /// its own range `[address, end)`, or, for an ask without a length (a root
 /// view, which reads on to its copy's end), from its address to the
 /// window's end.
+#[cfg_attr(not(test), allow(dead_code))]
 fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (u64, u64) {
     let until = if unsized_ask { window_end } else { end };
     (address, until.max(address.saturating_add(1)) - address)
@@ -5297,22 +5486,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     };
     if let Some(shadow) = map.get(&(start, len)) {
-        // Every ask is checked here as when a window is made: a buffer
-        // taken since the window was made may lie in its reach (an ask
-        // without a length reads on to the window's end; a sized ask may
-        // start below the buffer and run into it).
-        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
-        if crate::regions::touches_taken(at as usize, bytes as usize) {
-            crate::regions::ask_reaches_taken(
-                address as usize,
-                bytes as usize,
-                start as usize,
-                len as usize,
-                std::panic::Location::caller(),
-            );
+        if !shadow.owned && crate::regions::touches_taken(start as usize, len as usize) {
+            // A buffer was taken inside this loose window before `insert`
+            // evicted it: drop it now and re-clamp outside taken memory.
+            let evicted = map.remove(&(start, len));
+            crate::descriptor::stage::changed(start, start.saturating_add(len));
+            if let Some(evicted) = evicted {
+                drop(map);
+                crate::host::retire(evicted);
+                map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        } else {
+            note(shadow);
+            return Some(shadow.clone());
         }
-        note(shadow);
-        return Some(shadow.clone());
     }
     // Memory the GPU owns: a window of its own in the card's memory, kept
     // for the run. Outside buffers there it shows bytes no buffer's copy
@@ -5328,11 +5515,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     }
     // Partly over a taken buffer (`crate::wcheap`): clamp the loose window to
     // the maximal taken-free subrange covering `[address, end)` so it neither
-    // overlaps taken memory nor logs `window_over_taken`. Only when `[address, end)`
-    // itself hits a taken buffer (cannot clamp) is the window made over it
-    // (counted at debug level) and an ask whose reach meets the taken buffer
-    // said as an error.
-    let mut over_taken = false;
+    // overlaps taken memory nor logs `window_over_taken`. When `[address, end)`
+    // itself hits a taken buffer (cannot clamp) and no registered buffer in
+    // `BUFFERS` holds it (e.g. a stale pre-reset descriptor whose memory was
+    // recycled into smaller taken buffers), refuse to create a loose window
+    // over taken memory so `LOOSE` is never poisoned and no stale title bytes
+    // are read.
     if crate::regions::touches_taken(start as usize, len as usize) {
         if let Some((clamped_start, clamped_end)) = crate::regions::clamp_outside_taken(
             address as usize,
@@ -5347,7 +5535,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
                 return Some(shadow.clone());
             }
         } else {
-            over_taken = true;
+            drop(map);
             crate::regions::window_over_taken(
                 address as usize,
                 (end - address) as usize,
@@ -5355,16 +5543,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
                 len as usize,
                 std::panic::Location::caller(),
             );
-            let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
-            if crate::regions::touches_taken(at as usize, bytes as usize) {
-                crate::regions::ask_reaches_taken(
-                    address as usize,
-                    bytes as usize,
-                    start as usize,
-                    len as usize,
-                    std::panic::Location::caller(),
-                );
-            }
+            return None;
         }
     }
     // Mapped in the card's memory, with room (`window_mapped_most`).
@@ -5389,7 +5568,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
-    shadow.skip_taken = !over_taken;
+    shadow.skip_taken = true;
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
@@ -5520,6 +5699,14 @@ mod tests {
         assert_eq!(card_most_for(32 * GIB, Some(12 * GIB)), 1024 << 20);
         assert_eq!(card_most_for(32 * GIB, Some(24 * GIB)), 1024 << 20);
         assert_eq!(card_most_for(16 * GIB, Some(12 * GIB)), 384 << 20);
+
+        // 12 GB Series X profile tightens copies to 384 MiB and BAR windows to 256 MiB without changing off-profile tiers.
+        assert_eq!(card_most_for_profile(32 * GIB, Some(11 * GIB), true), 384 << 20);
+        assert_eq!(card_most_for_profile(32 * GIB, Some(11 * GIB), false), 1024 << 20);
+        assert_eq!(card_most_for_profile(32 * GIB, Some(6 * GIB), true), 256 << 20);
+        assert_eq!(window_mapped_most_for_profile(Some(11 * GIB), true), 256 << 20);
+        assert_eq!(window_mapped_most_for_profile(Some(11 * GIB), false), 1024 << 20);
+        assert_eq!(window_mapped_most_for_profile(Some(16 * GIB), false), 1536 << 20);
 
         assert_eq!(eviction_cap_for(Some(GIB)), 128);
         assert_eq!(eviction_cap_for(Some(2 * GIB)), 32);
@@ -5809,14 +5996,22 @@ mod grid_start_tests {
     }
 
     #[test]
-    fn first_upload_len_rounds_only_pooled_uploaded_copies() {
-        use super::first_upload_len_for;
-        assert_eq!(first_upload_len_for(12, true, true), 256);
-        assert_eq!(first_upload_len_for(256, true, true), 256);
-        assert_eq!(first_upload_len_for(257, true, true), 512);
-        assert_eq!(first_upload_len_for(65536, true, true), 65536);
-        assert_eq!(first_upload_len_for(12, true, false), 12);
-        assert_eq!(first_upload_len_for(12, false, true), 12);
+    fn first_zero_range_covers_full_exposed_tail_and_staging_oom() {
+        use super::first_zero_range_for;
+        // Reused pooled copy with normal upload: zeroes full tail [len, 64 KiB-aligned size).
+        assert_eq!(first_zero_range_for(12, true, true), (12, 65536 - 12));
+        assert_eq!(first_zero_range_for(256, true, true), (256, 65536 - 256));
+        assert_eq!(first_zero_range_for(257, true, true), (257, 65536 - 257));
+        assert_eq!(first_zero_range_for(65536, true, true), (0, 0));
+        assert_eq!(first_zero_range_for(65537, true, true), (65537, 65535));
+        assert_eq!(first_zero_range_for(0, true, true), (0, 1));
+        // Reused pooled copy on staging OOM: zeroes the entire exposed host width.
+        assert_eq!(first_zero_range_for(12, true, false), (0, 65536));
+        assert_eq!(first_zero_range_for(65536, true, false), (0, 65536));
+        assert_eq!(first_zero_range_for(65537, true, false), (0, 131072));
+        // Fresh heap block, committed buffer, or XIAOHU_POOLED_COPY_ZERO=0: no zero copy needed.
+        assert_eq!(first_zero_range_for(12, false, true), (0, 0));
+        assert_eq!(first_zero_range_for(12, false, false), (0, 0));
     }
 
     #[test]
@@ -5842,5 +6037,164 @@ mod grid_start_tests {
         assert_eq!(map.index().find(0x1100, 0x1200), Some((0x1100, 2)));
         map.remove(&(0x1100, 2));
         assert_eq!(map.index().find(0x1100, 0x1200), Some((0x1000, 1)));
+    }
+
+    #[test]
+    fn buffers_overlapping_finds_stale_entries_past_256_and_matches_scan() {
+        use super::{Buffers, Entry};
+        let mk = |end| Entry { end, shadow: None, taken: false, upload: false, object: None };
+        let mut map = Buffers::new();
+        // Large stale buffer starting before 300 small intervening buffers (past old `.take(256)` cap).
+        let stale_start = 0x2_0000_0000_u64;
+        let stale_end = stale_start + (8 << 20);
+        map.insert((stale_start, 1), mk(stale_end));
+        for i in 0..300usize {
+            let s = stale_start + 0x1000 + (i as u64) * 0x2000;
+            map.insert((s, 10 + i), mk(s + 0x1000));
+        }
+        let taken_start = stale_start + 0x1000 + 300 * 0x2000 + 0x1000;
+        let taken_end = taken_start + 0x8000;
+
+        // Without built index: must still find the stale outer entry.
+        assert_eq!(map.overlapping(taken_start, taken_end), vec![(stale_start, 1)]);
+        // With built BufferIndex: must produce the exact same result.
+        let _ = map.index();
+        assert_eq!(map.overlapping(taken_start, taken_end), vec![(stale_start, 1)]);
+
+        // Fuzz against brute-force scan across overlapping & disjoint intervals.
+        let mut seed = 0x517c_c1b7_2722_0a95_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut state = Buffers::new();
+        let base = 0x7c00_0000_0000_u64;
+        for i in 0..120usize {
+            let s = base + (next() % 512) * 0x100;
+            let len = match next() % 6 {
+                0 => 64 << 10,
+                1 => 8 << 10,
+                _ => 0x100 + (next() % 8) * 0x100,
+            };
+            state.insert((s, 1 + i), mk(s + len));
+        }
+        for use_index in [false, true] {
+            if use_index {
+                let _ = state.index();
+            }
+            for _ in 0..100 {
+                let s = base + (next() % 512) * 0x100;
+                let e = s + 0x100 + (next() % 32) * 0x100;
+                let mut got = state.overlapping(s, e);
+                got.sort_unstable();
+                let want: Vec<(u64, usize)> = state
+                    .map
+                    .iter()
+                    .filter(|(k, entry)| k.0 < e && entry.end > s)
+                    .map(|(k, _)| *k)
+                    .collect();
+                assert_eq!(got, want, "use_index={use_index} range={s:#x}..{e:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn taken_buffer_evicts_overlapping_loose_windows_and_notifies_stage() {
+        use std::collections::BTreeMap;
+        use super::{WINDOW, take_overlapping_windows};
+
+        // Isolated address space: 4 MiB loose window, 8 MiB multi-WINDOW loose window,
+        // an owned pool window (must stay), and a disjoint loose window (must stay).
+        let base = 0x7b00_0000_0000_u64;
+        let w4 = (base, WINDOW);
+        let w8 = (base + WINDOW, 2 * WINDOW);
+        let owned_win = (base + 3 * WINDOW, WINDOW);
+        let disjoint = (base + 5 * WINDOW, WINDOW);
+
+        let mut loose: BTreeMap<(u64, u64), bool> = BTreeMap::new(); // value = owned
+        loose.insert(w4, false);
+        loose.insert(w8, false);
+        loose.insert(owned_win, true);
+        loose.insert(disjoint, false);
+
+        // Newly taken buffer sits in the second half of `w8` (more than 1 WINDOW past `w8.0`),
+        // proving we do not miss multi-WINDOW entries with `start - WINDOW`.
+        let taken_start = w8.0 + WINDOW + 0x10_0000;
+        let taken_end = taken_start + 0x1_0000;
+
+        let seq_before = crate::descriptor::stage::seq();
+        let evicted = take_overlapping_windows(&mut loose, taken_start, taken_end, |&owned| owned);
+        for &((w_start, w_len), _) in &evicted {
+            crate::descriptor::stage::changed(w_start, w_start + w_len);
+        }
+        let seq_after = crate::descriptor::stage::seq();
+
+        assert_eq!(evicted, vec![(w8, false)]);
+        assert!(!loose.contains_key(&w8));
+        assert!(loose.contains_key(&w4));
+        assert!(loose.contains_key(&owned_win));
+        assert!(loose.contains_key(&disjoint));
+
+        let changes = crate::descriptor::stage::changes_in(seq_before, seq_after)
+            .expect("stage change log kept evicted window");
+        assert!(changes.contains(&(w8.0, w8.0 + w8.1)));
+
+        // An owned window overlapping a range is never evicted.
+        let kept = take_overlapping_windows(&mut loose, owned_win.0, owned_win.0 + 0x1000, |&owned| owned);
+        assert!(kept.is_empty());
+        assert!(loose.contains_key(&owned_win));
+    }
+
+    #[test]
+    fn taken_buffer_over_loose_window_evicts_and_refuses_stale_loose_read() {
+        use super::{Buffers, Entry, WINDOW, holding, insert, loose};
+        use crate::regions::{WINDOW_READS_TAKEN, take, untake};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Unique high VA range isolated from other tests.
+        let base = 0x7a00_0000_0000_u64;
+        let taken_start = base + 0x5_1f00;
+        let taken_len = 0x79e0_u64;
+        let stale_start = base + 0x3_e000;
+        let stale_len = 188_416_u64;
+
+        // 1. Take the buffer in `regions` and register it in `BUFFERS` via `insert`.
+        assert!(take(taken_start as usize, taken_len as usize));
+        let seq_before = crate::descriptor::stage::seq();
+        insert(0xDEAD_BEEF, taken_start, taken_len, super::Registered::Taken(false));
+        let seq_after = crate::descriptor::stage::seq();
+
+        // Views over the taken range are told changed so they re-resolve.
+        let changes = crate::descriptor::stage::changes_in(seq_before, seq_after)
+            .expect("stage change log recorded taken buffer");
+        assert!(changes.iter().any(|&(s, e)| s <= taken_start && e >= taken_start + taken_len));
+
+        // 2. An ask inside the newly taken buffer resolves to the taken buffer in `BUFFERS`.
+        {
+            let map = super::buffers();
+            assert_eq!(holding(&map, taken_start, taken_start + taken_len), Some((taken_start, 0xDEAD_BEEF)));
+        }
+
+        // 3. A stale pre-reset ask spanning into the newly taken buffer misses `BUFFERS`
+        //    and calls `loose`: it must return `None`, NOT create a loose window over the
+        //    taken buffer, and NOT increment `WINDOW_READS_TAKEN` (0 stale-read ERRORs).
+        let reads_before = WINDOW_READS_TAKEN.load(Relaxed);
+        assert!(loose(stale_start, stale_start + stale_len, false).is_none());
+        assert_eq!(WINDOW_READS_TAKEN.load(Relaxed), reads_before);
+        {
+            let map = super::LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !map.range(..(taken_start + taken_len, 0))
+                    .any(|(k, _)| k.0 + k.1 > taken_start),
+                "no loose window may overlap a taken buffer"
+            );
+        }
+
+        // Cleanup global state for test isolation.
+        assert!(super::let_go_taken(taken_start));
+        assert!(untake(taken_start as usize));
+        let _ = (WINDOW, Buffers::new, Entry { end: 0, shadow: None, taken: false, upload: false, object: None });
     }
 }

@@ -9,6 +9,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+#[path = "build_support/shader_sources.rs"]
+mod shader_sources;
+use shader_sources::source_files;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -129,6 +133,10 @@ fn compile(
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
+/// near 260 MB on the largest (3 MiB) source and near 110 MB on
+/// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
+/// driver's compiler at runtime, not dxc.)
 fn parallel_jobs() -> usize {
     if let Ok(val) = std::env::var("XIAOHU_DXC_JOBS").or_else(|_| std::env::var("VICTORY_DXC_JOBS"))
         && let Ok(n) = val.trim().parse::<usize>()
@@ -142,28 +150,35 @@ fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
+    let nvidia_small_sources = sources.join("nvidia-small");
     let out = repo.join("target").join("shader-replace");
     let nvidia_od_out = out.join("nvidia-od");
+    let nvidia_small_out = out.join("nvidia-small");
     let wide_out = out.join("heap-2097152");
     let wide_nvidia_od_out = wide_out.join("nvidia-od");
+    let wide_nvidia_small_out = wide_out.join("nvidia-small");
     println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed={}", nvidia_small_sources.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-changed={}", nvidia_od_out.display());
+    println!("cargo:rerun-if-changed={}", nvidia_small_out.display());
     println!("cargo:rerun-if-changed={}", wide_out.display());
     println!("cargo:rerun-if-changed={}", wide_nvidia_od_out.display());
+    println!("cargo:rerun-if-changed={}", wide_nvidia_small_out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=XIAOHU_DXC_JOBS");
     println!("cargo:rerun-if-env-changed=VICTORY_DXC_JOBS");
-    let Ok(entries) = std::fs::read_dir(&sources) else {
-        return;
-    };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut files = source_files(&sources).unwrap_or_else(|e| {
+        panic!(
+            "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
+        )
+    });
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, &'static str, Option<u32>)> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, &'static str, Option<u32>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) = (
             path.file_stem().and_then(|s| s.to_str()),
@@ -210,45 +225,77 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, opt_flag, heap_size));
+            jobs.push((path.clone(), to, profile, opt_flag, heap_size));
+        }
+    }
+    // Optional reduced-size `-O3` sidecars in `shaders/replace/nvidia-small/`
+    // -> `target/shader-replace/nvidia-small/<name>.dxil` (and wide heap variant).
+    if let Ok(small_entries) = std::fs::read_dir(&nvidia_small_sources) {
+        let mut small_files: Vec<PathBuf> = small_entries.flatten().map(|e| e.path()).collect();
+        small_files.sort();
+        for path in small_files {
+            let (Some(name), Some(kind)) = (
+                path.file_stem().and_then(|s| s.to_str()),
+                path.extension().and_then(|e| e.to_str()),
+            ) else {
+                continue;
+            };
+            if kind != "hlsl" {
+                continue;
+            }
+            let Some(profile) = profile(name) else {
+                failed.push(format!(
+                    "{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.hlsl",
+                    path.display()
+                ));
+                continue;
+            };
+            let from = modified(&path);
+            let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let uses_layout = source
+                .lines()
+                .any(|line| matches!(line.trim(), "#include \"../view_heap_layout.hlsli\"" | "#include \"view_heap_layout.hlsli\""));
+            let mut variants: Vec<(PathBuf, &'static str, Option<u32>)> =
+                vec![(nvidia_small_out.clone(), "-O3", uses_layout.then_some(1_000_000))];
+            if uses_layout {
+                variants.push((wide_nvidia_small_out.clone(), "-O3", Some(2_097_152)));
+            }
+            for (dir, opt_flag, heap_size) in variants {
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let to = dir.join(format!("{name}.dxil"));
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                jobs.push((path.clone(), to, profile, opt_flag, heap_size));
+            }
         }
     }
     if !jobs.is_empty() {
         let compiler = dxc();
-        // Keep large compute shaders (e.g. >150 KiB such as 191ecaed66eea3b1)
-        // serialized so peak compiler RAM never stacks across parallel workers (#249).
-        const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
-        let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
-            .into_iter()
-            .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-        for (from, to, profile, opt_flag, heap_size) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, opt_flag, heap_size) {
-                failed.push(e);
-            }
-        }
-        if !parallel_jobs_list.is_empty() {
-            let workers = parallel_jobs().min(parallel_jobs_list.len());
-            let next = AtomicUsize::new(0);
-            let compile_failed = Mutex::new(Vec::new());
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, opt_flag, heap_size)) = parallel_jobs_list.get(index) else {
-                                break;
-                            };
-                            if let Err(e) = compile(&compiler, from, to, profile, opt_flag, heap_size) {
-                                compile_failed.lock().unwrap().push((index, e));
-                            }
+        // Every job runs in the pool (see `parallel_jobs`), largest first, so
+        // the longest compiles never start last and run alone.
+        jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
+        let workers = parallel_jobs().min(jobs.len());
+        let next = AtomicUsize::new(0);
+        let compile_failed = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((from, to, profile, opt_flag, heap_size)) = jobs.get(index) else {
+                            break;
+                        };
+                        if let Err(e) = compile(&compiler, from, to, profile, opt_flag, *heap_size) {
+                            compile_failed.lock().unwrap().push((index, e));
                         }
-                    });
-                }
-            });
-            let mut compile_failed = compile_failed.into_inner().unwrap();
-            compile_failed.sort_by_key(|(index, _)| *index);
-            failed.extend(compile_failed.into_iter().map(|(_, e)| e));
-        }
+                    }
+                });
+            }
+        });
+        let mut compile_failed = compile_failed.into_inner().unwrap();
+        compile_failed.sort_by_key(|(index, _)| *index);
+        failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
 
     assert!(

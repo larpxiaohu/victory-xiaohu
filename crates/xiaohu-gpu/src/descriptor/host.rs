@@ -129,6 +129,8 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// Lock-free hint that `changed` is non-empty.
+    has_changed: std::sync::atomic::AtomicBool,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -394,6 +396,7 @@ pub(crate) fn probe_view_limit() {
              slots and {STAGED} staged views follow"
         );
         xiaohu_shader::emit::set_view_title_limit(end);
+        crate::pipeline::host::log_pipeline_trace_startup(host, views);
     });
 }
 
@@ -692,6 +695,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
+            has_changed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1449,12 +1453,36 @@ impl HostHeap {
     pub(crate) fn buffer_slot_count(&self) -> usize {
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
+}
 
+/// Monotonic epoch bumped whenever any view heap adds a changed buffer slot
+/// (starts at 1 so a default-initialized `0` epoch never matches).
+static BUFFER_CHANGES_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Current global buffer-view change epoch across all host view heaps.
+#[inline]
+pub(crate) fn buffer_changes_epoch() -> u64 {
+    BUFFER_CHANGES_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+impl HostHeap {
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_changed.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut *changed).into_iter().collect()
+    }
+
+    /// Lock-free check whether any buffer view slot has changed since the last
+    /// [`HostHeap::buffer_changes`] call.
+    pub(crate) fn has_buffer_changes(&self) -> bool {
+        self.has_changed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Count of pending changed buffer view slots (diagnostics).
+    pub(crate) fn buffer_changes_len(&self) -> usize {
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Whether title slot `index` is among those the next
@@ -1474,7 +1502,10 @@ impl HostHeap {
         FREED_SLOTS[0].fetch_add(1, Relaxed);
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+            changed.insert(index);
+            self.has_changed.store(true, std::sync::atomic::Ordering::Release);
+            BUFFER_CHANGES_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1559,10 +1590,10 @@ impl HostHeap {
         };
         drop(buffers);
         if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+            let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+            changed.insert(index);
+            self.has_changed.store(true, std::sync::atomic::Ordering::Release);
+            BUFFER_CHANGES_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1648,7 +1679,9 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let kept = if !self.sampler && sampler_in_views(view, "a slot held by a list") {
+        // A sampler's record in a view heap is never made (`sampler_in_views`):
+        // the null-view path below covers it.
+        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
             None
         } else {
             make(view, self.cpu(index))
@@ -2494,6 +2527,14 @@ macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
+    }};
+}
+
+/// [`once!`] at debug level: what is expected and harmless.
+macro_rules! once_debug {
+    ($($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::debug!($($arg)*));
     }};
 }
 
@@ -3424,6 +3465,20 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    if count == 0 {
+        // The title's view has no elements: it reads zeros and drops writes,
+        // as the host's null view does. Not a refusal.
+        left_null(w::NO_ELEMENTS, false, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        once_debug!(
+            format = desc.Format.0,
+            first,
+            raw,
+            width,
+            "buffer view: the title's view has no elements, left null"
+        );
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
@@ -3559,6 +3614,20 @@ fn buffer_uav_on(
         // (Left out at first: every structured unordered access view was then
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    }
+    if count == 0 {
+        // The title's view has no elements: it reads zeros and drops writes,
+        // as the host's null view does. Not a refusal.
+        left_null(w::NO_ELEMENTS, true, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        once_debug!(
+            format = desc.Format.0,
+            first,
+            raw,
+            width,
+            "unordered buffer view: the title's view has no elements, left null"
+        );
+        return None;
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4066,16 +4135,13 @@ fn constant_view_desc(address: u64, size: u32, gpu: u64) -> D3D12_CONSTANT_BUFFE
     }
 }
 
-/// Makes the host descriptor for `view` at `at`: the host resource it
-/// views, and for a raw buffer view the bytes by which it begins before
-/// the title's view (`raw_window`; 0 for any other view), which the slot's
-/// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
-/// or `None` if it cannot.
-/// Guards CBV/SRV/UAV view heaps against stray sampler records left in reused
-/// frame-allocator memory when `XIAOHU_AMD_SAMPLER_GUARD` is active (default ON
-/// on AMD, OFF on NVIDIA/Intel): calling `CreateSampler` into a view heap
-/// corrupts `amdxc64.dll`'s descriptor pointers. Returns `true` when the caller
-/// should emit a null view instead.
+/// A sampler's record in a heap of views: the title's view heap lies in
+/// its frame allocator memory, so a slot can hold a sampler record left
+/// from earlier use. D3D12 allows `CreateSampler` only in a sampler heap;
+/// on AMD (RX 9070 XT) it writes over a CPU descriptor entry in a
+/// GPU-invisible heap, and the later copy faults. A sampler is never read
+/// through a view-heap slot, so give a null view there instead (default ON
+/// everywhere; explicit `XIAOHU_AMD_SAMPLER_GUARD=0` disables).
 fn sampler_in_views(view: &View, place: &'static str) -> bool {
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         return false;
@@ -4086,14 +4152,16 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if seen <= 16 || seen.is_power_of_two() {
-        tracing::warn!(
-            seen,
-            place,
-            "AMD sampler guard: stray sampler record in a view heap replaced with a null view"
-        );
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
     }
     true
 }
+
+/// Makes the host descriptor for `view` at `at`: the host resource it
+/// views, and for a raw buffer view the bytes by which it begins before
+/// the title's view (`raw_window`; 0 for any other view), which the slot's
+/// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
+/// or `None` if it cannot.
 
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateDescriptorView);
@@ -5449,6 +5517,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
+        // World-entry raw unordered view: 0 elements, well inside its host copy.
+        let (first, count) = (10891968, 0);
+        assert_eq!(raw_window(0, first, count, 4), Some((first, 0, 0)));
+        assert_eq!(elements_inside(first, count, 4, 182452224), 0);
+        assert_eq!(
+            refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, 182452224),
+            buffer_null::NO_ELEMENTS
+        );
+        // Clipping to the copy never makes a view empty: one past the end
+        // keeps the title's count (and is refused as past the end).
+        assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
+        assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    #[test]
     fn zero_size_or_zero_address_cbv_is_null() {
         let zero_size = constant_view_desc(0x1000_0000, 0, 0x2000_0000);
         assert_eq!(zero_size.BufferLocation, 0);
@@ -5956,6 +6040,32 @@ mod tests {
     fn the_host_takes_every_null_view_description() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::core::Interface;
+        // Turning the debug layer on removes every device the process has
+        // made already, the host's that the other hardware tests share among
+        // them, and every later one then fails to make a device (0x887A0007).
+        // So this runs in a process of its own.
+        const CHILD: &str = "XIAOHU_TEST_DEBUG_LAYER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args([
+                        "--exact",
+                        "descriptor::host::tests::the_host_takes_every_null_view_description",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("the test binary started again");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
         // SAFETY: plain D3D12 calls on objects made here; slot 0 of the heap.
         unsafe {
             let mut debug: Option<ID3D12Debug> = None;
@@ -6525,5 +6635,53 @@ mod tests {
         assert!(note_buffer_should_change(true, By::Drain, 0, true, false));
         assert!(note_buffer_should_change(true, By::Write, 42, false, true));
         assert!(!note_buffer_should_change(true, By::Write, 42, false, false));
+    }
+
+    /// Only a sampler's records are taken for one in a heap of views.
+    #[test]
+    fn only_sampler_records_are_samplers_in_a_heap_of_views() {
+        assert!(sampler_in_views(&View::Sampler([0; 13]), "test"));
+        assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "test"));
+        assert!(!sampler_in_views(&View::Constant(0, 256), "test"));
+        assert!(!sampler_in_views(&View::Shader(0, None), "test"));
+        assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
+    }
+
+    /// A sampler's record at a slot of a heap of views, through both ways a
+    /// slot is made (`make_held`, a list's single slot; `make_from`, a title
+    /// slot mirrored, by each of its callers): no sampler is made there and
+    /// the slot gets a null view, which the debug layer says nothing of.
+    /// (A `CreateSampler` at a view slot ends this process on an RX 9070 XT,
+    /// debug layer on: the fault this guards against.) Run alone: the host is
+    /// made with the debug layer on.
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
+    fn a_sampler_record_in_a_heap_of_views_makes_no_sampler() {
+        // SAFETY: set before the host is made, on the one test thread that uses it.
+        unsafe { std::env::set_var("XIAOHU_D3D12_DEBUG", "1") };
+        let host = host().expect("a D3D12 host");
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        let _ = host.log_messages();
+        for (index, view) in [(1, View::Sampler([0; 13])), (2, View::ConsoleSampler([0; 27]))] {
+            assert!(heap.make_held(index, &view).is_none());
+            assert_eq!(host.log_messages(), None, "make_held of {view:?}");
+            let mut record = [0u32; 8];
+            let handle = record.as_mut_ptr() as u64;
+            assert!(super::super::write_record(handle, view.clone()));
+            for by in [By::Write, By::Draw, By::Drain] {
+                // (It gives the record's view, whatever the slot got.)
+                let read = heap.make_from(index + 8, handle, by, false);
+                assert!(matches!(read, Some(View::Sampler(_) | View::ConsoleSampler(_))), "{read:?}");
+                assert_eq!(host.log_messages(), None, "make_from by {by:?} of {view:?}");
+            }
+        }
+        // SAFETY: the device made above.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        // The control, last (the layer then removes the device): the layer
+        // was on and reports a shader view of neither a resource nor a
+        // description.
+        // SAFETY: a valid slot of a live heap.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
+        assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
     }
 }

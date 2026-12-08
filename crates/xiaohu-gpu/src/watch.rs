@@ -1384,6 +1384,12 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     };
     let r = write();
     drop(pin);
+    // If a submission's `ask_once` is active while the relay worker writes
+    // GPU-produced bytes back into title memory (routinely hit on `BAR1=off`
+    // via `Planned::Wait`), mark these pages written in the journal so
+    // subsequent refreshes in `Batch::flush` see them instead of stale
+    // pre-landing state.
+    wrote(at, len);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -2573,5 +2579,54 @@ mod tests {
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
         );
+    }
+
+    #[test]
+    fn our_write_updates_journal_while_ask_once_is_active() {
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                ask_once_end();
+            }
+        }
+        let _cleanup = Cleanup;
+
+        // Simulate an active submission-wide `ask_once` covering pages [200, 204).
+        let base_page = 200usize;
+        let base_addr = base_page * PAGE;
+        let before_asked = {
+            let mut j = journal_write();
+            j.asked += 1;
+            let now = j.asked;
+            j.ahead_asked = now;
+            j.ahead.clear();
+            j.ahead.push((base_page, base_page + 4));
+            j.written.remove(&(base_page + 1));
+            j.kept = true;
+            AHEAD_KEPT.store(true, Ordering::Release);
+            now
+        };
+
+        // Before `our_write`, the covered page shows no write after `before_asked`.
+        let (asked0, written0) = asked(base_addr + PAGE, base_addr + 2 * PAGE).expect("covered by ask_once");
+        assert_eq!(asked0, before_asked);
+        assert!(written0.is_empty());
+
+        // `our_write` (e.g. relay copy-back during `Planned::Wait`) must advance
+        // the journal while `ask_once` is active so subsequent refreshes see it.
+        our_write(base_addr + PAGE + 128, 64, || {});
+
+        let (asked1, written1) = asked(base_addr + PAGE, base_addr + 2 * PAGE).expect("still covered by ask_once");
+        assert!(asked1 > before_asked);
+        assert_eq!(written1, vec![(base_page + 1, asked1)]);
+
+        // Unwritten sibling page remains clean relative to `before_asked`.
+        let (_, sibling) = asked(base_addr + 2 * PAGE, base_addr + 3 * PAGE).expect("sibling covered");
+        assert!(sibling.iter().all(|&(_, w)| w <= before_asked));
+
+        // Ending `ask_once` clears `kept()` so later flushes re-query the kernel.
+        ask_once_end();
+        assert!(!kept());
+        assert!(asked(base_addr + PAGE, base_addr + 2 * PAGE).is_none());
     }
 }

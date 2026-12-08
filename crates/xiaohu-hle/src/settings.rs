@@ -8,6 +8,7 @@
 
 mod file;
 mod menu;
+mod schema;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -20,6 +21,7 @@ pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys, input_with_state, is_open,
 };
+pub use schema::menu_schema_json;
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
 
@@ -87,11 +89,15 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.ray_tracing.label",
         label_fallback: "Ray Tracing (HW DXR)",
         about_key: "setting.ray_tracing.about",
-        about_fallback: "Hardware-accelerated DXR ray tracing on supported GPUs. Off by default; saved to victory-settings.txt and takes effect at next start.",
-        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        about_fallback: "Hardware-accelerated DXR ray tracing on supported GPUs. On by default on NVIDIA RTX 50 cards, off elsewhere; saved to victory-settings.txt and settings.ini and takes effect at next start.",
+        choices: &[
+            ("default", "", "default"),
+            ("off", "0", "off"),
+            ("on", "1", "on"),
+        ],
         default_idx: 0,
         live: false,
-        is_toggle: true,
+        is_toggle: false,
     },
     ExtraDef {
         key: "display_mode",
@@ -154,6 +160,23 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         is_toggle: false,
     },
     ExtraDef {
+        key: "mnk_preset",
+        victory_var: "XIAOHU_MNK_PRESET",
+        xiaohu_var: None,
+        label_key: "setting.mnk_preset.label",
+        label_fallback: "M&K controls preset",
+        about_key: "setting.mnk_preset.about",
+        about_fallback: "Keyboard and mouse layout preset: Default (Modern PC), Suggested (an alternative layout many players prefer), or Classic PC. Takes effect at next start (or switch live in Controls).",
+        choices: &[
+            ("default", "", "Default"),
+            ("suggested", "suggested", "Suggested"),
+            ("classic", "classic", "Classic PC"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
         key: "ds5_icons",
         victory_var: "VICTORY_DS5_ICONS",
         xiaohu_var: None,
@@ -173,12 +196,14 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.ds5_triggers.label",
         label_fallback: "DualSense adaptive triggers",
         about_key: "setting.ds5_triggers.about",
-        about_fallback: "PS5 DualSense adaptive trigger resistance over USB or Bluetooth (off, on, test fixed, or demo presets). Takes effect at next start.",
+        about_fallback: "PS5 DualSense adaptive trigger resistance over USB or Bluetooth (off, on, on classic, test fixed, demo presets, or test release). Takes effect at next start.",
         choices: &[
             ("off", "", "off"),
             ("on", "1", "on"),
+            ("classic", "classic", "On (Classic)"),
             ("test", "2", "Test (Fixed)"),
             ("demo", "3", "Demo (Presets)"),
+            ("release", "release", "Test (Release)"),
         ],
         default_idx: 0,
         live: false,
@@ -219,16 +244,79 @@ pub(super) fn title_case_choice(s: &str) -> String {
     out
 }
 
+pub(super) fn extra_choice_label_key(disp: &str) -> Option<&'static str> {
+    match disp {
+        "off" => Some("menu.choice.off"),
+        "on" => Some("menu.choice.on"),
+        "auto" => Some("menu.choice.auto"),
+        "Window" => Some("look.display.windowed"),
+        "Full screen" => Some("look.display.borderless"),
+        _ => None,
+    }
+}
+
+pub(super) fn ray_tracing_display(idx: usize, card_default_on: bool) -> String {
+    match idx {
+        0 => {
+            if card_default_on {
+                "On (default)".to_owned()
+            } else {
+                "Off (default)".to_owned()
+            }
+        }
+        1 => "Off (chosen)".to_owned(),
+        _ => "On (chosen)".to_owned(),
+    }
+}
+
+pub(super) fn parse_ray_tracing_choice(raw: &str) -> Option<usize> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Some(0);
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "default" | "auto" => Some(0),
+        "0" | "off" | "false" | "no" => Some(1),
+        "1" | "on" | "true" | "yes" => Some(2),
+        _ => None,
+    }
+}
+
+pub(super) fn resolve_ray_tracing_menu_idx(
+    ini_val: Option<&str>,
+    victory_val: Option<&str>,
+    env_val: Option<&str>,
+) -> usize {
+    let mut idx = 0usize;
+    if let Some(i) = ini_val.and_then(parse_ray_tracing_choice) {
+        idx = i;
+    }
+    if let Some(v) = victory_val {
+        if v.trim().is_empty() {
+            idx = 0;
+        } else if let Some(i) = parse_ray_tracing_choice(v) {
+            idx = i;
+        }
+    }
+    if let Some(v) = env_val
+        && let Some(i) = parse_ray_tracing_choice(v)
+    {
+        idx = i;
+    }
+    idx
+}
 impl ExtraOpt {
     pub(super) fn display_idx(&self, idx: usize) -> String {
+        if self.def.key == "ray_tracing" {
+            return ray_tracing_display(idx, xiaohu_gpu::hwrt_policy::decision().card_default_on);
+        }
         let (_, _, disp) = self.def.choices[idx.min(self.def.choices.len() - 1)];
-        match disp {
-            "off" => title_case_choice(xiaohu_core::i18n::text("menu.choice.off")),
-            "on" => title_case_choice(xiaohu_core::i18n::text("menu.choice.on")),
-            "auto" => title_case_choice(xiaohu_core::i18n::text("menu.choice.auto")),
-            "Window" => xiaohu_core::i18n::text("look.display.windowed").to_owned(),
-            "Full screen" => xiaohu_core::i18n::text("look.display.borderless").to_owned(),
-            other => other.to_owned(),
+        match extra_choice_label_key(disp) {
+            Some(k @ ("look.display.windowed" | "look.display.borderless")) => {
+                xiaohu_core::i18n::text(k).to_owned()
+            }
+            Some(k) => title_case_choice(xiaohu_core::i18n::text(k)),
+            None => disp.to_owned(),
         }
     }
 
@@ -244,6 +332,9 @@ impl ExtraOpt {
 
 fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
     let t = raw.trim();
+    if def.key == "ray_tracing" {
+        return parse_ray_tracing_choice(t);
+    }
     if def.key == "display_mode"
         && matches!(
             t.to_ascii_lowercase().as_str(),
@@ -287,31 +378,53 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
     }
 }
 
-/// Syncs Xiaohu's existing setting key to its `victory-settings.txt` counterpart
-/// when one exists, preserving full launcher backwards compatibility.
-pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
-    let pairs: Vec<(&str, String)> = match key {
+/// Returns the primary `victory-settings.txt` key written for a `SETTINGS` option.
+pub(super) fn victory_key_for_opt(key: &str) -> String {
+    match key {
+        "upscaler" => "VICTORY_UPSCALER".to_owned(),
+        "upscaler_mode" => "VICTORY_MENU_DLSS".to_owned(),
+        "upscaler_sharpening" => "VICTORY_NIS_SHARPEN".to_owned(),
+        "resolution" => "VICTORY_RESOLUTION".to_owned(),
+        "frame_generation" => "VICTORY_MENU_FRAMEGEN".to_owned(),
+        "frame_generator" => "VICTORY_MENU_FG_TYPE".to_owned(),
+        "frame_rate" => "VICTORY_MENU_FPS".to_owned(),
+        "reflex" => "VICTORY_REFLEX".to_owned(),
+        "antilag2" => "VICTORY_ANTILAG2".to_owned(),
+        "exposure" => "XIAOHU_EXPOSURE".to_owned(),
+        "texture_detail" => "XIAOHU_TEXTURE_DETAIL".to_owned(),
+        "first_person" => "XIAOHU_FIRST_PERSON".to_owned(),
+        "language" => "XIAOHU_LANGUAGE".to_owned(),
+        "nvapi_cvv" => "XIAOHU_CVV".to_owned(),
+        other => format!("XIAOHU_SETTING_{}", other.to_ascii_uppercase()),
+    }
+}
+
+/// Returns all `(key, value)` pairs written to `victory-settings.txt` for a
+/// `SETTINGS` option and choice (`None` = default), shared between the F1
+/// menu save path and `victory.exe settings-schema`.
+pub(super) fn victory_writes_for_opt(key: &str, pick_text: Option<&str>) -> Vec<(String, String)> {
+    match key {
         "upscaler" => match pick_text {
             // Never write VICTORY_UPSCALER=off to victory-settings.txt: unhooking
             // amd_fidelityfx_loader_xbox.dll breaks Series S (unimplemented Xbox FSR4 ->
             // black screen) and gets stuck even after switching upscaler_mode back.
             // settings.ini persists `upscaler = off` (OWN) cleanly while keeping hooks safe.
             Some("off") => vec![
-                ("VICTORY_UPSCALER", String::new()),
-                ("VICTORY_MENU_DLSS", "off".to_owned()),
-                ("VICTORY_PC_FSR", String::new()),
+                ("VICTORY_UPSCALER".to_owned(), String::new()),
+                ("VICTORY_MENU_DLSS".to_owned(), "off".to_owned()),
+                ("VICTORY_PC_FSR".to_owned(), String::new()),
             ],
             Some("fsr") => vec![
-                ("VICTORY_UPSCALER", "fsr".to_owned()),
-                ("VICTORY_PC_FSR", "1".to_owned()),
+                ("VICTORY_UPSCALER".to_owned(), "fsr".to_owned()),
+                ("VICTORY_PC_FSR".to_owned(), "1".to_owned()),
             ],
             Some("dlss") => vec![
-                ("VICTORY_UPSCALER", "dlss".to_owned()),
-                ("VICTORY_PC_FSR", String::new()),
+                ("VICTORY_UPSCALER".to_owned(), "dlss".to_owned()),
+                ("VICTORY_PC_FSR".to_owned(), String::new()),
             ],
             _ => vec![
-                ("VICTORY_UPSCALER", String::new()),
-                ("VICTORY_PC_FSR", String::new()),
+                ("VICTORY_UPSCALER".to_owned(), String::new()),
+                ("VICTORY_PC_FSR".to_owned(), String::new()),
             ],
         },
         "upscaler_mode" => {
@@ -320,15 +433,16 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
                 Some(t) => t,
                 None => "",
             };
-            vec![("VICTORY_MENU_DLSS", v.to_owned())]
+            vec![("VICTORY_MENU_DLSS".to_owned(), v.to_owned())]
         }
         "upscaler_sharpening" => {
             let v = match pick_text {
-                None | Some("off") => "",
+                None => "",
+                Some("off") => "off",
                 Some("1") => "1.0",
                 Some(t) => t,
             };
-            vec![("VICTORY_NIS_SHARPEN", v.to_owned())]
+            vec![("VICTORY_NIS_SHARPEN".to_owned(), v.to_owned())]
         }
         "resolution" => {
             let menu_res = match pick_text {
@@ -341,8 +455,8 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
             };
             let full_res = pick_text.unwrap_or("");
             vec![
-                ("VICTORY_MENU_RES", menu_res.to_owned()),
-                ("VICTORY_RESOLUTION", full_res.to_owned()),
+                ("VICTORY_MENU_RES".to_owned(), menu_res.to_owned()),
+                ("VICTORY_RESOLUTION".to_owned(), full_res.to_owned()),
             ]
         }
         "frame_generation" => {
@@ -356,39 +470,68 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
                 Some("6x") => "6",
                 Some(t) => t,
             };
-            vec![("VICTORY_MENU_FRAMEGEN", v.to_owned())]
+            vec![("VICTORY_MENU_FRAMEGEN".to_owned(), v.to_owned())]
         }
         "frame_generator" => {
             let v = pick_text.unwrap_or("auto");
-            vec![("VICTORY_MENU_FG_TYPE", v.to_owned())]
+            vec![("VICTORY_MENU_FG_TYPE".to_owned(), v.to_owned())]
         }
         "frame_rate" => match pick_text {
             Some("uncapped") => vec![
-                ("VICTORY_MENU_FPS", "1000".to_owned()),
-                ("VICTORY_FRAME_INTERVAL_MS", "0".to_owned()),
+                ("VICTORY_MENU_FPS".to_owned(), "1000".to_owned()),
+                ("VICTORY_FRAME_INTERVAL_MS".to_owned(), "0".to_owned()),
             ],
             Some(t) => vec![
-                ("VICTORY_MENU_FPS", t.to_owned()),
-                ("VICTORY_FRAME_INTERVAL_MS", String::new()),
+                ("VICTORY_MENU_FPS".to_owned(), t.to_owned()),
+                ("VICTORY_FRAME_INTERVAL_MS".to_owned(), String::new()),
             ],
             None => vec![
-                ("VICTORY_MENU_FPS", String::new()),
-                ("VICTORY_FRAME_INTERVAL_MS", String::new()),
+                ("VICTORY_MENU_FPS".to_owned(), String::new()),
+                ("VICTORY_FRAME_INTERVAL_MS".to_owned(), String::new()),
             ],
         },
-        "reflex" => vec![("VICTORY_REFLEX", pick_text.unwrap_or("").to_owned())],
-        _ => Vec::new(),
-    };
-    for (var, val) in pairs {
-        if let Err(e) = file::victory_txt::update(var, &val) {
-            tracing::debug!("settings: victory-settings.txt not updated for {var} ({e})");
+        "reflex" => vec![("VICTORY_REFLEX".to_owned(), pick_text.unwrap_or("").to_owned())],
+        "antilag2" => {
+            let v = match pick_text {
+                Some("on") => "1",
+                Some("off") => "0",
+                _ => "",
+            };
+            vec![("VICTORY_ANTILAG2".to_owned(), v.to_owned())]
         }
+        other => vec![(victory_key_for_opt(other), pick_text.unwrap_or("").to_owned())],
+    }
+}
+
+/// Syncs a `SETTINGS` option to its `victory-settings.txt` key(s) in one
+/// atomic save while preserving all foreign keys and comments.
+pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
+    let mut pairs = victory_writes_for_opt(key, pick_text);
+    // Switching upscaler away from `off` clears a stale `VICTORY_MENU_DLSS=off`
+    // without touching an explicit upscaler mode (`quality`, `balanced`, etc.).
+    if key == "upscaler" && pick_text != Some("off") {
+        let cur = file::victory_txt::read_all();
+        if cur
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("VICTORY_MENU_DLSS"))
+            .is_some_and(|(_, v)| v.eq_ignore_ascii_case("off"))
+        {
+            pairs.push(("VICTORY_MENU_DLSS".to_owned(), String::new()));
+        }
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if let Err(e) = file::victory_txt::update_many(&refs) {
+        tracing::debug!("settings: victory-settings.txt not updated for {key} ({e})");
     }
 }
 
 /// Maps a `XIAOHU_*` environment variable name to its backwards-compatible
 /// `VICTORY_*` alias (read alongside `XIAOHU_*`).
-fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
+pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
     match xiaohu_var {
         "XIAOHU_LANGUAGE" => Some("VICTORY_LANGUAGE"),
         "XIAOHU_RESOLUTION" => Some("VICTORY_RESOLUTION"),
@@ -400,6 +543,7 @@ fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_FRAME_GENERATION" => Some("VICTORY_FRAME_GENERATION"),
         "XIAOHU_FRAME_GENERATOR" => Some("VICTORY_FRAME_GENERATOR"),
         "XIAOHU_REFLEX" => Some("VICTORY_REFLEX"),
+        "XIAOHU_ANTILAG2" => Some("VICTORY_ANTILAG2"),
         "XIAOHU_TEXTURE_DETAIL" => Some("VICTORY_TEXTURE_DETAIL"),
         "XIAOHU_CVV" => Some("VICTORY_CVV"),
         "XIAOHU_FIRST_PERSON" => Some("VICTORY_FIRST_PERSON"),
@@ -606,6 +750,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                     || t == "0")
             {
                 Some(1000.0)
+            } else if s.key == "frame_rate" {
+                match t.parse::<u32>().ok() {
+                    Some(r) if (10..=1000).contains(&r) => Some(f64::from(r)),
+                    Some(r) if (1..10).contains(&r) => {
+                        tracing::warn!(
+                            "settings: {used_var}={r} refused: absurdly low FPS cap (<10 fps), not used"
+                        );
+                        return None;
+                    }
+                    _ => None,
+                }
             } else {
                 t.parse::<u32>()
                     .ok()
@@ -652,7 +807,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::AntiLag2 => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -689,11 +844,13 @@ pub(super) fn apply_frame_rate_pacing(value: Option<f64>) {
 fn ours(target: Target, value: Option<f64>) {
     use xiaohu_gpu::reflex::{self, Mode};
     match target {
-        Target::Reflex => reflex::set(match value {
-            Some(0.0) => Mode::Off,
-            Some(2.0) => Mode::Boost,
-            _ => Mode::On,
-        }),
+        Target::Reflex => match value {
+            Some(0.0) => reflex::set_explicit(Mode::Off),
+            Some(1.0) => reflex::set_explicit(Mode::On),
+            Some(2.0) => reflex::set_explicit(Mode::Boost),
+            _ => reflex::set(Mode::On),
+        },
+        Target::AntiLag2 => xiaohu_gpu::antilag2::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FrameGeneration => {
             xiaohu_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -706,8 +863,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => xiaohu_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
-            const LANG_TAGS: [&str; 10] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
+            const LANG_TAGS: [&str; 11] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -718,11 +875,8 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
-fn display_choice(target: Target, text: &str) -> String {
-    if target == Target::Language {
-        return xiaohu_core::i18n::language_name(text).unwrap_or(text).to_owned();
-    }
-    let key = match text {
+pub(super) fn choice_label_key(text: &str) -> Option<&'static str> {
+    match text {
         "off" => Some("menu.choice.off"),
         "on" => Some("menu.choice.on"),
         "low" => Some("menu.choice.low"),
@@ -739,14 +893,21 @@ fn display_choice(target: Target, text: &str) -> String {
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
         _ => None,
-    };
-    let raw = key.map_or(text, xiaohu_core::i18n::text);
+    }
+}
+
+pub(super) fn display_choice(target: Target, text: &str) -> String {
+    if target == Target::Language {
+        return xiaohu_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    let raw = choice_label_key(text).map_or(text, xiaohu_core::i18n::text);
     title_case_choice(raw)
 }
 
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => xiaohu_gpu::reflex::status(),
+        Target::AntiLag2 => xiaohu_gpu::antilag2::status(),
         Target::FrameGeneration => xiaohu_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => xiaohu_gpu::dlss::status(),
         Target::Sharpening => xiaohu_gpu::sharpen::status(),
@@ -758,6 +919,20 @@ fn ours_status(target: Target) -> String {
     }
 }
 
+/// A settings file's text, decoded as `controls.ini` is
+/// (`mouse::decode_controls`): UTF-16 by its byte order mark, else UTF-8
+/// with any byte that is not (a code page's accented letter in a comment)
+/// replaced, and without a leading byte order mark. Read as strict UTF-8,
+/// such a file was refused whole: none of its values was used, and the
+/// menu's next change wrote it anew from what it had, nothing.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    let text = crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path)?);
+    Ok(match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    })
+}
+
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `xiaohu run` reads them before the title starts ([`layer_value`]).
 pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
@@ -766,8 +941,18 @@ pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines
 /// settings file at `settings`, as written (its last line); none without
 /// the file or the key.
 pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(settings).ok()?;
-    layer_value_in(&text, key)
+    let text = read_text(settings).ok()?;
+    // A value with a replaced byte (a folder named in a code page) names
+    // no folder that is there: as if the key were not written.
+    let value = layer_value_in(&text, key)?;
+    if value.contains('\u{FFFD}') {
+        tracing::warn!(
+            "settings: {} `{key}` has a byte that is not text in UTF-8 or UTF-16, so it is not used",
+            settings.display()
+        );
+        return None;
+    }
+    Some(value)
 }
 
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
@@ -783,7 +968,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, file, layer_value_in};
+    use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in};
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
@@ -796,6 +981,44 @@ mod layer_tests {
         let text = "pipeline_cache_dir = D:\\a\npipeline_cache_dir = default\n";
         assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some("default"));
         assert_eq!(layer_value_in("[picture]\n", "pipeline_cache_dir"), None);
+    }
+
+    /// A settings file saved as UTF-16 (PowerShell 5's `>` and `Out-File`,
+    /// Notepad's "Unicode") or with one code-page byte (an accented comment
+    /// saved as ANSI) is read, as `controls.ini` is; a value with a byte
+    /// that is not UTF-8 is taken as not written.
+    #[test]
+    fn a_settings_file_that_is_not_utf8_is_read() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-settings-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let settings = dir.join("settings.ini");
+        let utf16 = |text: &str| {
+            let mut bytes = vec![0xFF, 0xFE];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            bytes
+        };
+
+        let text = "keep_graphics_pipelines = 0\r\npipeline_cache_dir = D:\\cache\r\n";
+        std::fs::write(&settings, utf16(text)).unwrap();
+        let from_utf16 = (
+            layer_value(&settings, "keep_graphics_pipelines"),
+            layer_value(&settings, "pipeline_cache_dir"),
+        );
+
+        std::fs::write(&settings, b"; r\xE9glages\npipeline_cache_dir = D:\\cache\n").unwrap();
+        let beside_a_code_page_comment = layer_value(&settings, "pipeline_cache_dir");
+
+        std::fs::write(&settings, b"pipeline_cache_dir = D:\\cach\xE9\n").unwrap();
+        let a_code_page_path = layer_value(&settings, "pipeline_cache_dir");
+
+        std::fs::write(&settings, "\u{FEFF}keep_graphics_pipelines = 0\r\n").unwrap();
+        let from_utf8_bom = layer_value(&settings, "keep_graphics_pipelines");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_utf16, (Some("0".to_owned()), Some(r"D:\cache".to_owned())));
+        assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
+        assert_eq!(a_code_page_path, None);
+        assert_eq!(from_utf8_bom.as_deref(), Some("0"));
     }
 
     #[test]
@@ -835,7 +1058,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
@@ -859,6 +1082,17 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
+    // Read lossily: a menu change saves the file as UTF-8, and such a byte
+    // stays U+FFFD from then on, so say where it is while it can be fixed.
+    for (i, line) in text.lines().enumerate() {
+        if line.contains('\u{FFFD}') {
+            tracing::warn!(
+                "settings: {} line {}: a byte that is not text in UTF-8 or UTF-16, read as U+FFFD (a change in the menu saves it that way)",
+                path.display(),
+                i + 1
+            );
+        }
+    }
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -932,16 +1166,42 @@ pub fn load(path: PathBuf) {
     }
 
     for ex in &mut extras {
-        if let Some((_, val)) = victory_map.iter().rev().find(|(k, _)| k == ex.def.victory_var) {
+        if ex.def.key == "ray_tracing" {
+            let ini_val = file
+                .entries()
+                .filter(|e| e.key == "ray_tracing")
+                .map(|e| e.value)
+                .last();
+            let vic_val = victory_map
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(ex.def.victory_var))
+                .map(|(_, v)| v.as_str());
+            let env_val = ex
+                .def
+                .xiaohu_var
+                .and_then(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty()))
+                .or_else(|| {
+                    std::env::var(ex.def.victory_var)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let idx = resolve_ray_tracing_menu_idx(ini_val, vic_val, env_val.as_deref());
+            ex.wanted = idx;
+            ex.running = idx;
+            continue;
+        }
+        if let Some((_, val)) = victory_map
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(ex.def.victory_var))
+        {
             if val.trim().is_empty() {
                 ex.wanted = ex.def.default_idx;
                 ex.running = ex.def.default_idx;
             } else if let Some(idx) = parse_extra(ex.def, val) {
                 ex.wanted = idx;
                 ex.running = idx;
-            } else if ex.def.key == "ray_tracing" {
-                ex.wanted = 0;
-                ex.running = 0;
             }
         }
         let env_val = ex
@@ -953,19 +1213,63 @@ pub fn load(path: PathBuf) {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
-        if let Some(v) = env_val {
-            if ex.def.key == "ray_tracing" {
-                let idx = usize::from(v.trim() == "1");
-                ex.wanted = idx;
-                ex.running = idx;
-            } else if let Some(idx) = parse_extra(ex.def, &v) {
-                ex.wanted = idx;
-                ex.running = idx;
-            }
+        if let Some(v) = env_val
+            && let Some(idx) = parse_extra(ex.def, &v)
+        {
+            ex.wanted = idx;
+            ex.running = idx;
         }
     }
 
+    let victory_last = |name: &str| -> Option<&str> {
+        victory_map
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+
     for o in &mut opts {
+        // Apply `victory-settings.txt` values for all options so edits made in
+        // either the launcher or the F1 menu stay in sync at every start.
+        let vkey = victory_key_for_opt(o.def.key);
+        if o.def.env.is_none() {
+            if let Some(val) = victory_last(&vkey) {
+                if val.trim().is_empty() {
+                    o.wanted = None;
+                } else if let Some(pick) = parse(o.def, val) {
+                    o.wanted = pick;
+                }
+            }
+            if let Ok(val) = std::env::var(&vkey)
+                && !val.trim().is_empty()
+                && let Some(pick) = parse(o.def, &val)
+            {
+                o.wanted = pick;
+            }
+        } else if o.env.is_none() {
+            // Respect explicit empty reset (`KEY=`) in victory-settings.txt over stale settings.ini.
+            let explicitly_cleared = match o.def.key {
+                "upscaler" => {
+                    victory_last("VICTORY_UPSCALER").is_some_and(|v| v.trim().is_empty())
+                        && !victory_last("VICTORY_PC_FSR").is_some_and(|v| v.trim() == "1")
+                        && !victory_last("VICTORY_MENU_DLSS")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("off"))
+                }
+                "resolution" => {
+                    victory_last("VICTORY_RESOLUTION").is_some_and(|v| v.trim().is_empty())
+                        && victory_last("VICTORY_MENU_RES")
+                            .is_none_or(|v| v.trim().is_empty())
+                }
+                "frame_generator" => victory_last("VICTORY_MENU_FG_TYPE")
+                    .is_some_and(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("auto")),
+                _ => victory_last(&vkey).is_some_and(|v| v.trim().is_empty()),
+            };
+            if explicitly_cleared {
+                o.wanted = None;
+            }
+        }
+
         // Seed initial F1 menu choice from launcher/env overrides so the menu displays
         // the real active value AND remains freely editable live (never locked by env).
         if let Some((ref raw, v)) = o.env
@@ -1048,6 +1352,12 @@ pub fn load(path: PathBuf) {
         applied: false,
     });
     xiaohu_gpu::on_alt_enter(alt_enter_switched);
+    #[cfg(windows)]
+    {
+        xiaohu_gpu::on_presenter_message(Some(
+            crate::modules::gameinput::mouse::handle_presenter_message,
+        ));
+    }
 }
 
 /// Alt+Enter switched the window, on the window's thread (`xiaohu_gpu::on_alt_enter`).
@@ -1221,6 +1531,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -1252,6 +1563,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -2640,5 +2952,178 @@ mod tests {
         assert_eq!(scale_from_env("1.0"), Some(("1.0".to_owned(), 1.0)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn frame_rate_env_refuses_absurdly_low_caps() {
+        const VAR: &str = "XIAOHU_TEST_FPS3_FRAME_RATE";
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        let s = Setting { env: Some(VAR), ..*def };
+        let read = |value: &str| {
+            // SAFETY: only this test reads or writes this variable.
+            unsafe { std::env::set_var(VAR, value) };
+            let got = env(&s);
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(VAR) };
+            got
+        };
+        assert_eq!(read("3"), None);
+        assert_eq!(read("9"), None);
+        assert_eq!(read("10"), Some(("10".to_owned(), 10.0)));
+        assert_eq!(read("30"), Some(("30".to_owned(), 30.0)));
+        assert_eq!(read("uncapped"), Some(("uncapped".to_owned(), 1000.0)));
+        assert_eq!(read("0"), Some(("0".to_owned(), 1000.0)));
+    }
+
+    #[test]
+    fn ray_tracing_menu_round_trip_on_rtx50_and_display_labels() {
+        use super::{layer_value_in, ray_tracing_display, resolve_ray_tracing_menu_idx};
+        use xiaohu_gpu::hwrt_policy::{
+            HwRtInputs, HwRtSource, NVIDIA_VENDOR_ID, RTX50_DEFAULT_MIN_VRAM_MB, decide,
+        };
+
+        let rtx50 = |ini: Option<&str>, vic: Option<&str>, x: Option<&str>| {
+            decide(&HwRtInputs {
+                xiaohu_hw_rt: x,
+                victory_hw_rt: vic,
+                ini_ray_tracing: ini,
+                vendor_id: Some(NVIDIA_VENDOR_ID),
+                device_id: Some(0x2F04),
+                adapter_name: Some("NVIDIA GeForce RTX 5070"),
+                vram_mb: Some(12_010),
+                min_vram_mb: RTX50_DEFAULT_MIN_VRAM_MB,
+                ..Default::default()
+            })
+        };
+
+        let def = EXTRAS.iter().find(|e| e.key == "ray_tracing").unwrap();
+        assert_eq!(def.choices, &[("default", "", "default"), ("off", "0", "off"), ("on", "1", "on")]);
+
+        // 1. Fresh start with no settings files: on by default on RTX 50.
+        let mut ini_file = file::File::parse("");
+        let idx0 = resolve_ray_tracing_menu_idx(ini_file.get("ray_tracing"), None, None);
+        assert_eq!(idx0, 0);
+        let d0 = rtx50(ini_file.get("ray_tracing"), None, None);
+        assert!(d0.enabled);
+        assert_eq!(d0.source, HwRtSource::DefaultOnRtx50);
+        assert_eq!(ray_tracing_display(idx0, d0.card_default_on), "On (default)");
+
+        // 2. Player turns Ray Tracing OFF in F1 menu (choice index 1 -> ini="off", victory="0").
+        let (ini_off, vic_off, _) = def.choices[1];
+        ini_file.set_in_section(def.key, ini_off, "xiaohu");
+        let saved_ini = ini_file.text();
+        assert_eq!(layer_value_in(&saved_ini, "ray_tracing").as_deref(), Some("off"));
+        assert_eq!(vic_off, "0");
+
+        // 3. Next start (both via launcher victory-settings.txt AND direct start reading settings.ini): stays OFF.
+        let d_off_launcher = rtx50(layer_value_in(&saved_ini, "ray_tracing").as_deref(), Some(vic_off), None);
+        assert!(!d_off_launcher.enabled);
+        assert_eq!(d_off_launcher.source, HwRtSource::ExplicitEnv);
+        let d_off_direct = rtx50(layer_value_in(&saved_ini, "ray_tracing").as_deref(), None, None);
+        assert!(!d_off_direct.enabled);
+        assert_eq!(d_off_direct.source, HwRtSource::ExplicitIni);
+        let idx1 = resolve_ray_tracing_menu_idx(
+            layer_value_in(&saved_ini, "ray_tracing").as_deref(),
+            Some(vic_off),
+            None,
+        );
+        assert_eq!(idx1, 1);
+        assert_eq!(ray_tracing_display(idx1, d_off_launcher.card_default_on), "Off (chosen)");
+
+        // 4. Player sets Ray Tracing back to "default" in F1 menu (choice index 0 -> ini="default", victory="").
+        let (ini_def, vic_def, _) = def.choices[0];
+        ini_file.set_in_section(def.key, ini_def, "xiaohu");
+        let saved_ini_def = ini_file.text();
+        assert_eq!(layer_value_in(&saved_ini_def, "ray_tracing").as_deref(), Some("default"));
+        assert_eq!(vic_def, "");
+
+        // 5. Next start: back ON by default on RTX 50!
+        let d_def_launcher = rtx50(
+            layer_value_in(&saved_ini_def, "ray_tracing").as_deref(),
+            Some(vic_def),
+            None,
+        );
+        assert!(d_def_launcher.enabled);
+        assert_eq!(d_def_launcher.source, HwRtSource::DefaultOnRtx50);
+        let d_def_direct = rtx50(layer_value_in(&saved_ini_def, "ray_tracing").as_deref(), None, None);
+        assert!(d_def_direct.enabled);
+        assert_eq!(d_def_direct.source, HwRtSource::DefaultOnRtx50);
+        let idx2 = resolve_ray_tracing_menu_idx(
+            layer_value_in(&saved_ini_def, "ray_tracing").as_deref(),
+            Some(vic_def),
+            None,
+        );
+        assert_eq!(idx2, 0);
+        assert_eq!(ray_tracing_display(idx2, d_def_launcher.card_default_on), "On (default)");
+        assert_eq!(ray_tracing_display(0, false), "Off (default)");
+        assert_eq!(ray_tracing_display(2, false), "On (chosen)");
+    }
+
+    #[test]
+    fn antilag2_env_parsing_and_settings_ini_round_trip() {
+        const VAR: &str = "XIAOHU_TEST_ANTILAG2_ENV";
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == "antilag2")
+            .expect("antilag2 setting exists");
+        assert_eq!(def.label, "Radeon Anti-Lag 2");
+        assert_eq!(def.target, Target::AntiLag2);
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert_eq!(def.env, Some("XIAOHU_ANTILAG2"));
+
+        let s = Setting { env: Some(VAR), ..*def };
+        for (raw, want) in [
+            ("1", Some(1.0)),
+            ("on", Some(1.0)),
+            ("TRUE", Some(1.0)),
+            ("yes", Some(1.0)),
+            ("0", Some(0.0)),
+            ("off", Some(0.0)),
+            ("false", Some(0.0)),
+            ("no", Some(0.0)),
+            ("bogus", None),
+        ] {
+            // SAFETY: only this test reads or writes `VAR`.
+            unsafe { std::env::set_var(VAR, raw) };
+            let got = env(&s).map(|(_, v)| v);
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(VAR) };
+            assert_eq!(got, want, "raw={raw:?}");
+        }
+
+        // Round-trip in settings.ini: default -> on -> off -> default.
+        let mut f = file::File::parse("[picture]\nreflex = on\n");
+        assert_eq!(f.get("antilag2"), None);
+        f.set("antilag2", "on", def.page);
+        let text_on = f.text();
+        let reparsed_on = file::File::parse(&text_on);
+        assert_eq!(reparsed_on.get("antilag2"), Some("on"));
+        assert_eq!(parse(def, reparsed_on.get("antilag2").unwrap()), Some(Some(1)));
+
+        f.set("antilag2", "off", def.page);
+        let text_off = f.text();
+        let reparsed_off = file::File::parse(&text_off);
+        assert_eq!(reparsed_off.get("antilag2"), Some("off"));
+        assert_eq!(parse(def, reparsed_off.get("antilag2").unwrap()), Some(Some(0)));
+
+        // Env value wins over settings.ini just like other rows (`Opt::written`).
+        let opt_env_wins = Opt {
+            def,
+            wanted: Some(0),
+            running: Some(0),
+            queued: None,
+            title: None,
+            env: Some(("1".to_owned(), 1.0)),
+        };
+        assert_eq!(opt_env_wins.written(), Some(1.0));
+        let opt_env_off_wins = Opt {
+            def,
+            wanted: Some(1),
+            running: Some(1),
+            queued: None,
+            title: None,
+            env: Some(("0".to_owned(), 0.0)),
+        };
+        assert_eq!(opt_env_off_wins.written(), Some(0.0));
     }
 }

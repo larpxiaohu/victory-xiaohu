@@ -32,6 +32,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::advisor::{HardwareInfo, VramTier};
 
+/// In diagnostics builds, wrap the binary's global allocator in
+/// `xiaohu_gpu::Counting` so the memory lines keep counting our own blocks.
+/// Release builds leave the allocator unchanged.
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: xiaohu_gpu::Counting<std::alloc::System> = xiaohu_gpu::Counting(std::alloc::System);
+
 /// Default Xbox Series title executable name searched by `xiaohu play`.
 const DEFAULT_GAME_EXE: &str = "game_scarlett_master.exe";
 
@@ -114,13 +121,13 @@ enum Command {
     Preload {
         /// Optional game folder path (accepted for launcher compatibility).
         game_dir: Option<PathBuf>,
-        /// Worker threads (default: logical cores on >=24 GB hosts, or `XIAOHU_PIPELINE_WORKERS`).
+        /// Worker threads (default: logical cores minus 1-2 on >=24 GB hosts, or `XIAOHU_PIPELINE_WORKERS`).
         #[arg(long)]
         jobs: Option<usize>,
         /// Re-verify and rebuild cached pipeline blobs (e.g. after a GPU driver update).
         #[arg(long)]
         again: bool,
-        /// Preload only Tier-1 active working-set pipelines (compute, early gameplay, quad variants, bake).
+        /// Preload only Tier-1 + common gameplay pipelines (compute, early gameplay, common list, quad variants, bake).
         #[arg(long)]
         used: bool,
         /// Preload all recorded pipelines (~84k), overriding `--used` and `VICTORY_PRELOAD_USED=1`.
@@ -129,6 +136,22 @@ enum Command {
         /// Accepted for v2.3 launcher compatibility.
         #[arg(long)]
         auto: bool,
+        /// Optional cancel signal file: if created on disk, stop cleanly and flush built blobs.
+        #[arg(long = "cancel-file", value_name = "FILE")]
+        cancel_file: Option<PathBuf>,
+    },
+    /// Regenerate a clean `common-pipelines.txt` (card- and driver-independent)
+    /// from one or more cache folders.
+    ExportCommon {
+        /// Cache folder(s) containing `pipelines/drawn-pipelines.txt` etc. (repeatable; defaults to active cache).
+        #[arg(long = "cache", value_name = "DIR")]
+        caches: Vec<PathBuf>,
+        /// Optional existing key list file(s) to merge into the output (repeatable).
+        #[arg(long = "include", value_name = "FILE")]
+        includes: Vec<PathBuf>,
+        /// Destination file path (e.g. `shaders/common-pipelines.txt`).
+        #[arg(long = "out", value_name = "FILE")]
+        out: PathBuf,
     },
     /// Print the deterministic 64-hex shader cache key (and optional v3.0 cache probe)
     /// for the launcher's Preload Shaders status badge.
@@ -180,6 +203,12 @@ enum Command {
         /// Disable automatic 8 GB / 10 GB VRAM safe defaults (overrides --card-8gb).
         #[arg(long = "no-card-8gb")]
         no_card_8gb: bool,
+        /// Force the 12 GB Series X VRAM profile on regardless of budget.
+        #[arg(long = "card-12gb")]
+        card_12gb: bool,
+        /// Disable the automatic 12 GB Series X VRAM profile (overrides --card-12gb).
+        #[arg(long = "no-card-12gb")]
+        no_card_12gb: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -238,6 +267,12 @@ enum Command {
         /// Disable automatic 8 GB / 10 GB VRAM safe defaults (overrides --card-8gb).
         #[arg(long = "no-card-8gb")]
         no_card_8gb: bool,
+        /// Force the 12 GB Series X VRAM profile on regardless of budget.
+        #[arg(long = "card-12gb")]
+        card_12gb: bool,
+        /// Disable the automatic 12 GB Series X VRAM profile (overrides --card-12gb).
+        #[arg(long = "no-card-12gb")]
+        no_card_12gb: bool,
         /// Arguments for the title, after `--`.
         #[arg(last = true)]
         title_args: Vec<String>,
@@ -246,8 +281,9 @@ enum Command {
     /// `cache_dir`, `data_dir`, `logs_dir`), `victory-settings.txt` status, and
     /// detected hardware.
     Config,
-    /// Bundle the latest Xiaohu logs and settings into a `.zip` with the
-    /// Windows username stripped out for safe bug reports.
+    /// Print the F1 settings menu definition as JSON for the Xiaohu Launcher.
+    SettingsSchema,
+    /// Bundle the latest Xiaohu logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Import Xbox game saves from another install folder or a `.zip` archive
     /// into Xiaohu's data directory (backing up existing saves and keeping game settings).
@@ -477,6 +513,50 @@ fn resolve_stream_budget_from_env(env: impl Fn(&str) -> Option<String>) -> Optio
     parse_budget_mb(trimmed).ok()
 }
 
+/// Resolves the effective `--card-budget` (in MB): an explicit CLI flag wins,
+/// otherwise honors `XIAOHU_CARD_BUDGET` or `VICTORY_CARD_BUDGET`. Values of
+/// `0`, `off`, or `default` leave the system's DXGI budget uncapped.
+fn resolve_card_budget(cli_mb: Option<u64>) -> Option<u64> {
+    if cli_mb.is_some() {
+        return cli_mb;
+    }
+    resolve_card_budget_from_env(|k| std::env::var(k).ok())
+}
+
+fn resolve_card_budget_from_env(env: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    let raw = env("XIAOHU_CARD_BUDGET")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env("VICTORY_CARD_BUDGET").filter(|v| !v.trim().is_empty()))?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed == "0"
+    {
+        return None;
+    }
+    parse_budget_mb(trimmed).ok()
+}
+
+/// Resolves the console model for `xiaohu run`: honors an explicit
+/// `XIAOHU_CONSOLE` / `VICTORY_CONSOLE` override (`series-x` or `series-s`),
+/// otherwise keeps the CLI `--console` argument unchanged.
+fn resolve_run_console(cli_console: Console) -> Console {
+    resolve_run_console_from_env(cli_console, |k| std::env::var(k).ok())
+}
+
+fn resolve_run_console_from_env(
+    cli_console: Console,
+    env: impl Fn(&str) -> Option<String>,
+) -> Console {
+    let raw = env("XIAOHU_CONSOLE")
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env("VICTORY_CONSOLE").filter(|v| !v.trim().is_empty()));
+    match raw.as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("series-x") => Console::SeriesX,
+        Some(v) if v.eq_ignore_ascii_case("series-s") => Console::SeriesS,
+        _ => cli_console,
+    }
+}
 /// Applies `play` CLI flag overrides to process env before logging/threads start.
 ///
 /// # Safety
@@ -547,10 +627,15 @@ unsafe fn apply_play_cli_overrides(
         }
     }
 
-    if let Some(cap) = fps
-        && (1..1000).contains(&cap)
-    {
-        set_var("XIAOHU_FRAME_RATE", &cap.to_string());
+    if let Some(cap) = fps {
+        if (1..10).contains(&cap) {
+            anyhow::bail!(
+                "refusing absurdly low --fps cap {cap} (< 10 fps); use 10..=999 or 1000 for uncapped"
+            );
+        }
+        if (10..1000).contains(&cap) {
+            set_var("XIAOHU_FRAME_RATE", &cap.to_string());
+        }
     }
 
     for entry in sets {
@@ -731,6 +816,13 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    if matches!(cli.command, Command::SettingsSchema) {
+        use std::io::Write as _;
+        let json = xiaohu_hle::settings::menu_schema_json();
+        let _ = std::io::stdout().write_all(json.as_bytes());
+        return Ok(());
+    }
+
     // 2. Apply single-threaded startup overrides for `play` / `run --execute`
     //    (CLI --set, hardware <20 GB RAM / <8.5 GB & 10 GB VRAM safe defaults,
     //    and default `%LOCALAPPDATA%\victory\logs\xiaohu-v3-*.log` file).
@@ -745,8 +837,17 @@ fn main() -> Result<()> {
             no_ram_16gb,
             card_8gb,
             no_card_8gb,
+            card_12gb,
+            no_card_12gb,
             ..
         } => {
+            if *no_card_12gb {
+                // SAFETY: single-threaded startup before logging or worker threads start.
+                unsafe { std::env::set_var("XIAOHU_CARD12_PROFILE", "0") };
+            } else if *card_12gb {
+                // SAFETY: single-threaded startup before logging or worker threads start.
+                unsafe { std::env::set_var("XIAOHU_CARD12_PROFILE", "1") };
+            }
             // SAFETY: single-threaded startup before logging or worker threads start.
             hardware_summary = Some(unsafe {
                 prepare_hardware_profile(
@@ -771,6 +872,8 @@ fn main() -> Result<()> {
             no_ram_16gb,
             card_8gb,
             no_card_8gb,
+            card_12gb,
+            no_card_12gb,
             ..
         } => {
             // SAFETY: single-threaded startup before logging or worker threads start.
@@ -782,6 +885,13 @@ fn main() -> Result<()> {
                     *fps,
                     set,
                 )?;
+            }
+            if *no_card_12gb {
+                // SAFETY: single-threaded startup before logging or worker threads start.
+                unsafe { std::env::set_var("XIAOHU_CARD12_PROFILE", "0") };
+            } else if *card_12gb {
+                // SAFETY: single-threaded startup before logging or worker threads start.
+                unsafe { std::env::set_var("XIAOHU_CARD12_PROFILE", "1") };
             }
             hardware_summary = Some(unsafe {
                 prepare_hardware_profile(
@@ -851,8 +961,19 @@ fn main() -> Result<()> {
             again,
             used,
             all,
+            cancel_file,
             ..
-        } => preload::run(jobs, again, used, all),
+        } => {
+            if preload::run(jobs, again, used, all, cancel_file)? == preload::PreloadOutcome::Cancelled {
+                std::process::exit(130);
+            }
+            Ok(())
+        }
+        Command::ExportCommon {
+            caches,
+            includes,
+            out,
+        } => preload::export_common(caches, includes, &out),
         Command::ShaderKey {
             settings,
             probe_cache,
@@ -868,28 +989,35 @@ fn main() -> Result<()> {
             title_args,
             ..
         } => {
-            // First thing on the execute path, before anything that can load a
-            // DLL (such as `nvapi64.dll` in `advisor::check`, which can pull in
-            // a `winmm.dll` proxy beside the executable as its own dependency).
+            // Save the real profile name, then apply the mod alias before
+            // querying the driver. Loading `nvapi64.dll` can pull in a
+            // `winmm.dll` proxy beside the executable as its own dependency.
             // A proxy or mod reads the process' name once, in its `DllMain`, so
             // `XIAOHU_HOST_NAME` (see `host_name::apply`) has to be in place by
             // then, or a patch gated on that name stays off.
+            #[cfg(windows)]
+            let own = nvprofile::own_name();
             let host = execute.then(host_name::apply);
-            let effective_stream_budget = if let Some(host) = host {
-                advisor::check();
+            let (effective_stream_budget, effective_card_budget) = if let Some(host) = host {
+                #[cfg(windows)]
+                let heap = nvprofile::query_heap_mb(&own);
+                #[cfg(not(windows))]
+                let heap = None;
+                advisor::check(heap);
                 mods::load_all(host);
-                resolve_stream_budget(stream_budget)
+                (resolve_stream_budget(stream_budget), resolve_card_budget(card_budget))
             } else {
-                stream_budget
+                (stream_budget, resolve_card_budget(card_budget))
             };
+            let effective_console = resolve_run_console(console);
             run::run(
                 &exe,
                 unimplemented,
                 strict,
                 execute,
-                console,
+                effective_console,
                 effective_stream_budget,
-                card_budget,
+                effective_card_budget,
                 hardware_summary.as_ref(),
                 active_log_path.as_deref(),
                 &title_args,
@@ -906,14 +1034,21 @@ fn main() -> Result<()> {
             title_args,
             ..
         } => {
-            // First thing on the execute path, before anything that can load a
-            // DLL (see `host_name::apply`).
+            // Save the real profile name, then apply the mod alias before
+            // querying the driver (see `host_name::apply`).
+            #[cfg(windows)]
+            let own = nvprofile::own_name();
             let host = host_name::apply();
+            #[cfg(windows)]
+            let heap = nvprofile::query_heap_mb(&own);
+            #[cfg(not(windows))]
+            let heap = None;
             let exe = resolve_play_exe(exe)?;
             let console = resolve_play_console(console, series_s);
-            advisor::check();
+            advisor::check(heap);
             mods::load_all(host);
             let effective_stream_budget = resolve_stream_budget(stream_budget);
+            let effective_card_budget = resolve_card_budget(card_budget);
             run::run(
                 &exe,
                 unimplemented,
@@ -921,13 +1056,14 @@ fn main() -> Result<()> {
                 true,
                 console,
                 effective_stream_budget,
-                card_budget,
+                effective_card_budget,
                 hardware_summary.as_ref(),
                 active_log_path.as_deref(),
                 &title_args,
             )
         }
         Command::Config => show_config(&settings_report),
+        Command::SettingsSchema => unreachable!("handled before startup logging"),
         Command::ZipLogs => ziplogs::run(),
         Command::ImportSave {
             path,
@@ -936,16 +1072,14 @@ fn main() -> Result<()> {
         } => save_import::run(&path, data_dir.as_deref(), &title_id),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
-            let own = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let own = nvprofile::own_name();
             let mut extra = exes;
             for alias in ["xiaohu.exe", "victory.exe"] {
                 if !extra.iter().any(|e| e.eq_ignore_ascii_case(alias)) {
                     extra.push(alias.to_owned());
                 }
             }
-            let names = nvprofile::exe_names(own.as_deref(), &extra);
+            let names = nvprofile::exe_names(Some(&own), &extra);
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
@@ -960,16 +1094,21 @@ fn main() -> Result<()> {
     result
 }
 
+fn describe_game_dir(path: Option<&std::path::Path>) -> String {
+    match path {
+        Some(p) if p.is_dir() => p.display().to_string(),
+        Some(p) if p.is_file() => format!("{}  (expected a directory, got a file)", p.display()),
+        Some(p) => format!("{}  (does not exist)", p.display()),
+        None => "(not set)".to_owned(),
+    }
+}
+
 fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Result<()> {
     let cfg = xiaohu_core::Config::load()?;
     let home = xiaohu_core::config::home_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "(unresolved)".to_owned());
-    let game = match &cfg.game_dir {
-        Some(p) if p.exists() => format!("{}", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
-    };
+    let game = describe_game_dir(cfg.game_dir.as_deref());
     let settings_file = match &settings_report.file {
         Some(p) => format!(
             "{} ({} entries, {} env applied)",
@@ -1060,6 +1199,13 @@ fn scans_report_a_missing_root_even_when_another_exists() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_distinguishes_a_game_file_from_its_directory() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
+        assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
 
     #[test]
     fn cli_parses_all_subcommands_and_play_flags() {
@@ -1167,15 +1313,33 @@ mod tests {
                 ..
             }
         ));
-        let preload_all = Cli::try_parse_from(["xiaohu", "preload", "--all"]).unwrap();
+        let preload_all = Cli::try_parse_from([
+            "xiaohu",
+            "preload",
+            "--all",
+            "--cancel-file",
+            "stop.flag",
+        ])
+        .unwrap();
         assert!(matches!(
             preload_all.command,
             Command::Preload {
                 used: false,
                 all: true,
+                cancel_file: Some(_),
                 ..
             }
         ));
+        let export = Cli::try_parse_from([
+            "xiaohu",
+            "export-common",
+            "--cache",
+            "c1",
+            "--out",
+            "shaders/common-pipelines.txt",
+        ])
+        .unwrap();
+        assert!(matches!(export.command, Command::ExportCommon { .. }));
     }
 
     #[test]
@@ -1302,6 +1466,25 @@ mod tests {
                 }),
                 None,
                 "expected {disable} to disable stream budget override"
+            );
+        }
+
+        // Card budget env resolver handles explicit MB values and opt-out values (`0`, `off`, `default`).
+        assert_eq!(
+            resolve_card_budget_from_env(|k| (k == "XIAOHU_CARD_BUDGET").then(|| "7168".to_owned())),
+            Some(7168)
+        );
+        assert_eq!(
+            resolve_card_budget_from_env(|k| (k == "VICTORY_CARD_BUDGET").then(|| "6656".to_owned())),
+            Some(6656)
+        );
+        for disable in ["0", "off", "default"] {
+            assert_eq!(
+                resolve_card_budget_from_env(|k| {
+                    (k == "XIAOHU_CARD_BUDGET").then(|| disable.to_owned())
+                }),
+                None,
+                "expected {disable} to disable card budget override"
             );
         }
 
@@ -1479,6 +1662,42 @@ mod budget_tests {
         assert!(
             Cli::try_parse_from(["xiaohu", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn cli_parses_settings_schema_subcommand() {
+        let parsed = Cli::try_parse_from(["victory", "settings-schema"]).unwrap();
+        assert!(matches!(parsed.command, super::Command::SettingsSchema));
+        let json = xiaohu_hle::settings::menu_schema_json();
+        assert!(json.contains("\"version\": 1"));
+        assert!(json.contains("\"id\": \"upscaler\""));
+        assert!(json.contains("\"id\": \"ray_tracing\""));
+    }
+
+    #[test]
+    fn card12_cli_flags_and_env_resolvers() {
+        for cmd in ["run", "play"] {
+            assert!(Cli::try_parse_from(["xiaohu", cmd, "game.exe", "--card-12gb"]).is_ok());
+            assert!(Cli::try_parse_from(["xiaohu", cmd, "game.exe", "--no-card-12gb"]).is_ok());
+        }
+        assert_eq!(
+            super::resolve_card_budget_from_env(|k| (k == "XIAOHU_CARD_BUDGET").then(|| "10400".to_owned())),
+            Some(10_400)
+        );
+        assert_eq!(
+            super::resolve_card_budget_from_env(|k| (k == "VICTORY_CARD_BUDGET").then(|| "0".to_owned())),
+            None
+        );
+        assert_eq!(
+            super::resolve_run_console_from_env(super::Console::SeriesS, |k| {
+                (k == "XIAOHU_CONSOLE").then(|| "series-x".to_owned())
+            }),
+            super::Console::SeriesX
+        );
+        assert_eq!(
+            super::resolve_run_console_from_env(super::Console::SeriesS, |_| None),
+            super::Console::SeriesS
         );
     }
 }

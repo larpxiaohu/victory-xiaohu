@@ -118,10 +118,35 @@ fn resolve_max_unmaps_per_submit(vram_mb: Option<u64>) -> usize {
     }
 }
 
+fn resolve_idle_us_for_profile(
+    env_raw: Option<&str>,
+    vram_mb: Option<u64>,
+    usage_and_budget: Option<(u64, u64)>,
+    card12: bool,
+) -> u64 {
+    if let Some(ms) = env_raw.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return ms.min(3_600_000) * 1_000;
+    }
+    if card12 {
+        return match usage_and_budget {
+            Some((used, budget)) if budget > 0 => {
+                if u128::from(used) * 10 < u128::from(budget) * 9 {
+                    6_000_000
+                } else {
+                    2_000_000
+                }
+            }
+            _ => 5_000_000,
+        };
+    }
+    resolve_idle_us(None, vram_mb, usage_and_budget)
+}
+
 struct IdleConfig {
     env_override_us: Option<u64>,
     vram_mb: Option<u64>,
     max_unmaps: usize,
+    card12: bool,
 }
 
 fn idle_config(host: &crate::host::Host) -> &'static IdleConfig {
@@ -136,6 +161,7 @@ fn idle_config(host: &crate::host::Host) -> &'static IdleConfig {
             .map(|ms| ms.min(3_600_000) * 1_000);
         let dedicated = host.dedicated_vram_mb();
         let figures = crate::cardmem::figures();
+        let card12 = crate::cardmem::card12_profile();
         let vram_mb = match (dedicated, figures) {
             (Some(d), Some(f)) if f.budget < f.system => Some(d.min(f.budget >> 20)),
             (Some(d), _) => Some(d),
@@ -143,15 +169,17 @@ fn idle_config(host: &crate::host::Host) -> &'static IdleConfig {
             _ => None,
         };
         let max_unmaps = resolve_max_unmaps_per_submit(vram_mb);
-        let initial_us = resolve_idle_us(
+        let initial_us = resolve_idle_us_for_profile(
             env.as_deref(),
             vram_mb,
             figures.map(|f| (f.used, f.budget)),
+            card12,
         );
         tracing::info!(
             idle_s = format_args!("{:.1}", initial_us as f64 / 1_000_000.0),
             max_unmaps,
             vram_mb = vram_mb.unwrap_or(0),
+            card12,
             override_env = env_override_us.is_some(),
             "sparse buffers: idle tile-unmap timeout and per-submit unmap cap configured (VICTORY_SPARSE_IDLE_MS / XIAOHU_SPARSE_IDLE_MS)"
         );
@@ -159,6 +187,7 @@ fn idle_config(host: &crate::host::Host) -> &'static IdleConfig {
             env_override_us,
             vram_mb,
             max_unmaps,
+            card12,
         }
     })
 }
@@ -166,19 +195,19 @@ fn idle_config(host: &crate::host::Host) -> &'static IdleConfig {
 /// How long a mapped chunk stands with no user before it is unmapped, in
 /// microseconds. Overridable via `VICTORY_SPARSE_IDLE_MS` /
 /// `XIAOHU_SPARSE_IDLE_MS`; adapts to live DXGI VRAM headroom on `<= 10 GiB`
-/// GPUs.
+/// GPUs and under the 12 GB Series X profile.
 fn idle_us(host: &crate::host::Host) -> u64 {
     let cfg = idle_config(host);
     if let Some(us) = cfg.env_override_us {
         return us;
     }
     let gib = cfg.vram_mb.map_or(0, |mb| (mb + 512) / 1024);
-    let usage_and_budget = if gib <= 10 {
+    let usage_and_budget = if gib <= 10 || cfg.card12 {
         crate::cardmem::figures().map(|f| (f.used, f.budget))
     } else {
         None
     };
-    resolve_idle_us(None, cfg.vram_mb, usage_and_budget)
+    resolve_idle_us_for_profile(None, cfg.vram_mb, usage_and_budget, cfg.card12)
 }
 
 /// Maximum number of idle chunks unmapped per [`send`] submission.
@@ -755,6 +784,12 @@ mod tests {
         assert_eq!(resolve_max_unmaps_per_submit(Some(14_336)), 6);
         assert_eq!(resolve_max_unmaps_per_submit(Some(16_384)), 8);
         assert_eq!(resolve_max_unmaps_per_submit(Some(24_576)), 8);
+
+        // 12 GB Series X profile uses pressure-adaptive 6s / 2s idle unmap instead of 15s; env override wins.
+        assert_eq!(resolve_idle_us_for_profile(None, Some(12_010), Some((8_000, 10_400)), false), 15_000_000);
+        assert_eq!(resolve_idle_us_for_profile(None, Some(12_010), Some((8_000, 10_400)), true), 6_000_000);
+        assert_eq!(resolve_idle_us_for_profile(None, Some(12_010), Some((9_500, 10_400)), true), 2_000_000);
+        assert_eq!(resolve_idle_us_for_profile(Some("9000"), Some(12_010), Some((9_500, 10_400)), true), 9_000_000);
     }
 }
 

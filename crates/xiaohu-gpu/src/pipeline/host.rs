@@ -455,7 +455,9 @@ impl GraphicsState {
                     e.AlignedByteOffset
                 };
                 let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                next[slot] = offset + bytes;
+                // Saturating: a catalog record can name an offset near
+                // u32::MAX, which wrapped (or panicked in debug) here.
+                next[slot] = offset.saturating_add(bytes);
                 Input {
                     slot: slot as u32,
                     offset,
@@ -815,6 +817,9 @@ struct CachedStageRoot {
     sig: CachedRootSig,
     blob: Arc<[u8]>,
     bindings: Arc<[StageBindings]>,
+    /// True if any static sampler place in `blob` is this run's own (not in
+    /// `samplers::TITLE`), so the pipeline must never be recorded in `warm-map.bin`.
+    run_own: bool,
 }
 
 fn root_for_stages(
@@ -852,6 +857,9 @@ fn root_for_stages(
     let mut places: Vec<u8> = Vec::new();
     let mut bindings: Vec<StageBindings> = Vec::with_capacity(stages.len());
 
+    // Clear any stale thread-local run-own flag before probing static samplers.
+    let _ = super::samplers::take_run_own();
+    let mut run_own = false;
     for &(_, visibility, _, translated) in stages {
         let t = &translated.host;
         let mut stage_b = StageBindings {
@@ -937,6 +945,9 @@ fn root_for_stages(
             places.extend(track_root_call(slot_shaders, || {
                 super::samplers::places(device, &t.static_samplers)
             }));
+            if super::samplers::take_run_own() {
+                run_own = true;
+            }
         }
         for (n, s) in t.static_samplers.iter().enumerate() {
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -979,6 +990,7 @@ fn root_for_stages(
         sig: CachedRootSig(sig),
         blob,
         bindings: Arc::from(bindings),
+        run_own,
     };
     let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
     Ok(map.entry(key).or_insert_with(|| entry.clone()).clone())
@@ -1186,6 +1198,16 @@ impl HostPipeline {
         let root = cached_root.sig.0;
         let root_blob = cached_root.blob;
         let bindings = cached_root.bindings;
+        let run_own = cached_root.run_own;
+        let record_warm_map = |blob_name: &str| {
+            if let Some(pk) = pending_key {
+                if run_own {
+                    super::blobs::forget_warm_map(pk);
+                } else {
+                    super::blobs::note_warm_map(pk, blob_name);
+                }
+            }
+        };
 
         let code = |i: usize| {
             stages.get(i).map_or(
@@ -1215,7 +1237,7 @@ impl HostPipeline {
                 // blob outlives the call.
                 |cached| {
                     create_pso_with_oom_retry(cached.is_some(), || {
-                        track_pipeline_call(slot_slice, || unsafe {
+                        track_pipeline_call("compute", cached.is_some(), slot_slice, || unsafe {
                             host.device.CreateComputePipelineState(&*with_cached(
                                 &desc,
                                 cached,
@@ -1228,20 +1250,17 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(_) if super::blobs::passed_over() => {
-                    if let Some(pk) = pending_key {
-                        super::blobs::note_warm_map(pk, &name);
-                    }
+                    record_warm_map(&name);
                     return (None, true);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                    note_pipeline_refused(&e);
                     host.log_messages();
                     return (None, false);
                 }
             };
-            if let Some(pk) = pending_key {
-                super::blobs::note_warm_map(pk, &name);
-            }
+            record_warm_map(&name);
             if preload_drop {
                 drop(pso);
                 return (None, true);
@@ -1312,20 +1331,17 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => {
-                    if let Some(pk) = pending_key {
-                        super::blobs::note_warm_map(pk, &name);
-                    }
+                    record_warm_map(&name);
                     return (None, true);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
+                    note_pipeline_refused(&e);
                     host.log_messages();
                     return (None, false);
                 }
             };
-            if let Some(pk) = pending_key {
-                super::blobs::note_warm_map(pk, &name);
-            }
+            record_warm_map(&name);
             if preload_drop {
                 drop(pso);
                 return (None, true);
@@ -1425,7 +1441,7 @@ impl HostPipeline {
                 // blob outlives the call.
                 |cached| {
                     create_pso_with_oom_retry(cached.is_some(), || {
-                        track_pipeline_call(slot_slice, || unsafe {
+                        track_pipeline_call("graphics", cached.is_some(), slot_slice, || unsafe {
                             host.device.CreateGraphicsPipelineState(&*with_cached(
                                 desc,
                                 cached,
@@ -1464,20 +1480,17 @@ impl HostPipeline {
             }
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             Fallback::PassedOver => {
-                if let Some(pk) = pending_key {
-                    super::blobs::note_warm_map(pk, &blob_name);
-                }
+                record_warm_map(&blob_name);
                 return (None, true);
             }
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                note_pipeline_refused(&e);
                 host.log_messages();
                 return (None, false);
             }
         };
-        if let Some(pk) = pending_key {
-            super::blobs::note_warm_map(pk, &blob_name);
-        }
+        record_warm_map(&blob_name);
         if preload_drop {
             drop(pso);
             return (None, true);
@@ -1577,7 +1590,7 @@ fn stream_pipeline<S>(
         |cached| {
             create_pso_with_oom_retry(cached.is_some(), || match cached {
                 // SAFETY: the stream holds whole subobjects pointing at live data.
-                None => track_pipeline_call(slot_shaders, || unsafe {
+                None => track_pipeline_call(kind, false, slot_shaders, || unsafe {
                     device.CreatePipelineState(&desc)
                 }),
                 Some(_) => {
@@ -1592,7 +1605,7 @@ fn stream_pipeline<S>(
                         pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                     };
                     // SAFETY: as above; the cached blob outlives the call.
-                    track_pipeline_call(slot_shaders, || unsafe {
+                    track_pipeline_call(kind, true, slot_shaders, || unsafe {
                         device.CreatePipelineState(&desc)
                     })
                 }
@@ -1745,13 +1758,155 @@ fn mesh_pipeline(
 static FIRST_PIPELINE_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Parses `XIAOHU_PIPELINE_TRACE` / `VICTORY_PIPELINE_TRACE` (`1`/`on`/`true`/`yes`
+/// forces on for any card; `0`/`off`/`false`/`no` turns off even on Intel;
+/// unset defaults to Intel adapters only).
+pub(crate) fn parse_pipeline_trace(raw: Option<&str>, is_intel: bool) -> bool {
+    match raw
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => is_intel,
+    }
+}
+
+/// Cached pipeline-trace state (`0` = uninitialized, `1` = off, `2` = on).
+static PIPELINE_TRACE_STATE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Whether per-creation flushed pipeline/root-signature tracing and startup
+/// diagnostics are active (Intel adapters by default; `XIAOHU_PIPELINE_TRACE=1`
+/// forces on for any card, `=0` disables).
+#[inline]
+pub(crate) fn pipeline_trace_enabled() -> bool {
+    let state = PIPELINE_TRACE_STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if state != 0 {
+        return state == 2;
+    }
+    init_pipeline_trace_enabled()
+}
+
+#[cold]
+fn init_pipeline_trace_enabled() -> bool {
+    let raw = std::env::var("XIAOHU_PIPELINE_TRACE")
+        .or_else(|_| std::env::var("VICTORY_PIPELINE_TRACE"))
+        .ok();
+    let on = parse_pipeline_trace(raw.as_deref(), crate::device::is_intel_adapter());
+    // Only cache once the host adapter vendor ID is known (or an explicit env
+    // override was given) so an early call before device creation cannot latch
+    // `is_intel = false`.
+    if raw.is_some() || crate::device::adapter_vendor_id() != 0 {
+        PIPELINE_TRACE_STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+    }
+    on
+}
+
+/// Formats a shader slice with explicit `(replacement)` or `(translated)` origin
+/// for every stage.
+fn format_trace_shaders(shaders: &[ShaderRef]) -> String {
+    use std::fmt::Write as _;
+    if shaders.is_empty() {
+        return "none".to_owned();
+    }
+    let mut out = String::with_capacity(shaders.len() * 38);
+    for (i, s) in shaders.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let origin = if s.replaced { "replacement" } else { "translated" };
+        let _ = write!(out, "{} {:016x} ({origin})", s.stage.as_str(), s.hash);
+    }
+    out
+}
+
+/// Formats the single flushed log line emitted before every D3D12
+/// `Create*PipelineState` or `CreateRootSignature` call when
+/// [`pipeline_trace_enabled`] is true.
+pub(crate) fn format_pipeline_trace_line(
+    kind: InFlightKind,
+    pipeline_kind: &str,
+    cached_blob: bool,
+    tid: u32,
+    shaders: &[ShaderRef],
+) -> String {
+    let list = format_trace_shaders(shaders);
+    match kind {
+        InFlightKind::Pipeline => {
+            let blob = if cached_blob { "cached blob" } else { "no blob" };
+            format!("pipelines: trace: creating {pipeline_kind} pipeline ({blob}): thread {tid} [{list}]")
+        }
+        InFlightKind::RootSignature => {
+            format!("pipelines: trace: creating root signature: thread {tid} [{list}]")
+        }
+    }
+}
+
+/// Formats the one-line startup diagnostic summary emitted on Intel cards (or
+/// when `XIAOHU_PIPELINE_TRACE=1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_startup_diag_line(
+    adapter: &str,
+    device_id: u32,
+    driver_version: &str,
+    wave_min: u32,
+    wave_max: u32,
+    shader_model: &str,
+    mesh_shaders: bool,
+    view_heap: u32,
+    serialized: bool,
+    amd_switches: &str,
+) -> String {
+    format!(
+        "pipelines: diag: adapter=\"{adapter}\" device_id={device_id:#06x} driver={driver_version} \
+         wave_lanes={wave_min}..{wave_max} shader_model={shader_model} mesh_shaders={mesh_shaders} \
+         view_heap={view_heap} serialized={serialized} amd_switches={amd_switches}"
+    )
+}
+
+/// Logs the startup diagnostic line once when [`pipeline_trace_enabled`] is
+/// active (Intel by default, or forced via `XIAOHU_PIPELINE_TRACE=1`).
+pub(crate) fn log_pipeline_trace_startup(host: &crate::host::Host, view_heap: u32) {
+    if !pipeline_trace_enabled() {
+        return;
+    }
+    let adapter = host.adapter_name();
+    let device_id = crate::device::adapter_device_id();
+    let driver = host.driver_version_string();
+    let (wave_min, wave_max) = host.wave_lane_counts();
+    let shader_model = host.highest_shader_model_string();
+    let mesh = host.mesh_shaders();
+    let serialized = super::pipelines_serialized();
+    let amd_switches = crate::amdgen::active_amd_switches_summary();
+    let line = format_startup_diag_line(
+        &adapter,
+        device_id,
+        &driver,
+        wave_min,
+        wave_max,
+        &shader_model,
+        mesh,
+        view_heap,
+        serialized,
+        &amd_switches,
+    );
+    tracing::info!("{line}");
+    xiaohu_core::logging::flush();
+}
+
 /// Records the active shaders in [`IN_FLIGHT`] right before a D3D12
 /// `Create*PipelineState` call and clears the slot right after. Logs the very
-/// first creation on this card before calling the driver, and logs any creation
-/// taking 2 seconds or longer (if not already logged by the progress thread),
-/// so even a fail-fast (`0xC0000409`) exit leaves the shader names in the log.
+/// first creation on this card before calling the driver, logs and flushes
+/// every creation when [`pipeline_trace_enabled`] is active, and logs any
+/// creation taking 2 seconds or longer (if not already logged by the progress
+/// thread), so even a fail-fast (`0xC0000409`) exit leaves the shader names in
+/// the log.
 #[inline]
 fn track_pipeline_call<T>(
+    pipeline_kind: &str,
+    cached_blob: bool,
     shaders: &[ShaderRef],
     f: impl FnOnce() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
@@ -1764,6 +1919,17 @@ fn track_pipeline_call<T>(
         tracing::info!(
             "pipelines: the first creation on this card: thread {tid} [{desc}]"
         );
+    }
+    if pipeline_trace_enabled() {
+        let line = format_pipeline_trace_line(
+            InFlightKind::Pipeline,
+            pipeline_kind,
+            cached_blob,
+            tid,
+            shaders,
+        );
+        tracing::info!("{line}");
+        xiaohu_core::logging::flush();
     }
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreatePipelineState);
     let guard = IN_FLIGHT.enter(tid, InFlightKind::Pipeline, shaders, started);
@@ -1786,11 +1952,23 @@ fn track_pipeline_call<T>(
 }
 
 /// Records the active shaders in [`IN_FLIGHT`] across a D3D12
-/// `CreateRootSignature` call and clears the slot right after.
+/// `CreateRootSignature` call and clears the slot right after. Logs and flushes
+/// the creation beforehand when [`pipeline_trace_enabled`] is active.
 #[inline]
 fn track_root_call<T>(shaders: &[ShaderRef], f: impl FnOnce() -> T) -> T {
     let tid = crate::host::thread_id();
     let started = crate::host::now_us();
+    if pipeline_trace_enabled() {
+        let line = format_pipeline_trace_line(
+            InFlightKind::RootSignature,
+            "root",
+            false,
+            tid,
+            shaders,
+        );
+        tracing::info!("{line}");
+        xiaohu_core::logging::flush();
+    }
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateRootSignature);
     let _guard = IN_FLIGHT.enter(tid, InFlightKind::RootSignature, shaders, started);
     f()
@@ -1801,6 +1979,44 @@ const E_OUTOFMEMORY_HR: i32 = 0x8007_000E_u32 as i32;
 
 /// Number of D3D12 pipeline creations retried after transient `E_OUTOFMEMORY`.
 static PSO_OOM_RETRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of D3D12 pipelines refused for want of memory (`E_OUTOFMEMORY` / `0x8007000E`).
+static PSO_REFUSED_OOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pure formatter for the runtime warning when a pipeline is refused for want
+/// of memory while hardware ray tracing is on by default on this card.
+pub(crate) fn rt_default_oom_refusal_message(
+    decision: crate::hwrt_policy::HwRtDecision,
+    refused_count: u64,
+) -> Option<String> {
+    if !decision.is_default_on() || refused_count == 0 {
+        return None;
+    }
+    Some(format!(
+        "ray tracing was on by default on this card and {refused_count} pipelines were refused: turn it off in the F1 menu"
+    ))
+}
+
+fn note_pipeline_refused(err: &windows::core::Error) {
+    if err.code().0 != E_OUTOFMEMORY_HR {
+        return;
+    }
+    let count = PSO_REFUSED_OOM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if let Some(msg) = rt_default_oom_refusal_message(crate::hwrt_policy::decision(), count)
+        && (count == 1 || count.is_power_of_two() || count.is_multiple_of(10))
+    {
+        tracing::warn!(refused = count, "{msg}");
+    }
+}
+
+/// Logs the final OOM pipeline-refusal warning at shutdown when ray tracing
+/// was on by default on this card and at least one pipeline was refused.
+pub(super) fn log_oom_refused_summary() {
+    let count = PSO_REFUSED_OOM.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(msg) = rt_default_oom_refusal_message(crate::hwrt_policy::decision(), count) {
+        tracing::warn!(refused = count, "{msg}");
+    }
+}
 
 /// Retries a D3D12 `Create*PipelineState` call once after a 20 ms sleep when
 /// the driver returns `E_OUTOFMEMORY` (`0x8007000E`). When `cached` is true
@@ -2031,5 +2247,85 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+}
+
+#[cfg(test)]
+mod pipeline_trace_tests {
+    use super::*;
+
+    #[test]
+    fn parse_pipeline_trace_defaults_to_intel_and_honors_overrides() {
+        assert!(parse_pipeline_trace(None, true));
+        assert!(!parse_pipeline_trace(None, false));
+        assert!(parse_pipeline_trace(Some("1"), false));
+        assert!(parse_pipeline_trace(Some(" on "), false));
+        assert!(parse_pipeline_trace(Some("TRUE"), false));
+        assert!(parse_pipeline_trace(Some("yes"), false));
+        assert!(!parse_pipeline_trace(Some("0"), true));
+        assert!(!parse_pipeline_trace(Some(" off "), true));
+        assert!(!parse_pipeline_trace(Some("FALSE"), true));
+        assert!(!parse_pipeline_trace(Some("no"), true));
+        assert!(parse_pipeline_trace(Some("invalid"), true));
+        assert!(!parse_pipeline_trace(Some("invalid"), false));
+    }
+
+    #[test]
+    fn pipeline_trace_line_formats_all_stages_and_origins() {
+        let cs = [ShaderRef {
+            stage: InFlightStage::Compute,
+            hash: 0x0238_4a60_fda6_f2d0,
+            replaced: false,
+        }];
+        assert_eq!(
+            format_pipeline_trace_line(InFlightKind::Pipeline, "compute", false, 4216, &cs),
+            "pipelines: trace: creating compute pipeline (no blob): thread 4216 [compute 02384a60fda6f2d0 (translated)]"
+        );
+        let mp = [
+            ShaderRef {
+                stage: InFlightStage::Mesh,
+                hash: 0x1a2b_3c4d_5e6f_7081,
+                replaced: false,
+            },
+            ShaderRef {
+                stage: InFlightStage::Pixel,
+                hash: 0x0000_0000_0000_00ff,
+                replaced: true,
+            },
+        ];
+        assert_eq!(
+            format_pipeline_trace_line(InFlightKind::Pipeline, "mesh", true, 99, &mp),
+            "pipelines: trace: creating mesh pipeline (cached blob): thread 99 [mesh 1a2b3c4d5e6f7081 (translated), pixel 00000000000000ff (replacement)]"
+        );
+        assert_eq!(
+            format_pipeline_trace_line(InFlightKind::RootSignature, "root", false, 7, &cs),
+            "pipelines: trace: creating root signature: thread 7 [compute 02384a60fda6f2d0 (translated)]"
+        );
+        assert_eq!(
+            format_pipeline_trace_line(InFlightKind::Pipeline, "graphics", false, 1, &[]),
+            "pipelines: trace: creating graphics pipeline (no blob): thread 1 [none]"
+        );
+    }
+
+    #[test]
+    fn startup_diag_line_and_driver_version_format_all_fields() {
+        let ver = (32u64 << 48) | (0u64 << 32) | (101u64 << 16) | 9175u64;
+        assert_eq!(crate::host::format_driver_version(ver), "32.0.101.9175");
+        let line = format_startup_diag_line(
+            "Intel(R) Arc(TM) B580 Graphics",
+            0xe20b,
+            "32.0.101.9175",
+            16,
+            32,
+            "6.8",
+            true,
+            1_000_000,
+            true,
+            "heap_index_split=1,heap_first_lane=1",
+        );
+        assert_eq!(
+            line,
+            "pipelines: diag: adapter=\"Intel(R) Arc(TM) B580 Graphics\" device_id=0xe20b driver=32.0.101.9175 wave_lanes=16..32 shader_model=6.8 mesh_shaders=true view_heap=1000000 serialized=true amd_switches=heap_index_split=1,heap_first_lane=1"
+        );
     }
 }

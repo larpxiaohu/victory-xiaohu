@@ -191,7 +191,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     let limit = *gpr(context, pass.limit);
                     let base = gpr(context, pass.base);
                     *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1) * 64)
+                        base.wrapping_add(((limit - *base) / 64 + 1).wrapping_mul(64))
                     } else {
                         base.wrapping_add(64)
                     };
@@ -207,7 +207,11 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a_with_standin(
+                    &bytes[..n],
+                    &mut context.Anonymous.FltSave.XmmRegisters,
+                    crate::console_insn::intel_standin_enabled(),
+                ) else {
                     return false;
                 };
                 let rip = context.Rip as usize;
@@ -341,48 +345,37 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
 const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
-    } else {
-        (0, 1)
-    };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
-        return None;
-    }
-    let modrm = b(at + 2);
-    if modrm >> 6 != 3 {
-        return None;
-    }
-    let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
-    let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
-    let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+/// the saved XMM registers; returns the instruction's length. When
+/// `allow_standin` is true, also handles the test-only `#UD` stand-ins
+/// (`0F 0B` for `0F 78`, `0F B9` for `0F 79`) installed by `XIAOHU_TEST_INTEL`.
+pub(crate) fn sse4a_with_standin(
+    code: &[u8],
+    xmm: &mut [M128A; 16],
+    allow_standin: bool,
+) -> Option<usize> {
+    let insn = crate::console_insn::decode_sse4a(code, allow_standin)?;
+    let fields = if insn.immediate {
+        insn.imm
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
-        let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
-        ((f as u8, (f >> 8) as u8), at + 3)
+        let f = if !insn.is_insertq {
+            xmm[insn.src].Low
+        } else {
+            xmm[insn.src].High as u64
+        };
+        (f as u8, (f >> 8) as u8)
     };
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
     let bits = if n == 0 { 64 } else { n };
     let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-    if prefix == 0x66 {
-        // extrq: register form takes its fields from src, works on dst.
-        if immediate && (modrm >> 3) & 7 != 0 {
-            return None;
-        }
-        let target = if immediate { src } else { dst };
+    if !insn.is_insertq {
+        let target = if insn.immediate { insn.src } else { insn.dst };
         xmm[target].Low = (xmm[target].Low >> at_bit) & mask;
     } else {
-        let value = (xmm[src].Low & mask) << at_bit;
-        xmm[dst].Low = xmm[dst].Low & !(mask << at_bit) | value;
+        let value = (xmm[insn.src].Low & mask) << at_bit;
+        xmm[insn.dst].Low = xmm[insn.dst].Low & !(mask << at_bit) | value;
     }
-    Some(len)
+    Some(insn.len)
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
@@ -954,7 +947,6 @@ fn memory_at(address: usize) -> String {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,5 +1097,44 @@ mod handler_record_tests {
             !in_flight_block(Some(tid)).contains("1a2b3c4d5e6f7081"),
             "cleared slot remained in crash block"
         );
+    }
+}
+
+#[cfg(test)]
+mod clwb_loop_tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+    #[repr(align(32))]
+    struct AlignedCode([u8; 32]);
+
+    #[repr(align(16))]
+    struct AlignedContext(CONTEXT);
+
+    #[test]
+    fn clwb_loop_does_not_overflow_near_u64_max() {
+        // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
+        let mut code = AlignedCode([0u8; 32]);
+        let loop_bytes = [
+            0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
+        ];
+        code.0[..loop_bytes.len()].copy_from_slice(&loop_bytes);
+
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = code.0.as_ptr() as u64;
+        ctx.0.Rax = 0;
+        ctx.0.Rdx = u64::MAX - 63;
+
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+
+        assert!(unsafe { emulate_amd_only(&mut ptrs) });
+        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
+        assert_eq!(ctx.0.Rax, 0);
     }
 }

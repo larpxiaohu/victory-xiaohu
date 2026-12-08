@@ -1155,31 +1155,51 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// Parses an optional DLSS render preset environment value (`auto`/`default`,
+/// letter `A..=O` -> `1..=15`, or numeric `0..=15` where `0` is NGX's default).
+/// Unset or blank returns `Ok(None)`; any unrecognised non-empty value returns
+/// `Err(trimmed)` so the caller can log one warning and fall back to the
+/// card's default preset.
+fn parse_preset_checked(value: Option<&str>) -> Result<Option<u32>, &str> {
+    let v = value.unwrap_or("").trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("default") {
+        return Ok(Some(PRESET_AUTO));
+    }
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => Ok(Some(n)),
+        Ok(_) => Err(v),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Ok(Some(u32::from(c - b'A') + 1)),
+            _ => Err(v),
+        },
+    }
+}
+
 /// Parses a DLSS render preset string (`auto`/`default`, `e`, `f`, `j`, `k`,
 /// `l`, `m`, any letter `A..=O`, or numeric `0..=15`).
 fn parse_preset(raw: &str) -> Option<u32> {
-    let v = raw.trim();
-    if v.is_empty() {
-        return None;
-    }
-    if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("default") {
-        return Some(PRESET_AUTO);
-    }
-    if let Ok(n) = v.parse::<u32>() {
-        return (n <= 15).then_some(n);
-    }
-    match v.to_ascii_uppercase().as_bytes() {
-        [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
-        _ => None,
-    }
+    parse_preset_checked(Some(raw)).ok().flatten()
 }
 
 /// The preset asked (`VICTORY_DLSS_PRESET` or `XIAOHU_DLSS_PRESET`: `m`, `k`,
 /// `e`, `f`, `j`, `l`, `auto`, letter `A..=O`, or `0..=15`), auto-defaulting to
-/// CNN Preset E (5) on Turing RTX 20 GPUs and Preset M (13, Transformer Gen 2)
-/// on RTX 30/40/50.
+/// CNN Preset E (5) on Turing RTX 20 and entry/laptop Ampere GPUs, Preset K (11)
+/// on desktop Ampere RTX 30, and Preset M (13, Transformer Gen 2) on Ada/Blackwell.
+/// An unrecognised non-empty value logs one warning and falls back to the card's default.
 fn preset_with_reason() -> (u32, &'static str) {
     let env_raw = env_var("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET");
+    if let Err(bad) = parse_preset_checked(env_raw.as_deref()) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "XIAOHU_DLSS_PRESET / VICTORY_DLSS_PRESET=\"{bad}\" is no preset NGX has \
+                 (A to O, 0 to 15, or auto/default): falling back to the card's default preset"
+            );
+        });
+    }
     let vendor_id = crate::device::adapter_vendor_id();
     let device_id = crate::device::adapter_device_id();
     let adapter_name = crate::device::active_adapter().map(|a| a.name.as_str());
@@ -1521,9 +1541,20 @@ impl LastEvalParams {
     }
 }
 
+/// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
 /// Guards zero / non-finite motion-vector scales (falling back to `1.0`).
 fn safe_mv_scale(v: f32) -> f32 {
     if !v.is_finite() || v == 0.0 { 1.0 } else { v }
+}
+
+/// Replaces zero (`±0.0`) or non-finite motion-vector scale components with `1.0`
+/// before passing to NGX, preserving valid negative scales.
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(safe_mv_scale)
 }
 
 /// Guards non-positive / non-finite pre-exposure values (falling back to `1.0`).
@@ -1534,6 +1565,11 @@ fn safe_pre_exposure(v: f32) -> f32 {
 /// Guards non-positive / non-finite frame time deltas (falling back to `16.667` ms).
 fn safe_frame_ms(v: f32) -> f32 {
     if !v.is_finite() || v <= 0.0 { 16.667 } else { v }
+}
+
+/// Replaces non-positive/non-finite pre-exposure and non-positive/non-finite frame deltas.
+fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
+    (safe_pre_exposure(pre_exposure), safe_frame_ms(frame_ms))
 }
 
 /// A DLSS feature and the parameter map it is evaluated with. Released
@@ -2229,9 +2265,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let exposure_raw = effective_exposure(feature.auto_exposure, exposure);
-        let mv_scale = [safe_mv_scale(scale[0]), safe_mv_scale(scale[1])];
-        let pre_exp = safe_pre_exposure(pre_exposure);
-        let dt_ms = safe_frame_ms(frame_ms);
+        let safe_jitter = sanitize_jitter(jitter);
+        let mv_scale = sanitize_mv_scale(scale);
+        let (pre_exp, dt_ms) = sanitize_scalars(pre_exposure, frame_ms);
         let fast = fast_record();
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
@@ -2256,7 +2292,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors as usize,
                     exposure_raw as usize,
                     reactive_raw as usize,
-                    jitter,
+                    safe_jitter,
                     mv_scale,
                     reset_i32,
                     render,
@@ -2284,10 +2320,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_raw);
                 }
                 if prev.is_none_or(|p| p.jitter[0] != now_eval.jitter[0]) {
-                    map.set_f32(c"Jitter.Offset.X", jitter[0]);
+                    map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
                 }
                 if prev.is_none_or(|p| p.jitter[1] != now_eval.jitter[1]) {
-                    map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+                    map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
                 }
                 if prev.is_none_or(|p| p.mv_scale[0] != now_eval.mv_scale[0]) {
                     map.set_f32(c"MV.Scale.X", mv_scale[0]);
@@ -2322,8 +2358,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"MotionVectors", vectors);
                 map.set_resource(c"ExposureTexture", exposure_raw);
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_raw);
-                map.set_f32(c"Jitter.Offset.X", jitter[0]);
-                map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+                map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
+                map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
                 map.set_f32(c"MV.Scale.X", mv_scale[0]);
                 map.set_f32(c"MV.Scale.Y", mv_scale[1]);
                 map.set_i32(c"Reset", reset_i32);
@@ -2516,6 +2552,29 @@ mod tests {
     }
 
     #[test]
+    fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
+        // Unset or blank: Ok(None) (card default, no warning).
+        for value in [None, Some(""), Some("  "), Some("\t")] {
+            assert_eq!(parse_preset_checked(value), Ok(None), "{value:?}");
+        }
+        assert_eq!(parse_preset_checked(Some("L")), Ok(Some(12)));
+        assert_eq!(parse_preset_checked(Some(" k ")), Ok(Some(11)));
+        assert_eq!(parse_preset_checked(Some("13")), Ok(Some(13)));
+        assert_eq!(parse_preset_checked(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_preset_checked(Some("15")), Ok(Some(15)));
+        assert_eq!(parse_preset_checked(Some("auto")), Ok(Some(PRESET_AUTO)));
+        assert_eq!(parse_preset_checked(Some("default")), Ok(Some(PRESET_AUTO)));
+        // Refused, returning the trimmed value for the warning.
+        assert_eq!(parse_preset_checked(Some("Z")), Err("Z"));
+        assert_eq!(parse_preset_checked(Some(" z ")), Err("z"));
+        assert_eq!(parse_preset_checked(Some("KL")), Err("KL"));
+        assert_eq!(parse_preset_checked(Some("16")), Err("16"));
+        assert_eq!(parse_preset_checked(Some("99")), Err("99"));
+        assert_eq!(parse_preset_checked(Some("-1")), Err("-1"));
+        assert_eq!(parse_preset_checked(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
     fn auto_exposure_and_value_guards_behave_safely() {
         assert_eq!(parse_auto_exposure(None), None);
         assert_eq!(parse_auto_exposure(Some("0")), Some(false));
@@ -2535,6 +2594,45 @@ mod tests {
         assert_eq!(safe_frame_ms(0.0), 16.667);
         assert_eq!(safe_frame_ms(f32::INFINITY), 16.667);
         assert_eq!(safe_frame_ms(8.33), 8.33);
+    }
+
+    #[test]
+    fn sanitizes_nonfinite_and_out_of_range_dlss_scalars() {
+        assert_eq!(sanitize_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_jitter([f32::NEG_INFINITY, 0.125]), [0.0, 0.125]);
+
+        assert_eq!(sanitize_mv_scale([1.0, 2.0]), [1.0, 2.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NAN, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NEG_INFINITY, -0.25]), [1.0, -0.25]);
+
+        assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
+        assert_eq!(sanitize_scalars(1.0, 0.0), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(-0.5, f32::NAN), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::INFINITY, f32::NEG_INFINITY), (1.0, 16.667));
+
+        let sanitized = LastEvalParams::from_frame(
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            sanitize_jitter([f32::NAN, f32::INFINITY]),
+            sanitize_mv_scale([0.0, f32::NAN]),
+            0,
+            [1280, 720],
+            sanitize_scalars(f32::NAN, -1.0).0,
+            sanitize_scalars(f32::NAN, -1.0).1,
+        );
+        let expected = LastEvalParams::from_frame(
+            1, 2, 3, 4, 5, 6, [0.0, 0.0], [1.0, 1.0], 0, [1280, 720], 1.0, 16.667,
+        );
+        assert_eq!(sanitized, expected);
     }
 
     #[test]

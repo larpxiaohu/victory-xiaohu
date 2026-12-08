@@ -253,6 +253,9 @@ pub(super) fn default_text() -> String {
 pub(super) mod victory_txt {
     use super::PathBuf;
 
+    /// Standard header line written at the top of `victory-settings.txt`.
+    pub(crate) const HEADER: &str = "# Saved by Xiaohu v3.0 F1 settings menu; applied over play settings at start (empty = unset).";
+
     /// Locates `victory-settings.txt` (`VICTORY_MENU_FILE` -> `VICTORY_HOME` ->
     /// `%LOCALAPPDATA%\victory\victory-settings.txt`).
     pub(crate) fn path() -> Option<PathBuf> {
@@ -268,28 +271,112 @@ pub(super) mod victory_txt {
             })
     }
 
-    /// Reads all `VICTORY_*=value` pairs from `victory-settings.txt` if present.
-    pub(crate) fn read_all() -> Vec<(String, String)> {
-        let Some(p) = path() else { return Vec::new() };
-        let Ok(raw) = std::fs::read_to_string(&p) else { return Vec::new() };
+    fn is_header_line(line: &str) -> bool {
+        let t = line.trim();
+        t == HEADER
+            || t.starts_with("# Saved by Xiaohu ")
+            || t.starts_with("# Saved by the F1 menu;")
+    }
+
+    /// Parses one `KEY=VALUE` line from `victory-settings.txt`.
+    /// Returns `None` for blank lines, comments (`#` or `;`), or malformed lines.
+    pub(crate) fn parse_kv(line: &str) -> Option<(&str, &str)> {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(['#', ';']) {
+            return None;
+        }
+        let (k, v) = t.split_once('=')?;
+        let k = k.trim();
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
+        Some((k, v.trim()))
+    }
+
+    /// Reads all `KEY=VALUE` pairs from `raw` (`victory-settings.txt` contents),
+    /// accepting `VICTORY_*`, `XIAOHU_*`, and any other valid key.
+    pub(crate) fn parse_all(raw: &str) -> Vec<(String, String)> {
         raw.strip_prefix('\u{FEFF}')
-            .unwrap_or(&raw)
+            .unwrap_or(raw)
             .lines()
             .filter_map(|line| {
-                let t = line.trim();
-                if t.is_empty() || t.starts_with(['#', ';']) {
-                    return None;
-                }
-                let (k, v) = t.split_once('=')?;
-                let k = k.trim();
-                k.starts_with("VICTORY_").then(|| (k.to_owned(), v.trim().to_owned()))
+                let (k, v) = parse_kv(line)?;
+                Some((k.to_owned(), v.to_owned()))
             })
             .collect()
     }
 
-    /// Updates a single `VICTORY_*` key in `victory-settings.txt`, preserving
-    /// every other `VICTORY_*` entry verbatim.
-    pub(crate) fn update(var: &str, value: &str) -> std::io::Result<PathBuf> {
+    /// Reads all `KEY=VALUE` pairs from `victory-settings.txt` if present.
+    pub(crate) fn read_all() -> Vec<(String, String)> {
+        let Some(p) = path() else { return Vec::new() };
+        let Ok(raw) = std::fs::read_to_string(&p) else { return Vec::new() };
+        parse_all(&raw)
+    }
+
+    /// Updates `updates` in `existing` (`victory-settings.txt` contents) while
+    /// keeping every foreign key, blank line, and non-header comment verbatim
+    /// in place. Each updated key is written once (at its last existing line,
+    /// removing earlier duplicates, or appended if absent).
+    pub(crate) fn update_text(existing: Option<&str>, updates: &[(&str, &str)]) -> String {
+        let mut lines: Vec<String> = match existing {
+            Some(raw) => raw
+                .strip_prefix('\u{FEFF}')
+                .unwrap_or(raw)
+                .lines()
+                .map(|l| l.trim_end_matches('\r').to_owned())
+                .collect(),
+            None => Vec::new(),
+        };
+
+        // Ensure a single standard header at line 0 while preserving all other comments in place.
+        if let Some(first_hdr) = lines.iter().position(|l| is_header_line(l)) {
+            lines[first_hdr] = HEADER.to_owned();
+            let mut idx = 0usize;
+            lines.retain(|l| {
+                let keep = idx == first_hdr || !is_header_line(l);
+                idx += 1;
+                keep
+            });
+        } else {
+            lines.insert(0, HEADER.to_owned());
+        }
+
+        for &(var, value) in updates {
+            let formatted = format!("{var}={value}");
+            let matches: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    parse_kv(l)
+                        .is_some_and(|(k, _)| k.eq_ignore_ascii_case(var))
+                        .then_some(i)
+                })
+                .collect();
+            if let Some(&last) = matches.last() {
+                lines[last] = formatted;
+                for &dup in matches[..matches.len() - 1].iter().rev() {
+                    lines.remove(dup);
+                }
+            } else {
+                lines.push(formatted);
+            }
+        }
+
+        let mut text = String::new();
+        for l in &lines {
+            text.push_str(l);
+            text.push_str("\r\n");
+        }
+        text
+    }
+
+    /// Atomically updates one or more keys in `victory-settings.txt`,
+    /// preserving all foreign keys and non-header comments in place.
+    pub(crate) fn update_many(updates: &[(&str, &str)]) -> std::io::Result<PathBuf> {
         let Some(p) = path() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -299,20 +386,18 @@ pub(super) mod victory_txt {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut kept = read_all();
-        kept.retain(|(k, _)| k != var);
-        kept.push((var.to_owned(), value.to_owned()));
-
-        let mut text = String::from(
-            "# Saved by Xiaohu v3.0 F1 settings menu; applied over play settings at start (empty = unset).\r\n",
-        );
-        for (k, v) in &kept {
-            text.push_str(&format!("{k}={v}\r\n"));
-        }
+        let existing = std::fs::read_to_string(&p).ok();
+        let text = update_text(existing.as_deref(), updates);
         let tmp = p.with_extension("txt.new");
         std::fs::write(&tmp, &text)?;
         std::fs::rename(&tmp, &p)?;
         Ok(p)
+    }
+
+    /// Updates a single key in `victory-settings.txt`, preserving every other
+    /// key and comment in place.
+    pub(crate) fn update(var: &str, value: &str) -> std::io::Result<PathBuf> {
+        update_many(&[(var, value)])
     }
 }
 
@@ -345,5 +430,57 @@ mod tests {
         );
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
         assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
+    }
+
+    #[test]
+    fn victory_txt_save_preserves_foreign_keys_comments_and_deduplicates_managed_keys() {
+        let initial = "\u{FEFF}# Saved by Xiaohu v3.0 F1 settings menu; applied over play settings at start (empty = unset).\r\n\
+            # Hand-tuned switches for boat benchmark\r\n\
+            VICTORY_HW_RT=0\r\n\
+            VICTORY_CUSTOM_TEST=42\r\n\
+            XIAOHU_DISPLAY_MODE=borderless\r\n\
+            VICTORY_HW_RT=0\r\n\
+            XIAOHU_PIPELINE_WAIT_MS=8\r\n";
+
+        let saved = victory_txt::update_text(
+            Some(initial),
+            &[("VICTORY_HW_RT", "1"), ("VICTORY_MENU_DLSS", "quality")],
+        );
+
+        assert!(!saved.starts_with('\u{FEFF}'), "must not write UTF-8 BOM");
+        let lines: Vec<&str> = saved.split("\r\n").collect();
+        assert_eq!(lines.last(), Some(&""), "must end with CRLF");
+        assert_eq!(lines[0], victory_txt::HEADER);
+        assert_eq!(lines[1], "# Hand-tuned switches for boat benchmark");
+        assert_eq!(lines[2], "VICTORY_CUSTOM_TEST=42");
+        assert_eq!(lines[3], "XIAOHU_DISPLAY_MODE=borderless");
+        assert_eq!(lines[4], "VICTORY_HW_RT=1");
+        assert_eq!(lines[5], "XIAOHU_PIPELINE_WAIT_MS=8");
+        assert_eq!(lines[6], "VICTORY_MENU_DLSS=quality");
+        assert_eq!(lines.len(), 8); // 7 lines + trailing empty after final CRLF
+
+        // Verify parse_all reads both VICTORY_* and XIAOHU_* entries back.
+        let parsed = victory_txt::parse_all(&saved);
+        assert!(parsed.iter().any(|(k, v)| k == "VICTORY_CUSTOM_TEST" && v == "42"));
+        assert!(parsed.iter().any(|(k, v)| k == "XIAOHU_PIPELINE_WAIT_MS" && v == "8"));
+        assert!(parsed.iter().any(|(k, v)| k == "XIAOHU_DISPLAY_MODE" && v == "borderless"));
+        assert_eq!(
+            parsed.iter().filter(|(k, _)| k == "VICTORY_HW_RT").count(),
+            1,
+            "managed key must appear once"
+        );
+    }
+
+    #[test]
+    fn victory_txt_save_adds_header_once_and_keeps_comments_when_missing_header() {
+        let initial = "# User note at top\nCUSTOM_SWITCH=yes\n";
+        let saved = victory_txt::update_text(Some(initial), &[("VICTORY_MNK", "foxhound")]);
+        assert_eq!(
+            saved,
+            format!(
+                "{}\r\n# User note at top\r\nCUSTOM_SWITCH=yes\r\nVICTORY_MNK=foxhound\r\n",
+                victory_txt::HEADER
+            )
+        );
     }
 }

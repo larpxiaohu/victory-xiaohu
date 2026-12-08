@@ -82,6 +82,9 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Read-only gameplay/vehicle state base for adaptive triggers & trigger trace
+/// (does not flip `active()` / `keyboard_driving()`, and installs no hooks).
+static TELEMETRY_BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
@@ -168,6 +171,19 @@ pub enum Seat {
     Passenger,
 }
 
+/// Read-only snapshot of gameplay/vehicle state for adaptive triggers and tracing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GameplayState {
+    /// Whether build 1.0.2.1 telemetry is available.
+    pub valid: bool,
+    /// Active gameplay (not paused, not in frontend/map, local player present).
+    pub in_play: bool,
+    /// Vehicle seat (`None` on foot or out of play).
+    pub seat: Seat,
+    /// Cinematic / non-gameplay camera active (e.g. cutscenes, cinematic cam).
+    pub cinematic: bool,
+}
+
 fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
@@ -184,6 +200,17 @@ pub fn active() -> bool {
 /// Keyboard driving is active (the build is known and the option is enabled).
 pub fn keyboard_driving() -> bool {
     active() && mouse::keyboard_driving_wanted()
+}
+
+/// Enables read-only gameplay/vehicle telemetry (`gameplay_state`) for build
+/// 1.0.2.1 without installing any hook or changing M&K `active()` / `keyboard_driving()`.
+///
+/// # Safety
+/// `base` is the mapped title image.
+pub unsafe fn enable_telemetry(blake3_hex: &str, base: usize) {
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        TELEMETRY_BASE.store(base, Ordering::Release);
+    }
 }
 
 /// Turns on vehicle/weapon helpers when M&K is enabled and the image is
@@ -271,7 +298,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::hook_return_lost("the vehicle camera auto-center hook (vehicle)");
     };
     // SAFETY: the after stub's return-address slot on the stack.
     unsafe { *slot = ret };
@@ -354,6 +381,61 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+unsafe fn seat_in(base: usize) -> Seat {
+    // SAFETY: the 1.0.2.1 image's local player, then its entity state,
+    // each pointer checked before it is read through.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            Seat::None
+        } else {
+            let handle = ((player + 0x9c) as *const u32).read_unaligned();
+            match vehicle_ped_is_in(base, player, handle) {
+                None => Seat::None,
+                Some(veh) if is_driver_of(base, veh, player) => {
+                    if is_aircraft(veh) {
+                        Seat::AircraftPilot
+                    } else {
+                        Seat::Driver
+                    }
+                }
+                Some(_) => Seat::Passenger,
+            }
+        }
+    }
+}
+
+/// Read-only gameplay and vehicle snapshot for adaptive triggers & trigger trace.
+pub fn gameplay_state() -> GameplayState {
+    let base = {
+        let b = TELEMETRY_BASE.load(Ordering::Acquire);
+        if b != 0 { b } else { BASE.load(Ordering::Acquire) }
+    };
+    if base == 0 {
+        return GameplayState::default();
+    }
+    let playing = in_play(base);
+    if !playing {
+        return GameplayState {
+            valid: true,
+            in_play: false,
+            seat: Seat::None,
+            cinematic: false,
+        };
+    }
+    // SAFETY: `base` is verified build 1.0.2.1; every pointer read inside is validated.
+    unsafe {
+        let seat = seat_in(base);
+        let (cinematic, _) = cinematic_camera_active_in(base);
+        GameplayState {
+            valid: true,
+            in_play: true,
+            seat,
+            cinematic,
+        }
+    }
+}
+
 /// Where the local player sits: none on foot, out of play, or when inactive.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
@@ -361,27 +443,8 @@ pub fn seat() -> Seat {
     let seat = if base == 0 || !in_play(base) {
         Seat::None
     } else {
-        // SAFETY: the 1.0.2.1 image's local player, then its entity state,
-        // each pointer checked before it is read through.
-        unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                Seat::None
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
-                        } else {
-                            Seat::Driver
-                        }
-                    }
-                    Some(_) => Seat::Passenger,
-                }
-            }
-        }
+        // SAFETY: `BASE` is set only for build 1.0.2.1.
+        unsafe { seat_in(base) }
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {

@@ -141,6 +141,7 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), the last `minimum_interval_us` given, and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
+static EXPLICIT: AtomicBool = AtomicBool::new(false);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static GIVEN_INTERVAL_US: AtomicU32 = AtomicU32::new(u32::MAX);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -154,9 +155,9 @@ fn env_var(victory: &str, xiaohu: &str) -> Option<String> {
         .or_else(|| std::env::var(xiaohu).ok().filter(|v| !v.trim().is_empty()))
 }
 
-/// `VICTORY_REFLEX_BOOST=1` (or `XIAOHU_REFLEX_BOOST=1`): promotes Reflex Low Latency
-/// (`Mode::On`) to Low Latency + Boost (`Mode::Boost`) while still respecting an
-/// explicit `Mode::Off`.
+/// `VICTORY_REFLEX_BOOST=1` (or `XIAOHU_REFLEX_BOOST=1`): promotes default Reflex
+/// Low Latency (`Mode::On`, when not explicitly chosen by the player) to Low Latency
+/// + Boost (`Mode::Boost`) while still respecting an explicit player choice (`Off` or `On`).
 fn env_boost() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_boost(env_var("VICTORY_REFLEX_BOOST", "XIAOHU_REFLEX_BOOST").as_deref()))
@@ -166,9 +167,10 @@ fn parse_boost(raw: Option<&str>) -> bool {
     matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true"))
 }
 
-/// Effective mode given requested `wanted` and `boost_env` (`VICTORY_REFLEX_BOOST=1`).
-fn effective_mode(wanted: u8, boost_env: bool) -> u8 {
-    if boost_env && wanted == Mode::On as u8 {
+/// Effective mode given requested `wanted`, `boost_env` (`VICTORY_REFLEX_BOOST=1`),
+/// and whether the player explicitly chose `wanted` in settings / F1 menu.
+fn effective_mode(wanted: u8, boost_env: bool, explicit: bool) -> u8 {
+    if boost_env && !explicit && wanted == Mode::On as u8 {
         Mode::Boost as u8
     } else {
         wanted
@@ -204,7 +206,7 @@ fn wanted_now() -> u8 {
 }
 
 fn wanted_effective() -> (u8, u32) {
-    let mode = effective_mode(wanted_now(), env_boost());
+    let mode = effective_mode(wanted_now(), env_boost(), EXPLICIT.load(Relaxed));
     let interval_us = if mode == Mode::Off as u8 {
         0
     } else {
@@ -213,8 +215,16 @@ fn wanted_effective() -> (u8, u32) {
     (mode, interval_us)
 }
 
-/// Asks for `mode`, from any thread at any time.
+/// Asks for default `mode` (allows `VICTORY_REFLEX_BOOST=1` to promote `On` to `Boost`),
+/// from any thread at any time.
 pub fn set(mode: Mode) {
+    EXPLICIT.store(false, Relaxed);
+    WANTED.store(mode as u8, Relaxed);
+}
+
+/// Asks for an explicit player-selected `mode`, winning over `VICTORY_REFLEX_BOOST=1`.
+pub fn set_explicit(mode: Mode) {
+    EXPLICIT.store(true, Relaxed);
     WANTED.store(mode as u8, Relaxed);
 }
 
@@ -644,10 +654,12 @@ mod tests {
         assert!(!parse_boost(Some("0")));
         assert!(!parse_boost(None));
 
-        assert_eq!(effective_mode(Mode::On as u8, false), Mode::On as u8);
-        assert_eq!(effective_mode(Mode::On as u8, true), Mode::Boost as u8);
-        assert_eq!(effective_mode(Mode::Boost as u8, false), Mode::Boost as u8);
-        assert_eq!(effective_mode(Mode::Off as u8, true), Mode::Off as u8);
+        assert_eq!(effective_mode(Mode::On as u8, false, false), Mode::On as u8);
+        assert_eq!(effective_mode(Mode::On as u8, true, false), Mode::Boost as u8);
+        assert_eq!(effective_mode(Mode::On as u8, true, true), Mode::On as u8);
+        assert_eq!(effective_mode(Mode::Boost as u8, false, true), Mode::Boost as u8);
+        assert_eq!(effective_mode(Mode::Off as u8, true, true), Mode::Off as u8);
+        assert_eq!(effective_mode(Mode::Off as u8, true, false), Mode::Off as u8);
     }
 
     #[test]

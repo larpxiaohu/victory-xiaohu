@@ -380,10 +380,21 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static WARNED: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
+/// Opt-in (`XIAOHU_HOSTMEM_LOG=1`): write the periodic per-pool VRAM/RAM
+/// breakdown line at `INFO` level even in release builds.
+fn log_at_info() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("XIAOHU_HOSTMEM_LOG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
 /// Once a second (the frame line's): always checks for VRAM budget overflow
-/// (logging rate-limited `WARN` lines), and writes the detailed debug account
-/// line every [`EVERY`] (and at once when the card's use first passes its
-/// budget) when `DEBUG` logging is enabled.
+/// (logging rate-limited `WARN` lines), and writes the detailed account line
+/// every [`EVERY`] (and at once when the card's use first passes its budget)
+/// when `DEBUG` logging or `XIAOHU_HOSTMEM_LOG=1` is enabled.
 pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
@@ -409,20 +420,21 @@ pub(crate) fn second() {
             }
         }
     }
-    if !tracing::enabled!(tracing::Level::DEBUG) {
+    let at_info = log_at_info();
+    if !at_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    line(groups, passed, at_info);
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, at_info: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -455,7 +467,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let msg = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -492,4 +504,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    if at_info {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
 }

@@ -6,22 +6,41 @@
 #             VICTORY_REPORT_DETAILS and its choice of pwsh stay exactly as they are, and its messages still show.
 #   THIS PC   read in the background when the window opens (scripts\launch-checks.ps1, scripts\cpu-check.ps1, and
 #             play-gta6-framegen.ps1's way of finding the game folder), with a recommended mode.
-#   SETTINGS  an editor for victory-settings.txt that always writes it beside PLAY_FRAMEGEN.cmd, under that name, as
-#             plain UTF-8 without a byte-order mark and with CRLF line ends; the F1 menu's lines are kept.
+#   SETTINGS  mirrors the in-game F1 settings menu (loaded dynamically from `victory.exe settings-schema`, labels from
+#             `locales\*.json`), reading and writing victory-settings.txt beside PLAY_FRAMEGEN.cmd as plain UTF-8
+#             without a byte-order mark and with CRLF line ends; foreign keys and comments are kept in place.
 #   REPORT    scripts\report.ps1 run as REPORT.cmd runs it, its text shown with a Copy button.
 # The last mode chosen is kept in launcher.ini beside PLAY_FRAMEGEN.cmd (not in victory-settings.txt: every
 # VICTORY_ line there goes to the game as a switch and into each log's first line).
 #
 #   scripts\launcher-gui.ps1                         the window
-#   scripts\launcher-gui.ps1 -SelfTest               builds the window, fills every panel, tests the settings file on a
-#                                                    TEMP copy; never shows the window or starts the game; exit 0 = ok
-#   scripts\launcher-gui.ps1 -SelfTest -Preview x.png  also renders the window off-screen into x.png
+#   scripts\launcher-gui.ps1 -SelfTest               headless self-test: parses AST/ASCII, loads JSON schema fixture,
+#                                                    builds the F1 settings model (no window), round-trips
+#                                                    victory-settings.txt and launcher.ini on a TEMP copy; exit 0 = ok
+#   scripts\launcher-gui.ps1 -SelfTest -Preview x.png  also builds and renders the window off-screen into x.png
+#   scripts\launcher-gui.ps1 -Snapshot <dir>         off-screen PNG render of every tab and Settings page (no window)
 param(
     [switch]$SelfTest,
+    [string]$SchemaFixture = '',
     [string]$Preview = '',
     # With -Preview: the window's size in pixels at 100 % (960x520 is a 1920x1080 screen at 200 %).
     [string]$PreviewSize = '1200x800',
-    [ValidateSet('Play', 'Saves', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
+    [ValidateSet('Play', 'Saves', 'Mods', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
+    # Off-screen snapshot mode: renders all tabs and Settings pages to PNGs in this folder without showing a window
+    # and without writing to any settings file.
+    [string]$Snapshot = '',
+    [double]$SnapshotScale = 1.0,
+    [string]$SnapshotLang = '',
+    [int]$SnapshotWidth = 1200,
+    [int]$SnapshotHeight = 800,
+    [string]$SnapshotSettings = '',
+    [string]$SnapshotExe = '',
+    # Test-only snapshot overrides: pretend a Windows build, driver version, and optional card name for off-screen renders.
+    [int]$SnapshotWinBuild = 0,
+    [string]$SnapshotDriver = '',
+    [string]$SnapshotCard = '',
+    [string]$SnapshotModsRoot = '',
+    [string]$SnapshotLog = '',
     # With -SelfTest: leave the report run out (it reads the newest log; it never saves or touches the clipboard).
     [switch]$NoReport,
     # Tests only: the real window, shown off-screen without taking the focus, closed after this many seconds; prints what
@@ -31,37 +50,22 @@ param(
 $ErrorActionPreference = 'Stop'
 $scripts = $PSScriptRoot
 $repo = Split-Path $scripts -Parent
-
-# WPF needs a single-threaded apartment (Xiaohu-Launcher.cmd passes -STA; started otherwise, start again with it).
-if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.ApartmentState]::STA) {
-    $self = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-    $again = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', $PSCommandPath)
-    if ($SelfTest) { $again += '-SelfTest' }
-    if ($Preview) { $again += @('-Preview', $Preview, '-PreviewSize', $PreviewSize, '-PreviewPage', $PreviewPage) }
-    if ($NoReport) { $again += '-NoReport' }
-    if ($CloseAfter) { $again += @('-CloseAfter', $CloseAfter) }
-    & $self @again
-    exit $LASTEXITCODE
-}
+$script:ReadOnlyMode = [bool]$Snapshot
+$script:SettingsFileOverride = if ($Snapshot -and $SnapshotSettings) { $SnapshotSettings } else { '' }
+try { . (Join-Path $scripts 'launch-checks.ps1') } catch { }
 
 function Show-Fatal([string]$Text) {
     try {
-        $dir = Join-Path $env:LOCALAPPDATA 'victory\logs'
-        New-Item -ItemType Directory -Force $dir | Out-Null
-        [IO.File]::WriteAllText((Join-Path $dir 'launcher-error.txt'), $Text, (New-Object Text.UTF8Encoding($false)))
+        if (-not $Snapshot) {
+            $dir = Join-Path $env:LOCALAPPDATA 'victory\logs'
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            [IO.File]::WriteAllText((Join-Path $dir 'launcher-error.txt'), $Text, (New-Object Text.UTF8Encoding($false)))
+        }
     } catch { }
     Write-Host $Text
-    if (-not $SelfTest) {
+    if (-not $SelfTest -and -not $Snapshot) {
         try { [void][System.Windows.MessageBox]::Show($Text, 'Xiaohu v3.0 Launcher') } catch { }
     }
-}
-
-try {
-    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
-    try { Add-Type -AssemblyName System.Xaml } catch { }
-} catch {
-    Show-Fatal "The launcher window needs WPF (part of Windows), which could not be loaded: $($_.Exception.Message)`r`nPLAY_FRAMEGEN.cmd still works."
-    exit 1
 }
 
 # ---- Files and names --------------------------------------------------------------------------------------------
@@ -71,20 +75,10 @@ $SettingsName = 'victory-settings.txt'
 # Only the self-test points it elsewhere (a TEMP copy).
 $script:SettingsDir = $repo
 $IniName = 'launcher.ini'
+$DefaultSettingsHeader = '# Saved by Xiaohu v3.0 F1 settings menu; applied over play settings at start (empty = unset).'
 
-# Names the F1 menu writes (crates\victory-gpu\src\host\menu.rs ITEMS, read from there when it is here), to tell its
-# lines from switches put in by hand. Only a label: every line is kept either way.
-$F1Vars = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-foreach ($v in @('VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_SPECULAR', 'VICTORY_DLSS_PRESET', 'VICTORY_DS5_ICONS',
-        'VICTORY_DS5_TRIGGERS', 'VICTORY_EARLY_DEPTH', 'VICTORY_FPS_LINE', 'VICTORY_FULLSCREEN', 'VICTORY_HW_RT', 'VICTORY_IME_ENGLISH',
-        'VICTORY_KBM_AUTO_MODE', 'VICTORY_KBM_MODES', 'VICTORY_LEAVE_OUT', 'VICTORY_MNK', 'VICTORY_MOUSE_CAPTURE', 'VICTORY_PANEL',
-        'VICTORY_REFLEX_FPS', 'VICTORY_VFG_QUALITY', 'VICTORY_WATER_LIGHT', 'VICTORY_MFG_UNLOCKER')) { [void]$F1Vars.Add($v) }
-try {
-    $menuRs = Join-Path $repo 'crates\victory-gpu\src\host\menu.rs'
-    if (Test-Path -LiteralPath $menuRs) {
-        foreach ($m in [regex]::Matches([IO.File]::ReadAllText($menuRs), 'var: "(VICTORY_[A-Z0-9_]+)"')) { [void]$F1Vars.Add($m.Groups[1].Value) }
-    }
-} catch { }
+# Keys managed by the F1 menu: populated dynamically from `victory.exe settings-schema` (never hand-copied).
+$script:ManagedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 
 # A game folder holds the executable and its data (play-gta6-framegen.ps1's Test-GameDir, the same test).
 function Test-GameDir([string]$d) {
@@ -96,6 +90,7 @@ function Test-GameDir([string]$d) {
 
 # game_dir.txt as play-gta6-framegen.ps1 writes it when it asks: the whole path, UTF-8 without a byte-order mark.
 function Save-GameDir([string]$Dir, [string]$Folder) {
+    if ($script:ReadOnlyMode) { throw 'refusing to write game_dir.txt in read-only snapshot mode' }
     if (-not (Test-GameDir $Folder)) { return '' }
     $full = (Resolve-Path -LiteralPath $Folder).Path
     [IO.File]::WriteAllText((Join-Path $Dir 'game_dir.txt'), $full, (New-Object Text.UTF8Encoding($false)))
@@ -134,6 +129,7 @@ function Read-SettingsFile([string]$Path, [hashtable]$Info = @{}) {
 # Writes the lines back: only ever a file named exactly victory-settings.txt, plain UTF-8 (no byte-order mark), CRLF.
 # Through a file beside it, so a failed write never leaves half a file.
 function Write-SettingsFile([string]$Path, $Entries) {
+    if ($script:ReadOnlyMode) { throw 'refusing to write settings file in read-only snapshot mode' }
     if ([IO.Path]::GetFileName($Path) -cne $SettingsName) { throw "refusing to write '$Path': the settings file is named $SettingsName" }
     $sb = New-Object Text.StringBuilder
     foreach ($e in $Entries) {
@@ -214,6 +210,7 @@ function ConvertFrom-PastedLines([string]$Text) {
 # Back to the defaults: the file copied to victory-settings.backup-<time>.txt first (beside it; git ignores that
 # name), then removed. Returns the backup's path ('' when there was no file).
 function Reset-SettingsFile([string]$Path) {
+    if ($script:ReadOnlyMode) { throw 'refusing to reset settings file in read-only snapshot mode' }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
     $backup = Join-Path ([IO.Path]::GetDirectoryName($Path)) ('victory-settings.backup-{0:yyyyMMdd-HHmmss}.txt' -f (Get-Date))
     Copy-Item -LiteralPath $Path -Destination $backup -Force
@@ -236,6 +233,7 @@ function Find-StraySettings([string]$Dir) {
 
 # Their setting lines put over the right file; each stray renamed <name>.merged-<time> so it is not taken twice.
 function Merge-StraySettings([string]$Dir, [string[]]$Paths) {
+    if ($script:ReadOnlyMode) { throw 'refusing to merge stray settings in read-only snapshot mode' }
     $target = Join-Path $Dir $SettingsName
     $entries = Read-SettingsFile $target
     $n = 0
@@ -261,9 +259,26 @@ function Read-LauncherIni([string]$Dir) {
     return $h
 }
 function Write-LauncherIni([string]$Dir, [hashtable]$H) {
+    if ($script:ReadOnlyMode) { throw 'refusing to write launcher.ini in read-only snapshot mode' }
     $lines = @("# Xiaohu-Launcher.cmd's own choices. The game does not read this file; victory-settings.txt is the game's.")
     foreach ($k in ($H.Keys | Sort-Object)) { $lines += "$k=$($H[$k])" }
     [IO.File]::WriteAllText((Join-Path $Dir $IniName), (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+}
+
+$DriverNoticeIniKey = 'driver_notice_dismissed_version'
+function Test-DriverNoticeDismissed([hashtable]$Ini, [string]$DriverVersion) {
+    if (-not $Ini -or -not $DriverVersion) { return $false }
+    return $Ini.ContainsKey($DriverNoticeIniKey) -and ("$($Ini[$DriverNoticeIniKey])".Trim() -eq $DriverVersion.Trim())
+}
+function Set-DriverNoticeDismissed([string]$Dir, [string]$DriverVersion, [bool]$Dismiss) {
+    $h = Read-LauncherIni $Dir
+    if ($Dismiss -and $DriverVersion) {
+        $h[$DriverNoticeIniKey] = $DriverVersion.Trim()
+    } else {
+        if ($h.ContainsKey($DriverNoticeIniKey)) { $h.Remove($DriverNoticeIniKey) }
+    }
+    Write-LauncherIni $Dir $h
+    return $h
 }
 
 # ---- Modes and starting the game --------------------------------------------------------------------------------
@@ -297,13 +312,1737 @@ function Get-ReportShell {
     return 'powershell'
 }
 
+# ---- F1 settings mirror (schema from victory.exe, labels from locales\*.json) -----------------------------------
+
+function Test-SettingsHeaderLine([string]$Line) {
+    $t = "$Line".Trim()
+    return ($t -eq $DefaultSettingsHeader) -or $t.StartsWith('# Saved by Xiaohu ') -or $t.StartsWith('# Saved by the F1 menu;')
+}
+
+# Ensures a single F1 settings header line is present while keeping all other comments and foreign lines in place.
+function Ensure-SettingsHeader($Entries, [string]$Header = '') {
+    $hdr = if ($Header) { $Header } else { $DefaultSettingsHeader }
+    $firstHdr = -1
+    for ($i = 0; $i -lt $Entries.Count; $i++) {
+        if ($Entries[$i].Kind -eq 'text' -and (Test-SettingsHeaderLine $Entries[$i].Raw)) {
+            if ($firstHdr -lt 0) {
+                $firstHdr = $i
+                $Entries[$i].Raw = $hdr
+            }
+        }
+    }
+    if ($firstHdr -lt 0) {
+        $Entries.Insert(0, [pscustomobject]@{ Kind = 'text'; Name = ''; Value = ''; Raw = $hdr; Changed = $false })
+    } else {
+        for ($i = $Entries.Count - 1; $i -gt $firstHdr; $i--) {
+            if ($Entries[$i].Kind -eq 'text' -and (Test-SettingsHeaderLine $Entries[$i].Raw)) {
+                $Entries.RemoveAt($i)
+            }
+        }
+    }
+}
+
+function Resolve-VictoryExePath([string]$RepoRoot, $ReadingsObj = $null) {
+    if ($ReadingsObj -and $ReadingsObj.BuiltFullPath -and (Test-Path -LiteralPath $ReadingsObj.BuiltFullPath -PathType Leaf)) {
+        return [string]$ReadingsObj.BuiltFullPath
+    }
+    foreach ($rel in @('target\release\victory.exe', 'bin\victory.exe', 'target\debug\victory.exe')) {
+        $cand = Join-Path $RepoRoot $rel
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+    }
+    return ''
+}
+
+function ConvertFrom-F1SchemaJson([string]$JsonText) {
+    if (-not $JsonText -or -not $JsonText.Trim()) { throw 'empty JSON response from settings-schema' }
+    $obj = $JsonText | ConvertFrom-Json
+    if ($null -eq $obj -or $null -eq $obj.pages -or $null -eq $obj.settings) {
+        throw 'settings-schema JSON is missing required pages or settings fields'
+    }
+    return $obj
+}
+
+# Calls `victory.exe settings-schema` hidden (no console window) and parses its JSON definition.
+function Get-F1SettingsSchema([string]$ExePath, [string]$WorkingDir) {
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        return @{ Ok = $false; Schema = $null; Error = 'victory.exe was not found yet (build or extract Xiaohu v3.0 first).' }
+    }
+    try {
+        $psi = New-Object Diagnostics.ProcessStartInfo($ExePath, 'settings-schema')
+        $psi.WorkingDirectory = $WorkingDir
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $p = [Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(10000)) {
+            try { $p.Kill() } catch { }
+            return @{ Ok = $false; Schema = $null; Error = 'victory.exe settings-schema timed out.' }
+        }
+        $stdout = $outTask.Result
+        $stderr = $errTask.Result
+        if ($p.ExitCode -ne 0) {
+            $why = if ($stderr -and $stderr.Trim()) { $stderr.Trim() } else { "exit code $($p.ExitCode)" }
+            return @{ Ok = $false; Schema = $null; Error = "victory.exe settings-schema failed ($why)." }
+        }
+        $schema = ConvertFrom-F1SchemaJson $stdout
+        return @{ Ok = $true; Schema = $schema; Error = '' }
+    } catch {
+        return @{ Ok = $false; Schema = $null; Error = "Could not query victory.exe settings-schema: $($_.Exception.Message)" }
+    }
+}
+
+$SupportedLocales = @('en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru')
+
+function Resolve-LocaleTag([string]$Requested) {
+    $t = "$Requested".Trim()
+    if (-not $t -or $t -ieq 'auto' -or $t -ieq 'system' -or $t -ieq 'default') {
+        try { $t = [Globalization.CultureInfo]::CurrentUICulture.Name } catch { $t = 'en' }
+    }
+    $norm = $t -replace '_', '-'
+    foreach ($tag in $SupportedLocales) {
+        if ($norm -ieq $tag) { return $tag }
+    }
+    $lc = $norm.ToLowerInvariant()
+    if ($lc -like 'zh-tw*' -or $lc -like 'zh-hk*' -or $lc -like 'zh-hant*') { return 'zh-TW' }
+    if ($lc -like 'zh*') { return 'zh-CN' }
+    if ($lc -like 'pt*') { return 'pt-BR' }
+    $base = ($lc -split '-')[0]
+    foreach ($tag in $SupportedLocales) {
+        if ($base -ieq $tag.ToLowerInvariant()) { return $tag }
+    }
+    return 'en'
+}
+
+# Loads locales\en.json as the base fallback, then overlays locales\<tag>.json if present.
+function Read-LocaleCatalog([string]$RepoRoot, [string]$LangTag = '') {
+    $cat = @{}
+    $locDir = Join-Path $RepoRoot 'locales'
+    $loadOne = {
+        param([string]$Tag)
+        $path = Join-Path $locDir "$Tag.json"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+        try {
+            $raw = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
+            $json = $raw | ConvertFrom-Json
+            if ($json -and $json.messages) {
+                foreach ($prop in $json.messages.PSObject.Properties) {
+                    $cat[$prop.Name] = [string]$prop.Value
+                }
+            }
+        } catch { }
+    }
+    & $loadOne 'en'
+    $resolved = Resolve-LocaleTag $LangTag
+    if ($resolved -ine 'en') { & $loadOne $resolved }
+    return @{ Tag = $resolved; Messages = $cat }
+}
+
+function Resolve-LocaleText([hashtable]$Messages, [string]$Key, [string]$Fallback) {
+    if ($Key -and $Messages -and $Messages.ContainsKey($Key) -and $Messages[$Key]) {
+        return [string]$Messages[$Key]
+    }
+    return $Fallback
+}
+
+# Mirrors Rust `settings::title_case_choice` so choice texts read identically to the F1 menu.
+function Format-TitleCaseChoice([string]$Text) {
+    if (-not $Text) { return '' }
+    switch -Exact ($Text) {
+        'dlss' { return 'DLSS' }
+        'fsr'  { return 'FSR' }
+        'mvfg' { return 'MVFG' }
+        '2x'   { return '2X' }
+        '3x'   { return '3X' }
+        '4x'   { return '4X' }
+        '5x'   { return '5X' }
+        '6x'   { return '6X' }
+    }
+    $sb = New-Object Text.StringBuilder $Text.Length
+    $capNext = $true
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    foreach ($ch in $Text.ToCharArray()) {
+        if ($capNext -and [char]::IsLower($ch)) {
+            [void]$sb.Append([char]::ToUpper($ch, $inv))
+            $capNext = $false
+        } else {
+            [void]$sb.Append($ch)
+            $capNext = ($ch -eq ' ' -or $ch -eq '/' -or $ch -eq '(')
+        }
+    }
+    return $sb.ToString()
+}
+
+function Format-F1ChoiceLabel([hashtable]$Messages, $ValSpec) {
+    $lk = if ($ValSpec.label_key) { [string]$ValSpec.label_key } else { '' }
+    $dk = if ($ValSpec.label_detail_key) { [string]$ValSpec.label_detail_key } else { '' }
+    $df = if ($ValSpec.label_detail_fallback) { [string]$ValSpec.label_detail_fallback } else { '' }
+    if ($lk -eq 'menu.value.default' -and ($dk -or $df)) {
+        $defWord = Format-TitleCaseChoice (Resolve-LocaleText $Messages 'menu.value.default' 'default')
+        $detail = if ($dk) {
+            $rawD = Resolve-LocaleText $Messages $dk $df
+            Format-TitleCaseChoice $rawD
+        } else {
+            $df
+        }
+        return "$defWord ($detail)"
+    }
+    if ($lk) {
+        $raw = Resolve-LocaleText $Messages $lk ([string]$ValSpec.label_fallback)
+        if ($lk -eq 'look.display.windowed' -or $lk -eq 'look.display.borderless') {
+            return $raw
+        }
+        return Format-TitleCaseChoice $raw
+    }
+    return [string]$ValSpec.label_fallback
+}
+
+function Get-EntriesKeyMap($Entries) {
+    $map = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in $Entries) {
+        if ($e.Kind -eq 'setting') {
+            $map[$e.Name] = $e.Value
+        }
+    }
+    return $map
+}
+
+function Find-MatchingChoiceId($SettingSpec, [string]$RawValue) {
+    $t = "$RawValue".Trim()
+    foreach ($v in $SettingSpec.values) {
+        if ($v.id -ieq $t) { return [string]$v.id }
+        if ($v.value -ne '' -and $v.value -ieq $t) { return [string]$v.id }
+        if ($v.value -eq '' -and $t -eq '') { return [string]$v.id }
+        if ($v.aliases) {
+            foreach ($a in $v.aliases) {
+                if ("$a" -ieq $t) { return [string]$v.id }
+            }
+        }
+    }
+    return $null
+}
+
+# Resolves a setting's current choice from victory-settings.txt (with a one-time fallback to legacy launcher.ini).
+function Get-F1SettingCurrentValue($SettingSpec, $KeyMap, [hashtable]$LegacyIni = @{}) {
+    $primary = [string]$SettingSpec.key
+    $primarySetNonEmpty = $KeyMap.ContainsKey($primary) -and "$($KeyMap[$primary])".Trim() -ne ''
+
+    # 1. Explicit non-empty value in read_keys (in schema priority order).
+    $anyReadKeyPresent = $false
+    foreach ($rk in @($SettingSpec.read_keys)) {
+        if ($KeyMap.ContainsKey([string]$rk)) {
+            $anyReadKeyPresent = $true
+            $val = "$($KeyMap[[string]$rk])".Trim()
+            if ($val -ne '') {
+                $matched = Find-MatchingChoiceId $SettingSpec $val
+                if ($null -ne $matched) {
+                    return @{ ValueId = $matched; FromLegacyIni = $false; LegacyKey = '' }
+                }
+            }
+        }
+    }
+
+    # 2. Companion match_when rules (e.g. upscaler: VICTORY_PC_FSR=1 -> fsr, VICTORY_MENU_DLSS=off -> off).
+    if (-not $primarySetNonEmpty) {
+        foreach ($v in $SettingSpec.values) {
+            if ($v.PSObject.Properties['match_when'] -and $v.match_when) {
+                foreach ($rule in $v.match_when) {
+                    $rk = [string]$rule.key
+                    if ($KeyMap.ContainsKey($rk)) {
+                        $cur = "$($KeyMap[$rk])".Trim()
+                        foreach ($cand in @($rule.values)) {
+                            if ($cur -ieq [string]$cand) {
+                                return @{ ValueId = [string]$v.id; FromLegacyIni = $false; LegacyKey = '' }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    # 3. Primary key explicitly present as empty (`KEY=`): match default/empty choice.
+    if ($anyReadKeyPresent) {
+        $matchedEmpty = Find-MatchingChoiceId $SettingSpec ''
+        if ($null -ne $matchedEmpty) {
+            return @{ ValueId = $matchedEmpty; FromLegacyIni = $false; LegacyKey = '' }
+        }
+        return @{ ValueId = [string]$SettingSpec.default; FromLegacyIni = $false; LegacyKey = '' }
+    }
+
+    # 4. One-time fallback to legacy launcher.ini if an older launcher stored a copy there.
+    if ($LegacyIni -and $LegacyIni.Count -gt 0) {
+        $candidates = @([string]$SettingSpec.id) + @($SettingSpec.read_keys)
+        foreach ($ck in $candidates) {
+            $lk = "$ck".ToLowerInvariant()
+            if ($lk -eq 'mode') { continue }
+            if ($LegacyIni.ContainsKey($lk)) {
+                $raw = "$($LegacyIni[$lk])".Trim()
+                $matched = Find-MatchingChoiceId $SettingSpec $raw
+                if ($null -ne $matched) {
+                    return @{ ValueId = $matched; FromLegacyIni = $true; LegacyKey = $lk }
+                }
+            }
+        }
+    }
+
+    return @{ ValueId = [string]$SettingSpec.default; FromLegacyIni = $false; LegacyKey = '' }
+}
+
+# Builds the structured settings model from the JSON schema, victory-settings.txt entries, locale catalog, and launcher.ini.
+function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}) {
+    $msgs = $LocaleInfo.Messages
+    $keyMap = Get-EntriesKeyMap $Entries
+    $managed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($mk in @($Schema.managed_keys)) { [void]$managed.Add([string]$mk) }
+
+    $itemsById = @{}
+    $allItems = New-Object System.Collections.ArrayList
+    $legacyMigrations = New-Object System.Collections.ArrayList
+
+    $pagesOut = New-Object System.Collections.ArrayList
+    foreach ($p in @($Schema.pages)) {
+        $pageId = [string]$p.id
+        $pLabel = Resolve-LocaleText $msgs ([string]$p.label_key) ([string]$p.label_fallback)
+        $pAbout = Resolve-LocaleText $msgs ([string]$p.about_key) ([string]$p.about_fallback)
+        $pageSettings = @($Schema.settings | Where-Object { [string]$_.page -eq $pageId })
+
+        $sectionsOut = New-Object System.Collections.ArrayList
+        $secMap = @{}
+        $flatItems = New-Object System.Collections.ArrayList
+
+        foreach ($s in $pageSettings) {
+            $curInfo = Get-F1SettingCurrentValue $s $keyMap $LegacyIni
+            $choices = New-Object System.Collections.ArrayList
+            foreach ($v in @($s.values)) {
+                [void]$choices.Add([pscustomobject]@{
+                        Id    = [string]$v.id
+                        Value = [string]$v.value
+                        Label = (Format-F1ChoiceLabel $msgs $v)
+                        Spec  = $v
+                    })
+            }
+            $item = [pscustomobject]@{
+                Id            = [string]$s.id
+                Page          = $pageId
+                Section       = if ($s.section) { [string]$s.section } else { '' }
+                Label         = (Resolve-LocaleText $msgs ([string]$s.label_key) ([string]$s.label_fallback))
+                About         = (Resolve-LocaleText $msgs ([string]$s.about_key) ([string]$s.about_fallback))
+                Key           = [string]$s.key
+                Kind          = [string]$s.kind
+                DefaultId     = [string]$s.default
+                RestartNeeded = [bool]$s.restart_needed
+                CurrentId     = [string]$curInfo.ValueId
+                FromLegacyIni = [bool]$curInfo.FromLegacyIni
+                LegacyKey     = [string]$curInfo.LegacyKey
+                Choices       = @($choices)
+                Spec          = $s
+            }
+            [void]$allItems.Add($item)
+            if (-not $itemsById.ContainsKey($item.Id)) {
+                $itemsById[$item.Id] = $item
+                if ($item.FromLegacyIni) {
+                    [void]$legacyMigrations.Add($item)
+                }
+            }
+            [void]$flatItems.Add($item)
+
+            if ($s.section) {
+                $secId = [string]$s.section
+                if (-not $secMap.ContainsKey($secId)) {
+                    $secLabel = Resolve-LocaleText $msgs ([string]$s.section_label_key) ([string]$s.section_label_fallback)
+                    $secObj = [pscustomobject]@{
+                        Id    = $secId
+                        Label = $secLabel
+                        Items = (New-Object System.Collections.ArrayList)
+                    }
+                    $secMap[$secId] = $secObj
+                    [void]$sectionsOut.Add($secObj)
+                }
+                [void]$secMap[$secId].Items.Add($item)
+            }
+        }
+
+        [void]$pagesOut.Add([pscustomobject]@{
+                Id       = $pageId
+                Label    = $pLabel
+                About    = $pAbout
+                Sections = @($sectionsOut)
+                Items    = @($flatItems)
+            })
+    }
+
+    return [pscustomobject]@{
+        Version          = [int]$Schema.version
+        Header           = if ($Schema.header) { [string]$Schema.header } else { $DefaultSettingsHeader }
+        LocaleTag        = [string]$LocaleInfo.Tag
+        Pages            = @($pagesOut)
+        AllItems         = @($allItems)
+        ItemsById        = $itemsById
+        ManagedKeys      = $managed
+        LegacyMigrations = @($legacyMigrations)
+    }
+}
+
+# Writes a setting choice into $Entries using the exact key(s) from the schema while keeping foreign lines & comments.
+function Apply-F1SettingToEntries($SettingSpec, [string]$ChoiceId, $Entries, [string]$Header = '') {
+    $chosen = $null
+    foreach ($v in @($SettingSpec.values)) {
+        if ([string]$v.id -ieq $ChoiceId) { $chosen = $v; break }
+    }
+    if ($null -eq $chosen) {
+        throw "unknown choice '$ChoiceId' for setting '$($SettingSpec.id)'"
+    }
+    Ensure-SettingsHeader $Entries $Header
+    foreach ($w in @($chosen.writes)) {
+        [void](Set-SettingEntry $Entries ([string]$w.key) ([string]$w.value))
+    }
+    if ($chosen.PSObject.Properties['clear_if'] -and $chosen.clear_if) {
+        $map = Get-EntriesKeyMap $Entries
+        foreach ($rule in @($chosen.clear_if)) {
+            $rk = [string]$rule.key
+            if ($map.ContainsKey($rk) -and "$($map[$rk])".Trim() -ieq [string]$rule.when_value) {
+                [void](Set-SettingEntry $Entries $rk '')
+            }
+        }
+    }
+}
+
+# One-time migration: moves any F1 setting found only in an older launcher.ini into victory-settings.txt
+# and removes the moved key from launcher.ini (never touching `mode` or other launcher-only keys).
+function Invoke-LegacyIniMigration([string]$Dir, $Model, $Entries) {
+    if (-not $Model.LegacyMigrations -or $Model.LegacyMigrations.Count -eq 0) { return 0 }
+    $ini = Read-LauncherIni $Dir
+    $moved = 0
+    foreach ($item in @($Model.LegacyMigrations)) {
+        Apply-F1SettingToEntries $item.Spec $item.CurrentId $Entries $Model.Header
+        if ($item.LegacyKey -and $ini.ContainsKey($item.LegacyKey)) {
+            $ini.Remove($item.LegacyKey)
+        }
+        $moved++
+    }
+    if ($moved -gt 0) {
+        Write-SettingsFile (Join-Path $Dir $SettingsName) $Entries
+        Write-LauncherIni $Dir $ini
+    }
+    return $moved
+}
+
+function Get-SelfTestSchemaFixture {
+    return @'
+{
+  "version": 1,
+  "header": "# Saved by Xiaohu v3.0 F1 settings menu; applied over play settings at start (empty = unset).",
+  "pages": [
+    {"id": "xiaohu", "label_key": "menu.page.xiaohu", "label_fallback": "Xiaohu", "about_key": "menu.page_about.xiaohu", "about_fallback": "Xiaohu v3.0 - Upscaling, Frame Gen, Overlays, DualSense & Saves."},
+    {"id": "picture", "label_key": "menu.page.picture", "label_fallback": "Picture", "about_key": "menu.page_about.picture", "about_fallback": "Read in the title's code."},
+    {"id": "untested", "label_key": "menu.page.untested", "label_fallback": "Untested", "about_key": "menu.page_about.untested", "about_fallback": "Read by the title; their effect on this host is not known."}
+  ],
+  "sections": [
+    {"id": "visual", "page": "xiaohu", "label_key": "menu.section.visual", "label_fallback": "VISUAL / UPSCALING"},
+    {"id": "framegen", "page": "xiaohu", "label_key": "menu.section.framegen", "label_fallback": "FRAME GEN / PERFORMANCE"},
+    {"id": "display", "page": "xiaohu", "label_key": "menu.section.display", "label_fallback": "DISPLAY / OVERLAYS"},
+    {"id": "controls", "page": "xiaohu", "label_key": "menu.section.controls", "label_fallback": "CONTROLS / INPUT"}
+  ],
+  "managed_keys": [
+    "VICTORY_ANTILAG2", "VICTORY_DLSS_PRESET", "VICTORY_DS5_ICONS", "VICTORY_DS5_TRIGGERS", "VICTORY_FPS_LINE",
+    "VICTORY_FRAME_INTERVAL_MS", "VICTORY_HW_RT", "VICTORY_MENU_DLSS", "VICTORY_MENU_FG_TYPE",
+    "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
+    "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
+    "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
+    "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY"
+  ],
+  "settings": [
+    {
+      "id": "upscaler", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.upscaler.label", "label_fallback": "Upscaler",
+      "about_key": "setting.upscaler.about", "about_fallback": "Upscaler backend.",
+      "key": "VICTORY_UPSCALER", "read_keys": ["VICTORY_UPSCALER", "XIAOHU_UPSCALER"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": null, "label_detail_fallback": "DLSS / FSR", "label_fallback": "Default (DLSS / FSR)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_UPSCALER", "value": ""}, {"key": "VICTORY_PC_FSR", "value": ""}], "clear_if": [{"key": "VICTORY_MENU_DLSS", "when_value": "off"}]},
+        {"id": "off", "value": "off", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["off", "0"], "writes": [{"key": "VICTORY_UPSCALER", "value": ""}, {"key": "VICTORY_MENU_DLSS", "value": "off"}, {"key": "VICTORY_PC_FSR", "value": ""}], "match_when": [{"key": "VICTORY_MENU_DLSS", "values": ["off", "0"]}]},
+        {"id": "dlss", "value": "dlss", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "DLSS", "aliases": ["dlss", "1"], "writes": [{"key": "VICTORY_UPSCALER", "value": "dlss"}, {"key": "VICTORY_PC_FSR", "value": ""}], "clear_if": [{"key": "VICTORY_MENU_DLSS", "when_value": "off"}]},
+        {"id": "fsr", "value": "fsr", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "FSR", "aliases": ["fsr", "2"], "writes": [{"key": "VICTORY_UPSCALER", "value": "fsr"}, {"key": "VICTORY_PC_FSR", "value": "1"}], "clear_if": [{"key": "VICTORY_MENU_DLSS", "when_value": "off"}], "match_when": [{"key": "VICTORY_PC_FSR", "values": ["1", "on", "true", "yes"]}]}
+      ]
+    },
+    {
+      "id": "upscaler_mode", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.upscaler_mode.label", "label_fallback": "Upscaler Mode",
+      "about_key": "setting.upscaler_mode.about", "about_fallback": "Render scale mode.",
+      "key": "VICTORY_MENU_DLSS", "read_keys": ["VICTORY_MENU_DLSS", "XIAOHU_UPSCALER_SCALE", "VICTORY_UPSCALER_SCALE"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.choice.performance", "label_detail_fallback": "Performance", "label_fallback": "Default (Performance)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": ""}]},
+        {"id": "quality", "value": "quality", "label_key": "menu.choice.quality", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Quality", "aliases": ["quality", "0.6667"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "quality"}]},
+        {"id": "balanced", "value": "balanced", "label_key": "menu.choice.balanced", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Balanced", "aliases": ["balanced", "0.58"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "balanced"}]},
+        {"id": "performance", "value": "performance", "label_key": "menu.choice.performance", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Performance", "aliases": ["performance", "0.5"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "performance"}]},
+        {"id": "ultra performance", "value": "ultraperformance", "label_key": "menu.choice.ultra_performance", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Ultra Performance", "aliases": ["ultraperformance", "ultra performance", "ultra_performance"], "writes": [{"key": "VICTORY_MENU_DLSS", "value": "ultraperformance"}]}
+      ]
+    },
+    {
+      "id": "resolution", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.resolution.label", "label_fallback": "Resolution",
+      "about_key": "setting.resolution.about", "about_fallback": "Output size.",
+      "key": "VICTORY_RESOLUTION", "read_keys": ["VICTORY_RESOLUTION", "XIAOHU_RESOLUTION", "VICTORY_MENU_RES"],
+      "kind": "choice", "default": "default", "restart_needed": true,
+      "values": [
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.value.title", "label_detail_fallback": "Title", "label_fallback": "Default (Title)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_RES", "value": ""}, {"key": "VICTORY_RESOLUTION", "value": ""}]},
+        {"id": "3840x2160", "value": "3840x2160", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "3840x2160", "aliases": ["3840x2160", "4k"], "writes": [{"key": "VICTORY_MENU_RES", "value": "4k"}, {"key": "VICTORY_RESOLUTION", "value": "3840x2160"}]},
+        {"id": "2560x1440", "value": "2560x1440", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "2560x1440", "aliases": ["2560x1440", "1440"], "writes": [{"key": "VICTORY_MENU_RES", "value": "1440"}, {"key": "VICTORY_RESOLUTION", "value": "2560x1440"}]},
+        {"id": "1920x1080", "value": "1920x1080", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "1920x1080", "aliases": ["1920x1080", "1080"], "writes": [{"key": "VICTORY_MENU_RES", "value": "1080"}, {"key": "VICTORY_RESOLUTION", "value": "1920x1080"}]}
+      ]
+    },
+    {
+      "id": "ray_tracing", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.ray_tracing.label", "label_fallback": "Ray Tracing (HW DXR)",
+      "about_key": "setting.ray_tracing.about", "about_fallback": "Hardware DXR.",
+      "key": "VICTORY_HW_RT", "read_keys": ["VICTORY_HW_RT", "XIAOHU_HW_RT"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false"], "writes": [{"key": "VICTORY_HW_RT", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true"], "writes": [{"key": "VICTORY_HW_RT", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "frame_generation", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.frame_generation.label", "label_fallback": "Frame Generation",
+      "about_key": "setting.frame_generation.about", "about_fallback": "Frame generation multiplier.",
+      "key": "VICTORY_MENU_FRAMEGEN", "read_keys": ["VICTORY_MENU_FRAMEGEN", "XIAOHU_FRAME_GENERATION"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.choice.off", "label_detail_fallback": "Off", "label_fallback": "Default (Off)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_FRAMEGEN", "value": ""}]},
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off"], "writes": [{"key": "VICTORY_MENU_FRAMEGEN", "value": "0"}]},
+        {"id": "2x", "value": "2", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "2X", "aliases": ["2", "2x"], "writes": [{"key": "VICTORY_MENU_FRAMEGEN", "value": "2"}]},
+        {"id": "4x", "value": "4", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "4X", "aliases": ["4", "4x"], "writes": [{"key": "VICTORY_MENU_FRAMEGEN", "value": "4"}]}
+      ]
+    },
+    {
+      "id": "reflex", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.reflex.label", "label_fallback": "NVIDIA Reflex",
+      "about_key": "setting.reflex.about", "about_fallback": "NVIDIA low latency mode.",
+      "key": "VICTORY_REFLEX", "read_keys": ["VICTORY_REFLEX", "XIAOHU_REFLEX"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.choice.on", "label_detail_fallback": "On", "label_fallback": "Default (On)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_REFLEX", "value": ""}]},
+        {"id": "off", "value": "off", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["off", "0", "false"], "writes": [{"key": "VICTORY_REFLEX", "value": "off"}]},
+        {"id": "on", "value": "on", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["on", "1", "true"], "writes": [{"key": "VICTORY_REFLEX", "value": "on"}]},
+        {"id": "boost", "value": "boost", "label_key": "menu.choice.boost", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Boost", "aliases": ["boost", "2"], "writes": [{"key": "VICTORY_REFLEX", "value": "boost"}]}
+      ]
+    },
+    {
+      "id": "antilag2", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.antilag2.label", "label_fallback": "Radeon Anti-Lag 2",
+      "about_key": "setting.antilag2.about", "about_fallback": "AMD Radeon Anti-Lag 2 low latency mode.",
+      "key": "VICTORY_ANTILAG2", "read_keys": ["VICTORY_ANTILAG2", "XIAOHU_ANTILAG2"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no", "", "default"], "writes": [{"key": "VICTORY_ANTILAG2", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "VICTORY_ANTILAG2", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "frame_rate", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.frame_rate.label", "label_fallback": "Frame-Rate Cap",
+      "about_key": "setting.frame_rate.about", "about_fallback": "Frame-rate cap.",
+      "key": "VICTORY_MENU_FPS", "read_keys": ["VICTORY_MENU_FPS", "XIAOHU_FRAME_RATE"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.value.title", "label_detail_fallback": "Title", "label_fallback": "Default (Title)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_FPS", "value": ""}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
+        {"id": "30", "value": "30", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "30", "aliases": ["30"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "30"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
+        {"id": "60", "value": "60", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "60", "aliases": ["60"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "60"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
+        {"id": "uncapped", "value": "1000", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Uncapped", "aliases": ["1000", "uncapped", "0"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "1000"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": "0"}]}
+      ]
+    },
+    {
+      "id": "display_mode", "page": "xiaohu", "section": "display",
+      "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
+      "label_key": "look.start.display_mode.label", "label_fallback": "Window mode",
+      "about_key": "look.start.display_mode.about", "about_fallback": "Window or borderless full screen.",
+      "key": "XIAOHU_DISPLAY_MODE", "read_keys": ["XIAOHU_DISPLAY_MODE"],
+      "kind": "choice", "default": "windowed", "restart_needed": false,
+      "values": [
+        {"id": "windowed", "value": "", "label_key": "look.display.windowed", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Window", "aliases": ["", "windowed", "window"], "writes": [{"key": "XIAOHU_DISPLAY_MODE", "value": ""}]},
+        {"id": "borderless", "value": "borderless", "label_key": "look.display.borderless", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Full screen", "aliases": ["borderless", "fullscreen"], "writes": [{"key": "XIAOHU_DISPLAY_MODE", "value": "borderless"}]}
+      ]
+    },
+    {
+      "id": "fps_pill", "page": "xiaohu", "section": "display",
+      "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
+      "label_key": "setting.fps_pill.label", "label_fallback": "Corner FPS Pill (1 Hz)",
+      "about_key": "setting.fps_pill.about", "about_fallback": "Corner FPS pill.",
+      "key": "VICTORY_FPS_LINE", "read_keys": ["VICTORY_FPS_LINE", "XIAOHU_FPS_LINE"],
+      "kind": "toggle", "default": "on", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off"], "writes": [{"key": "VICTORY_FPS_LINE", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on"], "writes": [{"key": "VICTORY_FPS_LINE", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "language", "page": "xiaohu", "section": "display",
+      "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
+      "label_key": "setting.language.label", "label_fallback": "Language",
+      "about_key": "setting.language.about", "about_fallback": "Display language.",
+      "key": "XIAOHU_LANGUAGE", "read_keys": ["XIAOHU_LANGUAGE", "VICTORY_LANGUAGE"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.choice.auto", "label_detail_fallback": "Auto", "label_fallback": "Default (Auto)", "aliases": ["", "default", "auto"], "writes": [{"key": "XIAOHU_LANGUAGE", "value": ""}]},
+        {"id": "en", "value": "en", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "English", "aliases": ["en"], "writes": [{"key": "XIAOHU_LANGUAGE", "value": "en"}]},
+        {"id": "de", "value": "de", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Deutsch", "aliases": ["de"], "writes": [{"key": "XIAOHU_LANGUAGE", "value": "de"}]}
+      ]
+    },
+    {
+      "id": "mnk_mode", "page": "xiaohu", "section": "controls",
+      "section_label_key": "menu.section.controls", "section_label_fallback": "CONTROLS / INPUT",
+      "label_key": "setting.mnk_mode.label", "label_fallback": "Mouse & Keyboard",
+      "about_key": "setting.mnk_mode.about", "about_fallback": "Mouse and keyboard backend.",
+      "key": "VICTORY_MNK", "read_keys": ["VICTORY_MNK"],
+      "kind": "choice", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off"], "writes": [{"key": "VICTORY_MNK", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on"], "writes": [{"key": "VICTORY_MNK", "value": "1"}]},
+        {"id": "foxhound", "value": "foxhound", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "FoxHound", "aliases": ["foxhound"], "writes": [{"key": "VICTORY_MNK", "value": "foxhound"}]},
+        {"id": "mapper", "value": "mapper", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Mapper", "aliases": ["mapper"], "writes": [{"key": "VICTORY_MNK", "value": "mapper"}]}
+      ]
+    },
+    {
+      "id": "mnk_preset", "page": "xiaohu", "section": "controls",
+      "section_label_key": "menu.section.controls", "section_label_fallback": "CONTROLS / INPUT",
+      "label_key": "setting.mnk_preset.label", "label_fallback": "M&K controls preset",
+      "about_key": "setting.mnk_preset.about", "about_fallback": "Keyboard and mouse layout preset: Default (Modern PC), Suggested (an alternative layout many players prefer), or Classic PC.",
+      "key": "XIAOHU_MNK_PRESET", "read_keys": ["XIAOHU_MNK_PRESET", "VICTORY_MNK_PRESET"],
+      "kind": "choice", "default": "default", "restart_needed": true,
+      "values": [
+        {"id": "default", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Default", "aliases": ["", "default", "modern"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": ""}]},
+        {"id": "suggested", "value": "suggested", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Suggested", "aliases": ["suggested"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": "suggested"}]},
+        {"id": "classic", "value": "classic", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Classic PC", "aliases": ["classic"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": "classic"}]}
+      ]
+    },
+    {
+      "id": "gamma", "page": "picture", "section": null,
+      "section_label_key": null, "section_label_fallback": null,
+      "label_key": "setting.gamma.label", "label_fallback": "Gamma",
+      "about_key": "setting.gamma.about", "about_fallback": "Picture gamma.",
+      "key": "XIAOHU_SETTING_GAMMA", "read_keys": ["XIAOHU_SETTING_GAMMA"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.value.title", "label_detail_fallback": "Title", "label_fallback": "Default (Title)", "aliases": ["", "default"], "writes": [{"key": "XIAOHU_SETTING_GAMMA", "value": ""}]},
+        {"id": "15", "value": "15", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "15", "aliases": ["15"], "writes": [{"key": "XIAOHU_SETTING_GAMMA", "value": "15"}]},
+        {"id": "18", "value": "18", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "18", "aliases": ["18"], "writes": [{"key": "XIAOHU_SETTING_GAMMA", "value": "18"}]}
+      ]
+    },
+    {
+      "id": "water_quality", "page": "untested", "section": null,
+      "section_label_key": null, "section_label_fallback": null,
+      "label_key": "setting.water_quality.label", "label_fallback": "Water quality",
+      "about_key": "setting.water_quality.about", "about_fallback": "Quality of water.",
+      "key": "XIAOHU_SETTING_WATER_QUALITY", "read_keys": ["XIAOHU_SETTING_WATER_QUALITY"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.value.title", "label_detail_fallback": "Title", "label_fallback": "Default (Title)", "aliases": ["", "default"], "writes": [{"key": "XIAOHU_SETTING_WATER_QUALITY", "value": ""}]},
+        {"id": "low", "value": "low", "label_key": "menu.choice.low", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Low", "aliases": ["low"], "writes": [{"key": "XIAOHU_SETTING_WATER_QUALITY", "value": "low"}]},
+        {"id": "high", "value": "high", "label_key": "menu.choice.high", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "High", "aliases": ["high"], "writes": [{"key": "XIAOHU_SETTING_WATER_QUALITY", "value": "high"}]}
+      ]
+    }
+  ]
+}
+'@
+}
+
+# ---- Native mods management (matches apps\xiaohu\src\mods.rs load_mods) -----------------------------------------
+
+function Get-LoadModsEnabled([string]$SettingsPath) {
+    try {
+        $entries = Read-SettingsFile $SettingsPath
+        $map = Get-EntriesKeyMap $entries
+        if ($map.ContainsKey('XIAOHU_NO_MODS') -and "$($map['XIAOHU_NO_MODS'])".Trim() -eq '1') {
+            return $false
+        }
+    } catch { }
+    return $true
+}
+
+function Set-LoadModsEnabled([string]$SettingsPath, [bool]$Enabled) {
+    if ($script:ReadOnlyMode) { throw 'refusing to write XIAOHU_NO_MODS in read-only snapshot mode' }
+    $entries = Read-SettingsFile $SettingsPath
+    $val = if ($Enabled) { '' } else { '1' }
+    [void](Set-SettingEntry $entries 'XIAOHU_NO_MODS' $val)
+    Write-SettingsFile $SettingsPath $entries
+}
+
+function Format-ModSize([int64]$Bytes) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    if ($Bytes -lt 1024) { return "$Bytes B" }
+    if ($Bytes -lt 1048576) { return (($Bytes / 1024.0).ToString('0.#', $inv) + ' KB') }
+    return (($Bytes / 1048576.0).ToString('0.##', $inv) + ' MB')
+}
+
+# Exact folder search order of apps\xiaohu\src\mods.rs load_mods:
+#   1. <folder above exe's folder>\mods
+#   2. <exe folder>\mods
+#   3. release folder's own mods (two above target\release; the folder with PLAY_FRAMEGEN.cmd)
+#   4. <LocalAppData>\victory\mods
+#   5. <LocalAppData>\xiaohu\mods
+# Injectable via RepoRoot / ExePath / LocalAppData so tests never touch the owner's real folders.
+function Get-ModSearchFolders([string]$RepoRoot, [string]$ExePath = '', [string]$LocalAppData = '') {
+    $raw = New-Object System.Collections.ArrayList
+    $repoNorm = if ($RepoRoot) { [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\') } else { '' }
+    $releaseMods = if ($repoNorm) { Join-Path $repoNorm 'mods' } else { '' }
+
+    $effectiveExe = if ($ExePath -and "$ExePath".Trim()) { "$ExePath".Trim() }
+        elseif ($repoNorm) { Join-Path $repoNorm 'target\release\victory.exe' }
+        else { '' }
+
+    if ($effectiveExe) {
+        $binDir = [IO.Path]::GetDirectoryName($effectiveExe)
+        if ($binDir) {
+            $parentDir = [IO.Path]::GetDirectoryName($binDir)
+            if ($parentDir) {
+                [void]$raw.Add((Join-Path $parentDir 'mods'))
+            }
+            [void]$raw.Add((Join-Path $binDir 'mods'))
+            $normBin = $binDir.TrimEnd('\', '/')
+            if ($normBin -match '(?i)(?:^|[\\/])target[\\/]release$' -and $parentDir) {
+                $topDir = [IO.Path]::GetDirectoryName($parentDir)
+                if ($topDir) {
+                    [void]$raw.Add((Join-Path $topDir 'mods'))
+                }
+            }
+        }
+    }
+    if ($releaseMods) {
+        [void]$raw.Add($releaseMods)
+    }
+    $localNorm = if ($LocalAppData -and "$LocalAppData".Trim()) { [IO.Path]::GetFullPath("$LocalAppData".Trim()).TrimEnd('\') } else { '' }
+    if ($localNorm) {
+        [void]$raw.Add((Join-Path $localNorm 'victory\mods'))
+        [void]$raw.Add((Join-Path $localNorm 'xiaohu\mods'))
+    }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $out = New-Object System.Collections.ArrayList
+    $prio = 0
+    foreach ($cand in $raw) {
+        if (-not $cand) { continue }
+        $full = [IO.Path]::GetFullPath($cand).TrimEnd('\')
+        if (-not $seen.Add($full)) { continue }
+        $prio++
+        $label = $full
+        if ($releaseMods -and $full.Equals([IO.Path]::GetFullPath($releaseMods).TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+            $label = 'Launcher folder (mods\)'
+        } elseif ($localNorm -and $full.Equals((Join-Path $localNorm 'victory\mods'), [StringComparison]::OrdinalIgnoreCase)) {
+            $label = '%LOCALAPPDATA%\victory\mods'
+        } elseif ($localNorm -and $full.Equals((Join-Path $localNorm 'xiaohu\mods'), [StringComparison]::OrdinalIgnoreCase)) {
+            $label = '%LOCALAPPDATA%\xiaohu\mods'
+        } elseif ($repoNorm -and $full.StartsWith(($repoNorm + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+            $label = $full.Substring($repoNorm.Length + 1)
+        }
+        [void]$out.Add([pscustomobject]@{
+            Priority = $prio
+            Label    = $label
+            Path     = $full
+        })
+    }
+    return @($out)
+}
+
+# Lists top-level .dll, .asi, .dll.off, and .asi.off files across all search folders in loader priority order.
+# Marks active files whose filename already appeared in an earlier folder as 'shadowed'.
+function Get-ModEntries($SearchFolders) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $seenActive = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($folder in @($SearchFolders)) {
+        if (-not $folder -or -not $folder.Path) { continue }
+        if (-not (Test-Path -LiteralPath $folder.Path -PathType Container)) { continue }
+        $files = @(Get-ChildItem -LiteralPath $folder.Path -File -ErrorAction SilentlyContinue | Sort-Object { $_.Name.ToLowerInvariant() }, Name)
+        foreach ($fi in $files) {
+            $name = $fi.Name
+            $isActive = $name -match '(?i)\.(dll|asi)$'
+            $isOff = (-not $isActive) -and ($name -match '(?i)\.(dll|asi)\.off$')
+            if (-not $isActive -and -not $isOff) { continue }
+            $state = 'on'
+            $shadowedBy = ''
+            if ($isOff) {
+                $state = 'off'
+            } else {
+                $key = $name.ToLowerInvariant()
+                if ($seenActive.ContainsKey($key)) {
+                    $state = 'shadowed'
+                    $shadowedBy = $seenActive[$key]
+                } else {
+                    $seenActive[$key] = [string]$folder.Label
+                }
+            }
+            [void]$rows.Add([pscustomobject]@{
+                FileName     = $name
+                FullPath     = $fi.FullName
+                FolderPath   = [string]$folder.Path
+                FolderLabel  = [string]$folder.Label
+                Priority     = [int]$folder.Priority
+                SizeBytes    = [int64]$fi.Length
+                SizeText     = (Format-ModSize ([int64]$fi.Length))
+                LastWriteUtc = $fi.LastWriteTimeUtc
+                DateText     = $fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm', $inv)
+                State        = $state
+                ShadowedBy   = $shadowedBy
+            })
+        }
+    }
+    return @($rows)
+}
+
+function Get-UniqueArchivePath([string]$DestPath) {
+    if (-not (Test-Path -LiteralPath $DestPath)) { return $DestPath }
+    $dir = [IO.Path]::GetDirectoryName($DestPath)
+    $name = [IO.Path]::GetFileName($DestPath)
+    $stem = [IO.Path]::GetFileNameWithoutExtension($name)
+    $ext = [IO.Path]::GetExtension($name)
+    for ($n = 2; $n -lt 10000; $n++) {
+        $cand = Join-Path $dir "$stem-$n$ext"
+        if (-not (Test-Path -LiteralPath $cand)) { return $cand }
+    }
+    return Join-Path $dir ("$stem-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + $ext)
+}
+
+# Switches a mod off by renaming X.asi / X.dll -> X.asi.off / X.dll.off (which mods.rs ignores without Rust changes),
+# and back on by stripping .off. Never overwrites an existing sibling file.
+function Set-ModFileEnabled([string]$ModPath, [bool]$Enable) {
+    if ($script:ReadOnlyMode) { throw 'refusing to rename mod file in read-only snapshot mode' }
+    if (-not $ModPath -or -not (Test-Path -LiteralPath $ModPath -PathType Leaf)) {
+        return @{ Ok = $false; NewPath = ''; Error = 'Mod file was not found.' }
+    }
+    $dir = [IO.Path]::GetDirectoryName($ModPath)
+    $name = [IO.Path]::GetFileName($ModPath)
+    if ($Enable) {
+        if ($name -notmatch '(?i)\.(dll|asi)\.off$') {
+            return @{ Ok = $false; NewPath = ''; Error = "$name is not a switched-off (.off) mod file." }
+        }
+        $newName = $name.Substring(0, $name.Length - 4)
+        $newPath = Join-Path $dir $newName
+        if (Test-Path -LiteralPath $newPath) {
+            return @{ Ok = $false; NewPath = ''; Error = "Cannot switch on $name`: $newName already exists in this folder." }
+        }
+        [IO.File]::Move($ModPath, $newPath)
+        return @{ Ok = $true; NewPath = $newPath; Error = '' }
+    } else {
+        if ($name -notmatch '(?i)\.(dll|asi)$') {
+            return @{ Ok = $false; NewPath = ''; Error = "$name is not an active .dll or .asi mod file." }
+        }
+        $newName = "$name.off"
+        $newPath = Join-Path $dir $newName
+        if (Test-Path -LiteralPath $newPath) {
+            return @{ Ok = $false; NewPath = ''; Error = "Cannot switch off $name`: $newName already exists in this folder." }
+        }
+        [IO.File]::Move($ModPath, $newPath)
+        return @{ Ok = $true; NewPath = $newPath; Error = '' }
+    }
+}
+
+# Moves only this single mod file to <its mods folder>\removed-<date>\, never deletes anything.
+function Remove-ModFile([string]$ModPath, [string]$DateStamp = '') {
+    if ($script:ReadOnlyMode) { throw 'refusing to move mod file in read-only snapshot mode' }
+    if (-not $ModPath -or -not (Test-Path -LiteralPath $ModPath -PathType Leaf)) {
+        return @{ Ok = $false; MovedTo = ''; RemovedDir = ''; Error = 'Mod file was not found.' }
+    }
+    $dir = [IO.Path]::GetDirectoryName($ModPath)
+    $name = [IO.Path]::GetFileName($ModPath)
+    if ($name -notmatch '(?i)\.(dll|asi)(\.off)?$') {
+        return @{ Ok = $false; MovedTo = ''; RemovedDir = ''; Error = "Refusing to move non-mod file '$name'." }
+    }
+    $stamp = if ($DateStamp) { $DateStamp } else { (Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+    $removedDir = Join-Path $dir "removed-$stamp"
+    New-Item -ItemType Directory -Force -Path $removedDir | Out-Null
+    $dest = Get-UniqueArchivePath (Join-Path $removedDir $name)
+    [IO.File]::Move($ModPath, $dest)
+    return @{ Ok = $true; MovedTo = $dest; RemovedDir = $removedDir; Error = '' }
+}
+
+function Test-ZipEntrySafe([string]$EntryFullName) {
+    if ([string]::IsNullOrWhiteSpace($EntryFullName)) { return $false }
+    if ($EntryFullName.IndexOf([char]0) -ge 0) { return $false }
+    if ($EntryFullName.StartsWith('/') -or $EntryFullName.StartsWith('\')) { return $false }
+    if ($EntryFullName.IndexOf(':') -ge 0) { return $false }
+    foreach ($seg in ($EntryFullName -split '[/\\]')) {
+        if ($seg -eq '..') { return $false }
+    }
+    return $true
+}
+
+function Move-ModFileToReplaced([string]$ExistingFile, [string]$TargetModsDir, [string]$RelPath, [string]$DateStamp) {
+    $repRoot = Join-Path $TargetModsDir "replaced-$DateStamp"
+    $repDest = Get-UniqueArchivePath (Join-Path $repRoot $RelPath)
+    $repParent = [IO.Path]::GetDirectoryName($repDest)
+    if ($repParent) { New-Item -ItemType Directory -Force -Path $repParent | Out-Null }
+    [IO.File]::Move($ExistingFile, $repDest)
+    return $repDest
+}
+
+# Installs a .dll, .asi, or .zip mod into $TargetModsDir (release folder's mods\, created if missing).
+# Zip rules:
+#   - Refuses path traversal (..), absolute paths, drive letters, or colons in ANY entry before extracting anything.
+#   - Never installs anything from a bin\ folder and never runs any script or installer.
+#   - If zip has a top-level mods\ folder, installs its content (files and subfolders, keeping names).
+#   - Otherwise installs top-level .dll/.asi files and the folders beside them (except bin\).
+#   - Never overwrites an existing file without moving the old file to mods\replaced-<date>\ first.
+function Install-ModFromPath([string]$SourcePath, [string]$TargetModsDir, [string]$DateStamp = '') {
+    if ($script:ReadOnlyMode) { throw 'refusing to install mod in read-only snapshot mode' }
+    if (-not $SourcePath -or -not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
+        return @{ Ok = $false; Installed = @(); Replaced = @(); Skipped = @(); Note = ''; Error = 'Selected file was not found.' }
+    }
+    if (-not $TargetModsDir) {
+        return @{ Ok = $false; Installed = @(); Replaced = @(); Skipped = @(); Note = ''; Error = 'Target mods folder is not set.' }
+    }
+    $stamp = if ($DateStamp) { $DateStamp } else { (Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+    $ext = [IO.Path]::GetExtension($SourcePath).ToLowerInvariant()
+
+    if ($ext -eq '.dll' -or $ext -eq '.asi') {
+        New-Item -ItemType Directory -Force -Path $TargetModsDir | Out-Null
+        $leaf = [IO.Path]::GetFileName($SourcePath)
+        $dest = Join-Path $TargetModsDir $leaf
+        if (([IO.Path]::GetFullPath($SourcePath)).Equals([IO.Path]::GetFullPath($dest), [StringComparison]::OrdinalIgnoreCase)) {
+            return @{ Ok = $true; Installed = @(); Replaced = @(); Skipped = @($leaf); Note = "$leaf is already in the mods folder."; Error = '' }
+        }
+        $replaced = @()
+        if (Test-Path -LiteralPath $dest -PathType Leaf) {
+            $replaced += (Move-ModFileToReplaced $dest $TargetModsDir $leaf $stamp)
+        }
+        [IO.File]::Copy($SourcePath, $dest, $false)
+        $note = if ($replaced.Count) { "Installed $leaf (kept previous copy in replaced-$stamp)." } else { "Installed $leaf." }
+        return @{ Ok = $true; Installed = @($leaf); Replaced = $replaced; Skipped = @(); Note = $note; Error = '' }
+    }
+
+    if ($ext -ne '.zip') {
+        return @{ Ok = $false; Installed = @(); Replaced = @(); Skipped = @(); Note = ''; Error = "Unsupported file type '$ext'. Pick a .dll, .asi, or .zip file." }
+    }
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = $null
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($SourcePath)
+        $allFiles = New-Object System.Collections.ArrayList
+        foreach ($entry in $zip.Entries) {
+            $rawName = [string]$entry.FullName
+            if (-not (Test-ZipEntrySafe $rawName)) {
+                return @{ Ok = $false; Installed = @(); Replaced = @(); Skipped = @(); Note = ''; Error = "Refused zip: unsafe entry path '$rawName' (path traversal, absolute path, or drive letter is not allowed)." }
+            }
+            $isDir = $rawName.EndsWith('/') -or $rawName.EndsWith('\') -or ($entry.Name -eq '' -and $entry.Length -eq 0)
+            if ($isDir) { continue }
+            $segs = @($rawName -split '[/\\]' | Where-Object { $_ -and $_ -ne '.' })
+            if ($segs.Count -eq 0) { continue }
+            [void]$allFiles.Add([pscustomobject]@{ Entry = $entry; Segments = $segs })
+        }
+
+        $hasTopMods = (@($allFiles | Where-Object { $_.Segments.Count -ge 2 -and $_.Segments[0] -ieq 'mods' })).Count -gt 0
+        $toInstall = New-Object System.Collections.ArrayList
+        $skipped = New-Object System.Collections.ArrayList
+
+        foreach ($item in $allFiles) {
+            $segs = $item.Segments
+            $dirSegs = if ($segs.Count -gt 1) { @($segs[0..($segs.Count - 2)]) } else { @() }
+            if (@($dirSegs | Where-Object { $_ -ieq 'bin' }).Count -gt 0) {
+                [void]$skipped.Add(($segs -join '\'))
+                continue
+            }
+            if ($hasTopMods) {
+                if ($segs.Count -ge 2 -and $segs[0] -ieq 'mods') {
+                    $relSegs = @($segs[1..($segs.Count - 1)])
+                    [void]$toInstall.Add([pscustomobject]@{
+                        Entry    = $item.Entry
+                        RelPath  = ($relSegs -join '\')
+                        TopLevel = ($relSegs.Count -eq 1)
+                    })
+                } else {
+                    [void]$skipped.Add(($segs -join '\'))
+                }
+            } else {
+                if ($segs.Count -eq 1) {
+                    if ($segs[0] -match '(?i)\.(dll|asi)$') {
+                        [void]$toInstall.Add([pscustomobject]@{
+                            Entry    = $item.Entry
+                            RelPath  = $segs[0]
+                            TopLevel = $true
+                        })
+                    } else {
+                        [void]$skipped.Add($segs[0])
+                    }
+                } else {
+                    if ($segs[0] -ieq '__MACOSX') {
+                        [void]$skipped.Add(($segs -join '\'))
+                        continue
+                    }
+                    [void]$toInstall.Add([pscustomobject]@{
+                        Entry    = $item.Entry
+                        RelPath  = ($segs -join '\')
+                        TopLevel = $false
+                    })
+                }
+            }
+        }
+
+        $hasModBinary = (@($toInstall | Where-Object { $_.TopLevel -and $_.RelPath -match '(?i)\.(dll|asi)$' })).Count -gt 0
+        if (-not $hasModBinary) {
+            return @{ Ok = $false; Installed = @(); Replaced = @(); Skipped = @($skipped); Note = ''; Error = 'No .dll or .asi mod files found in this zip (expected a top-level mods\ folder or top-level .dll/.asi files; bin\ folders are ignored).' }
+        }
+
+        $rootFull = [IO.Path]::GetFullPath($TargetModsDir).TrimEnd('\') + '\'
+        foreach ($plan in $toInstall) {
+            $destCheck = [IO.Path]::GetFullPath((Join-Path $TargetModsDir $plan.RelPath))
+            if (-not $destCheck.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) {
+                return @{ Ok = $false; Installed = @(); Replaced = @(); Skipped = @(); Note = ''; Error = "Refused zip: entry resolves outside mods folder ('$($plan.RelPath)')." }
+            }
+        }
+
+        New-Item -ItemType Directory -Force -Path $TargetModsDir | Out-Null
+        $installed = New-Object System.Collections.ArrayList
+        $replaced = New-Object System.Collections.ArrayList
+        foreach ($plan in $toInstall) {
+            $destFull = [IO.Path]::GetFullPath((Join-Path $TargetModsDir $plan.RelPath))
+            $destParent = [IO.Path]::GetDirectoryName($destFull)
+            if ($destParent) { New-Item -ItemType Directory -Force -Path $destParent | Out-Null }
+            if (Test-Path -LiteralPath $destFull -PathType Leaf) {
+                [void]$replaced.Add((Move-ModFileToReplaced $destFull $TargetModsDir $plan.RelPath $stamp))
+            }
+            $inStream = $plan.Entry.Open()
+            try {
+                $outStream = [IO.File]::Open($destFull, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+                try {
+                    $inStream.CopyTo($outStream)
+                } finally {
+                    $outStream.Dispose()
+                }
+            } finally {
+                $inStream.Dispose()
+            }
+            [void]$installed.Add($plan.RelPath)
+        }
+        $repNote = if ($replaced.Count) { " (kept $($replaced.Count) previous file(s) in replaced-$stamp)" } else { '' }
+        return @{ Ok = $true; Installed = @($installed); Replaced = @($replaced); Skipped = @($skipped); Note = "Installed $($installed.Count) file(s) from $([IO.Path]::GetFileName($SourcePath))$repNote."; Error = '' }
+    } catch {
+        return @{ Ok = $false; Installed = @(); Replaced = @(); Skipped = @(); Note = ''; Error = "Could not install zip: $($_.Exception.Message)" }
+    } finally {
+        if ($null -ne $zip) { $zip.Dispose() }
+    }
+}
+
+function Format-ModLoadError([int]$Code) {
+    switch ($Code) {
+        126 { return 'Windows error 126: a file it needs is missing (often its hook DLL is not in the same folder).' }
+        193 { return 'Windows error 193: not a 64-bit Windows program.' }
+        5   { return 'Windows error 5: blocked (check antivirus).' }
+        default { return "Windows error $Code." }
+    }
+}
+
+function Find-LatestRunLog([string]$LocalAppData = '', [switch]$CheckEnvLog) {
+    $c = @()
+    if ($CheckEnvLog) {
+        foreach ($envLog in @($env:VICTORY_LOG_FILE, $env:XIAOHU_LOG_FILE)) {
+            try { if ($envLog -and (Test-Path -LiteralPath $envLog -PathType Leaf)) { $c += Get-Item -LiteralPath $envLog } } catch { }
+        }
+    }
+    $dirs = @()
+    if ($LocalAppData) {
+        $dirs += (Join-Path $LocalAppData 'victory\logs')
+        $dirs += (Join-Path $LocalAppData 'xiaohu\logs')
+    }
+    if ($CheckEnvLog) {
+        if ($env:VICTORY_HOME) { $dirs += (Join-Path $env:VICTORY_HOME 'logs') }
+        if ($env:XIAOHU_HOME) { $dirs += (Join-Path $env:XIAOHU_HOME 'logs') }
+    }
+    foreach ($d in ($dirs | Select-Object -Unique)) {
+        try { if ($d -and (Test-Path -LiteralPath $d -PathType Container)) { $c += @(Get-ChildItem -LiteralPath $d -Filter *.log -File -ErrorAction SilentlyContinue) } } catch { }
+    }
+    $newest = $c | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($newest) { return $newest.FullName }
+    return ''
+}
+
+function Read-ModFailuresFromLog([string]$LogPath) {
+    $out = @{ LogPath = $LogPath; LogName = ''; Failures = @() }
+    if (-not $LogPath -or -not (Test-Path -LiteralPath $LogPath -PathType Leaf)) { return $out }
+    $out.LogName = [IO.Path]::GetFileName($LogPath)
+    $list = New-Object System.Collections.ArrayList
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $ansi = [regex]'\x1b\[[0-9;]*m'
+    $fs = $null; $rd = $null
+    try {
+        $fs = New-Object IO.FileStream($LogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+        $rd = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+        while ($null -ne ($raw = $rd.ReadLine())) {
+            if ($raw.IndexOf('mod failed to load', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            $line = if ($raw.IndexOf([char]27) -ge 0) { $ansi.Replace($raw, '') } else { $raw }
+            $code = 0
+            if ($line -match '\berror=(\d+)') { $code = [int]$Matches[1] }
+            $filePath = ''
+            if ($line -match '\bpath="([^"]+)"') {
+                $filePath = $Matches[1].Trim()
+            } elseif ($line -match '\bpath=(.+?)(?=\s+error=\d+|\s+mod failed to load\s*$|$)') {
+                $filePath = $Matches[1].Trim()
+            }
+            $modName = ''
+            if ($line -match '\bmod_name="([^"]+)"') {
+                $modName = $Matches[1].Trim()
+            } elseif ($line -match '\bmod_name=(.+?)(?=\s+path=|\s+error=\d+|\s+mod failed to load\s*$|$)') {
+                $modName = $Matches[1].Trim()
+            }
+            $leaf = if ($filePath) { ($filePath -split '[\\/]')[-1] } elseif ($modName) { $modName } else { 'unknown mod' }
+            $sig = "$leaf|$code"
+            if ($seen.Add($sig)) {
+                [void]$list.Add([pscustomobject]@{
+                    FileName    = $leaf
+                    ErrorCode   = $code
+                    Explanation = (Format-ModLoadError $code)
+                })
+            }
+        }
+    } catch { } finally {
+        if ($null -ne $rd) { $rd.Dispose() } elseif ($null -ne $fs) { $fs.Dispose() }
+    }
+    $out.Failures = @($list)
+    return $out
+}
+
+# Headless self-test: never creates or shows a window and never starts a console program.
+function Invoke-SelfTestHeadless {
+    $fails = New-Object System.Collections.Generic.List[string]
+    $check = { param($cond, [string]$what) if ($cond) { Write-Host "ok: $what" } else { Write-Host "FAIL: $what"; $fails.Add($what) } }
+    Write-Host "headless self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
+
+    # 1. Script ASCII-only and PowerShell AST parse check.
+    $nonAscii = [IO.File]::ReadAllBytes($PSCommandPath) | Where-Object { $_ -gt 127 } | Select-Object -First 1
+    & $check ($null -eq $nonAscii) 'launcher-gui.ps1 is ASCII only'
+    $tokens = $null; $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$tokens, [ref]$parseErrors)
+    & $check ($parseErrors.Count -eq 0) "launcher-gui.ps1 parses cleanly via PowerShell AST ($($parseErrors.Count) errors)"
+
+    # 2. Load JSON schema fixture (custom -SchemaFixture or built-in fixture).
+    $fixtureJson = if ($SchemaFixture -and (Test-Path -LiteralPath $SchemaFixture -PathType Leaf)) {
+        [IO.File]::ReadAllText($SchemaFixture, [Text.Encoding]::UTF8)
+    } else {
+        Get-SelfTestSchemaFixture
+    }
+    $schema = ConvertFrom-F1SchemaJson $fixtureJson
+    & $check ($schema.version -eq 1 -and @($schema.pages).Count -eq 3 -and @($schema.settings).Count -ge 10) "schema fixture loaded ($((@($schema.pages)).Count) pages, $((@($schema.settings)).Count) settings)"
+
+    # 3. Locale loading from locales\*.json (English + German + English fallback for unknown tag).
+    $locEn = Read-LocaleCatalog $repo 'en'
+    $locDe = Read-LocaleCatalog $repo 'de'
+    $locFallback = Read-LocaleCatalog $repo 'xx-ZZ'
+    & $check ($locEn.Tag -eq 'en' -and $locEn.Messages['setting.ray_tracing.label'] -eq 'Ray Tracing (HW DXR)' -and $locEn.Messages['menu.section.visual'] -eq 'VISUAL / UPSCALING') 'locales\en.json loaded with F1 menu label keys'
+    & $check ($locDe.Tag -eq 'de' -and $locDe.Messages['setting.ray_tracing.label'] -eq 'Raytracing' -and $locDe.Messages['menu.section.visual'] -eq 'GRAFIK / UPSCALING' -and $locDe.Messages['look.start.display_mode.label'] -eq 'Fenstermodus') 'locales\de.json loaded with German F1 labels'
+    & $check ($locFallback.Tag -eq 'en' -and $locFallback.Messages['setting.upscaler.label'] -eq 'Upscaler') 'unknown locale falls back cleanly to English'
+
+    # 4. Missing victory.exe fallback: Get-F1SettingsSchema fails gracefully without throwing or opening a window.
+    $missing = Get-F1SettingsSchema (Join-Path $repo 'nonexistent-victory-selftest.exe') $repo
+    & $check ((-not $missing.Ok) -and $null -eq $missing.Schema -and $missing.Error -like '*victory.exe*') "missing victory.exe handled cleanly: $($missing.Error)"
+
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('victory-launcher-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    try {
+        $sp = Join-Path $tmp $SettingsName
+
+        # 5. Build model on empty file -> check pages, sections, order, kinds, defaults, restart flags.
+        $emptyEntries = Read-SettingsFile $sp
+        $model0 = New-F1SettingsModel $schema $emptyEntries $locEn @{}
+        & $check (@($model0.Pages).Count -eq 3 -and $model0.Pages[0].Id -eq 'xiaohu' -and $model0.Pages[1].Id -eq 'picture' -and $model0.Pages[2].Id -eq 'untested') 'model builds all 3 F1 pages in exact order (xiaohu, picture, untested)'
+        & $check (@($model0.Pages[0].Sections).Count -eq 4 -and $model0.Pages[0].Sections[0].Label -eq 'VISUAL / UPSCALING' -and $model0.Pages[0].Sections[3].Label -eq 'CONTROLS / INPUT') 'page 0 builds all 4 F1 sections with localized labels'
+        & $check ($model0.ItemsById['ray_tracing'].Kind -eq 'toggle' -and $model0.ItemsById['ray_tracing'].CurrentId -eq 'off' -and $model0.ItemsById['ray_tracing'].RestartNeeded) 'ray_tracing: toggle, default off, restart_needed=true'
+        & $check ($model0.ItemsById['fps_pill'].Kind -eq 'toggle' -and $model0.ItemsById['fps_pill'].CurrentId -eq 'on' -and (-not $model0.ItemsById['fps_pill'].RestartNeeded)) 'fps_pill: toggle, default on, restart_needed=false'
+        & $check ($model0.ItemsById['reflex'].Kind -eq 'choice' -and $model0.ItemsById['antilag2'].Kind -eq 'toggle' -and $model0.ItemsById['antilag2'].CurrentId -eq 'off' -and (-not $model0.ItemsById['antilag2'].RestartNeeded) -and $model0.ItemsById['antilag2'].Label -eq 'Radeon Anti-Lag 2') 'antilag2: toggle beside reflex, default off, restart_needed=false, localized label'
+        & $check ($model0.ItemsById['display_mode'].Label -eq 'Window mode' -and $model0.ItemsById['display_mode'].Choices[1].Label -eq 'Full screen') 'display_mode uses locales\en.json labels (Window mode / Full screen)'
+
+        # Verify German model mirrors German locale keys.
+        $modelDe = New-F1SettingsModel $schema $emptyEntries $locDe @{}
+        & $check ($modelDe.Pages[0].Sections[0].Label -eq 'GRAFIK / UPSCALING' -and $modelDe.ItemsById['display_mode'].Label -eq 'Fenstermodus' -and $modelDe.ItemsById['display_mode'].Choices[1].Label -eq 'Vollbild') 'German model mirrors locales\de.json section and choice labels'
+
+        # 6. Round-trip victory-settings.txt preserving two foreign lines + a user comment, collapsing duplicates.
+        $seed = @(
+            $DefaultSettingsHeader,
+            '# Keep my benchmark note',
+            'VICTORY_HW_RT=0',
+            'VICTORY_CUSTOM_TEST=42',
+            'VICTORY_HW_RT=0',
+            'XIAOHU_PIPELINE_WAIT_MS=8',
+            'FOREIGN_RAW_FLAG=hello'
+        ) -join "`r`n"
+        [IO.File]::WriteAllText($sp, ($seed + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+        $entries = Read-SettingsFile $sp
+        Apply-F1SettingToEntries $model0.ItemsById['ray_tracing'].Spec 'on' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['upscaler'].Spec 'fsr' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['upscaler_mode'].Spec 'ultra performance' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['resolution'].Spec '2560x1440' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['frame_generation'].Spec '4x' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['reflex'].Spec 'boost' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['antilag2'].Spec 'on' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['frame_rate'].Spec 'uncapped' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['display_mode'].Spec 'borderless' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['language'].Spec 'de' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['mnk_mode'].Spec 'foxhound' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['mnk_preset'].Spec 'suggested' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['gamma'].Spec '18' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['water_quality'].Spec 'low' $entries $model0.Header
+        Write-SettingsFile $sp $entries
+
+        $bytes = [IO.File]::ReadAllBytes($sp)
+        $rawOut = [Text.Encoding]::UTF8.GetString($bytes)
+        $outLines = @($rawOut -split "`r`n")
+        & $check (-not ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)) 'written without UTF-8 BOM'
+        & $check (($rawOut -replace "`r`n", '') -notmatch "[`r`n]" -and $rawOut.EndsWith("`r`n")) 'written with CRLF line ends only'
+        & $check ($outLines -ccontains '# Keep my benchmark note') 'user comment preserved in place'
+        & $check ($outLines -ccontains 'VICTORY_CUSTOM_TEST=42' -and $outLines -ccontains 'XIAOHU_PIPELINE_WAIT_MS=8' -and $outLines -ccontains 'FOREIGN_RAW_FLAG=hello') 'foreign lines (VICTORY_*, XIAOHU_*, raw) preserved in place'
+        & $check (@($outLines | Where-Object { $_ -match '^VICTORY_HW_RT=' }).Count -eq 1 -and ($outLines -ccontains 'VICTORY_HW_RT=1')) 'managed key VICTORY_HW_RT written once with updated value'
+        & $check (($outLines -ccontains 'VICTORY_UPSCALER=fsr') -and ($outLines -ccontains 'VICTORY_PC_FSR=1')) 'multi-key upscaler=fsr writes both VICTORY_UPSCALER and VICTORY_PC_FSR'
+        & $check (($outLines -ccontains 'VICTORY_MENU_RES=1440') -and ($outLines -ccontains 'VICTORY_RESOLUTION=2560x1440')) 'multi-key resolution=2560x1440 writes both VICTORY_MENU_RES and VICTORY_RESOLUTION'
+        & $check (($outLines -ccontains 'VICTORY_MENU_FPS=1000') -and ($outLines -ccontains 'VICTORY_FRAME_INTERVAL_MS=0')) 'multi-key frame_rate=uncapped writes both VICTORY_MENU_FPS and VICTORY_FRAME_INTERVAL_MS'
+        & $check ($outLines -ccontains 'XIAOHU_DISPLAY_MODE=borderless') 'XIAOHU_DISPLAY_MODE written and preserved'
+        & $check (($outLines -ccontains 'VICTORY_REFLEX=boost') -and ($outLines -ccontains 'VICTORY_ANTILAG2=1')) 'reflex=boost and antilag2=on write VICTORY_REFLEX=boost and VICTORY_ANTILAG2=1'
+
+        # Re-read and rebuild model to confirm lossless round-trip.
+        $reEntries = Read-SettingsFile $sp
+        $model1 = New-F1SettingsModel $schema $reEntries $locEn @{}
+        & $check ($model1.ItemsById['ray_tracing'].CurrentId -eq 'on' -and $model1.ItemsById['upscaler'].CurrentId -eq 'fsr' -and $model1.ItemsById['upscaler_mode'].CurrentId -eq 'ultra performance') 'round-trip read: ray_tracing, upscaler, upscaler_mode match'
+        & $check ($model1.ItemsById['resolution'].CurrentId -eq '2560x1440' -and $model1.ItemsById['frame_generation'].CurrentId -eq '4x' -and $model1.ItemsById['reflex'].CurrentId -eq 'boost' -and $model1.ItemsById['antilag2'].CurrentId -eq 'on' -and $model1.ItemsById['frame_rate'].CurrentId -eq 'uncapped') 'round-trip read: resolution, frame_generation, reflex, antilag2, frame_rate match'
+        & $check ($model1.ItemsById['display_mode'].CurrentId -eq 'borderless' -and $model1.ItemsById['language'].CurrentId -eq 'de' -and $model1.ItemsById['mnk_mode'].CurrentId -eq 'foxhound' -and $model1.ItemsById['mnk_preset'].CurrentId -eq 'suggested') 'round-trip read: display_mode, language, mnk_mode, mnk_preset match'
+        & $check ($model1.ItemsById['gamma'].CurrentId -eq '18' -and $model1.ItemsById['water_quality'].CurrentId -eq 'low') 'round-trip read: Picture (gamma) and Untested (water_quality) match'
+
+        # Verify upscaler off -> default clears stale VICTORY_MENU_DLSS=off cleanly.
+        Apply-F1SettingToEntries $model1.ItemsById['upscaler'].Spec 'off' $reEntries $model1.Header
+        Write-SettingsFile $sp $reEntries
+        $mOff = New-F1SettingsModel $schema (Read-SettingsFile $sp) $locEn @{}
+        & $check ($mOff.ItemsById['upscaler'].CurrentId -eq 'off') 'upscaler=off round-trips via VICTORY_MENU_DLSS=off'
+        $reEntries2 = Read-SettingsFile $sp
+        Apply-F1SettingToEntries $mOff.ItemsById['upscaler'].Spec 'default' $reEntries2 $mOff.Header
+        Write-SettingsFile $sp $reEntries2
+        $mDef = New-F1SettingsModel $schema (Read-SettingsFile $sp) $locEn @{}
+        & $check ($mDef.ItemsById['upscaler'].CurrentId -eq 'default') 'upscaler=default clears stale VICTORY_MENU_DLSS=off cleanly'
+
+        # 7. Old launcher.ini fallback & one-time migration (keeping mode=7 untouched).
+        $migDir = Join-Path $tmp 'migrate'
+        New-Item -ItemType Directory -Force $migDir | Out-Null
+        Write-LauncherIni $migDir @{ mode = '7'; ray_tracing = 'on'; victory_mnk = 'mapper' }
+        $migIni = Read-LauncherIni $migDir
+        $migEntries = Read-SettingsFile (Join-Path $migDir $SettingsName)
+        $migModel = New-F1SettingsModel $schema $migEntries $locEn $migIni
+        & $check ($migModel.ItemsById['ray_tracing'].CurrentId -eq 'on' -and $migModel.ItemsById['ray_tracing'].FromLegacyIni -and $migModel.ItemsById['mnk_mode'].CurrentId -eq 'mapper' -and $migModel.ItemsById['mnk_mode'].FromLegacyIni) 'legacy launcher.ini values read as fallback when absent from victory-settings.txt'
+        $movedCount = Invoke-LegacyIniMigration $migDir $migModel $migEntries
+        $iniAfter = Read-LauncherIni $migDir
+        $afterMigModel = New-F1SettingsModel $schema (Read-SettingsFile (Join-Path $migDir $SettingsName)) $locEn $iniAfter
+        & $check ($movedCount -eq 2 -and $iniAfter['mode'] -eq '7' -and (-not $iniAfter.ContainsKey('ray_tracing')) -and (-not $iniAfter.ContainsKey('victory_mnk'))) 'legacy launcher.ini keys migrated once and removed while preserving mode=7'
+        & $check ($afterMigModel.ItemsById['ray_tracing'].CurrentId -eq 'on' -and (-not $afterMigModel.ItemsById['ray_tracing'].FromLegacyIni) -and $afterMigModel.ItemsById['mnk_mode'].CurrentId -eq 'mapper') 'migrated settings now read from victory-settings.txt as single source of truth'
+
+        # 8. Play commands, paste validation, stray merge, reset backup, game_dir.txt.
+        $c3 = Get-PlayCommand '3'; $c16 = Get-PlayCommand '16'
+        & $check ($c3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" 3`"" -and $c16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_16GB.cmd')`"`"") 'Get-PlayCommand produces expected PLAY_FRAMEGEN.cmd / PLAY_16GB.cmd commands'
+        $paste = ConvertFrom-PastedLines "VICTORY_A=1`r`nXIAOHU_HDR=1`r`n# comment`r`nBAD_LINE"
+        & $check ($paste.Good.Count -eq 2 -and $paste.Bad.Count -eq 1 -and $paste.Skipped -eq 1) 'ConvertFrom-PastedLines parses VICTORY_* and XIAOHU_* lines and skips comments'
+        $backup = Reset-SettingsFile $sp
+        & $check ($backup -and (Test-Path -LiteralPath $backup) -and (-not (Test-Path -LiteralPath $sp))) 'Reset-SettingsFile backs up before removing'
+        $fake = Join-Path $tmp 'Fake Game [Test]'
+        New-Item -ItemType Directory -Force $fake | Out-Null
+        foreach ($f in 'game_scarlett_master.exe', 'shaders.rpf') { [IO.File]::WriteAllText((Join-Path $fake $f), '') }
+        $savedGd = Save-GameDir $tmp $fake
+        & $check ($savedGd -eq $fake -and (Test-Path -LiteralPath (Join-Path $tmp 'game_dir.txt'))) 'Save-GameDir validates and writes game_dir.txt'
+
+        # 9. play-foxhound.ps1 parity: ASCII/AST, accepts every upscaler_mode value including ultraperformance,
+        #    and respects explicit VICTORY_REFLEX over its default VICTORY_REFLEX_BOOST=1 without changing default.
+        $pfPath = Join-Path $scripts 'play-foxhound.ps1'
+        $pfBytes = [IO.File]::ReadAllBytes($pfPath)
+        $pfNonAscii = $pfBytes | Where-Object { $_ -gt 127 } | Select-Object -First 1
+        & $check ($null -eq $pfNonAscii) 'play-foxhound.ps1 is ASCII only'
+        $pfTokens = $null; $pfErrs = $null
+        $pfAst = [System.Management.Automation.Language.Parser]::ParseFile($pfPath, [ref]$pfTokens, [ref]$pfErrs)
+        & $check ($pfErrs.Count -eq 0) "play-foxhound.ps1 parses cleanly via PowerShell AST ($($pfErrs.Count) errors)"
+        $dlssParam = $pfAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Dlss' } | Select-Object -First 1
+        $dlssSet = @()
+        if ($dlssParam) {
+            foreach ($attr in $dlssParam.Attributes) {
+                if ($attr.TypeName.Name -eq 'ValidateSet') {
+                    foreach ($arg in $attr.PositionalArguments) {
+                        if ($arg -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                            $dlssSet += $arg.Value
+                        }
+                    }
+                }
+            }
+        }
+        $schemaUpscalerModes = @()
+        $upSpec = $schema.settings | Where-Object { $_.id -eq 'upscaler_mode' } | Select-Object -First 1
+        if ($upSpec) {
+            foreach ($v in $upSpec.values) {
+                if ($v.value) { $schemaUpscalerModes += [string]$v.value }
+            }
+        }
+        $missingDlss = @($schemaUpscalerModes | Where-Object { $dlssSet -notcontains $_ })
+        & $check ($dlssSet -contains 'ultraperformance' -and $missingDlss.Count -eq 0) "play-foxhound.ps1 -Dlss ValidateSet accepts every F1 upscaler_mode value ($($schemaUpscalerModes -join ', '))"
+
+        # Load play-foxhound.ps1 helper functions up to `# End of Format-RestartArgs.` in a child scope and test them.
+        $pfLines = [IO.File]::ReadAllLines($pfPath)
+        $endIdx = -1
+        for ($li = 0; $li -lt $pfLines.Count; $li++) {
+            if ($pfLines[$li] -match '^#\s*End of Format-RestartArgs\.') { $endIdx = $li; break }
+        }
+        $fnStartIdx = -1
+        for ($li = 0; $li -lt $endIdx; $li++) {
+            if ($pfLines[$li] -match '^function\s+') { $fnStartIdx = $li; break }
+        }
+        if ($fnStartIdx -ge 0 -and $endIdx -gt $fnStartIdx) {
+            $helperSrc = ($pfLines[$fnStartIdx..$endIdx]) -join "`r`n"
+            $pfTestRes = & {
+                Invoke-Expression $helperSrc
+                $allOk = $true
+                foreach ($mv in $schemaUpscalerModes) {
+                    if ((Resolve-MenuDlssMode $mv 'quality') -ne $mv) { $allOk = $false }
+                }
+                $upAlias = (Resolve-MenuDlssMode 'ultra performance' 'quality') -eq 'ultraperformance'
+                $upEmpty = (Resolve-MenuDlssMode '' 'performance') -eq 'performance'
+
+                # Reflex: default keeps VICTORY_REFLEX_BOOST=1; explicit VICTORY_REFLEX=on wins over default boost.
+                $sDef = @{ VICTORY_REFLEX_BOOST = '1' }
+                $mDef = [ordered]@{}
+                Join-Settings $sDef $mDef @{}
+                Resolve-ReflexSettings $sDef $mDef @{}
+                $defKeepsBoost = ($sDef['VICTORY_REFLEX_BOOST'] -eq '1')
+
+                $sOn = @{ VICTORY_REFLEX_BOOST = '1' }
+                $mOn = [ordered]@{ VICTORY_REFLEX = 'on' }
+                Join-Settings $sOn $mOn @{}
+                Resolve-ReflexSettings $sOn $mOn @{}
+                $explicitOnWins = ($sOn['VICTORY_REFLEX'] -eq 'on' -and (-not $sOn.ContainsKey('VICTORY_REFLEX_BOOST')))
+
+                $sBoth = @{ VICTORY_REFLEX_BOOST = '1' }
+                $mBoth = [ordered]@{ VICTORY_REFLEX = 'on'; VICTORY_REFLEX_BOOST = '1' }
+                Join-Settings $sBoth $mBoth @{}
+                Resolve-ReflexSettings $sBoth $mBoth @{}
+                $explicitBoostKept = ($sBoth['VICTORY_REFLEX_BOOST'] -eq '1')
+
+                $sModsOff = @{}
+                $mModsOff = [ordered]@{ XIAOHU_NO_MODS = '1' }
+                Join-Settings $sModsOff $mModsOff @{}
+                $noModsSet = ($sModsOff['XIAOHU_NO_MODS'] -eq '1')
+                $mModsOn = [ordered]@{ XIAOHU_NO_MODS = '' }
+                Join-Settings $sModsOff $mModsOn @{}
+                $noModsCleared = (-not $sModsOff.ContainsKey('XIAOHU_NO_MODS'))
+
+                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared }
+            }
+            & $check ($pfTestRes.AllModes -and $pfTestRes.UpAlias -and $pfTestRes.UpEmpty) 'play-foxhound.ps1 Resolve-MenuDlssMode passes through ultraperformance and every F1 upscaler_mode value'
+            & $check ($pfTestRes.DefKeepsBoost -and $pfTestRes.ExplicitOnWins -and $pfTestRes.ExplicitBoostKept) 'play-foxhound.ps1 Resolve-ReflexSettings keeps default boost and lets explicit VICTORY_REFLEX win'
+            & $check ($pfTestRes.NoModsSet -and $pfTestRes.NoModsCleared) 'play-foxhound.ps1 Join-Settings sets XIAOHU_NO_MODS=1 when off and clears it when empty'
+        } else {
+            & $check $false 'could not locate play-foxhound.ps1 helper block'
+        }
+
+        # 9b. Prebuild choice decision, time estimate, progress parser, disk check, and launcher.ini preference round-trip.
+        $lcPath = Join-Path $scripts 'launch-checks.ps1'
+        . $lcPath
+        $stAllBuilt = @{ PrebuildScope = 'all'; DriverChanged = $false; V3Listed = 1; ListedTotal = 83604; WarmCount = 83604; CommonTarget = 6545; CacheFreeMB = [int64]100000; DriverCacheFreeMB = [int64]20000 }
+        $stNone     = @{ PrebuildScope = 'none'; DriverChanged = $false; V3Listed = 1; ListedTotal = 83604; WarmCount = 0; CommonTarget = 6545; CacheFreeMB = [int64]100000; DriverCacheFreeMB = [int64]20000 }
+        $stDriver   = @{ PrebuildScope = 'all'; DriverChanged = $true; V3Listed = 1; ListedTotal = 83604; WarmCount = 83604; CommonTarget = 6545; CacheFreeMB = [int64]100000; DriverCacheFreeMB = [int64]20000 }
+        $stResumed  = @{ PrebuildScope = 'none'; DriverChanged = $false; V3Listed = 1; ListedTotal = 83604; WarmCount = 20000; CommonTarget = 6545; CacheFreeMB = [int64]100000; DriverCacheFreeMB = [int64]20000 }
+        $stCommon   = @{ PrebuildScope = 'used'; DriverChanged = $false; V3Listed = 1; ListedTotal = 83604; WarmCount = 6545; CommonTarget = 6545; CacheFreeMB = [int64]100000; DriverCacheFreeMB = [int64]20000 }
+
+        $dBuilt = Resolve-PrebuildDecision $stAllBuilt 'ask'
+        & $check ((-not $dBuilt.ShowChoice) -and $dBuilt.Action -eq 'launch') 'prebuild decision hides dialog and launches when all shaders are built for this card/driver/version'
+        $dNone = Resolve-PrebuildDecision $stNone 'ask'
+        & $check ($dNone.ShowChoice -and $dNone.Action -eq 'prompt' -and $dNone.DefaultChoice -eq 'common') 'prebuild decision prompts with default Build the common ones when shaders are not built'
+        $dDrv = Resolve-PrebuildDecision $stDriver 'ask'
+        & $check ($dDrv.ShowChoice -and $dDrv.Action -eq 'prompt' -and $dDrv.RemainingAll -eq 83604) 'prebuild decision prompts again when GPU driver changes'
+        $dRes = Resolve-PrebuildDecision $stResumed 'ask'
+        & $check ($dRes.ShowChoice -and $dRes.Resuming -and $dRes.RemainingAll -eq 63604) 'prebuild decision detects resumed build and subtracts already-cached pipelines'
+        $dRemAll = Resolve-PrebuildDecision $stNone 'all'
+        & $check ((-not $dRemAll.ShowChoice) -and $dRemAll.Action -eq 'build_all') 'remembered choice Build all skips prompt and builds all'
+        $dRemComBuilt = Resolve-PrebuildDecision $stCommon 'common'
+        & $check ((-not $dRemComBuilt.ShowChoice) -and $dRemComBuilt.Action -eq 'launch') 'remembered choice Build common launches directly when common shaders are already built'
+        $dRemComCold = Resolve-PrebuildDecision $stNone 'common'
+        & $check ((-not $dRemComCold.ShowChoice) -and $dRemComCold.Action -eq 'build_common') 'remembered choice Build common builds common shaders when missing'
+        $dRemNow = Resolve-PrebuildDecision $stNone 'now'
+        & $check ((-not $dRemNow.ShowChoice) -and $dRemNow.Action -eq 'launch_now') 'remembered choice Play now skips prompt and launches directly'
+
+        $e16 = Get-PrebuildTimeEstimate -LogicalThreads 16 -RemainingPipelines 83604 -UsedOnly:$false -HasTranslatedShaders:$true
+        $e8  = Get-PrebuildTimeEstimate -LogicalThreads 8  -RemainingPipelines 83604 -UsedOnly:$false -HasTranslatedShaders:$true
+        $eRef = Get-PrebuildTimeEstimate -LogicalThreads 16 -RemainingPipelines 12000 -UsedOnly:$false -MeasuredRate 200.0
+        & $check ($e8.Seconds -gt $e16.Seconds -and $e16.Minutes -ge 5 -and $eRef.Refined -and $eRef.Text -like '*left*') 'time estimator scales with CPU threads and refines live from measured rate'
+
+        $pLine = ConvertFrom-PreloadProgressLine '[preload] 12450 / 83604 (14.9%) | cached: 1000 | compiled: 11450 | failed: 0 | 185.4/s | 67s | eta: 365s'
+        $pTr   = ConvertFrom-PreloadProgressLine '[preload] phase=translate 1200 / 4332 (27.7%) | 85.0/s | 14s'
+        & $check ($pLine.Kind -eq 'compile' -and $pLine.Done -eq 12450 -and $pLine.EtaSec -eq 365 -and $pTr.Kind -eq 'translate' -and $pTr.Done -eq 1200) 'preload progress parser extracts count, rate, and ETA for translate and compile phases'
+
+        $dwLow = Get-PrebuildDiskWarning 1000 20000 $false
+        $dwOk  = Get-PrebuildDiskWarning 50000 25000 $false
+        & $check (($dwLow -like 'Low disk space*') -and ($dwOk -eq '')) 'disk space check warns plainly when short and stays silent when sufficient'
+
+        # The launcher's own helper runs of the program are not "the game is already running".
+        $gclGame = Test-GameCommandLine '"E:\x\target\release\victory.exe" run --execute "E:\g\game.exe" --console series-s'
+        $gclKey = Test-GameCommandLine '"E:\x\victory.exe" shader-key'
+        $gclSchema = Test-GameCommandLine 'victory.exe settings-schema'
+        $gclBuild = Test-GameCommandLine '"E:\x\victory.exe" preload --used --cancel-file "E:\c\f.flag"'
+        $gclBuildAsked = Test-GameCommandLine '"E:\x\victory.exe" preload --used' -IncludeBuilds
+        $gclUnknown = (Test-GameCommandLine '') -and (Test-GameCommandLine '"E:\x y\victory.exe"')
+        & $check ($gclGame -and -not $gclKey -and -not $gclSchema -and -not $gclBuild -and $gclBuildAsked -and $gclUnknown) 'only the game counts as a running game: helper runs and shader builds of the same program do not'
+
+        # A REAL child process, read the way the shader-build window reads the build (v3.1.0 ended the whole
+        # launcher here: its output handler was a script block called on a thread without a runspace).
+        $rpPsi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, '/c "echo Preloading 5 pipelines& echo [preload] 3 / 5 (60.0%) ^| cached: 1 ^| compiled: 2 ^| failed: 0 ^| 9.5/s ^| 1s ^| eta: 1s& echo on the error stream 1>&2& ping -n 2 127.0.0.1 >nul& echo last line"')
+        $rpPsi.UseShellExecute = $false; $rpPsi.CreateNoWindow = $true; $rpPsi.RedirectStandardOutput = $true; $rpPsi.RedirectStandardError = $true
+        $rpProc = New-Object Diagnostics.Process; $rpProc.StartInfo = $rpPsi
+        [void]$rpProc.Start()
+        $rpReads = Start-ProcessLineReads $rpProc
+        $rpQueue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+        $rpEarly = 0; $rpUntil = (Get-Date).AddSeconds(20)
+        while (-not $rpProc.HasExited -and (Get-Date) -lt $rpUntil) { $rpEarly += Read-ProcessLines $rpProc $rpReads $rpQueue; Start-Sleep -Milliseconds 100 }
+        [void](Read-ProcessLines $rpProc $rpReads $rpQueue -ToEnd)
+        $rpAll = @($rpQueue.ToArray())
+        try { $rpProc.Dispose() } catch { }
+        $rpProgress = @($rpAll | ForEach-Object { ConvertFrom-PreloadProgressLine $_ } | Where-Object { $_ -and $_.Kind -eq 'compile' })
+        & $check ($rpEarly -ge 3 -and $rpAll.Count -eq 4 -and ($rpAll -contains 'last line') -and (@($rpAll | Where-Object { $_ -match 'on the error stream' }).Count -eq 1) -and $rpProgress.Count -eq 1 -and $rpProgress[0].Done -eq 3) 'a real child process is read line by line while it runs (output and error streams), without event handlers'
+
+        $pbIniDir = Join-Path $tmp 'pb-ini'
+        New-Item -ItemType Directory -Force -Path $pbIniDir | Out-Null
+        Write-LauncherIni $pbIniDir @{ mode = '3' }
+        Save-PrebuildChoice $pbIniDir 'all'
+        $pbRead = Get-SavedPrebuildChoice $pbIniDir
+        $pbIniAll = Read-LauncherIni $pbIniDir
+        & $check ($pbRead -eq 'all' -and $pbIniAll['mode'] -eq '3') 'prebuild_choice round-trips in launcher.ini while preserving mode'
+
+        # 10. Mods management (all under $tmp with injected folder roots; never touches owner folders or %LOCALAPPDATA%).
+        $modsSandbox = Join-Path $tmp 'mods-sandbox'
+        $fakeRepo = Join-Path $modsSandbox 'release'
+        $fakeExe = Join-Path $fakeRepo 'target\release\victory.exe'
+        $fakeLocal = Join-Path $modsSandbox 'localappdata'
+        $fTargetMods = Join-Path $fakeRepo 'target\mods'
+        $fExeMods = Join-Path $fakeRepo 'target\release\mods'
+        $fReleaseMods = Join-Path $fakeRepo 'mods'
+        $fVicMods = Join-Path $fakeLocal 'victory\mods'
+        $fXiaoMods = Join-Path $fakeLocal 'xiaohu\mods'
+        foreach ($d in @($fTargetMods, $fExeMods, $fReleaseMods, $fVicMods, $fXiaoMods)) {
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+        }
+        [IO.File]::WriteAllText((Join-Path $fTargetMods 'shared_mod.asi'), 'fake-target-copy')
+        [IO.File]::WriteAllText((Join-Path $fReleaseMods 'shared_mod.asi'), 'fake-release-shadowed')
+        [IO.File]::WriteAllText((Join-Path $fReleaseMods 'sample_hud.dll'), 'fake-hud-bytes')
+        [IO.File]::WriteAllText((Join-Path $fVicMods 'paused_plugin.asi.off'), 'fake-off-bytes')
+        [IO.File]::WriteAllText((Join-Path $fXiaoMods 'extra_helper.dll'), 'fake-extra-bytes')
+        # Subfolder files must be ignored (top-level only, matching mods.rs).
+        New-Item -ItemType Directory -Force -Path (Join-Path $fReleaseMods 'nested') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $fReleaseMods 'nested\ignored_nested.dll'), 'nested')
+
+        $searchFolders = @(Get-ModSearchFolders -RepoRoot $fakeRepo -ExePath $fakeExe -LocalAppData $fakeLocal)
+        & $check ($searchFolders.Count -eq 5 -and $searchFolders[0].Path -ieq $fTargetMods -and $searchFolders[1].Path -ieq $fExeMods -and $searchFolders[2].Path -ieq $fReleaseMods -and $searchFolders[3].Path -ieq $fVicMods -and $searchFolders[4].Path -ieq $fXiaoMods) 'mods search folders match mods.rs exact 5-folder priority order'
+
+        $modList = @(Get-ModEntries $searchFolders)
+        $mTargetShared = $modList | Where-Object { $_.FileName -eq 'shared_mod.asi' -and $_.FolderPath -ieq $fTargetMods } | Select-Object -First 1
+        $mRelShared = $modList | Where-Object { $_.FileName -eq 'shared_mod.asi' -and $_.FolderPath -ieq $fReleaseMods } | Select-Object -First 1
+        $mPaused = $modList | Where-Object { $_.FileName -eq 'paused_plugin.asi.off' } | Select-Object -First 1
+        $mNested = $modList | Where-Object { $_.FileName -eq 'ignored_nested.dll' } | Select-Object -First 1
+        & $check ($modList.Count -eq 5 -and $mTargetShared.State -eq 'on' -and $mRelShared.State -eq 'shadowed' -and $mRelShared.ShadowedBy -eq 'target\mods' -and $mPaused.State -eq 'off' -and $null -eq $mNested) 'mods list across all folders marks shadowed file, off file, and ignores subfolders'
+
+        # Off/on rename round trip (X.dll -> X.dll.off -> X.dll).
+        $hudPath = Join-Path $fReleaseMods 'sample_hud.dll'
+        $offRes = Set-ModFileEnabled $hudPath $false
+        $hudOffPath = Join-Path $fReleaseMods 'sample_hud.dll.off'
+        $onRes = Set-ModFileEnabled $hudOffPath $true
+        & $check ($offRes.Ok -and $offRes.NewPath -ieq $hudOffPath -and $onRes.Ok -and $onRes.NewPath -ieq $hudPath -and (Test-Path -LiteralPath $hudPath -PathType Leaf) -and (-not (Test-Path -LiteralPath $hudOffPath))) 'mod switch off/on round trip renames .dll to .dll.off and back'
+
+        # Remove moves ONLY that file to mods\removed-<date>\, never deletes, leaves sibling files untouched.
+        $siblingCfg = Join-Path $fReleaseMods 'sample_hud.ini'
+        [IO.File]::WriteAllText($siblingCfg, 'keep=1')
+        $remRes = Remove-ModFile $hudPath '2026-12-08'
+        $expectedMoved = Join-Path $fReleaseMods 'removed-2026-12-08\sample_hud.dll'
+        & $check ($remRes.Ok -and $remRes.MovedTo -ieq $expectedMoved -and (Test-Path -LiteralPath $expectedMoved -PathType Leaf) -and (-not (Test-Path -LiteralPath $hudPath)) -and (Test-Path -LiteralPath $siblingCfg -PathType Leaf)) 'remove mod moves only that file to mods\removed-<date> without deleting or touching siblings'
+
+        # Zip install tests (created in $tmp with System.IO.Compression).
+        Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $newTestZip = {
+            param([string]$ZipPath, [hashtable]$Entries)
+            if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+            $za = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+            try {
+                foreach ($k in $Entries.Keys) {
+                    $ze = $za.CreateEntry($k)
+                    $sw = New-Object IO.StreamWriter($ze.Open(), (New-Object Text.UTF8Encoding($false)))
+                    try { $sw.Write($Entries[$k]) } finally { $sw.Dispose() }
+                }
+            } finally { $za.Dispose() }
+        }
+
+        # Add from zip with mods\ and bin\ (bin ignored, script ignored, mods\ content + subfolder installed).
+        $zipTarget = Join-Path $modsSandbox 'install-target\mods'
+        $zipModsBin = Join-Path $modsSandbox 'with-mods-and-bin.zip'
+        & $newTestZip $zipModsBin @{
+            'mods/example_mod.asi'         = 'mod-v1'
+            'mods/example_data/config.ini' = 'opt=1'
+            'bin/proxy.dll'                = 'must-not-install'
+            'install.bat'                  = 'echo never-run'
+        }
+        $instRes1 = Install-ModFromPath -SourcePath $zipModsBin -TargetModsDir $zipTarget -DateStamp '2026-12-08'
+        & $check ($instRes1.Ok -and (Test-Path -LiteralPath (Join-Path $zipTarget 'example_mod.asi') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $zipTarget 'example_data\config.ini') -PathType Leaf) -and (-not (Test-Path -LiteralPath (Join-Path $zipTarget 'bin'))) -and (-not (Test-Path -LiteralPath (Join-Path $zipTarget 'proxy.dll'))) -and (-not (Test-Path -LiteralPath (Join-Path $zipTarget 'install.bat')))) 'install from zip with mods\ and bin\ installs mods content and ignores bin\ and scripts'
+
+        # Re-installing over an existing file keeps the old file in mods\replaced-<date>\.
+        $zipModsV2 = Join-Path $modsSandbox 'with-mods-v2.zip'
+        & $newTestZip $zipModsV2 @{ 'mods/example_mod.asi' = 'mod-v2' }
+        $instRes2 = Install-ModFromPath -SourcePath $zipModsV2 -TargetModsDir $zipTarget -DateStamp '2026-12-08'
+        $repOld = Join-Path $zipTarget 'replaced-2026-12-08\example_mod.asi'
+        & $check ($instRes2.Ok -and (Test-Path -LiteralPath $repOld -PathType Leaf) -and ([IO.File]::ReadAllText($repOld) -eq 'mod-v1') -and ([IO.File]::ReadAllText((Join-Path $zipTarget 'example_mod.asi')) -eq 'mod-v2')) 're-installing an existing mod moves the old file into mods\replaced-<date>\ before writing the new one'
+
+        # Add from zip without top-level mods\ folder (top-level .asi + sibling folder installed, bin\ & top-level script skipped).
+        $zipFlat = Join-Path $modsSandbox 'flat-mod.zip'
+        & $newTestZip $zipFlat @{
+            'flat_tool.dll'      = 'flat-dll'
+            'flat_cfg/prefs.ini' = 'a=b'
+            'bin/ignored.dll'    = 'nope'
+            'setup.ps1'          = 'nope'
+        }
+        $flatTarget = Join-Path $modsSandbox 'install-flat\mods'
+        $instFlat = Install-ModFromPath -SourcePath $zipFlat -TargetModsDir $flatTarget -DateStamp '2026-12-08'
+        & $check ($instFlat.Ok -and (Test-Path -LiteralPath (Join-Path $flatTarget 'flat_tool.dll') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $flatTarget 'flat_cfg\prefs.ini') -PathType Leaf) -and (-not (Test-Path -LiteralPath (Join-Path $flatTarget 'bin'))) -and (-not (Test-Path -LiteralPath (Join-Path $flatTarget 'setup.ps1')))) 'install from flat zip installs top-level .dll/.asi and sibling folders while skipping bin\ and scripts'
+
+        # Zip path traversal, absolute paths, and drive letters must all be refused with zero files extracted.
+        $badZips = @(
+            @{ Name = 'trav-dotdot.zip'; Entry = '../escape.dll' },
+            @{ Name = 'trav-nested.zip'; Entry = 'mods/../../escape.dll' },
+            @{ Name = 'trav-abs-fwd.zip'; Entry = '/Windows/escape.dll' },
+            @{ Name = 'trav-abs-back.zip'; Entry = '\Windows\escape.dll' },
+            @{ Name = 'trav-drive.zip'; Entry = 'C:\escape.dll' },
+            @{ Name = 'trav-drive-rel.zip'; Entry = 'C:escape.dll' }
+        )
+        $allTravRefused = $true
+        $travTarget = Join-Path $modsSandbox 'trav-target\mods'
+        foreach ($bz in $badZips) {
+            $zp = Join-Path $modsSandbox $bz.Name
+            & $newTestZip $zp @{ 'mods/good.asi' = 'ok'; $bz.Entry = 'bad' }
+            $tr = Install-ModFromPath -SourcePath $zp -TargetModsDir $travTarget -DateStamp '2026-12-08'
+            if ($tr.Ok -or (Test-Path -LiteralPath $travTarget)) { $allTravRefused = $false }
+        }
+        & $check $allTravRefused "zip traversal, absolute paths, and drive letters are all refused with zero files extracted ($($badZips.Count) cases)"
+
+        # Master switch "Load mods" produces XIAOHU_NO_MODS=1 when off and clears it when on; play-foxhound Join-Settings passes it through.
+        $modsSetPath = Join-Path $modsSandbox $SettingsName
+        & $check (Get-LoadModsEnabled $modsSetPath) 'Load mods master switch is on by default when victory-settings.txt is absent'
+        Set-LoadModsEnabled $modsSetPath $false
+        $offLines = [IO.File]::ReadAllLines($modsSetPath)
+        $isOffNow = (-not (Get-LoadModsEnabled $modsSetPath)) -and ($offLines -ccontains 'XIAOHU_NO_MODS=1')
+        Set-LoadModsEnabled $modsSetPath $true
+        $isBackOn = (Get-LoadModsEnabled $modsSetPath)
+        & $check ($isOffNow -and $isBackOn) 'Load mods master switch writes XIAOHU_NO_MODS=1 when off and clears it when switched back on'
+
+        # Mod load failure log parser (plain words for 126, 193, 5).
+        $failLogPath = Join-Path $modsSandbox 'fake-mod-fail.log'
+        $failLogLines = @(
+            '2026-12-08T04:00:01Z  WARN xiaohu::mods: mod_name=missing_dep path=E:\Fake\mods\missing_dep.asi error=126 mod failed to load',
+            '2026-12-08T04:00:01Z  WARN xiaohu::mods: mod failed to load mod_name=wrong_arch path=E:\Fake\mods\wrong_arch.dll error=193',
+            '2026-12-08T04:00:01Z  WARN xiaohu::mods: mod_name=blocked_one path=E:\Fake\mods\blocked_one.dll error=5 mod failed to load'
+        )
+        [IO.File]::WriteAllLines($failLogPath, $failLogLines, (New-Object Text.UTF8Encoding($false)))
+        $parsedFails = Read-ModFailuresFromLog $failLogPath
+        $f126 = $parsedFails.Failures | Where-Object { $_.ErrorCode -eq 126 } | Select-Object -First 1
+        $f193 = $parsedFails.Failures | Where-Object { $_.ErrorCode -eq 193 } | Select-Object -First 1
+        $f5 = $parsedFails.Failures | Where-Object { $_.ErrorCode -eq 5 } | Select-Object -First 1
+        & $check ($parsedFails.Failures.Count -eq 3 -and $f126.FileName -eq 'missing_dep.asi' -and $f126.Explanation -like '*missing*' -and $f193.FileName -eq 'wrong_arch.dll' -and $f193.Explanation -like '*64-bit*' -and $f5.FileName -eq 'blocked_one.dll' -and $f5.Explanation -like '*antivirus*') 'mod load failure log parser extracts file names and plain-English explanations for errors 126, 193, and 5'
+
+        # 11. Off-screen snapshot mode check (hidden, no window): writes non-empty valid PNGs and never touches its settings file.
+        $snapDir = Join-Path $tmp 'snap-out'
+        $snapSettings = Join-Path $tmp 'snap-victory-settings.txt'
+        $snapSeed = "# snapshot read-only check`r`nVICTORY_HW_RT=1`r`nVICTORY_MENU_DLSS=ultraperformance`r`nVICTORY_CUSTOM_RO=77`r`n"
+        [IO.File]::WriteAllText($snapSettings, $snapSeed, (New-Object Text.UTF8Encoding($false)))
+        $snapHashBefore = (Get-FileHash -LiteralPath $snapSettings).Hash
+        $snapTickBefore = (Get-Item -LiteralPath $snapSettings).LastWriteTimeUtc.Ticks
+
+        $snapExeArg = ''
+        $resolvedExe = if ($SnapshotExe -and (Test-Path -LiteralPath $SnapshotExe -PathType Leaf)) { $SnapshotExe } else { Resolve-VictoryExePath $repo }
+        $snapFixtureArg = ''
+        if ($SchemaFixture -and (Test-Path -LiteralPath $SchemaFixture -PathType Leaf)) {
+            $snapFixtureArg = $SchemaFixture
+        } elseif (-not $resolvedExe) {
+            $snapFixtureArg = Join-Path $tmp 'snap-schema.json'
+            [IO.File]::WriteAllText($snapFixtureArg, $fixtureJson, (New-Object Text.UTF8Encoding($false)))
+        } else {
+            $snapExeArg = $resolvedExe
+        }
+
+        $selfExe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $argParts = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA',
+            '-File', "`"$PSCommandPath`"",
+            '-Snapshot', "`"$snapDir`"",
+            '-SnapshotScale', '1.0',
+            '-SnapshotLang', 'en',
+            '-SnapshotSettings', "`"$snapSettings`"",
+            '-SnapshotModsRoot', "`"$fakeRepo`"",
+            '-SnapshotLog', "`"$failLogPath`""
+        )
+        if ($snapExeArg) { $argParts += @('-SnapshotExe', "`"$snapExeArg`"") }
+        if ($snapFixtureArg) { $argParts += @('-SchemaFixture', "`"$snapFixtureArg`"") }
+
+        $psi = New-Object Diagnostics.ProcessStartInfo($selfExe, ($argParts -join ' '))
+        $psi.WorkingDirectory = $repo
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [Diagnostics.Process]::Start($psi)
+        $snapOutTask = $proc.StandardOutput.ReadToEndAsync()
+        $snapErrTask = $proc.StandardError.ReadToEndAsync()
+        $snapDone = $proc.WaitForExit(90000)
+        if (-not $snapDone) { try { $proc.Kill() } catch { } }
+        $snapExit = if ($snapDone) { $proc.ExitCode } else { -1 }
+        $expectedPngs = @('tab-play.png', 'dialog-prebuild-choice.png', 'dialog-prebuild-progress.png', 'tab-saves.png', 'tab-mods.png', 'tab-report.png', 'tab-help.png', 'settings-xiaohu.png', 'settings-picture.png', 'settings-untested.png', 'settings-advanced.png', 'settings-dropdown-popup.png')
+        $goodPngs = 0
+        foreach ($fn in $expectedPngs) {
+            $fp = Join-Path $snapDir $fn
+            if (Test-Path -LiteralPath $fp -PathType Leaf) {
+                $fi = Get-Item -LiteralPath $fp
+                if ($fi.Length -gt 4000) {
+                    $hdr = [IO.File]::ReadAllBytes($fp)
+                    if ($hdr.Length -ge 8 -and $hdr[0] -eq 0x89 -and $hdr[1] -eq 0x50 -and $hdr[2] -eq 0x4E -and $hdr[3] -eq 0x47) {
+                        $goodPngs++
+                    }
+                }
+            }
+        }
+        $snapHashAfter = (Get-FileHash -LiteralPath $snapSettings).Hash
+        $snapTickAfter = (Get-Item -LiteralPath $snapSettings).LastWriteTimeUtc.Ticks
+        & $check ($snapDone -and $snapExit -eq 0 -and $goodPngs -eq $expectedPngs.Count) "snapshot mode ran off-screen and wrote all $goodPngs/$($expectedPngs.Count) non-empty PNGs"
+        & $check ($snapHashBefore -eq $snapHashAfter -and $snapTickBefore -eq $snapTickAfter) 'snapshot mode wrote nothing to the settings file it was given'
+
+        # 11. NVIDIA driver advice pure check, launcher.ini dismissal, and script ASCII/AST.
+        foreach ($sn in @('launch-checks.ps1', 'play-gta6-framegen.ps1', 'report.ps1')) {
+            $spCheck = Join-Path $scripts $sn
+            $spNonAscii = [IO.File]::ReadAllBytes($spCheck) | Where-Object { $_ -gt 127 } | Select-Object -First 1
+            $spTok = $null; $spErr = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($spCheck, [ref]$spTok, [ref]$spErr)
+            & $check ($null -eq $spNonAscii -and $spErr.Count -eq 0) "$sn is ASCII only and parses cleanly ($($spErr.Count) errors)"
+        }
+        . (Join-Path $scripts 'launch-checks.ps1')
+        & $check ($nvidiaMinDriverVersion -eq '621.47' -and $nvidiaDriverDownloadUrl -eq 'https://www.nvidia.com/Download/index.aspx') 'driver advice constants set to 621.47 and official NVIDIA download URL'
+
+        $pWin = ConvertTo-NvidiaDriverVersion '32.0.16.1088'
+        $pDot = ConvertTo-NvidiaDriverVersion '610.88'
+        $pMinW = ConvertTo-NvidiaDriverVersion '32.0.16.2147'
+        $pMinD = ConvertTo-NvidiaDriverVersion '621.47'
+        $pNewW = ConvertTo-NvidiaDriverVersion '32.0.16.3210'
+        $pBad1 = ConvertTo-NvidiaDriverVersion ''
+        $pBad2 = ConvertTo-NvidiaDriverVersion 'unknown'
+        $pBad3 = ConvertTo-NvidiaDriverVersion '32.0'
+        & $check ($pWin.Text -eq '610.88' -and $pDot.Text -eq '610.88' -and $pWin.Value -eq $pDot.Value -and $pMinW.Text -eq '621.47' -and $pMinD.Text -eq '621.47' -and $pNewW.Text -eq '632.10' -and $null -eq $pBad1 -and $null -eq $pBad2 -and $null -eq $pBad3) 'ConvertTo-NvidiaDriverVersion parses both Windows (32.0.16.xxxx) and dotted (xxx.xx) forms and rejects unreadable strings'
+
+        $wantWin10Notice = 'Your NVIDIA driver is 610.88. On Windows 10 drivers older than 621.47 cause flickering textures in this game. Please update your driver.'
+        $wantWin10Report = 'Advice: NVIDIA driver 610.88 on Windows 10 is older than 621.47: update it (flickering textures)'
+        $wantWin11Soft = 'NVIDIA driver 610.88: a newer one (621.47 or later) is recommended'
+
+        $aW10OldDot = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' '610.88'
+        $aW10OldWin = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' '32.0.16.1088'
+        & $check ($aW10OldDot.Kind -eq 'ask' -and $aW10OldDot.NoticeText -ceq $wantWin10Notice -and $aW10OldDot.ReadinessLine -ceq $wantWin10Notice -and $aW10OldDot.ReportLine -ceq $wantWin10Report -and $aW10OldDot.DownloadUrl -ceq 'https://www.nvidia.com/Download/index.aspx') 'Windows 10 + NVIDIA 610.88 (dotted) -> ask with exact notice, readiness, report lines'
+        & $check ($aW10OldWin.Kind -eq 'ask' -and $aW10OldWin.DriverVersion -eq '610.88' -and $aW10OldWin.NoticeText -ceq $wantWin10Notice -and $aW10OldWin.ReportLine -ceq $wantWin10Report) 'Windows 10 + NVIDIA 32.0.16.1088 (Windows form) -> ask with exact texts'
+
+        $aW10EqDot = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' '621.47'
+        $aW10EqWin = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' '32.0.16.2147'
+        $aW10NewDot = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' '632.10'
+        $aW10NewWin = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' '32.0.16.3210'
+        & $check ($aW10EqDot.Kind -eq 'none' -and $aW10EqWin.Kind -eq 'none' -and -not $aW10EqDot.NoticeText -and -not $aW10EqDot.ReadinessLine -and -not $aW10EqDot.ReportLine) 'Windows 10 + NVIDIA 621.47 (dotted and Windows form) -> nothing'
+        & $check ($aW10NewDot.Kind -eq 'none' -and $aW10NewWin.Kind -eq 'none' -and -not $aW10NewDot.NoticeText -and -not $aW10NewDot.ReadinessLine) 'Windows 10 + NVIDIA 632.10 (dotted and Windows form) -> nothing'
+
+        $aW11Old = Get-NvidiaDriverAdvice 22631 'NVIDIA GeForce RTX 5080' '32.0.16.1088'
+        $aW11Boundary = Get-NvidiaDriverAdvice 22000 'NVIDIA GeForce RTX 4070' '610.88'
+        $aW11New = Get-NvidiaDriverAdvice 22631 'NVIDIA GeForce RTX 5080' '621.47'
+        & $check ($aW11Old.Kind -eq 'soft' -and -not $aW11Old.NoticeText -and -not $aW11Old.ReportLine -and $aW11Old.ReadinessLine -ceq $wantWin11Soft -and $aW11Boundary.Kind -eq 'soft' -and $aW11New.Kind -eq 'none') 'Windows 11 + NVIDIA 610.88 -> soft readiness line only; 621.47 -> nothing'
+
+        $aAmdW10 = Get-NvidiaDriverAdvice 19045 'AMD Radeon RX 7900 XTX' '32.0.16.1088'
+        $aIntelW10 = Get-NvidiaDriverAdvice 19045 'Intel(R) Arc(TM) A770 Graphics' '32.0.16.1088'
+        $aUnreadable = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' 'not-a-version'
+        $aEmpty = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' ''
+        & $check ($aAmdW10.Kind -eq 'none' -and $aIntelW10.Kind -eq 'none' -and -not $aAmdW10.ReadinessLine -and -not $aIntelW10.ReadinessLine) 'AMD and Intel on Windows 10 -> nothing'
+        & $check ($aUnreadable.Kind -eq 'none' -and $aEmpty.Kind -eq 'none' -and -not $aUnreadable.ReadinessLine) 'unreadable or empty driver version -> nothing'
+
+        # Format-LaunchChecks emits ReadinessLine for ask and soft, nothing for none.
+        $baseRead = @{ RamMB = [int64]32768; CommitMB = [int64]65536; TotalCommitMB = [int64]65536; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = 'on'; Cold = $false; OnBattery = $false; PowerSaver = $false; NvHeap = $null; DriverAdvice = $aW10OldWin }
+        $chkAsk = @(Format-LaunchChecks $baseRead $true 16384 $false '')
+        $baseRead.DriverAdvice = $aW11Old
+        $chkSoft = @(Format-LaunchChecks $baseRead $true 16384 $false '')
+        $baseRead.DriverAdvice = $aW10EqWin
+        $chkNone = @(Format-LaunchChecks $baseRead $true 16384 $false '')
+        & $check (($chkAsk -ccontains $wantWin10Notice) -and ($chkSoft -ccontains $wantWin11Soft) -and $chkNone.Count -eq 0) 'Format-LaunchChecks includes driver readiness line for Win10 ask and Win11 soft, none when up to date'
+
+        # launcher.ini dismissal for the Windows 10 notice: persists per version and returns when driver changes.
+        $drvIniDir = Join-Path $tmp 'driver-ini'
+        New-Item -ItemType Directory -Force $drvIniDir | Out-Null
+        Write-LauncherIni $drvIniDir @{ mode = '4' }
+        $ini0 = Read-LauncherIni $drvIniDir
+        & $check (-not (Test-DriverNoticeDismissed $ini0 '610.88')) 'driver notice not dismissed initially'
+        $null = Set-DriverNoticeDismissed $drvIniDir '610.88' $true
+        $ini1 = Read-LauncherIni $drvIniDir
+        & $check ($ini1['mode'] -eq '4' -and (Test-DriverNoticeDismissed $ini1 '610.88') -and (-not (Test-DriverNoticeDismissed $ini1 '612.00'))) 'driver notice dismissal persists in launcher.ini (keeping mode) and re-appears when driver version changes'
+        $null = Set-DriverNoticeDismissed $drvIniDir '610.88' $false
+        $ini2 = Read-LauncherIni $drvIniDir
+        & $check ($ini2['mode'] -eq '4' -and (-not (Test-DriverNoticeDismissed $ini2 '610.88'))) 'unchecking driver notice dismissal clears key in launcher.ini'
+    } finally {
+        try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    }
+
+    if ($fails.Count) {
+        Write-Host "headless self-test: $($fails.Count) FAILED"
+        exit 1
+    }
+    Write-Host 'headless self-test: ok'
+    exit 0
+}
+
+if ($SelfTest -and -not $Preview -and -not $Snapshot) {
+    Invoke-SelfTestHeadless
+}
+
+# WPF needs a single-threaded apartment (Xiaohu-Launcher.cmd passes -STA; started otherwise, start again with it).
+if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.ApartmentState]::STA) {
+    $self = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $again = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', $PSCommandPath)
+    if ($SelfTest) { $again += '-SelfTest' }
+    if ($SchemaFixture) { $again += @('-SchemaFixture', $SchemaFixture) }
+    if ($Preview) { $again += @('-Preview', $Preview, '-PreviewSize', $PreviewSize, '-PreviewPage', $PreviewPage) }
+    if ($Snapshot) {
+        $again += @('-Snapshot', $Snapshot, '-SnapshotScale', $SnapshotScale, '-SnapshotWidth', $SnapshotWidth, '-SnapshotHeight', $SnapshotHeight)
+        if ($SnapshotLang) { $again += @('-SnapshotLang', $SnapshotLang) }
+        if ($SnapshotSettings) { $again += @('-SnapshotSettings', $SnapshotSettings) }
+        if ($SnapshotExe) { $again += @('-SnapshotExe', $SnapshotExe) }
+        if ($SnapshotWinBuild -gt 0) { $again += @('-SnapshotWinBuild', $SnapshotWinBuild) }
+        if ($SnapshotDriver) { $again += @('-SnapshotDriver', $SnapshotDriver) }
+        if ($SnapshotCard) { $again += @('-SnapshotCard', $SnapshotCard) }
+        if ($SnapshotModsRoot) { $again += @('-SnapshotModsRoot', $SnapshotModsRoot) }
+        if ($SnapshotLog) { $again += @('-SnapshotLog', $SnapshotLog) }
+    }
+    if ($NoReport) { $again += '-NoReport' }
+    if ($CloseAfter) { $again += @('-CloseAfter', $CloseAfter) }
+    & $self @again
+    exit $LASTEXITCODE
+}
+
+try {
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+    try { Add-Type -AssemblyName System.Xaml } catch { }
+} catch {
+    Show-Fatal "The launcher window needs WPF (part of Windows), which could not be loaded: $($_.Exception.Message)`r`nPLAY_FRAMEGEN.cmd still works."
+    exit 1
+}
+
 # ---- Background work (the window never waits) ------------------------------------------------------------------
 
 # This PC, as the launch scripts read it. Runs in its own runspace; returns a hashtable.
 $ReadPc = {
-    param([string]$Scripts, [string]$Repo, [string]$SettingsFile)
+    param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [string]$ExplicitExe = '', [int]$OverrideWinBuild = 0, [string]$OverrideDriver = '', [string]$OverrideCard = '')
     $ErrorActionPreference = 'Continue'
-    $o = @{ Checks = $false; GpuName = ''; CardMB = [int64]0; Card8BelowMB = 10000; NoDlss = $false; RamMB = [int64]0; CommitMB = [int64]0
+    $o = @{ Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card8BelowMB = 10000; NoDlss = $false; RamMB = [int64]0; CommitMB = [int64]0
         Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; TomlGame = ''; Dlss = $false; Fsr = $false; NeedsFsr = $false; D3d12 = $false
         Built = ''; BuiltPath = ''; BuiltFullPath = ''; Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
@@ -326,6 +2065,7 @@ $ReadPc = {
             if ($sel) {
                 $o.GpuName = [string]$sel.Name
                 $o.CardMB = [int64]$sel.DedicatedMB
+                $o.DriverVersion = [string]$sel.DriverVersion
             } else {
                 $o.GpuName = [string](Get-CardOwnMB $adapter -NameOnly)
                 $o.CardMB = [int64](Get-CardOwnMB $adapter)
@@ -333,8 +2073,16 @@ $ReadPc = {
         } catch { }
     }
     if (-not $o.GpuName) {
-        try { $o.GpuName = [string](Get-CimInstance Win32_VideoController -OperationTimeoutSec 3 -ErrorAction Stop | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name } catch { }
+        try {
+            $vcPick = Get-CimInstance Win32_VideoController -OperationTimeoutSec 3 -ErrorAction Stop | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1
+            if ($vcPick) {
+                $o.GpuName = [string]$vcPick.Name
+                if (-not $o.DriverVersion) { $o.DriverVersion = [string]$vcPick.DriverVersion }
+            }
+        } catch { }
     }
+    if ($OverrideCard) { $o.GpuName = $OverrideCard }
+    if ($OverrideDriver) { $o.DriverVersion = $OverrideDriver }
     if ($o.Checks -and $o.GpuName) {
         $o.NoDlss = [bool](Test-CardWithoutDlss $o.GpuName)
         $o.VfgAuto = [bool](Test-VfgAutoCard $o.GpuName)
@@ -383,6 +2131,12 @@ $ReadPc = {
     if ($o.Checks) {
         try {
             $r = Get-LaunchReadings $o.GameDir (Get-CacheDir $cacheNamed $Repo)
+            $o.WindowsBuild = if ($OverrideWinBuild -gt 0) { $OverrideWinBuild } else { [int]$r.WindowsBuild }
+            $r.WindowsBuild = $o.WindowsBuild
+            if (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue) {
+                $o.DriverAdvice = Get-NvidiaDriverAdvice $o.WindowsBuild $o.GpuName $o.DriverVersion
+                $r.DriverAdvice = $o.DriverAdvice
+            }
             $o.RamMB = [int64]$r.RamMB; $o.CommitMB = [int64]$r.CommitMB; $o.Hags = [string]$r.Hags
             $small = $o.CardMB -gt 0 -and $o.CardMB -lt $card8BelowMB
             $o.CheckLines = @(Format-LaunchChecks $r $true $o.CardMB $small '(the launcher turns it on by itself)')
@@ -420,7 +2174,9 @@ $ReadPc = {
             else { $o.Fsr = [bool](Test-FsrFiles $fsrDir) }
         } catch { }
     }
-    $exePath = if ($o.Checks -and (Get-Command Resolve-XiaohuExe -ErrorAction SilentlyContinue)) { Resolve-XiaohuExe $Repo 'release' } else { '' }
+    $exePath = if ($ExplicitExe -and (Test-Path -LiteralPath $ExplicitExe -PathType Leaf)) { $ExplicitExe }
+        elseif ($o.Checks -and (Get-Command Resolve-XiaohuExe -ErrorAction SilentlyContinue)) { Resolve-XiaohuExe $Repo 'release' }
+        else { '' }
     if (-not $exePath) {
         $v1 = Join-Path $Repo 'target\release\victory.exe'
         $v2 = Join-Path $Repo 'bin\victory.exe'
@@ -473,6 +2229,40 @@ $ReadShaders = {
         }
     } catch { }
     return $null
+}
+
+# Calls `victory.exe settings-schema` hidden (CreateNoWindow = true, UseShellExecute = false) once at start.
+$ReadF1Schema = {
+    param([string]$ExePath, [string]$Repo)
+    $ErrorActionPreference = 'Continue'
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        return @{ Ok = $false; Json = ''; Error = 'victory.exe was not found yet (build or extract Xiaohu v3.0 first).' }
+    }
+    try {
+        $psi = New-Object Diagnostics.ProcessStartInfo($ExePath, 'settings-schema')
+        $psi.WorkingDirectory = $Repo
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $p = [Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(10000)) {
+            try { $p.Kill() } catch { }
+            return @{ Ok = $false; Json = ''; Error = 'victory.exe settings-schema timed out.' }
+        }
+        $stdout = $outTask.Result
+        $stderr = $errTask.Result
+        if ($p.ExitCode -ne 0) {
+            $why = if ($stderr -and $stderr.Trim()) { $stderr.Trim() } else { "exit code $($p.ExitCode)" }
+            return @{ Ok = $false; Json = ''; Error = "victory.exe settings-schema failed ($why)." }
+        }
+        return @{ Ok = $true; Json = $stdout; Error = '' }
+    } catch {
+        return @{ Ok = $false; Json = ''; Error = "Could not query victory.exe settings-schema: $($_.Exception.Message)" }
+    }
 }
 
 # scripts\report.ps1 run as REPORT.cmd runs it (VICTORY_REPORT_DETAILS=1 unless set; pwsh where there is one); its
@@ -866,6 +2656,204 @@ $Xaml = @'
         </ControlTemplate></Setter.Value></Setter>
       </Style>
       <Style TargetType="ToolTip"><Setter Property="Background" Value="#191F2C"/><Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="BorderBrush" Value="#364056"/><Setter Property="Padding" Value="8,5"/></Style>
+      <Style x:Key="WarnCheckBox" TargetType="CheckBox">
+        <Setter Property="Foreground" Value="#DEC89E"/>
+        <Setter Property="FontSize" Value="12.5"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="CheckBox">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Border x:Name="Ring" CornerRadius="6" BorderThickness="1.5" BorderBrush="Transparent" Padding="1" Margin="0,0,7,0" VerticalAlignment="Center">
+                  <Border x:Name="Box" Width="16" Height="16" CornerRadius="4" Background="#16130D" BorderBrush="#8A6A32" BorderThickness="1.5">
+                    <Path x:Name="CheckMark" Data="M3,8 L6.5,11.5 L13,4.5" Stroke="#0B0E14" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Visibility="Collapsed"/>
+                  </Border>
+                </Border>
+                <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True"/>
+              </StackPanel>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Setter TargetName="Box" Property="BorderBrush" Value="#FBBF24"/>
+                  <Setter Property="Foreground" Value="#F8E7C2"/>
+                </Trigger>
+                <Trigger Property="IsChecked" Value="True">
+                  <Setter TargetName="Box" Property="Background" Value="#F59E0B"/>
+                  <Setter TargetName="Box" Property="BorderBrush" Value="#F59E0B"/>
+                  <Setter TargetName="CheckMark" Property="Visibility" Value="Visible"/>
+                </Trigger>
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                  <Setter TargetName="Ring" Property="BorderBrush" Value="#FBBF24"/>
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                  <Setter Property="Opacity" Value="0.45"/>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+      <!-- Mirrored F1 settings controls -->
+      <Style x:Key="SubTab" TargetType="RadioButton">
+        <Setter Property="GroupName" Value="F1Page"/><Setter Property="Foreground" Value="#B9C0CE"/><Setter Property="FontSize" Value="13.5"/><Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Margin" Value="0,0,8,0"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+          <Border x:Name="Bd" CornerRadius="9" Background="#131720" BorderBrush="#222938" BorderThickness="1" Padding="14,7">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1A202E"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3C465E"/></Trigger>
+            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#261F12"/><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/><Setter Property="Foreground" Value="#FCD34D"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="F1Toggle" TargetType="ToggleButton">
+        <Setter Property="MinWidth" Value="120"/><Setter Property="Height" Value="32"/><Setter Property="HorizontalAlignment" Value="Right"/>
+        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Foreground" Value="#B9C0CE"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="13"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
+          <Border x:Name="Bd" CornerRadius="16" Background="#1D2230" BorderBrush="#2E3648" BorderThickness="1" Padding="12,0">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Ellipse x:Name="Knob" Width="12" Height="12" Fill="#6B7385" VerticalAlignment="Center" Margin="0,0,8,0"/>
+              <ContentPresenter Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Grid>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#46516B"/></Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Bd" Property="Background" Value="#123326"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3FCF8E"/>
+              <Setter TargetName="Knob" Property="Fill" Value="#3FCF8E"/><Setter Property="Foreground" Value="#6EE7B7"/>
+            </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="F1ComboItem" TargetType="ComboBoxItem">
+        <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="Background" Value="Transparent"/><Setter Property="Padding" Value="10,6"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
+          <Border x:Name="Bd" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}" CornerRadius="6" Margin="0,1">
+            <ContentPresenter VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsSelected" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1E2536"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+            <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Bd" Property="Background" Value="#261F12"/><Setter Property="Foreground" Value="#FCD34D"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="F1Combo" TargetType="ComboBox">
+        <Setter Property="Width" Value="248"/><Setter Property="Height" Value="34"/><Setter Property="HorizontalAlignment" Value="Right"/>
+        <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="Background" Value="#0E121A"/>
+        <Setter Property="BorderBrush" Value="#273042"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="10,4"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="ItemContainerStyle" Value="{StaticResource F1ComboItem}"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
+          <Grid>
+            <ToggleButton x:Name="ToggleBtn" Focusable="False" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" ClickMode="Press" Background="Transparent" BorderThickness="0">
+              <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+                <Border x:Name="Bd" CornerRadius="8" Background="#0E121A" BorderBrush="#273042" BorderThickness="1">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="28"/></Grid.ColumnDefinitions>
+                    <Path Grid.Column="1" Data="M0,0 L5,5 L10,0" Stroke="#98A2B3" StrokeThickness="1.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  </Grid>
+                </Border>
+                <ControlTemplate.Triggers>
+                  <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#46516B"/></Trigger>
+                  <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate></ToggleButton.Template>
+            </ToggleButton>
+            <ContentPresenter x:Name="ContentSite" IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}" Margin="10,4,30,4" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+            <Popup x:Name="Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Focusable="False" PopupAnimation="Slide">
+              <Border x:Name="DropDownBorder" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="320" Background="#131720" BorderBrush="#364056" BorderThickness="1" CornerRadius="8" Padding="4" Margin="0,2,0,0">
+                <ScrollViewer SnapsToDevicePixels="True"><StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/></ScrollViewer>
+              </Border>
+            </Popup>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="F1Expander" TargetType="Expander">
+        <Setter Property="Foreground" Value="#B9C0CE"/><Setter Property="Margin" Value="0,16,0,0"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Expander">
+          <StackPanel>
+            <ToggleButton x:Name="HeaderBtn" IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" Cursor="Hand" FocusVisualStyle="{x:Null}" HorizontalContentAlignment="Stretch">
+              <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+                <Border x:Name="HdrBd" CornerRadius="10" Background="#131720" BorderBrush="#222938" BorderThickness="1" Padding="14,10">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Path x:Name="Arrow" Data="M0,0 L5,5 L0,10" Stroke="#98A2B3" StrokeThickness="1.75" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <ContentPresenter Grid.Column="1" Content="{Binding Header, RelativeSource={RelativeSource AncestorType=Expander}}" VerticalAlignment="Center" TextElement.Foreground="#D5DCE8" TextElement.FontWeight="SemiBold"/>
+                  </Grid>
+                </Border>
+                <ControlTemplate.Triggers>
+                  <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="HdrBd" Property="Background" Value="#1A202E"/><Setter TargetName="HdrBd" Property="BorderBrush" Value="#3C465E"/></Trigger>
+                  <Trigger Property="IsChecked" Value="True"><Setter TargetName="Arrow" Property="Data" Value="M0,2 L5,7 L10,2"/><Setter TargetName="Arrow" Property="Stroke" Value="#F59E0B"/><Setter TargetName="HdrBd" Property="BorderBrush" Value="#4A3716"/></Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate></ToggleButton.Template>
+            </ToggleButton>
+            <ContentPresenter x:Name="ExpandSite" Visibility="Collapsed"/>
+          </StackPanel>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsExpanded" Value="True"><Setter TargetName="ExpandSite" Property="Visibility" Value="Visible"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="PrebuildOption" TargetType="RadioButton">
+        <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Margin" Value="0,0,0,10"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+          <Border x:Name="Bd" CornerRadius="12" Background="#0E121A" BorderBrush="#242C3D" BorderThickness="1.5" Padding="14,12">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <Grid Width="18" Height="18" VerticalAlignment="Top" Margin="0,2,0,0">
+                <Ellipse x:Name="Outer" Width="18" Height="18" Stroke="#4B566E" StrokeThickness="1.8" Fill="#0B0E14"/>
+                <Ellipse x:Name="Inner" Width="8" Height="8" Fill="#F59E0B" Visibility="Collapsed"/>
+              </Grid>
+              <ContentPresenter Grid.Column="1" VerticalAlignment="Center"/>
+            </Grid>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#151A25"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3E4962"/></Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Bd" Property="Background" Value="#1E180D"/><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/>
+              <Setter TargetName="Outer" Property="Stroke" Value="#F59E0B"/><Setter TargetName="Inner" Property="Visibility" Value="Visible"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="DarkCheck" TargetType="CheckBox">
+        <Setter Property="Foreground" Value="#CBD2E0"/><Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Border x:Name="Box" Width="18" Height="18" CornerRadius="4" Background="#0E121A" BorderBrush="#46516B" BorderThickness="1.5" Margin="0,0,10,0" VerticalAlignment="Center">
+              <Path x:Name="Check" Data="M3,8 L7,12 L13,4" Stroke="#0B0E14" StrokeThickness="2.2" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ContentPresenter VerticalAlignment="Center"/>
+          </StackPanel>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="#F59E0B"/></Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Box" Property="Background" Value="#F59E0B"/><Setter TargetName="Box" Property="BorderBrush" Value="#F59E0B"/>
+              <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="PrebuildBar" TargetType="ProgressBar">
+        <Setter Property="Height" Value="14"/><Setter Property="Background" Value="#0E121A"/><Setter Property="Foreground" Value="#F59E0B"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ProgressBar">
+          <Grid x:Name="TemplateRoot" SnapsToDevicePixels="True">
+            <Border x:Name="PART_Track" CornerRadius="7" Background="{TemplateBinding Background}" BorderBrush="#273042" BorderThickness="1"/>
+            <Border x:Name="PART_Indicator" CornerRadius="7" Background="{TemplateBinding Foreground}" HorizontalAlignment="Left" Margin="1"/>
+          </Grid>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
     </Border.Resources>
 
     <Grid>
@@ -903,9 +2891,10 @@ $Xaml = @'
           <StackPanel DockPanel.Dock="Top" Margin="12,10,12,0">
             <RadioButton x:Name="NavPlay" Style="{StaticResource Nav}" Tag="&#xE768;" Content="_Play" IsChecked="True" ToolTip="Ctrl+1"/>
             <RadioButton x:Name="NavSaves" Style="{StaticResource Nav}" Tag="&#xE74E;" Content="Sa_ves" ToolTip="Ctrl+2"/>
-            <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Content="_Settings" ToolTip="Ctrl+3"/>
-            <RadioButton x:Name="NavReport" Style="{StaticResource Nav}" Tag="&#xE8A5;" Content="_Report" ToolTip="Ctrl+4"/>
-            <RadioButton x:Name="NavHelp" Style="{StaticResource Nav}" Tag="&#xE897;" Content="_Help" ToolTip="Ctrl+5"/>
+            <RadioButton x:Name="NavMods" Style="{StaticResource Nav}" Tag="&#xE7B8;" Content="_Mods" ToolTip="Ctrl+3"/>
+            <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Content="_Settings" ToolTip="Ctrl+4"/>
+            <RadioButton x:Name="NavReport" Style="{StaticResource Nav}" Tag="&#xE8A5;" Content="_Report" ToolTip="Ctrl+5"/>
+            <RadioButton x:Name="NavHelp" Style="{StaticResource Nav}" Tag="&#xE897;" Content="_Help" ToolTip="Ctrl+6"/>
           </StackPanel>
           <StackPanel DockPanel.Dock="Bottom" Margin="12,0,12,14">
             <TextBlock Text="QUICK LINKS" Style="{StaticResource Caps}" Margin="12,0,0,6"/>
@@ -918,7 +2907,7 @@ $Xaml = @'
         <Grid x:Name="Pages" Grid.Column="1">
           <!-- PLAY -->
           <Grid x:Name="PagePlay">
-           <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+           <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
            <ScrollViewer x:Name="PlayScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,14" Focusable="False">
             <Grid x:Name="PlayGrid">
               <Grid.ColumnDefinitions><ColumnDefinition x:Name="PlayCol0" Width="330"/><ColumnDefinition x:Name="PlayCol1" Width="*"/></Grid.ColumnDefinitions>
@@ -986,14 +2975,35 @@ $Xaml = @'
               </StackPanel>
             </Grid>
            </ScrollViewer>
+           <!-- Windows 10 NVIDIA driver notice: above the PLAY bar, in the launcher's warning style (not a pop-up). -->
+           <Border x:Name="DriverNoticeCard" Grid.Row="1" Style="{StaticResource WarnCard}" Margin="26,6,26,10" Padding="15,10,15,7" Visibility="Collapsed">
+             <Grid>
+               <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+               <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" FontSize="17" Foreground="#F5B94A" VerticalAlignment="Top" Margin="0,2,0,0"/>
+               <StackPanel Grid.Column="1">
+                 <TextBlock x:Name="DriverNoticeText" TextWrapping="Wrap" FontSize="13.5" FontWeight="SemiBold" Foreground="#F5E3BE"/>
+                 <WrapPanel Margin="0,7,0,0" VerticalAlignment="Center">
+                   <Button x:Name="DriverDownloadBtn" Style="{StaticResource AccentBtn}" Content="Get the NVIDIA driver" Padding="12,4" Margin="0,0,10,3"
+                           AutomationProperties.Name="Get the NVIDIA driver"
+                           ToolTip="Open NVIDIA's official driver download page in your default browser"/>
+                   <Button x:Name="DriverPlayAnywayBtn" Style="{StaticResource GhostBtn}" Content="Play anyway" Padding="10,4" Margin="0,0,14,3" FontSize="12.5"
+                           AutomationProperties.Name="Play anyway"
+                           ToolTip="Start the game now without updating your driver"/>
+                   <CheckBox x:Name="DriverSuppressChk" Style="{StaticResource WarnCheckBox}" Content="Do not remind me for this driver version"
+                             VerticalAlignment="Center" Margin="0,0,0,3"
+                             AutomationProperties.Name="Do not remind me for this driver version"/>
+                 </WrapPanel>
+               </StackPanel>
+             </Grid>
+           </Border>
            <!-- The PLAY bar: always in view, below whatever scrolls. -->
-           <Border Grid.Row="1" Margin="26,0,26,18" CornerRadius="16" Background="#11151E" BorderBrush="#4A3716" BorderThickness="1" Padding="20,14">
+           <Border Grid.Row="2" Margin="26,0,26,18" CornerRadius="16" Background="#11151E" BorderBrush="#4A3716" BorderThickness="1" Padding="20,14">
              <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="0" Opacity="0.5"/></Border.Effect>
              <Grid>
                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                  <TextBlock x:Name="PlaySummary" Text="Mode 3" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                 <TextBlock x:Name="PlayNote" Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,0" Text="Opens a console window with the game's messages: keep it open while playing. In the game: F1 settings menu, F3 stats panel."/>
+                 <TextBlock x:Name="PlayNote" Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,0" Text="Opens a console window with the game's messages: keep it open while playing. In the game: F1 settings menu, F9 stats panel."/>
                </StackPanel>
                <Button x:Name="CheckBtn" Grid.Column="1" Content="Check setup" Padding="14,8" Margin="0,0,14,0" VerticalAlignment="Center" ToolTip="PLAY_FRAMEGEN.cmd check: paths and what is ready, without starting the game"/>
                <Button x:Name="PlayBtn" Grid.Column="2" Style="{StaticResource PlayBtn}" VerticalAlignment="Center" ToolTip="Ctrl+Enter" AutomationProperties.Name="Play">
@@ -1044,11 +3054,70 @@ $Xaml = @'
             </StackPanel>
           </ScrollViewer>
 
+          <!-- MODS -->
+          <ScrollViewer x:Name="PageMods" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+            <StackPanel>
+              <TextBlock Text="Mods" Style="{StaticResource H1}"/>
+              <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,16" Text="Native .dll and .asi mods are supported. Mods are other people's programs that run inside the game, so install only what you trust and use them in story mode, offline. If something breaks or crashes, switch mods off first and try again."/>
+
+              <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+                    <TextBlock Text="Load mods" Style="{StaticResource H2}"/>
+                    <TextBlock x:Name="ModsMasterSub" Style="{StaticResource Muted}" FontSize="13" Margin="0,3,0,0" Text="On by default. Switch off to start the game without loading any mods (sets XIAOHU_NO_MODS=1 in victory-settings.txt)."/>
+                  </StackPanel>
+                  <ToggleButton x:Name="ModsLoadToggle" Grid.Column="1" Style="{StaticResource F1Toggle}" Content="On" IsChecked="True" VerticalAlignment="Center" AutomationProperties.Name="Load mods"/>
+                </Grid>
+              </Border>
+
+              <Border x:Name="ModsDisabledBanner" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,14">
+                <TextBlock TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="13" Text="Mods are currently switched off (XIAOHU_NO_MODS=1). No mods will load when you start the game until you switch Load mods back on."/>
+              </Border>
+
+              <Border x:Name="ModsFailBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,14">
+                <StackPanel>
+                  <TextBlock x:Name="ModsFailTitle" FontWeight="SemiBold" Foreground="#F5C96B" FontSize="14" Text="Last run: mod failed to load"/>
+                  <StackPanel x:Name="ModsFailHost" Margin="0,6,0,0"/>
+                </StackPanel>
+              </Border>
+
+              <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                <StackPanel>
+                  <TextBlock Text="MODS FOLDER" Style="{StaticResource Caps}" Margin="0,0,0,6"/>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBox x:Name="ModsPathText" IsReadOnly="True" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center" AutomationProperties.Name="Mods folder path"/>
+                    <Button x:Name="ModsOpenFolderBtn" Grid.Column="1" Content="Open mods folder" Margin="10,0,0,0"/>
+                  </Grid>
+                  <WrapPanel Margin="0,12,0,0">
+                    <Button x:Name="ModsAddBtn" Style="{StaticResource AccentBtn}" Content="Add a mod..." Margin="0,0,10,6" AutomationProperties.Name="Add a mod" ToolTip="Install a .dll, .asi, or .zip mod into the mods folder"/>
+                    <Button x:Name="ModsRefreshBtn" Content="Refresh" Margin="0,0,10,6"/>
+                  </WrapPanel>
+                  <TextBlock x:Name="ModsActionStatus" Style="{StaticResource Muted}" FontSize="13" Margin="2,4,0,0" Visibility="Collapsed"/>
+                </StackPanel>
+              </Border>
+
+              <Border Style="{StaticResource Card}">
+                <StackPanel>
+                  <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock Text="Installed mods" Style="{StaticResource H2}" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="ModsCountText" Grid.Column="1" Style="{StaticResource Muted}" FontSize="13" VerticalAlignment="Center" Text="0 mods"/>
+                  </Grid>
+                  <TextBlock Style="{StaticResource Muted}" FontSize="12.5" Margin="0,0,0,10" Text="Shows top-level .dll and .asi files found across all mod folders in load order. Switching a mod off renames it to .off; Remove moves the file to removed-(date)."/>
+                  <TextBlock x:Name="ModsEmptyText" Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,4" Text="No mods found yet. Click Add a mod... to install a .dll, .asi, or .zip file, or open the mods folder." Visibility="Collapsed"/>
+                  <StackPanel x:Name="ModsListHost"/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
+
           <!-- SETTINGS -->
           <ScrollViewer x:Name="PageSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
             <StackPanel>
               <TextBlock Text="Settings" Style="{StaticResource H1}"/>
-              <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,14" Text="victory-settings.txt: switches the game takes at every start, over the mode you choose. The F1 menu in the game saves its choices here too; they are kept. Changes apply at the next start."/>
+              <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,14" Text="Mirrors the in-game F1 settings menu (loaded from victory.exe). Reads and writes victory-settings.txt so changes in either place show in the other; custom switches and comments are kept."/>
               <Border Style="{StaticResource Card}" Padding="14,12">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -1069,6 +3138,21 @@ $Xaml = @'
                           ToolTip="Preload shaders for the current victory-settings.txt"/>
                 </Grid>
               </Border>
+              <Border x:Name="PrebuildPrefBox" Style="{StaticResource Card}" Padding="14,10" Margin="0,10,0,0">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
+                    <TextBlock Text="Shader build on Play" FontSize="14" FontWeight="SemiBold" Foreground="#E9ECF2"/>
+                    <TextBlock Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0" Text="What happens after you press Play when shaders are not fully built for this GPU, driver, or version (saved in launcher.ini)."/>
+                  </StackPanel>
+                  <ComboBox x:Name="PrebuildPrefCombo" Grid.Column="1" Style="{StaticResource F1Combo}" VerticalAlignment="Center" AutomationProperties.Name="Shader build on Play">
+                    <ComboBoxItem Content="Ask every time" Tag="ask"/>
+                    <ComboBoxItem Content="Build all shaders first" Tag="all"/>
+                    <ComboBoxItem Content="Build the common ones" Tag="common"/>
+                    <ComboBoxItem Content="Play now" Tag="now"/>
+                  </ComboBox>
+                </Grid>
+              </Border>
               <Border x:Name="StrayBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,10,0,0">
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -1076,7 +3160,41 @@ $Xaml = @'
                   <Button x:Name="StrayMerge" Grid.Column="1" Content="Move its lines in" Margin="12,0,0,0" VerticalAlignment="Center"/>
                 </Grid>
               </Border>
-              <Grid x:Name="SetGrid" Margin="0,14,0,0">
+              <Border x:Name="F1UnavailableBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,14,0,0">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel Margin="0,0,12,0">
+                    <TextBlock Text="F1 settings menu unavailable" FontWeight="SemiBold" Foreground="#F5C96B" FontSize="14.5"/>
+                    <TextBlock x:Name="F1UnavailableText" TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="13" Margin="0,4,0,0" Text="victory.exe was not found or did not return its settings definition. Only Play controls are available until the engine is built or extracted."/>
+                  </StackPanel>
+                  <Button x:Name="F1RetryBtn" Grid.Column="1" Content="Retry" VerticalAlignment="Center"/>
+                </Grid>
+              </Border>
+              <StackPanel x:Name="F1MirrorPanel" Margin="0,14,0,0" Visibility="Collapsed">
+                <Grid Margin="0,0,0,8">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <WrapPanel x:Name="F1TabBar" VerticalAlignment="Center"/>
+                  <Grid Grid.Column="1" MinWidth="240" MaxWidth="320" VerticalAlignment="Center" Margin="12,0,0,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <Grid>
+                      <TextBox x:Name="F1SearchBox" FontSize="13" Padding="10,6" VerticalContentAlignment="Center" AutomationProperties.Name="Filter settings"/>
+                      <TextBlock x:Name="F1SearchHint" Text="Filter settings..." Foreground="#6B7385" FontSize="13" Margin="12,0,10,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                    </Grid>
+                    <Button x:Name="F1SearchClear" Grid.Column="1" Style="{StaticResource GhostBtn}" Content="Clear" Padding="10,5" Margin="4,0,0,0" Visibility="Collapsed"/>
+                  </Grid>
+                </Grid>
+                <Grid Margin="2,0,0,12">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock x:Name="F1PageAbout" Style="{StaticResource Muted}" FontSize="13"/>
+                  <TextBlock x:Name="F1SearchCount" Grid.Column="1" Style="{StaticResource Muted}" FontSize="12.5" Margin="12,0,2,0" VerticalAlignment="Center"/>
+                </Grid>
+                <Border x:Name="F1SearchEmpty" Style="{StaticResource Card}" Visibility="Collapsed" Margin="0,0,0,12">
+                  <TextBlock Text="No settings on this page match your filter." Style="{StaticResource Muted}" FontSize="13"/>
+                </Border>
+                <StackPanel x:Name="F1SectionsHost"/>
+              </StackPanel>
+              <Expander x:Name="AdvancedExpander" Style="{StaticResource F1Expander}" Header="Advanced switches &amp; raw victory-settings.txt" IsExpanded="False">
+              <Grid x:Name="SetGrid" Margin="0,12,0,0">
                 <Grid.ColumnDefinitions><ColumnDefinition x:Name="SetCol0" Width="*"/><ColumnDefinition x:Name="SetCol1" Width="380"/></Grid.ColumnDefinitions>
                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                 <Border x:Name="SetLeft" Style="{StaticResource Card}" Margin="0,0,16,0" VerticalAlignment="Top">
@@ -1150,6 +3268,7 @@ $Xaml = @'
                   </Border>
                 </StackPanel>
               </Grid>
+              </Expander>
               <TextBlock x:Name="SetStatus" TextWrapping="Wrap" FontSize="13" Foreground="#FBBF24" Margin="4,12,0,0"/>
             </StackPanel>
           </ScrollViewer>
@@ -1191,14 +3310,14 @@ $Xaml = @'
                 <StackPanel>
                   <TextBlock Text="In the game" Style="{StaticResource H2}"/>
                   <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="F1: the settings menu (arrow keys pick and change, Enter does it). Its SAVE AND RESTART starts the game again by itself; the console window then closes, and the launcher comes back when the game has ended."/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="F3: the stats panel (frame rate, frame generation, memory)."/>
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="F9: the stats panel (frame rate, frame generation, memory)."/>
                   <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="Keep the console window open while playing: it shows the game's messages, and closing it ends the game."/>
                 </StackPanel>
               </Border>
               <Border Style="{StaticResource Card}" Margin="0,0,12,14">
                 <StackPanel>
                   <TextBlock Text="In this window" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="Ctrl+1 to Ctrl+5 (or Alt+P, Alt+V, Alt+S, Alt+R, Alt+H): the pages. Ctrl+Enter: PLAY. F5: read this PC again. Tab moves between controls, the arrow keys between the modes, Space or Enter presses."/>
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="Ctrl+1 to Ctrl+6 (or Alt+P, Alt+V, Alt+M, Alt+S, Alt+R, Alt+H): the pages. Ctrl+Enter: PLAY. F5: read this PC again. Tab moves between controls, the arrow keys between the modes, Space or Enter presses."/>
                 </StackPanel>
               </Border>
               <Border Style="{StaticResource Card}" Margin="0,0,12,0">
@@ -1223,6 +3342,90 @@ $Xaml = @'
           </StackPanel>
         </Grid>
       </Border>
+
+      <!-- Shader prebuild choice & live progress overlay (shown after pressing Play when shaders are not fully built) -->
+      <Grid x:Name="PrebuildOverlay" Grid.RowSpan="3" Background="#CC07090E" Visibility="Collapsed" Panel.ZIndex="90">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24" Focusable="False">
+          <Border x:Name="PrebuildCard" Width="640" MaxWidth="660" CornerRadius="16" Background="#131720" BorderBrush="#4A3716" BorderThickness="1.5" Padding="24,22">
+            <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="32" ShadowDepth="0" Opacity="0.7"/></Border.Effect>
+            <Grid>
+              <!-- Choice Panel -->
+              <StackPanel x:Name="PrebuildChoicePanel">
+                <TextBlock Text="SHADERS BEFORE PLAYING" Style="{StaticResource Caps}" Foreground="#FBBF24"/>
+                <TextBlock Text="Prepare shaders before playing?" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <TextBlock x:Name="PbReason" Style="{StaticResource Muted}" FontSize="13" Margin="0,6,0,14" TextWrapping="Wrap" Text="Shaders are not fully built yet for this GPU, driver, and version."/>
+                <Border x:Name="PbDiskWarnBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,12">
+                  <TextBlock x:Name="PbDiskWarnText" TextWrapping="Wrap" FontSize="12.5" Foreground="#F1DDB8"/>
+                </Border>
+                <RadioButton x:Name="PbOptAll" Style="{StaticResource PrebuildOption}" GroupName="PrebuildChoice" Tag="all">
+                  <StackPanel>
+                    <TextBlock x:Name="PbOptAllTitle" Text="Build all shaders first" FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="PbOptAllDesc" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap" Text="Smoothest: nothing is built while you play; about 7 minutes on this PC, once per driver or version change."/>
+                  </StackPanel>
+                </RadioButton>
+                <RadioButton x:Name="PbOptCommon" Style="{StaticResource PrebuildOption}" GroupName="PrebuildChoice" Tag="common" IsChecked="True">
+                  <StackPanel>
+                    <WrapPanel VerticalAlignment="Center">
+                      <TextBlock x:Name="PbOptCommonTitle" Text="Build the common ones" FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" VerticalAlignment="Center"/>
+                      <Border Style="{StaticResource PillAccent}" Margin="10,0,0,0" VerticalAlignment="Center">
+                        <TextBlock Text="RECOMMENDED" Style="{StaticResource PillText}"/>
+                      </Border>
+                    </WrapPanel>
+                    <TextBlock x:Name="PbOptCommonDesc" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap" Text="about 2 minutes: what a normal session uses; the rest when first seen."/>
+                  </StackPanel>
+                </RadioButton>
+                <RadioButton x:Name="PbOptNow" Style="{StaticResource PrebuildOption}" GroupName="PrebuildChoice" Tag="now">
+                  <StackPanel>
+                    <TextBlock x:Name="PbOptNowTitle" Text="Play now" FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="PbOptNowDesc" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" TextWrapping="Wrap" Text="Shortest wait; some things appear late the first time."/>
+                  </StackPanel>
+                </RadioButton>
+                <CheckBox x:Name="PbRememberChk" Style="{StaticResource DarkCheck}" Margin="2,4,0,16" Content="Remember my choice (changeable in Settings)"/>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="Runs at below-normal priority leaving CPU cores free." Style="{StaticResource Muted}" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"/>
+                  <Button x:Name="PbCancelBtn" Grid.Column="1" Content="Cancel" Padding="18,9" Margin="0,0,10,0"/>
+                  <Button x:Name="PbContinueBtn" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Continue" Padding="22,9"/>
+                </Grid>
+              </StackPanel>
+
+              <!-- Progress Panel -->
+              <StackPanel x:Name="PrebuildProgressPanel" Visibility="Collapsed">
+                <TextBlock Text="BUILDING SHADERS" Style="{StaticResource Caps}" Foreground="#FBBF24"/>
+                <TextBlock x:Name="PbProgTitle" Text="Building shaders..." FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                <TextBlock x:Name="PbProgSub" Style="{StaticResource Muted}" FontSize="13" Margin="0,6,0,16" TextWrapping="Wrap" Text="Running at below-normal priority so your PC stays responsive. The game starts by itself when done."/>
+                <ProgressBar x:Name="PbProgBar" Style="{StaticResource PrebuildBar}" Minimum="0" Maximum="100" Value="0" Margin="0,0,0,14"/>
+                <Border Background="#0E121A" BorderBrush="#222938" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,12">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                      <TextBlock Text="PROGRESS" Style="{StaticResource Caps}"/>
+                      <TextBlock x:Name="PbProgCount" Text="Starting..." FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Margin="8,0,8,0">
+                      <TextBlock Text="RATE" Style="{StaticResource Caps}"/>
+                      <TextBlock x:Name="PbProgRate" Text="--" FontSize="15" FontWeight="SemiBold" Foreground="#FCD34D" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Margin="8,0,0,0">
+                      <TextBlock Text="TIME LEFT" Style="{StaticResource Caps}"/>
+                      <TextBlock x:Name="PbProgEta" Text="Estimating..." FontSize="15" FontWeight="SemiBold" Foreground="#3FCF8E" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                    </StackPanel>
+                  </Grid>
+                </Border>
+                <TextBlock x:Name="PbProgDetail" Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="2,0,0,10" Text="Preparing shader pipeline list..."/>
+                <Border x:Name="PbProgWarnBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,0,0,12">
+                  <TextBlock x:Name="PbProgWarnText" TextWrapping="Wrap" FontSize="12.5" Foreground="#F1DDB8"/>
+                </Border>
+                <Grid Margin="0,6,0,0">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="Cancel keeps everything already built. The next start continues where this stopped." Style="{StaticResource Muted}" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,14,0"/>
+                  <Button x:Name="PbProgCancelBtn" Grid.Column="1" Content="Cancel (keep progress)" Padding="16,9"/>
+                </Grid>
+              </StackPanel>
+            </Grid>
+          </Border>
+        </ScrollViewer>
+      </Grid>
     </Grid>
   </Border>
 </Window>
@@ -1294,9 +3497,233 @@ function Open-Logs {
 # ---- Pages and layout -------------------------------------------------------------------------------------------
 
 function Show-Page([string]$Name) {
-    foreach ($p in 'PagePlay', 'PageSaves', 'PageSettings', 'PageReport', 'PageHelp') { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
+    foreach ($p in 'PagePlay', 'PageSaves', 'PageMods', 'PageSettings', 'PageReport', 'PageHelp') { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
     if ($Name -eq 'Settings') { Update-SettingsUi -IfChanged }
     elseif ($Name -eq 'Saves') { Update-SavesUi }
+    elseif ($Name -eq 'Mods') { Update-ModsUi }
+}
+
+# ---- Mods page --------------------------------------------------------------------------------------------------
+
+$script:ModsSyncing = $false
+
+function Get-ActiveModsContext {
+    if ($Snapshot -and $SnapshotModsRoot) {
+        $fakeLocal = Join-Path $SnapshotModsRoot 'localappdata'
+        $fakeExe = Join-Path $SnapshotModsRoot 'target\release\victory.exe'
+        $logPath = if ($SnapshotLog -and $SnapshotLog -ine 'none') { $SnapshotLog } else { '' }
+        return @{
+            TargetModsDir = (Join-Path $SnapshotModsRoot 'mods')
+            SearchFolders = (Get-ModSearchFolders -RepoRoot $SnapshotModsRoot -ExePath $fakeExe -LocalAppData $fakeLocal)
+            LogPath       = $logPath
+        }
+    }
+    $exe = Resolve-VictoryBinary
+    $localApp = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { '' }
+    $logPath = if ($Snapshot -and $SnapshotLog -ieq 'none') { '' }
+        elseif ($Snapshot -and $SnapshotLog) { $SnapshotLog }
+        else { Find-LatestRunLog -LocalAppData $localApp -CheckEnvLog }
+    return @{
+        TargetModsDir = (Join-Path $repo 'mods')
+        SearchFolders = (Get-ModSearchFolders -RepoRoot $repo -ExePath $exe -LocalAppData $localApp)
+        LogPath       = $logPath
+    }
+}
+
+function Set-ModsActionMessage([string]$Text, [string]$Tone = 'muted') {
+    if (-not $Text) {
+        $ui.ModsActionStatus.Text = ''
+        $ui.ModsActionStatus.Visibility = 'Collapsed'
+        return
+    }
+    $ui.ModsActionStatus.Text = $Text
+    $ui.ModsActionStatus.Foreground = if ($Brush.ContainsKey($Tone)) { $Brush[$Tone] } else { $Brush.muted }
+    $ui.ModsActionStatus.Visibility = 'Visible'
+}
+
+function New-ModRowControl($Entry) {
+    $grid = New-Object Windows.Controls.Grid
+    $grid.Margin = New-Object Windows.Thickness(0, 7, 0, 7)
+    $col0 = New-Object Windows.Controls.ColumnDefinition
+    $col0.Width = New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star)
+    $col1 = New-Object Windows.Controls.ColumnDefinition
+    $col1.Width = [Windows.GridLength]::Auto
+    [void]$grid.ColumnDefinitions.Add($col0)
+    [void]$grid.ColumnDefinitions.Add($col1)
+
+    $left = New-Object Windows.Controls.StackPanel
+    $left.Margin = New-Object Windows.Thickness(0, 0, 14, 0)
+    $left.VerticalAlignment = 'Center'
+
+    $top = New-Object Windows.Controls.WrapPanel
+    $top.VerticalAlignment = 'Center'
+    $nameTb = New-Object Windows.Controls.TextBlock
+    $nameTb.Text = [string]$Entry.FileName
+    $nameTb.FontWeight = 'SemiBold'
+    $nameTb.FontSize = 14
+    $nameTb.Foreground = if ($Entry.State -eq 'off') { $Brush.muted } else { $Brush.text }
+    $nameTb.TextWrapping = 'Wrap'
+    $nameTb.Margin = New-Object Windows.Thickness(0, 0, 8, 0)
+    $nameTb.VerticalAlignment = 'Center'
+    $nameTb.ToolTip = [string]$Entry.FullPath
+    [void]$top.Children.Add($nameTb)
+
+    $pill = New-Object Windows.Controls.Border
+    $pillStyle = if ($Entry.State -eq 'on') { 'PillOk' } elseif ($Entry.State -eq 'shadowed') { 'PillWarn' } else { 'Pill' }
+    $pill.Style = $ui.RootBorder.FindResource($pillStyle)
+    $pill.Margin = New-Object Windows.Thickness(0, 2, 0, 2)
+    $pill.VerticalAlignment = 'Center'
+    $pillText = New-Object Windows.Controls.TextBlock
+    $pillText.Style = $ui.RootBorder.FindResource('PillText')
+    $pillText.Text = if ($Entry.State -eq 'on') { 'ON' } elseif ($Entry.State -eq 'shadowed') { 'SHADOWED' } else { 'OFF' }
+    $pill.Child = $pillText
+    [void]$top.Children.Add($pill)
+    [void]$left.Children.Add($top)
+
+    $meta = New-Object Windows.Controls.TextBlock
+    $meta.Style = $ui.RootBorder.FindResource('Muted')
+    $meta.FontSize = 12.5
+    $meta.Margin = New-Object Windows.Thickness(0, 3, 0, 0)
+    $meta.Text = "$($Entry.FolderLabel)  |  $($Entry.SizeText)  |  $($Entry.DateText)"
+    $meta.ToolTip = [string]$Entry.FullPath
+    [void]$left.Children.Add($meta)
+
+    if ($Entry.State -eq 'shadowed' -and $Entry.ShadowedBy) {
+        $sh = New-Object Windows.Controls.TextBlock
+        $sh.FontSize = 12
+        $sh.Foreground = $Brush.warn
+        $sh.TextWrapping = 'Wrap'
+        $sh.Margin = New-Object Windows.Thickness(0, 2, 0, 0)
+        $sh.Text = "Shadowed by a same-named file in $($Entry.ShadowedBy) (this copy will not load)."
+        [void]$left.Children.Add($sh)
+    }
+
+    [Windows.Controls.Grid]::SetColumn($left, 0)
+    [void]$grid.Children.Add($left)
+
+    $actions = New-Object Windows.Controls.StackPanel
+    $actions.Orientation = 'Horizontal'
+    $actions.VerticalAlignment = 'Center'
+
+    $togBtn = New-Object Windows.Controls.Button
+    $togBtn.Style = $ui.RootBorder.FindResource('Btn')
+    $togBtn.Content = if ($Entry.State -eq 'off') { 'Switch on' } else { 'Switch off' }
+    $togBtn.MinWidth = 94
+    $togBtn.Padding = New-Object Windows.Thickness(12, 5, 12, 5)
+    $togBtn.Tag = $Entry
+    $togBtn.ToolTip = if ($Entry.State -eq 'off') { 'Rename back to active .dll/.asi so the loader picks it up' } else { 'Rename to .off so the loader skips it' }
+    $togBtn.Add_Click({
+            param($s, $e)
+            $it = $s.Tag
+            if (-not $it) { return }
+            $enable = ($it.State -eq 'off')
+            $res = Set-ModFileEnabled $it.FullPath $enable
+            if ($res.Ok) {
+                $verb = if ($enable) { 'Switched on' } else { 'Switched off' }
+                $leafNew = [IO.Path]::GetFileName($res.NewPath)
+                Set-ModsActionMessage "$verb $($it.FileName) (now $leafNew)." 'ok'
+                Set-Status "$verb $($it.FileName)."
+            } else {
+                Set-ModsActionMessage $res.Error 'bad'
+                Set-Status $res.Error
+            }
+            Update-ModsUi
+        })
+    [void]$actions.Children.Add($togBtn)
+
+    $remBtn = New-Object Windows.Controls.Button
+    $remBtn.Style = $ui.RootBorder.FindResource('DangerBtn')
+    $remBtn.Content = 'Remove'
+    $remBtn.Padding = New-Object Windows.Thickness(12, 5, 12, 5)
+    $remBtn.Margin = New-Object Windows.Thickness(8, 0, 0, 0)
+    $remBtn.Tag = $Entry
+    $remBtn.ToolTip = 'Move this file to mods\removed-(date) (never deletes)'
+    $remBtn.Add_Click({
+            param($s, $e)
+            $it = $s.Tag
+            if (-not $it) { return }
+            $res = Remove-ModFile $it.FullPath
+            if ($res.Ok) {
+                $dirLeaf = [IO.Path]::GetFileName($res.RemovedDir)
+                Set-ModsActionMessage "Moved $($it.FileName) to $dirLeaf\ (kept safely, not deleted)." 'ok'
+                Set-Status "Moved $($it.FileName) to $dirLeaf\."
+            } else {
+                Set-ModsActionMessage $res.Error 'bad'
+                Set-Status $res.Error
+            }
+            Update-ModsUi
+        })
+    [void]$actions.Children.Add($remBtn)
+
+    [Windows.Controls.Grid]::SetColumn($actions, 1)
+    [void]$grid.Children.Add($actions)
+    return $grid
+}
+
+function Update-ModsUi {
+    $ctx = Get-ActiveModsContext
+    $ui.ModsPathText.Text = $ctx.TargetModsDir
+
+    $modsEnabled = Get-LoadModsEnabled (Get-SettingsPath)
+    $script:ModsSyncing = $true
+    try {
+        $ui.ModsLoadToggle.IsChecked = $modsEnabled
+        $ui.ModsLoadToggle.Content = if ($modsEnabled) { 'On' } else { 'Off' }
+    } finally {
+        $script:ModsSyncing = $false
+    }
+    $ui.ModsDisabledBanner.Visibility = if ($modsEnabled) { 'Collapsed' } else { 'Visible' }
+
+    # Last-run load failures banner
+    $ui.ModsFailHost.Children.Clear()
+    $failInfo = Read-ModFailuresFromLog $ctx.LogPath
+    if ($failInfo.Failures -and $failInfo.Failures.Count -gt 0) {
+        $ui.ModsFailTitle.Text = "Last run ($($failInfo.LogName)): $($failInfo.Failures.Count) mod(s) failed to load"
+        foreach ($f in $failInfo.Failures) {
+            $tb = New-Object Windows.Controls.TextBlock
+            $tb.TextWrapping = 'Wrap'
+            $tb.Foreground = $Brush.warnText
+            $tb.FontSize = 13
+            $tb.Margin = New-Object Windows.Thickness(0, 2, 0, 2)
+            $tb.Text = "$($f.FileName) -- $($f.Explanation)"
+            [void]$ui.ModsFailHost.Children.Add($tb)
+        }
+        $ui.ModsFailBox.Visibility = 'Visible'
+    } else {
+        $ui.ModsFailBox.Visibility = 'Collapsed'
+    }
+
+    # Installed mods list across all search folders
+    $ui.ModsListHost.Children.Clear()
+    $entries = @(Get-ModEntries $ctx.SearchFolders)
+    if ($entries.Count -eq 0) {
+        $ui.ModsCountText.Text = '0 mods'
+        $ui.ModsEmptyText.Visibility = 'Visible'
+        return
+    }
+    $ui.ModsEmptyText.Visibility = 'Collapsed'
+    $onCount = @($entries | Where-Object { $_.State -eq 'on' }).Count
+    $offCount = @($entries | Where-Object { $_.State -eq 'off' }).Count
+    $shCount = @($entries | Where-Object { $_.State -eq 'shadowed' }).Count
+    $parts = @()
+    if ($onCount -gt 0) { $parts += "$onCount on" }
+    if ($offCount -gt 0) { $parts += "$offCount off" }
+    if ($shCount -gt 0) { $parts += "$shCount shadowed" }
+    $detail = if ($parts.Count) { " ($($parts -join ', '))" } else { '' }
+    $ui.ModsCountText.Text = "$($entries.Count) mod$(if ($entries.Count -ne 1) { 's' })$detail"
+
+    $first = $true
+    foreach ($entry in $entries) {
+        if (-not $first) {
+            $sep = New-Object Windows.Controls.Border
+            $sep.Height = 1
+            $sep.Background = $Brush.cardBd
+            $sep.Margin = New-Object Windows.Thickness(0, 2, 0, 2)
+            [void]$ui.ModsListHost.Children.Add($sep)
+        }
+        $first = $false
+        [void]$ui.ModsListHost.Children.Add((New-ModRowControl $entry))
+    }
 }
 
 function Get-SavePaths {
@@ -1328,6 +3755,12 @@ function Get-SavePaths {
 }
 
 function Resolve-VictoryBinary {
+    if ($SnapshotExe -and (Test-Path -LiteralPath $SnapshotExe -PathType Leaf)) {
+        return (Resolve-Path -LiteralPath $SnapshotExe).Path
+    }
+    if ($env:VICTORY_EXE -and (Test-Path -LiteralPath $env:VICTORY_EXE -PathType Leaf)) {
+        return (Resolve-Path -LiteralPath $env:VICTORY_EXE).Path
+    }
     if ($script:Readings -and $script:Readings.BuiltFullPath -and (Test-Path -LiteralPath $script:Readings.BuiltFullPath -PathType Leaf)) {
         return [string]$script:Readings.BuiltFullPath
     }
@@ -1390,7 +3823,7 @@ function Start-SdkTool([string]$CmdFile, [string]$Label, [string]$ButtonName) {
 
 function Start-SaveImport([string]$ChosenPath) {
     if (-not $ChosenPath) { return }
-    if (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue) {
+    if (@(Get-GameProcesses).Count) {
         $msg = 'Close the running game before importing saves.'
         $ui.SavesStatus.Text = $msg
         $ui.SavesStatus.Foreground = $Brush.warn
@@ -1484,7 +3917,7 @@ function Update-ModeVisuals {
     $label = if ($script:Mode -eq '16') { '16 GB RAM profile' } else { "Mode $($script:Mode)" }
     $ui.PlaySummary.Text = "${label}: $($info.Title)"
     $how = if ($script:Mode -eq '16') { 'PLAY_16GB.cmd' } else { "PLAY_FRAMEGEN.cmd $($script:Mode)" }
-    $ui.PlayNote.Text = "Starts $how in a console window with the game's messages: keep it open while playing. In the game: F1 / F10 settings menu, F3 stats panel."
+    $ui.PlayNote.Text = "Starts $how in a console window with the game's messages: keep it open while playing. In the game: F1 / F10 settings menu, F9 stats panel."
 }
 
 function Select-Mode([string]$Id, [switch]$FromUser) {
@@ -1504,6 +3937,29 @@ function Save-Mode {
 
 $script:Readings = $null
 $script:ShaderStatus = $null
+$script:DriverAdvice = $null
+$script:DriverNoticeSyncing = $false
+function Show-DriverAdvice($adv, [hashtable]$Ini = $null) {
+    $script:DriverAdvice = $adv
+    if ($null -eq $adv -or $adv.Kind -ne 'ask') {
+        $ui.DriverNoticeCard.Visibility = 'Collapsed'
+        return
+    }
+    $dismissed = $false
+    if (-not ($Snapshot -and ($SnapshotWinBuild -gt 0 -or $SnapshotDriver))) {
+        $cfg = if ($null -ne $Ini) { $Ini } else { Read-LauncherIni $script:SettingsDir }
+        $dismissed = Test-DriverNoticeDismissed $cfg ([string]$adv.DriverVersion)
+    }
+    if ($dismissed) {
+        $ui.DriverNoticeCard.Visibility = 'Collapsed'
+        return
+    }
+    $ui.DriverNoticeText.Text = [string]$adv.NoticeText
+    $script:DriverNoticeSyncing = $true
+    $ui.DriverSuppressChk.IsChecked = $false
+    $script:DriverNoticeSyncing = $false
+    $ui.DriverNoticeCard.Visibility = 'Visible'
+}
 function Show-ShaderStatus($s) {
     $script:ShaderStatus = $s
     if (-not $s) {
@@ -1636,10 +4092,14 @@ function Start-Readings {
     $ui.D3d12Actions.Visibility = 'Collapsed'
     $ui.RecTitle.Text = 'Reading this PC...'; $ui.RecWhy.Text = ''; $ui.RecUse.IsEnabled = $false
     $ui.CheckList.ItemsSource = $null
+    $ui.DriverNoticeCard.Visibility = 'Collapsed'
     $ui.ShaderPillText.Text = 'CHECKING'; $ui.ShaderTitle.Text = 'Checking shader cache...'; $ui.ShaderDetail.Visibility = 'Collapsed'
     $ui.SetShaderText.Text = 'Checking shader cache status...'
     Set-Status 'Reading this PC...'
-    Start-Background $ReadPc @($scripts, $repo, (Join-Path $script:SettingsDir $SettingsName)) { param($r, $err) Show-Readings $r $err }
+    $ovBuild = if ($Snapshot) { $SnapshotWinBuild } else { 0 }
+    $ovDrv = if ($Snapshot) { $SnapshotDriver } else { '' }
+    $ovCard = if ($Snapshot) { $SnapshotCard } else { '' }
+    Start-Background $ReadPc @($scripts, $repo, (Get-SettingsPath), (Resolve-VictoryBinary), $ovBuild, $ovDrv, $ovCard) { param($r, $err) Show-Readings $r $err }
 }
 
 function Show-Readings($r, $err) {
@@ -1726,9 +4186,10 @@ function Show-Readings($r, $err) {
     else { Set-Row 'Built' 'warn' 'Not built yet' 'Built at the first start (a few minutes; needs Rust, see README.md).' }
     # Version
     $ui.VersionText.Text = if ($r.Version) { $r.Version } else { 'version not known' }
-    # Checks not already said above (page file, free space, battery, power plan, the first start).
+    # Checks not already said above (page file, free space, battery, power plan, driver advice, the first start).
     $skip = '^(Memory: |16 GB RAM profile: |The card has |Hardware-accelerated GPU scheduling)'
     $ui.CheckList.ItemsSource = @($r.CheckLines | Where-Object { $_ -and $_ -notmatch $skip })
+    Show-DriverAdvice $r.DriverAdvice
     # Recommendation: always recommend Mode 3 across all PCs for the best all-around smoothness and FPS.
     $script:Recommended = '3'
     $title = 'Mode 3: Series S + DLSS/FSR Performance + frame gen (Recommended)'
@@ -1750,6 +4211,7 @@ function Show-Readings($r, $err) {
     Update-ModeVisuals
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
     Show-ShaderStatus $r.ShaderStatus
+    if ($null -eq $script:F1Schema -and $r.BuiltFullPath -and $r.BuiltFullPath -ne $script:F1SchemaTriedExe) { Start-F1SchemaLoad }
     $errs = @($r.Errors)
     Set-Status $(if ($errs.Count) { "This PC read, with gaps: $($errs -join '; ')" } else { 'This PC read.' })
 }
@@ -1757,8 +4219,369 @@ function Show-Readings($r, $err) {
 # ---- Settings page ----------------------------------------------------------------------------------------------
 
 $script:SetStamp = ''
-function Get-SettingsPath { Join-Path $script:SettingsDir $SettingsName }
+$script:F1Schema = $null
+$script:F1SchemaTriedExe = ''
+$script:F1Model = $null
+$script:F1ActivePage = 'xiaohu'
+$script:F1Controls = @{}
+$script:F1Syncing = $false
+$script:F1LocaleTag = ''
+
+function Get-SettingsPath {
+    if ($script:SettingsFileOverride) { return $script:SettingsFileOverride }
+    Join-Path $script:SettingsDir $SettingsName
+}
 function Get-FileStamp([string]$Path) { try { if (Test-Path -LiteralPath $Path) { $i = Get-Item -LiteralPath $Path; "$($i.LastWriteTimeUtc.Ticks)/$($i.Length)" } else { 'none' } } catch { '' } }
+
+function Get-DesiredLocaleTag($Entries) {
+    if ($Snapshot -and $SnapshotLang) { return $SnapshotLang.Trim() }
+    $map = Get-EntriesKeyMap $Entries
+    if ($map.ContainsKey('XIAOHU_LANGUAGE') -and $map['XIAOHU_LANGUAGE'].Trim()) { return $map['XIAOHU_LANGUAGE'].Trim() }
+    if ($map.ContainsKey('VICTORY_LANGUAGE') -and $map['VICTORY_LANGUAGE'].Trim()) { return $map['VICTORY_LANGUAGE'].Trim() }
+    return ''
+}
+
+function Show-F1Unavailable([string]$Reason) {
+    $script:F1Schema = $null
+    $script:F1Model = $null
+    $script:F1Controls = @{}
+    $ui.F1MirrorPanel.Visibility = 'Collapsed'
+    $ui.AdvancedExpander.Visibility = 'Collapsed'
+    $ui.F1UnavailableText.Text = "$Reason Only the Play controls are available until victory.exe can report its F1 settings."
+    $ui.F1UnavailableBox.Visibility = 'Visible'
+}
+
+function New-F1SettingRowControl($Item) {
+    $grid = New-Object Windows.Controls.Grid
+    $grid.Margin = New-Object Windows.Thickness(0, 6, 0, 6)
+    $col0 = New-Object Windows.Controls.ColumnDefinition
+    $col0.Width = New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star)
+    $col1 = New-Object Windows.Controls.ColumnDefinition
+    $col1.Width = [Windows.GridLength]::Auto
+    [void]$grid.ColumnDefinitions.Add($col0)
+    [void]$grid.ColumnDefinitions.Add($col1)
+
+    $left = New-Object Windows.Controls.StackPanel
+    $left.Margin = New-Object Windows.Thickness(0, 0, 16, 0)
+    $left.VerticalAlignment = 'Center'
+
+    $hdr = New-Object Windows.Controls.WrapPanel
+    $hdr.VerticalAlignment = 'Center'
+    $lbl = New-Object Windows.Controls.TextBlock
+    $lbl.Text = $Item.Label
+    $lbl.FontWeight = 'SemiBold'
+    $lbl.FontSize = 14
+    $lbl.Foreground = $Brush.text
+    $lbl.TextWrapping = 'Wrap'
+    $lbl.Margin = New-Object Windows.Thickness(0, 0, 8, 0)
+    $lbl.VerticalAlignment = 'Center'
+    [void]$hdr.Children.Add($lbl)
+
+    $pill = New-Object Windows.Controls.Border
+    $pill.Style = $ui.RootBorder.FindResource($(if ($Item.RestartNeeded) { 'PillWarn' } else { 'PillOk' }))
+    $pill.Margin = New-Object Windows.Thickness(0, 2, 0, 2)
+    $pill.VerticalAlignment = 'Center'
+    $pillText = New-Object Windows.Controls.TextBlock
+    $pillText.Style = $ui.RootBorder.FindResource('PillText')
+    $pillText.Text = if ($Item.RestartNeeded) { 'NEXT START' } else { 'LIVE' }
+    $pill.Child = $pillText
+    [void]$hdr.Children.Add($pill)
+    [void]$left.Children.Add($hdr)
+
+    if ($Item.About) {
+        $sub = New-Object Windows.Controls.TextBlock
+        $sub.Style = $ui.RootBorder.FindResource('Muted')
+        $sub.Text = $Item.About
+        $sub.FontSize = 12
+        $sub.Margin = New-Object Windows.Thickness(0, 2, 0, 0)
+        [void]$left.Children.Add($sub)
+    }
+    [Windows.Controls.Grid]::SetColumn($left, 0)
+    [void]$grid.Children.Add($left)
+
+    if ($Item.Kind -eq 'toggle') {
+        $tb = New-Object Windows.Controls.Primitives.ToggleButton
+        $tb.Style = $ui.RootBorder.FindResource('F1Toggle')
+        $tb.VerticalAlignment = 'Center'
+        $tb.Tag = $Item
+        $onChoice = $Item.Choices | Where-Object { $_.Id -ieq 'on' } | Select-Object -First 1
+        $offChoice = $Item.Choices | Where-Object { $_.Id -ieq 'off' } | Select-Object -First 1
+        $onLabel = if ($onChoice) { $onChoice.Label } else { 'On' }
+        $offLabel = if ($offChoice) { $offChoice.Label } else { 'Off' }
+        $isOn = $Item.CurrentId -ieq 'on'
+        $tb.IsChecked = $isOn
+        $tb.Content = if ($isOn) { $onLabel } else { $offLabel }
+        $tb.ToolTip = "$($Item.Key) ($($Item.About))"
+        $tb.Add_Click({
+                param($s, $e)
+                if ($script:F1Syncing) { return }
+                $it = $s.Tag
+                $nextId = if ($s.IsChecked) { 'on' } else { 'off' }
+                Invoke-F1SettingChange $it $nextId
+            })
+        [Windows.Controls.Grid]::SetColumn($tb, 1)
+        [void]$grid.Children.Add($tb)
+        if (-not $script:F1Controls.ContainsKey($Item.Id)) { $script:F1Controls[$Item.Id] = New-Object System.Collections.ArrayList }
+        [void]$script:F1Controls[$Item.Id].Add(@{ Kind = 'toggle'; Control = $tb; OnLabel = $onLabel; OffLabel = $offLabel })
+    } else {
+        $cb = New-Object Windows.Controls.ComboBox
+        $cb.Style = $ui.RootBorder.FindResource('F1Combo')
+        $cb.VerticalAlignment = 'Center'
+        $cb.Tag = $Item
+        $cb.ToolTip = "$($Item.Key) ($($Item.About))"
+        $selIdx = 0
+        for ($ci = 0; $ci -lt $Item.Choices.Count; $ci++) {
+            $ch = $Item.Choices[$ci]
+            $cbi = New-Object Windows.Controls.ComboBoxItem
+            $cbi.Content = [string]$ch.Label
+            $cbi.Tag = $ch
+            [void]$cb.Items.Add($cbi)
+            if ($ch.Id -ieq $Item.CurrentId) { $selIdx = $ci }
+        }
+        $cb.SelectedIndex = $selIdx
+        $cb.Add_SelectionChanged({
+                param($s, $e)
+                if ($script:F1Syncing) { return }
+                $sel = $s.SelectedItem
+                if ($null -eq $sel -or $null -eq $sel.Tag) { return }
+                Invoke-F1SettingChange $s.Tag ([string]$sel.Tag.Id)
+            })
+        [Windows.Controls.Grid]::SetColumn($cb, 1)
+        [void]$grid.Children.Add($cb)
+        if (-not $script:F1Controls.ContainsKey($Item.Id)) { $script:F1Controls[$Item.Id] = New-Object System.Collections.ArrayList }
+        [void]$script:F1Controls[$Item.Id].Add(@{ Kind = 'choice'; Control = $cb })
+    }
+    return $grid
+}
+
+$script:F1RowRecords = New-Object System.Collections.ArrayList
+$script:F1SectionCards = New-Object System.Collections.ArrayList
+
+function Update-F1SearchFilter {
+    $q = if ($ui.F1SearchBox) { "$($ui.F1SearchBox.Text)".Trim() } else { '' }
+    if ($ui.F1SearchHint) { $ui.F1SearchHint.Visibility = if ($q) { 'Collapsed' } else { 'Visible' } }
+    if ($ui.F1SearchClear) { $ui.F1SearchClear.Visibility = if ($q) { 'Visible' } else { 'Collapsed' } }
+    $total = $script:F1RowRecords.Count
+    $shown = 0
+    foreach ($cardRec in @($script:F1SectionCards)) {
+        $cardVisible = 0
+        foreach ($rowRec in @($cardRec.Rows)) {
+            $match = (-not $q) -or ($rowRec.Haystack.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+            $rowRec.Row.Visibility = if ($match) { 'Visible' } else { 'Collapsed' }
+            if ($null -ne $rowRec.Sep) {
+                $rowRec.Sep.Visibility = if ($match -and $cardVisible -gt 0) { 'Visible' } else { 'Collapsed' }
+            }
+            if ($match) { $cardVisible++; $shown++ }
+        }
+        $cardRec.Card.Visibility = if ($cardVisible -gt 0) { 'Visible' } else { 'Collapsed' }
+    }
+    if ($ui.F1SearchEmpty) { $ui.F1SearchEmpty.Visibility = if ($total -gt 0 -and $shown -eq 0) { 'Visible' } else { 'Collapsed' } }
+    if ($ui.F1SearchCount) {
+        if ($total -eq 0) { $ui.F1SearchCount.Text = '' }
+        elseif ($q) { $ui.F1SearchCount.Text = "Showing $shown of $total" }
+        else { $ui.F1SearchCount.Text = "$total setting$(if ($total -ne 1) { 's' })" }
+    }
+}
+
+function Show-F1SubPage([string]$PageId) {
+    if (-not $script:F1Model) { return }
+    $page = $script:F1Model.Pages | Where-Object { $_.Id -eq $PageId } | Select-Object -First 1
+    if (-not $page) { $page = $script:F1Model.Pages | Select-Object -First 1 }
+    if (-not $page) { return }
+    $script:F1ActivePage = $page.Id
+    $ui.F1PageAbout.Text = $page.About
+    $ui.F1SectionsHost.Children.Clear()
+    $script:F1Controls = @{}
+    $script:F1RowRecords = New-Object System.Collections.ArrayList
+    $script:F1SectionCards = New-Object System.Collections.ArrayList
+    $script:F1Syncing = $true
+    try {
+        $groups = New-Object System.Collections.ArrayList
+        if ($page.Sections -and $page.Sections.Count -gt 0) {
+            foreach ($sec in @($page.Sections)) {
+                [void]$groups.Add(@{ Label = $sec.Label; Items = @($sec.Items); BottomMargin = 12 })
+            }
+        } else {
+            [void]$groups.Add(@{ Label = ''; Items = @($page.Items); BottomMargin = 0 })
+        }
+        foreach ($grp in @($groups)) {
+            $card = New-Object Windows.Controls.Border
+            $card.Style = $ui.RootBorder.FindResource('Card')
+            if ($grp.BottomMargin -gt 0) { $card.Margin = New-Object Windows.Thickness(0, 0, 0, $grp.BottomMargin) }
+            $sp = New-Object Windows.Controls.StackPanel
+            if ($grp.Label) {
+                $title = New-Object Windows.Controls.TextBlock
+                $title.Style = $ui.RootBorder.FindResource('Caps')
+                $title.Foreground = $Brush.accent
+                $title.Text = $grp.Label
+                $title.Margin = New-Object Windows.Thickness(0, 0, 0, 8)
+                [void]$sp.Children.Add($title)
+            }
+            $cardRows = New-Object System.Collections.ArrayList
+            $firstRow = $true
+            foreach ($it in @($grp.Items)) {
+                $sep = $null
+                if (-not $firstRow) {
+                    $sep = New-Object Windows.Controls.Border
+                    $sep.Height = 1
+                    $sep.Background = $Brush.cardBd
+                    $sep.Margin = New-Object Windows.Thickness(0, 2, 0, 2)
+                    [void]$sp.Children.Add($sep)
+                }
+                $firstRow = $false
+                $row = New-F1SettingRowControl $it
+                [void]$sp.Children.Add($row)
+                $hay = "$($it.Label) $($it.About) $($it.Id) $($it.Key) $($grp.Label)"
+                $rec = @{ Row = $row; Sep = $sep; Haystack = $hay }
+                [void]$cardRows.Add($rec)
+                [void]$script:F1RowRecords.Add($rec)
+            }
+            $card.Child = $sp
+            [void]$ui.F1SectionsHost.Children.Add($card)
+            [void]$script:F1SectionCards.Add(@{ Card = $card; Rows = $cardRows })
+        }
+    } finally {
+        $script:F1Syncing = $false
+    }
+    Update-F1SearchFilter
+}
+
+function Build-F1SettingsUi($Entries) {
+    if (-not $script:F1Schema) { return }
+    $langReq = Get-DesiredLocaleTag $Entries
+    $loc = Read-LocaleCatalog $repo $langReq
+    $script:F1LocaleTag = $loc.Tag
+    $ini = Read-LauncherIni $script:SettingsDir
+    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini
+
+    # One-time migration of any F1 setting previously stored in launcher.ini (never in read-only snapshot mode).
+    if (-not $script:ReadOnlyMode -and $model.LegacyMigrations -and $model.LegacyMigrations.Count -gt 0) {
+        try {
+            $moved = Invoke-LegacyIniMigration $script:SettingsDir $model $Entries
+            if ($moved -gt 0) {
+                $Entries = Read-SettingsFile (Get-SettingsPath)
+                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir)
+                $ui.SetStatus.Text = "Moved $moved setting(s) from launcher.ini into victory-settings.txt."
+            }
+        } catch { }
+    }
+
+    $script:F1Model = $model
+    $script:ManagedKeys = $model.ManagedKeys
+
+    $ui.F1UnavailableBox.Visibility = 'Collapsed'
+    $ui.F1MirrorPanel.Visibility = 'Visible'
+    $ui.AdvancedExpander.Visibility = 'Visible'
+
+    $ui.F1TabBar.Children.Clear()
+    $script:F1Syncing = $true
+    try {
+        foreach ($p in @($model.Pages)) {
+            $rb = New-Object Windows.Controls.RadioButton
+            $rb.Style = $ui.RootBorder.FindResource('SubTab')
+            $cnt = @($p.Items).Count
+            $rb.Content = "$($p.Label) ($cnt)"
+            $rb.Tag = $p.Id
+            $rb.IsChecked = ($p.Id -eq $script:F1ActivePage)
+            $rb.Add_Checked({
+                    param($s, $e)
+                    if ($script:F1Syncing) { return }
+                    Show-F1SubPage ([string]$s.Tag)
+                })
+            [void]$ui.F1TabBar.Children.Add($rb)
+        }
+    } finally {
+        $script:F1Syncing = $false
+    }
+    Show-F1SubPage $script:F1ActivePage
+}
+
+function Sync-F1ControlsFromEntries($Entries) {
+    if (-not $script:F1Schema) { return }
+    $wantLang = Resolve-LocaleTag (Get-DesiredLocaleTag $Entries)
+    if ($null -eq $script:F1Model -or $wantLang -ine $script:F1LocaleTag) {
+        Build-F1SettingsUi $Entries
+        return
+    }
+    $loc = Read-LocaleCatalog $repo $wantLang
+    $ini = Read-LauncherIni $script:SettingsDir
+    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini
+    $script:F1Syncing = $true
+    try {
+        foreach ($id in @($script:F1Controls.Keys)) {
+            if (-not $script:F1Model.ItemsById.ContainsKey($id)) { continue }
+            $item = $script:F1Model.ItemsById[$id]
+            foreach ($entry in @($script:F1Controls[$id])) {
+                if ($entry.Kind -eq 'toggle') {
+                    $on = $item.CurrentId -ieq 'on'
+                    $entry.Control.IsChecked = $on
+                    $entry.Control.Content = if ($on) { $entry.OnLabel } else { $entry.OffLabel }
+                } else {
+                    for ($i = 0; $i -lt $entry.Control.Items.Count; $i++) {
+                        $cbi = $entry.Control.Items[$i]
+                        $cid = if ($cbi.Tag) { [string]$cbi.Tag.Id } else { [string]$cbi.Id }
+                        if ($cid -ieq $item.CurrentId) {
+                            $entry.Control.SelectedIndex = $i
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        $script:F1Syncing = $false
+    }
+}
+
+function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
+    $path = Get-SettingsPath
+    try {
+        $entries = Read-SettingsFile $path
+        $hdr = if ($script:F1Model) { $script:F1Model.Header } else { $DefaultSettingsHeader }
+        Apply-F1SettingToEntries $Item.Spec $ChoiceId $entries $hdr
+        Write-SettingsFile $path $entries
+        # Clean up any legacy key copy in launcher.ini if one still exists.
+        $ini = Read-LauncherIni $script:SettingsDir
+        $iniDirty = $false
+        foreach ($ck in (@($Item.Id) + @($Item.Spec.read_keys))) {
+            $lk = "$ck".ToLowerInvariant()
+            if ($lk -ne 'mode' -and $ini.ContainsKey($lk)) { $ini.Remove($lk); $iniDirty = $true }
+        }
+        if ($iniDirty) { Write-LauncherIni $script:SettingsDir $ini }
+        $script:SetStamp = ''
+        Update-SettingsUi
+        $ui.SetStatus.Text = "$($Item.Label) -> $ChoiceId saved to $path."
+        Start-ShaderStatusRefresh
+    } catch {
+        $ui.SetStatus.Text = "Not saved: $($_.Exception.Message)"
+    }
+}
+
+function Start-F1SchemaLoad {
+    $exe = Resolve-VictoryBinary
+    $script:F1SchemaTriedExe = $exe
+    if (-not $exe) {
+        Show-F1Unavailable 'victory.exe was not found yet (build or extract Xiaohu v3.0 first).'
+        return
+    }
+    Start-Background $ReadF1Schema @($exe, $repo) {
+        param($res, $err)
+        if ($err -or -not $res -or -not $res.Ok) {
+            $why = if ($err) { $err } elseif ($res -and $res.Error) { $res.Error } else { 'Could not load F1 settings definition.' }
+            Show-F1Unavailable $why
+            return
+        }
+        try {
+            $script:F1Schema = ConvertFrom-F1SchemaJson ([string]$res.Json)
+            $entries = Read-SettingsFile (Get-SettingsPath)
+            Build-F1SettingsUi $entries
+            $script:SetStamp = ''
+            Update-SettingsUi
+        } catch {
+            Show-F1Unavailable "Invalid settings-schema JSON: $($_.Exception.Message)"
+        }
+    }
+}
 
 function Update-SettingsUi([switch]$IfChanged) {
     $path = Get-SettingsPath
@@ -1768,6 +4591,7 @@ function Update-SettingsUi([switch]$IfChanged) {
     $entries = Read-SettingsFile $path $info
     $script:SetStamp = $stamp
     $ui.SetPath.Text = $path
+    if ($script:F1Schema) { Sync-F1ControlsFromEntries $entries }
     $t = New-Object Data.DataTable
     foreach ($c in 'Raw', 'Name', 'Shown', 'Kind', 'Note') { [void]$t.Columns.Add($c) }
     $settings = @($entries | Where-Object { $_.Kind -eq 'setting' })
@@ -1777,8 +4601,8 @@ function Update-SettingsUi([switch]$IfChanged) {
         $e = $settings[$i]
         $note = ''
         if ($last[$e.Name.ToUpperInvariant()] -ne $i) { $note = 'a later line of this name wins over this one' }
-        elseif ($e.Name -cne $e.Name.ToUpperInvariant()) { $note = 'small letters: the F1 menu drops this line when it saves; change it to put it in capitals' }
-        $kind = if ($e.Name -like 'VICTORY_MENU_*' -or $F1Vars.Contains($e.Name)) { 'F1 MENU' } else { 'SWITCH' }
+        elseif ($e.Name -cne $e.Name.ToUpperInvariant()) { $note = 'small letters: change it to put it in capitals' }
+        $kind = if ($script:ManagedKeys.Contains($e.Name) -or $e.Name -like 'VICTORY_MENU_*') { 'F1 MENU' } else { 'SWITCH' }
         $shown = if ($e.Value -eq '') { '(empty: back to the default)' } else { $e.Value }
         [void]$t.Rows.Add($e.Raw, $e.Name, $shown, $kind, $note)
     }
@@ -1786,11 +4610,11 @@ function Update-SettingsUi([switch]$IfChanged) {
     $ui.SetEmpty.Visibility = if ($settings.Count) { 'Collapsed' } else { 'Visible' }
     $others = @($entries | Where-Object { $_.Kind -eq 'text' -and $_.Raw.Trim() }).Count
     $ui.SetCount.Text = "$($settings.Count) setting line(s)$(if ($others) { "; $others other line(s) (comments) kept as they are" })"
-    $ui.SetFileState.Text = if (-not $info.Exists) { 'No file yet: the game uses its defaults. Adding a line makes the file here.' }
+    $ui.SetFileState.Text = if (-not $info.Exists) { 'No file yet: the game uses its defaults. Changing a setting makes the file here.' }
     elseif ($info.Bom) { 'Saved with a byte-order mark (Notepad''s "UTF-8 with BOM"): the next change here writes it as plain UTF-8.' }
     else { 'Plain UTF-8, as the game and the F1 menu read it.' }
     $ui.SetRemove.IsEnabled = $false
-    $stray = @(Find-StraySettings $script:SettingsDir)
+    $stray = if ($script:SettingsFileOverride) { @() } else { @(Find-StraySettings $script:SettingsDir) }
     $script:Stray = $stray
     if ($stray.Count) {
         $names = ($stray | ForEach-Object { $_.Substring($script:SettingsDir.Length).TrimStart('\') }) -join ', '
@@ -1861,6 +4685,7 @@ $PreloadTimer.Interval = [TimeSpan]::FromSeconds(2)
 
 function Set-LaunchButtonsEnabled([bool]$Enabled) {
     $ui.PlayBtn.IsEnabled = $Enabled
+    $ui.DriverPlayAnywayBtn.IsEnabled = $Enabled
     $ui.PreloadBtn.IsEnabled = $Enabled
     $ui.SetPreloadBtn.IsEnabled = $Enabled
 }
@@ -1871,7 +4696,7 @@ function Set-GameState([string]$State, [string]$Text) {
 
 function Start-Preload {
     if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Shader preload is already running (see the console window).'; return }
-    if (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue) { Set-Status 'The game or a preload is already running. Close it first.'; return }
+    if (@(Get-GameProcesses -IncludeBuilds).Count) { Set-Status 'The game or a preload is already running. Close it first.'; return }
     $c = Get-PlayCommand $script:Mode -Preload
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     $pf = if ($script:ShaderStatus -and $script:ShaderStatus.PreloadedFile) { [string]$script:ShaderStatus.PreloadedFile } else { '' }
@@ -1898,7 +4723,7 @@ $PreloadTimer.Add_Tick({
                 }
             }
             $cmdAlive = $script:PreloadCmd -and -not $script:PreloadCmd.HasExited
-            $vic = @(Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue)
+            $vic = @(Get-GameProcesses -IncludeBuilds)
             if ($vic.Count) { Set-GameState 'warn' 'Preloading shaders (compiling...)'; return }
             if ($cmdAlive) {
                 if (-not $script:PreloadRefreshed) {
@@ -1917,15 +4742,98 @@ $PreloadTimer.Add_Tick({
         } catch { Set-Status "Watching shader preload: $($_.Exception.Message)" }
     })
 
-function Start-Game {
-    if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Wait for shader preload to finish before starting the game.'; return }
+$script:PrebuildPrefSyncing = $false
+function Sync-PrebuildPrefCombo {
+    if (-not $ui.PrebuildPrefCombo) { return }
+    $saved = if (Get-Command Get-SavedPrebuildChoice -ErrorAction SilentlyContinue) { Get-SavedPrebuildChoice $script:SettingsDir } else { 'ask' }
+    $script:PrebuildPrefSyncing = $true
+    try {
+        for ($i = 0; $i -lt $ui.PrebuildPrefCombo.Items.Count; $i++) {
+            $it = $ui.PrebuildPrefCombo.Items[$i]
+            if ([string]$it.Tag -eq $saved) { $ui.PrebuildPrefCombo.SelectedIndex = $i; break }
+        }
+    } finally {
+        $script:PrebuildPrefSyncing = $false
+    }
+}
+
+$script:PbProc = $null
+$script:PbCancelFile = ''
+$script:PbPendingChoice = 'common'
+$script:PbLines = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+$script:PbCancelSent = $false
+$script:PbStartedAt = $null
+$script:PbLastTotal = 0
+$script:PbLastDone = 0
+$script:PbLastRate = 0.0
+$script:PbLastEtaSec = -1
+$script:PbLastError = ''
+$PbTimer = New-Object Windows.Threading.DispatcherTimer
+$PbTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+
+function Hide-PrebuildOverlay {
+    $ui.PrebuildOverlay.Visibility = 'Collapsed'
+    $ui.PrebuildChoicePanel.Visibility = 'Visible'
+    $ui.PrebuildProgressPanel.Visibility = 'Collapsed'
+}
+
+function Show-PrebuildChoiceDialog($Decision, $StatusObj) {
+    $threads = [Environment]::ProcessorCount
+    $cacheDir = if ($StatusObj -and $StatusObj.CacheDir) { [string]$StatusObj.CacheDir } else { '' }
+    $hasShaders = $cacheDir -and (Test-Path -LiteralPath (Join-Path $cacheDir 'shaders') -PathType Container) -and (@(Get-ChildItem -LiteralPath (Join-Path $cacheDir 'shaders') -Directory -ErrorAction SilentlyContinue).Count -gt 0)
+    $remAll = if ($Decision -and $null -ne $Decision.RemainingAll) { [int]$Decision.RemainingAll } else { 0 }
+    $remCom = if ($Decision -and $null -ne $Decision.RemainingCommon) { [int]$Decision.RemainingCommon } else { 0 }
+    $allEst = Get-PrebuildTimeEstimate -LogicalThreads $threads -RemainingPipelines $remAll -UsedOnly:$false -HasTranslatedShaders:$hasShaders
+    $comEst = Get-PrebuildTimeEstimate -LogicalThreads $threads -RemainingPipelines $remCom -UsedOnly:$true -HasTranslatedShaders:$hasShaders
+    $txt = Get-PrebuildOptionTexts $allEst $comEst
+
+    $ui.PbReason.Text = if ($Decision -and $Decision.Reason) { [string]$Decision.Reason } else { 'Shaders are not fully built yet for this GPU, driver, and version.' }
+    $ui.PbOptAllTitle.Text = [string]$txt.AllTitle
+    $ui.PbOptAllDesc.Text = [string]$txt.AllDesc
+    $ui.PbOptCommonTitle.Text = [string]$txt.CommonTitle
+    $ui.PbOptCommonDesc.Text = [string]$txt.CommonDesc
+    $ui.PbOptNowTitle.Text = [string]$txt.NowTitle
+    $ui.PbOptNowDesc.Text = [string]$txt.NowDesc
+
+    $cFree = if ($StatusObj -and $null -ne $StatusObj.CacheFreeMB) { [int64]$StatusObj.CacheFreeMB } else { [int64]0 }
+    $dFree = if ($StatusObj -and $null -ne $StatusObj.DriverCacheFreeMB) { [int64]$StatusObj.DriverCacheFreeMB } else { [int64]0 }
+    $dw = Get-PrebuildDiskWarning $cFree $dFree $false
+    if ($dw) {
+        $ui.PbDiskWarnText.Text = $dw
+        $ui.PbDiskWarnBox.Visibility = 'Visible'
+    } else {
+        $ui.PbDiskWarnText.Text = ''
+        $ui.PbDiskWarnBox.Visibility = 'Collapsed'
+    }
+
+    $ui.PbOptCommon.IsChecked = $true
+    $ui.PbRememberChk.IsChecked = $false
+    $ui.PrebuildChoicePanel.Visibility = 'Visible'
+    $ui.PrebuildProgressPanel.Visibility = 'Collapsed'
+    $ui.PrebuildOverlay.Visibility = 'Visible'
+}
+
+function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $c = Get-PlayCommand $script:Mode
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
-    if (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue) { Set-Status 'The game is already running. Close it first.'; return }
+    if (@(Get-GameProcesses).Count) { Set-Status 'The game is already running. Close it first.'; return }
     Save-Mode
+    $prevHandled = $env:VICTORY_PREBUILD_HANDLED
+    $prevMode = $env:VICTORY_PREBUILD_MODE
+    $prevAdviceShown = $env:VICTORY_DRIVER_ADVICE_SHOWN
     try {
+        if ($PrebuildHandled) { $env:VICTORY_PREBUILD_HANDLED = '1' } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
+        if ($PrebuildMode) { $env:VICTORY_PREBUILD_MODE = $PrebuildMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
+        $env:VICTORY_DRIVER_ADVICE_SHOWN = '1'
         $script:GameCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
-    } catch { Set-Status "Could not start $($c.File): $($_.Exception.Message)"; return }
+    } catch {
+        Set-Status "Could not start $($c.File): $($_.Exception.Message)"
+        return
+    } finally {
+        if ($null -ne $prevHandled) { $env:VICTORY_PREBUILD_HANDLED = $prevHandled } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
+        if ($null -ne $prevMode) { $env:VICTORY_PREBUILD_MODE = $prevMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
+        if ($null -ne $prevAdviceShown) { $env:VICTORY_DRIVER_ADVICE_SHOWN = $prevAdviceShown } else { Remove-Item Env:VICTORY_DRIVER_ADVICE_SHOWN -ErrorAction SilentlyContinue }
+    }
     $script:GameSeen = $false; $script:IdleSince = $null
     Set-LaunchButtonsEnabled $false
     Set-GameState 'warn' 'Starting (see the console window)'
@@ -1935,12 +4843,219 @@ function Start-Game {
     $GameTimer.Start()
 }
 
+function Start-PrebuildOverlay([string]$Choice) {
+    $exe = Resolve-VictoryBinary
+    $st = $script:ShaderStatus
+    $hasListed = ($st -and [int]$st.V3Listed -ne 0)
+    if (-not $hasListed -and $st -and $st.CacheDir) {
+        $hasListed = Test-Path -LiteralPath (Join-Path $st.CacheDir 'pipelines\created-pipelines.bin') -PathType Leaf
+    }
+    if (-not $exe -or -not (Test-Path -LiteralPath $exe -PathType Leaf) -or -not $hasListed) {
+        # Brand-new install (no created-pipelines.bin yet) or exe not built yet: pass mode through to play-foxhound.ps1.
+        Hide-PrebuildOverlay
+        Start-GameNow -PrebuildHandled -PrebuildMode $Choice
+        return
+    }
+
+    $wantAll = ($Choice -eq 'all')
+    $script:PbPendingChoice = $Choice
+    $script:PbCancelSent = $false
+    $script:PbStartedAt = Get-Date
+    $script:PbLastTotal = 0
+    $script:PbLastDone = 0
+    $script:PbLastRate = 0.0
+    $script:PbLastEtaSec = -1
+    $script:PbLastError = ''
+    $dummy = ''
+    while ($script:PbLines.TryDequeue([ref]$dummy)) { }
+
+    $tmpDir = if ($st -and $st.CacheDir) { Join-Path $st.CacheDir 'pipelines' } else { [IO.Path]::GetTempPath() }
+    try { New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null } catch { }
+    $script:PbCancelFile = Join-Path $tmpDir ('preload-cancel-' + $PID + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.flag')
+    Remove-Item -LiteralPath $script:PbCancelFile -Force -ErrorAction SilentlyContinue
+
+    $argStr = if ($wantAll) { "preload --all --cancel-file `"$($script:PbCancelFile)`"" } else { "preload --used --cancel-file `"$($script:PbCancelFile)`"" }
+    $psi = New-Object Diagnostics.ProcessStartInfo($exe, $argStr)
+    $psi.WorkingDirectory = $repo
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $settingsPath = Get-SettingsPath
+    if ($settingsPath) { $psi.EnvironmentVariables['VICTORY_MENU_FILE'] = $settingsPath }
+    if ($st -and $st.CacheDir) {
+        $psi.EnvironmentVariables['XIAOHU_CACHE_DIR'] = [string]$st.CacheDir
+        $psi.EnvironmentVariables['VICTORY_CACHE_DIR'] = [string]$st.CacheDir
+    }
+    $srDir = Join-Path $repo 'target\shader-replace'
+    if (Test-Path -LiteralPath $srDir -PathType Container) { $psi.EnvironmentVariables['XIAOHU_SHADER_REPLACE'] = $srDir }
+
+    try {
+        $proc = New-Object Diagnostics.Process
+        $proc.StartInfo = $psi
+        # The build's output is read with ReadLineAsync tasks that the window's own timer collects
+        # (Read-PrebuildOutput). A script block as an OutputDataReceived handler is called on a
+        # thread-pool thread, where PowerShell has no runspace: that ended the whole launcher
+        # ("There is no Runspace available to run scripts in this thread").
+        [void]$proc.Start()
+        $script:PbProc = $proc
+        $script:PbReads = Start-ProcessLineReads $proc
+    } catch {
+        Hide-PrebuildOverlay
+        Set-Status "Could not start shader build: $($_.Exception.Message)"
+        return
+    }
+
+    $ui.PbProgTitle.Text = if ($wantAll) { 'Building all shaders...' } else { 'Building common shaders...' }
+    $ui.PbProgSub.Text = 'Running at below-normal priority (leaving CPU cores free). The game starts by itself when done.'
+    $ui.PbProgBar.Value = 0
+    $ui.PbProgCount.Text = 'Starting...'
+    $ui.PbProgRate.Text = '--'
+    $ui.PbProgEta.Text = 'Estimating...'
+    $ui.PbProgDetail.Text = 'Loading recorded pipeline list...'
+    $ui.PbProgWarnBox.Visibility = 'Collapsed'
+    $ui.PbProgWarnText.Text = ''
+    $ui.PbProgCancelBtn.Content = 'Cancel (keep progress)'
+    $ui.PbProgCancelBtn.IsEnabled = $true
+    $ui.PrebuildChoicePanel.Visibility = 'Collapsed'
+    $ui.PrebuildProgressPanel.Visibility = 'Visible'
+    $ui.PrebuildOverlay.Visibility = 'Visible'
+    Set-LaunchButtonsEnabled $false
+    Set-GameState 'warn' 'Building shaders...'
+    Set-Status 'Building shaders before starting the game...'
+    $PbTimer.Start()
+}
+
+# Collects the lines the shader build has written so far into $script:PbLines, on the window's own
+# thread: each finished ReadLineAsync task gives one line and the next read is started. -ToEnd waits
+# (shortly) for the rest once the build has ended.
+$script:PbReads = $null
+function Read-PrebuildOutput([switch]$ToEnd) {
+    if (-not $script:PbProc -or -not $script:PbReads) { return }
+    [void](Read-ProcessLines $script:PbProc $script:PbReads $script:PbLines -ToEnd:$ToEnd)
+}
+
+$PbTimer.Add_Tick({
+        try {
+            $ended = [bool]($script:PbProc -and $script:PbProc.HasExited)
+            if ($ended) { Read-PrebuildOutput -ToEnd } else { Read-PrebuildOutput }
+            $line = ''
+            while ($script:PbLines.TryDequeue([ref]$line)) {
+                $parsed = ConvertFrom-PreloadProgressLine $line
+                if (-not $parsed) {
+                    if ($line -match '^Preloading\s+(\d+)\s+') {
+                        $script:PbLastTotal = [int]$Matches[1]
+                        $ui.PbProgCount.Text = "0 / $($script:PbLastTotal.ToString('N0')) (0.0%)"
+                    }
+                    continue
+                }
+                switch ($parsed.Kind) {
+                    'resuming' {
+                        $ui.PbProgDetail.Text = "Resuming: $($parsed.Cached.ToString('N0')) / $($parsed.Total.ToString('N0')) already built on disk."
+                    }
+                    'translate' {
+                        $ui.PbProgBar.Value = [Math]::Min(100.0, [Math]::Max(0.0, $parsed.Percent * 0.20))
+                        $ui.PbProgCount.Text = "$($parsed.Done.ToString('N0')) / $($parsed.Total.ToString('N0')) shaders"
+                        $ui.PbProgRate.Text = ("{0:N1} /s" -f $parsed.Rate)
+                        $ui.PbProgEta.Text = 'Translating...'
+                        $ui.PbProgDetail.Text = "Phase 1: translating unique shaders ($($parsed.ElapsedSec)s elapsed)."
+                    }
+                    'compile' {
+                        $script:PbLastDone = $parsed.Done
+                        $script:PbLastTotal = $parsed.Total
+                        $script:PbLastRate = $parsed.Rate
+                        $script:PbLastEtaSec = $parsed.EtaSec
+                        $ui.PbProgBar.Value = [Math]::Min(100.0, [Math]::Max(0.0, $parsed.Percent))
+                        $ui.PbProgCount.Text = ("{0:N0} / {1:N0} ({2:N1}%)" -f $parsed.Done, $parsed.Total, $parsed.Percent)
+                        $ui.PbProgRate.Text = ("{0:N1} /s" -f $parsed.Rate)
+                        if ($parsed.EtaSec -ge 0) {
+                            $ui.PbProgEta.Text = (Format-ApproxDuration ([double]$parsed.EtaSec) -Left)
+                        } else {
+                            $ui.PbProgEta.Text = 'Measuring...'
+                        }
+                        $ui.PbProgDetail.Text = ("Cached: {0:N0} | Built: {1:N0} | Elapsed: {2}s" -f $parsed.Cached, $parsed.Compiled, $parsed.ElapsedSec)
+                    }
+                    'warning' {
+                        $ui.PbProgWarnText.Text = [string]$parsed.Message
+                        $ui.PbProgWarnBox.Visibility = 'Visible'
+                    }
+                    'error' {
+                        $script:PbLastError = [string]$parsed.Message
+                        $ui.PbProgWarnText.Text = [string]$parsed.Message
+                        $ui.PbProgWarnBox.Visibility = 'Visible'
+                    }
+                }
+            }
+
+            if ($script:PbProc -and -not $script:PbProc.HasExited) { return }
+
+            $PbTimer.Stop()
+            $rc = if ($script:PbProc) { $script:PbProc.ExitCode } else { -1 }
+            try { if ($script:PbProc) { $script:PbProc.Dispose() } } catch { }
+            $script:PbProc = $null
+            if ($script:PbCancelFile) { Remove-Item -LiteralPath $script:PbCancelFile -Force -ErrorAction SilentlyContinue; $script:PbCancelFile = '' }
+
+            if ($script:PbCancelSent -or $rc -eq 130) {
+                Hide-PrebuildOverlay
+                Set-LaunchButtonsEnabled $true
+                Set-GameState 'none' 'Game not running'
+                Start-ShaderStatusRefresh
+                Set-Status 'Shader build canceled. Shaders already built were kept; the next start will continue.'
+                return
+            }
+            if ($rc -eq 0) {
+                $ui.PbProgBar.Value = 100
+                Hide-PrebuildOverlay
+                # No status refresh here: it starts a short helper run of the program, and the game goes first.
+                Set-Status 'Shaders ready. Starting the game...'
+                Start-GameNow -PrebuildHandled -PrebuildMode $script:PbPendingChoice
+                return
+            }
+            # Non-zero error (e.g. disk space too low): keep progress visible briefly or return cleanly with status error.
+            Hide-PrebuildOverlay
+            Set-LaunchButtonsEnabled $true
+            Set-GameState 'none' 'Game not running'
+            Start-ShaderStatusRefresh
+            $errMsg = if ($script:PbLastError) { $script:PbLastError } else { "Shader build stopped with exit code $rc." }
+            Set-Status $errMsg
+        } catch {
+            Set-Status "Watching shader build: $($_.Exception.Message)"
+        }
+    })
+
+function Start-Game {
+    if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Wait for shader preload to finish before starting the game.'; return }
+    if ($script:PbProc -and -not $script:PbProc.HasExited) { Set-Status 'Shader build is already running.'; return }
+    $c = Get-PlayCommand $script:Mode
+    if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
+    if (@(Get-GameProcesses).Count) { Set-Status 'The game is already running. Close it first.'; return }
+    Save-Mode
+
+    if (Get-Command Resolve-PrebuildDecision -ErrorAction SilentlyContinue) {
+        $st = $script:ShaderStatus
+        if (-not $st -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
+            $st = Get-ShaderCacheStatus -Repo $repo -SettingsFile (Get-SettingsPath)
+            if ($st) { Show-ShaderStatus $st }
+        }
+        $saved = Get-SavedPrebuildChoice $script:SettingsDir
+        $dec = Resolve-PrebuildDecision $st $saved
+        switch ($dec.Action) {
+            'launch'       { Start-GameNow -PrebuildHandled -PrebuildMode 'all'; return }
+            'launch_now'   { Start-GameNow -PrebuildHandled -PrebuildMode 'now'; return }
+            'build_all'    { Start-PrebuildOverlay 'all'; return }
+            'build_common' { Start-PrebuildOverlay 'common'; return }
+            'prompt'       { Show-PrebuildChoiceDialog $dec $st; return }
+        }
+    }
+    Start-GameNow
+}
+
 # The .cmd's window, then the game (victory.exe); an F1 restart closes the window and starts the game again a few
 # seconds later without one, so the launcher waits a little before it calls the game ended.
 $GameTimer.Add_Tick({
         try {
             $cmdAlive = $script:GameCmd -and -not $script:GameCmd.HasExited
-            $game = @(Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue)
+            $game = @(Get-GameProcesses)
             if ($game.Count) { $script:GameSeen = $true; $script:IdleSince = $null; Set-GameState 'run' 'Game running'; return }
             if ($cmdAlive) { $script:IdleSince = $null; Set-GameState 'warn' $(if ($script:GameSeen) { 'Game ended: the console window is still open' } else { 'Starting (see the console window)' }); return }
             if (-not $script:IdleSince) { $script:IdleSince = Get-Date }
@@ -1950,6 +5065,7 @@ $GameTimer.Add_Tick({
             Set-LaunchButtonsEnabled $true
             Set-GameState 'none' 'Game not running'
             Start-ShaderStatusRefresh
+            Update-ModsUi
             Set-Status $(if ($script:GameSeen) { 'The game has ended. The Report page makes a report of that run.' } else { 'The console window was closed.' })
             if ($script:Minimized) { $script:Minimized = $false; $window.WindowState = 'Normal'; [void]$window.Activate() }
         } catch { Set-Status "Watching the game: $($_.Exception.Message)" }
@@ -1970,11 +5086,15 @@ $window.Add_StateChanged({
         $ui.RootBorder.Margin = if ($max) { New-Object Windows.Thickness(7) } else { New-Object Windows.Thickness(0) }
         $ui.MaxBtn.Content = if ($max) { [string][char]0xE923 } else { [string][char]0xE922 }
     })
-$window.Add_Activated({ if ($ui.PageSettings.Visibility -eq 'Visible') { Update-SettingsUi -IfChanged } })
+$window.Add_Activated({
+        if ($ui.PageSettings.Visibility -eq 'Visible') { Update-SettingsUi -IfChanged }
+        elseif ($ui.PageMods.Visibility -eq 'Visible') { Update-ModsUi }
+    })
 $ui.Pages.Add_SizeChanged({ Update-Layout })
 
 $ui.NavPlay.Add_Checked({ Show-Page 'Play' })
 $ui.NavSaves.Add_Checked({ Show-Page 'Saves' })
+$ui.NavMods.Add_Checked({ Show-Page 'Mods' })
 $ui.NavSettings.Add_Checked({ Show-Page 'Settings' })
 $ui.NavReport.Add_Checked({ Show-Page 'Report' })
 $ui.NavHelp.Add_Checked({ Show-Page 'Help' })
@@ -1999,8 +5119,70 @@ foreach ($m in $Modes) {
 }
 $ui.RecUse.Add_Click({ if ($script:Recommended) { Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
 $ui.PlayBtn.Add_Click({ Start-Game })
+$ui.DriverPlayAnywayBtn.Add_Click({ Start-Game })
+$ui.DriverDownloadBtn.Add_Click({
+        if ($script:ReadOnlyMode) { return }
+        $url = if ($script:DriverAdvice -and $script:DriverAdvice.DownloadUrl) { [string]$script:DriverAdvice.DownloadUrl } else { 'https://www.nvidia.com/Download/index.aspx' }
+        try {
+            Start-Process -FilePath $url | Out-Null
+            Set-Status "Opened $url in your default browser."
+        } catch {
+            Set-Status "Could not open the driver download page ($url): $($_.Exception.Message)"
+        }
+    })
+$ui.DriverSuppressChk.Add_Click({
+        if ($script:DriverNoticeSyncing -or $script:ReadOnlyMode) { return }
+        $ver = if ($script:DriverAdvice) { [string]$script:DriverAdvice.DriverVersion } else { '' }
+        if (-not $ver) { return }
+        $dismiss = [bool]$ui.DriverSuppressChk.IsChecked
+        try {
+            $null = Set-DriverNoticeDismissed $script:SettingsDir $ver $dismiss
+            if ($dismiss) { Set-Status "Will not remind again for NVIDIA driver $ver (saved in launcher.ini)." }
+            else { Set-Status "Reminder enabled again for NVIDIA driver $ver." }
+        } catch {
+            Set-Status "Could not save launcher.ini: $($_.Exception.Message)"
+        }
+    })
 $ui.PreloadBtn.Add_Click({ Start-Preload })
 $ui.SetPreloadBtn.Add_Click({ Start-Preload })
+$ui.PrebuildPrefCombo.Add_SelectionChanged({
+        if ($script:PrebuildPrefSyncing -or $script:ReadOnlyMode) { return }
+        $sel = $ui.PrebuildPrefCombo.SelectedItem
+        if (-not $sel) { return }
+        $tag = [string]$sel.Tag
+        if ($tag -in @('ask', 'all', 'common', 'now')) {
+            try {
+                Save-PrebuildChoice $script:SettingsDir $tag
+                $ui.SetStatus.Text = "Saved shader build preference ($($sel.Content)) to launcher.ini."
+            } catch {
+                $ui.SetStatus.Text = "Could not save launcher.ini: $($_.Exception.Message)"
+            }
+        }
+    })
+$ui.PbCancelBtn.Add_Click({ Hide-PrebuildOverlay; Set-Status 'Ready.' })
+$ui.PbContinueBtn.Add_Click({
+        $picked = if ($ui.PbOptAll.IsChecked) { 'all' } elseif ($ui.PbOptNow.IsChecked) { 'now' } else { 'common' }
+        if ($ui.PbRememberChk.IsChecked -and -not $script:ReadOnlyMode) {
+            try { Save-PrebuildChoice $script:SettingsDir $picked; Sync-PrebuildPrefCombo } catch { }
+        }
+        if ($picked -eq 'now') {
+            Hide-PrebuildOverlay
+            Start-GameNow -PrebuildHandled -PrebuildMode 'now'
+        } else {
+            Start-PrebuildOverlay $picked
+        }
+    })
+$ui.PbProgCancelBtn.Add_Click({
+        if (-not $script:PbCancelSent) {
+            $script:PbCancelSent = $true
+            $ui.PbProgCancelBtn.IsEnabled = $false
+            $ui.PbProgCancelBtn.Content = 'Saving progress...'
+            $ui.PbProgDetail.Text = 'Canceling and flushing shaders already built to disk...'
+            if ($script:PbCancelFile) {
+                try { [IO.File]::WriteAllText($script:PbCancelFile, "cancel`r`n") } catch { }
+            }
+        }
+    })
 $ui.CheckBtn.Add_Click({
         $c = Get-PlayCommand $script:Mode -Check
         if (Test-Path -LiteralPath $c.Path) { Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo | Out-Null; Set-Status "Started $($c.File) check in a console window." }
@@ -2103,7 +5285,7 @@ $ui.SetOpenFolder.Add_Click({
         if (Test-Path -LiteralPath $p) { Start-Process -FilePath 'explorer.exe' -ArgumentList "/select,`"$p`"" | Out-Null }
         else { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$($script:SettingsDir)`"" | Out-Null }
     })
-$ui.SetReload.Add_Click({ Update-SettingsUi; $ui.SetStatus.Text = 'Read again.'; Start-ShaderStatusRefresh })
+$ui.SetReload.Add_Click({ if ($null -eq $script:F1Schema) { Start-F1SchemaLoad }; $script:SetStamp = ''; Update-SettingsUi; $ui.SetStatus.Text = 'Read again.'; Start-ShaderStatusRefresh })
 $ui.SetList.Add_SelectionChanged({
         $row = $ui.SetList.SelectedItem
         $ui.SetRemove.IsEnabled = $null -ne $row
@@ -2153,6 +5335,75 @@ $ui.StrayMerge.Add_Click({
         try { $n = Merge-StraySettings $script:SettingsDir $script:Stray; Update-SettingsUi; $ui.SetStatus.Text = "Moved $n line(s) into $SettingsName."; Start-ShaderStatusRefresh }
         catch { $ui.SetStatus.Text = "Not moved: $($_.Exception.Message)" }
     })
+$ui.F1RetryBtn.Add_Click({ Start-F1SchemaLoad })
+$ui.F1SearchBox.Add_TextChanged({ Update-F1SearchFilter })
+$ui.F1SearchClear.Add_Click({ $ui.F1SearchBox.Text = ''; [void]$ui.F1SearchBox.Focus() })
+
+$ui.ModsLoadToggle.Add_Click({
+        if ($script:ModsSyncing) { return }
+        $wantOn = [bool]$ui.ModsLoadToggle.IsChecked
+        try {
+            Set-LoadModsEnabled (Get-SettingsPath) $wantOn
+            $script:SetStamp = ''
+            $msg = if ($wantOn) { 'Load mods switched on (XIAOHU_NO_MODS cleared in victory-settings.txt).' } else { 'Load mods switched off (XIAOHU_NO_MODS=1 saved in victory-settings.txt).' }
+            Set-ModsActionMessage $msg $(if ($wantOn) { 'ok' } else { 'warn' })
+            Set-Status $msg
+        } catch {
+            Set-ModsActionMessage "Could not save Load mods switch: $($_.Exception.Message)" 'bad'
+            Set-Status "Could not save Load mods switch: $($_.Exception.Message)"
+        }
+        Update-ModsUi
+    })
+$ui.ModsOpenFolderBtn.Add_Click({
+        $ctx = Get-ActiveModsContext
+        $dir = $ctx.TargetModsDir
+        try {
+            if (-not $script:ReadOnlyMode) {
+                New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            }
+            if (Test-Path -LiteralPath $dir -PathType Container) {
+                Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$dir`"" | Out-Null
+                Set-Status "Opened $dir"
+            }
+        } catch {
+            Set-ModsActionMessage "Could not open mods folder: $($_.Exception.Message)" 'bad'
+        }
+    })
+$ui.ModsAddBtn.Add_Click({
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Title = 'Add a mod (.dll, .asi, or .zip)'
+        $dlg.Filter = 'Mod files (*.dll;*.asi;*.zip)|*.dll;*.asi;*.zip|DLL / ASI mods (*.dll;*.asi)|*.dll;*.asi|Zip archives (*.zip)|*.zip|All files (*.*)|*.*'
+        $dlg.Multiselect = $true
+        if ($dlg.ShowDialog($window) -eq $true -and $dlg.FileNames -and $dlg.FileNames.Count -gt 0) {
+            $ctx = Get-ActiveModsContext
+            $notes = New-Object System.Collections.ArrayList
+            $errors = New-Object System.Collections.ArrayList
+            foreach ($fn in $dlg.FileNames) {
+                $r = Install-ModFromPath -SourcePath $fn -TargetModsDir $ctx.TargetModsDir
+                if ($r.Ok) {
+                    if ($r.Note) { [void]$notes.Add($r.Note) }
+                } else {
+                    [void]$errors.Add($r.Error)
+                }
+            }
+            if ($errors.Count -gt 0) {
+                $msg = ($errors -join ' ')
+                if ($notes.Count -gt 0) { $msg = ($notes -join ' ') + ' ' + $msg }
+                Set-ModsActionMessage $msg 'bad'
+                Set-Status $msg
+            } elseif ($notes.Count -gt 0) {
+                $msg = ($notes -join ' ')
+                Set-ModsActionMessage $msg 'ok'
+                Set-Status $msg
+            }
+            Update-ModsUi
+        }
+    })
+$ui.ModsRefreshBtn.Add_Click({
+        Update-ModsUi
+        Set-ModsActionMessage 'Mod list refreshed.' 'muted'
+        Set-Status 'Mod list refreshed.'
+    })
 
 $ui.RepMake.Add_Click({ Start-Report })
 $ui.RepCopy.Add_Click({
@@ -2165,14 +5416,22 @@ $ui.RepCopy.Add_Click({
 $window.Add_PreviewKeyDown({
         param($s, $e)
         $K = [Windows.Input.Key]
+        if ($ui.PrebuildOverlay.Visibility -eq 'Visible') {
+            if ($ui.PrebuildChoicePanel.Visibility -eq 'Visible') {
+                if ($e.Key -eq $K::Escape) { Hide-PrebuildOverlay; $e.Handled = $true; return }
+                if ($e.Key -eq $K::Enter) { $ui.PbContinueBtn.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Primitives.ButtonBase]::ClickEvent))); $e.Handled = $true; return }
+            }
+            return
+        }
         $ctrl = ([Windows.Input.Keyboard]::Modifiers -band [Windows.Input.ModifierKeys]::Control) -ne 0
         if ($e.Key -eq $K::F5) { Start-Readings; $e.Handled = $true; return }
         if (-not $ctrl) { return }
         if ($e.Key -eq $K::D1 -or $e.Key -eq $K::NumPad1) { $ui.NavPlay.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D2 -or $e.Key -eq $K::NumPad2) { $ui.NavSaves.IsChecked = $true; $e.Handled = $true }
-        elseif ($e.Key -eq $K::D3 -or $e.Key -eq $K::NumPad3) { $ui.NavSettings.IsChecked = $true; $e.Handled = $true }
-        elseif ($e.Key -eq $K::D4 -or $e.Key -eq $K::NumPad4) { $ui.NavReport.IsChecked = $true; $e.Handled = $true }
-        elseif ($e.Key -eq $K::D5 -or $e.Key -eq $K::NumPad5) { $ui.NavHelp.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D3 -or $e.Key -eq $K::NumPad3) { $ui.NavMods.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D4 -or $e.Key -eq $K::NumPad4) { $ui.NavSettings.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D5 -or $e.Key -eq $K::NumPad5) { $ui.NavReport.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D6 -or $e.Key -eq $K::NumPad6) { $ui.NavHelp.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { Start-Game; $e.Handled = $true } }
     })
 
@@ -2182,8 +5441,11 @@ function Initialize-Window {
     $ini = Read-LauncherIni $script:SettingsDir
     $script:ModeSaved = $ModeIds -contains $ini['mode']
     Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } else { '3' })
+    Sync-PrebuildPrefCombo
     Update-SettingsUi
     Update-SavesUi
+    Update-ModsUi
+    Start-F1SchemaLoad
     Start-Readings
 }
 
@@ -2201,13 +5463,15 @@ function Invoke-SelfTest {
     $check = { param($cond, [string]$what) if ($cond) { Write-Host "ok: $what" } else { Write-Host "FAIL: $what"; $fails.Add($what) } }
     Write-Host "self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
     & $check ($null -ne $window) 'window built from the XAML'
-    $need = @('RootBorder', 'VersionText', 'NavPlay', 'NavSaves', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+    $need = @('RootBorder', 'VersionText', 'NavPlay', 'NavSaves', 'NavMods', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
+        'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
         'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn',
+        'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
-        'LinkLogs', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'NvHeapActions', 'NvHeapFixBtn', 'StatusText', 'GameState')
+        'LinkLogs', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'NvHeapActions', 'NvHeapFixBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"
@@ -2277,6 +5541,39 @@ function Invoke-SelfTest {
         & $check ($nv1024.Checked -and -not $nv1024.NeedsFix -and $nv1024.HeapMB -eq 1024) 'NVIDIA shader heap parser accepts 1024 MiB as fixed'
         $nvMixed = ConvertFrom-NvidiaShaderHeapOutput "xiaohu.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)`nvictory.exe: in no profile, shader heap not set (the driver's 512 MiB)"
         & $check ($nvMixed.Checked -and $nvMixed.NeedsFix -and $nvMixed.HeapMB -eq 512) 'NVIDIA shader heap parser flags NeedsFix when victory.exe is still at 512 MiB'
+
+        # 12 GB Series X profile decision in play-foxhound.ps1 (budget/VRAM range, Series X only, off switches, 8/10/16 GB unchanged).
+        $pfSrc = [IO.File]::ReadAllText((Join-Path $scripts 'play-foxhound.ps1'))
+        $mFn = [regex]::Match($pfSrc, '(?s)function Test-Card12Profile.*?# Whether Frame Generation is active')
+        & $check ($mFn.Success) 'play-foxhound.ps1 exports Test-Card12Profile and Set-Card12Settings helpers'
+        if ($mFn.Success) {
+            Invoke-Expression ($mFn.Value -replace '# Whether Frame Generation is active$', '')
+            & $check (Test-Card12Profile 12010 $false $false $false $false $false '') '12 GB Series X (12010 MB): 12 GB profile ON'
+            & $check (-not (Test-Card12Profile 12010 $true $false $false $false $false '')) '12 GB Series S (12010 MB): 12 GB profile OFF'
+            & $check (-not (Test-Card12Profile 16384 $false $false $false $false $false '')) '16 GB Series X (16384 MB): 12 GB profile OFF'
+            & $check (-not (Test-Card12Profile 10240 $false $false $true $false $false '')) '10 GB Series X (10240 MB): 10 GB tier unchanged, 12 GB profile OFF'
+            & $check (-not (Test-Card12Profile 8151 $false $true $false $false $false '')) '8 GB Series X (8151 MB): 8 GB tier unchanged, 12 GB profile OFF'
+            & $check (-not (Test-Card12Profile 12010 $false $false $false $false $true '')) '-NoCard12GB turns 12 GB profile OFF'
+            & $check (-not (Test-Card12Profile 12010 $false $false $false $true $true '')) '-NoCard12GB wins over -Card12GB'
+            & $check (-not (Test-Card12Profile 12010 $false $false $false $false $false '0')) 'XIAOHU_CARD12_PROFILE=0 turns 12 GB profile OFF'
+            & $check (Test-Card12Profile 16384 $false $false $false $true $false '') '-Card12GB forces 12 GB profile ON'
+            $c12s = @{}
+            Set-Card12Settings $c12s $true
+            & $check ($c12s.VICTORY_WINDOWS_BAR_MB -eq '256') 'Set-Card12Settings sets 256 MiB BAR window cap without clobbering overrides'
+        }
+
+        # Driver advice notice UI states (Win10 ask vs dismissed vs version change vs Win11 soft).
+        $advAsk = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' '32.0.16.1088'
+        $advAskNewerOld = Get-NvidiaDriverAdvice 19045 'NVIDIA GeForce RTX 5080' '612.00'
+        $advSoft = Get-NvidiaDriverAdvice 22631 'NVIDIA GeForce RTX 5080' '32.0.16.1088'
+        Show-DriverAdvice $advAsk @{}
+        & $check ($ui.DriverNoticeCard.Visibility -eq 'Visible' -and $ui.DriverNoticeText.Text -ceq $advAsk.NoticeText -and $ui.PlayBtn.IsEnabled) 'UI shows Windows 10 driver notice above Play while keeping Play enabled'
+        Show-DriverAdvice $advAsk @{ driver_notice_dismissed_version = '610.88' }
+        & $check ($ui.DriverNoticeCard.Visibility -eq 'Collapsed') 'UI hides Windows 10 driver notice when dismissed for 610.88 in launcher.ini'
+        Show-DriverAdvice $advAskNewerOld @{ driver_notice_dismissed_version = '610.88' }
+        & $check ($ui.DriverNoticeCard.Visibility -eq 'Visible' -and $ui.DriverNoticeText.Text -like '*612.00*') 'UI brings back Windows 10 driver notice when driver version changes'
+        Show-DriverAdvice $advSoft @{}
+        & $check ($ui.DriverNoticeCard.Visibility -eq 'Collapsed') 'UI keeps notice above Play collapsed for Windows 11 soft readiness line'
 
         # victory-settings.txt round trip on a TEMP folder.
         $script:SettingsDir = $tmp
@@ -2416,6 +5713,344 @@ function Invoke-SelfTest {
     exit 0
 }
 
+# ---- Off-screen snapshot mode (never shows any window or popup) -------------------------------------------------
+
+function Invoke-UiPump {
+    $frame = New-Object Windows.Threading.DispatcherFrame
+    $cb = [Windows.Threading.DispatcherOperationCallback]{ param($f) $f.Continue = $false; $null }
+    [void][Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::ContextIdle, $cb, $frame)
+    [Windows.Threading.Dispatcher]::PushFrame($frame)
+}
+
+function Invoke-ForceVisualTemplates($RootNode) {
+    if ($null -eq $RootNode) { return }
+    $seen = New-Object 'System.Collections.Generic.HashSet[int]'
+    $stack = New-Object 'System.Collections.Generic.Stack[object]'
+    $stack.Push($RootNode)
+    while ($stack.Count -gt 0) {
+        $node = $stack.Pop()
+        if ($null -eq $node) { continue }
+        $hc = [Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($node)
+        if (-not $seen.Add($hc)) { continue }
+        if ($node -is [Windows.UIElement] -and $node.Visibility -eq [Windows.Visibility]::Collapsed) { continue }
+        if ($node -is [Windows.Controls.Control]) {
+            try { [void]$node.ApplyTemplate() } catch { }
+        }
+        if ($node -is [Windows.Media.Visual] -or $node -is [Windows.Media.Media3D.Visual3D]) {
+            $vCount = 0
+            try { $vCount = [Windows.Media.VisualTreeHelper]::GetChildrenCount($node) } catch { $vCount = 0 }
+            for ($i = 0; $i -lt $vCount; $i++) {
+                $stack.Push([Windows.Media.VisualTreeHelper]::GetChild($node, $i))
+            }
+        }
+        if ($node -is [Windows.DependencyObject]) {
+            try {
+                foreach ($child in [Windows.LogicalTreeHelper]::GetChildren($node)) {
+                    if ($child -is [Windows.DependencyObject]) {
+                        $stack.Push($child)
+                    }
+                }
+            } catch { }
+        }
+    }
+}
+
+function Save-VisualToPng($Visual, [double]$Width, [double]$Height, [double]$Scale, [string]$OutPath) {
+    $Visual.Measure((New-Object Windows.Size($Width, $Height)))
+    $Visual.Arrange((New-Object Windows.Rect(0, 0, $Width, $Height)))
+    $Visual.UpdateLayout()
+    Invoke-ForceVisualTemplates $Visual
+    Invoke-UiPump
+    $Visual.Measure((New-Object Windows.Size($Width, $Height)))
+    $Visual.Arrange((New-Object Windows.Rect(0, 0, $Width, $Height)))
+    $Visual.UpdateLayout()
+    Invoke-UiPump
+
+    $dpi = 96.0 * $Scale
+    $pxW = [int][Math]::Max(1, [Math]::Round($Width * $Scale))
+    $pxH = [int][Math]::Max(1, [Math]::Round($Height * $Scale))
+    $bmp = New-Object Windows.Media.Imaging.RenderTargetBitmap($pxW, $pxH, $dpi, $dpi, [Windows.Media.PixelFormats]::Pbgra32)
+    $bmp.Render($Visual)
+    $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmp))
+    $fs = [IO.File]::Create($OutPath)
+    try { $enc.Save($fs) } finally { $fs.Dispose() }
+    $len = (Get-Item -LiteralPath $OutPath).Length
+    Write-Host ("snapshot: {0} ({1}x{2} px @ {3:0.##}x, {4} bytes)" -f [IO.Path]::GetFileName($OutPath), $pxW, $pxH, $Scale, $len)
+}
+
+function Save-ScrollableSnapshot($Root, $ScrollViewer, [double]$W, [double]$H, [double]$Scale, [string]$Dir, [string]$BaseName, [int]$MaxPxHeight = 14000) {
+    $ScrollViewer.ScrollToVerticalOffset(0)
+    $Root.Measure((New-Object Windows.Size($W, $H)))
+    $Root.Arrange((New-Object Windows.Rect(0, 0, $W, $H)))
+    $Root.UpdateLayout()
+    Invoke-ForceVisualTemplates $Root
+    Invoke-UiPump
+    $Root.UpdateLayout()
+
+    $extH = [double]$ScrollViewer.ExtentHeight
+    $vpH = [double]$ScrollViewer.ViewportHeight
+    $maxScroll = [double]$ScrollViewer.ScrollableHeight
+    $outMain = Join-Path $Dir "$BaseName.png"
+
+    if ($extH -gt ($vpH + 2.0) -and $vpH -gt 0) {
+        $fullH = [Math]::Ceiling($H + ($extH - $vpH) + 12.0)
+        if (($fullH * $Scale) -le $MaxPxHeight) {
+            Save-VisualToPng $Root $W $fullH $Scale $outMain
+        } else {
+            # Very tall page: capture top viewport as main image, then paged scroll steps through exact ScrollableHeight.
+            Save-VisualToPng $Root $W $H $Scale $outMain
+            $step = [Math]::Max(120.0, [Math]::Floor($vpH * 0.85))
+            $part = 1
+            $off = 0.0
+            while ($true) {
+                $ScrollViewer.ScrollToVerticalOffset($off)
+                $Root.UpdateLayout()
+                Invoke-UiPump
+                $partPath = Join-Path $Dir ("{0}-p{1}.png" -f $BaseName, $part)
+                Save-VisualToPng $Root $W $H $Scale $partPath
+                if ($off -ge ($maxScroll - 0.5)) { break }
+                $off = [Math]::Min($maxScroll, $off + $step)
+                $part++
+                if ($part -gt 20) { break }
+            }
+        }
+        # Also verify the ScrollViewer can scroll all the way to its end at viewport height.
+        $Root.Measure((New-Object Windows.Size($W, $H)))
+        $Root.Arrange((New-Object Windows.Rect(0, 0, $W, $H)))
+        $Root.UpdateLayout()
+        $ScrollViewer.ScrollToVerticalOffset($maxScroll)
+        $Root.UpdateLayout()
+        Invoke-UiPump
+        $reached = [double]$ScrollViewer.VerticalOffset
+        Write-Host ("  scroll {0}: extent={1:0} viewport={2:0} scrollable={3:0} reached={4:0}" -f $BaseName, $extH, $vpH, $maxScroll, $reached)
+        $ScrollViewer.ScrollToVerticalOffset(0)
+        $Root.UpdateLayout()
+    } else {
+        Save-VisualToPng $Root $W $H $Scale $outMain
+    }
+}
+
+function Save-ComboPopupSnapshot($Root, [double]$Scale, [string]$OutPath) {
+    $sampleItem = $null
+    if ($script:F1Model -and $script:F1Model.ItemsById) {
+        foreach ($pref in @('upscaler_mode', 'dlss_preset', 'resolution', 'frame_generation')) {
+            if ($script:F1Model.ItemsById.ContainsKey($pref)) { $sampleItem = $script:F1Model.ItemsById[$pref]; break }
+        }
+        if (-not $sampleItem -and $script:F1Model.AllItems.Count -gt 0) {
+            $sampleItem = $script:F1Model.AllItems | Where-Object { $_.Kind -ne 'toggle' } | Select-Object -First 1
+        }
+    }
+    if (-not $sampleItem) { return }
+
+    # Build an off-screen preview using the exact F1Combo and F1ComboItem styles without opening any Win32 Popup HWND.
+    $stage = New-Object Windows.Controls.Border
+    $stage.Background = $Brush.dark
+    $stage.Padding = New-Object Windows.Thickness(24)
+    $stage.Resources = $Root.Resources
+
+    $stack = New-Object Windows.Controls.StackPanel
+    $hdr = New-Object Windows.Controls.TextBlock
+    $hdr.Text = "$($sampleItem.Label) (opened dropdown popup)"
+    $hdr.FontWeight = 'SemiBold'
+    $hdr.FontSize = 14
+    $hdr.Foreground = $Brush.text
+    $hdr.Margin = New-Object Windows.Thickness(0, 0, 0, 10)
+    [void]$stack.Children.Add($hdr)
+
+    $cb = New-Object Windows.Controls.ComboBox
+    $cb.Style = $Root.FindResource('F1Combo')
+    $cb.Width = 260
+    $cb.HorizontalAlignment = 'Left'
+    $selIdx = 0
+    for ($i = 0; $i -lt $sampleItem.Choices.Count; $i++) {
+        $ch = $sampleItem.Choices[$i]
+        $itemObj = New-Object Windows.Controls.ComboBoxItem
+        $itemObj.Content = [string]$ch.Label
+        $itemObj.Tag = $ch
+        [void]$cb.Items.Add($itemObj)
+        if ($ch.Id -ieq $sampleItem.CurrentId) { $selIdx = $i }
+    }
+    $cb.SelectedIndex = $selIdx
+    [void]$stack.Children.Add($cb)
+
+    $popupBorder = New-Object Windows.Controls.Border
+    $popupBorder.Width = 260
+    $popupBorder.HorizontalAlignment = 'Left'
+    $popupBorder.MaxHeight = 320
+    $popupBorder.Background = New-Brush '#131720'
+    $popupBorder.BorderBrush = New-Brush '#364056'
+    $popupBorder.BorderThickness = New-Object Windows.Thickness(1)
+    $popupBorder.CornerRadius = New-Object Windows.CornerRadius(8)
+    $popupBorder.Padding = New-Object Windows.Thickness(4)
+    $popupBorder.Margin = New-Object Windows.Thickness(0, 4, 0, 0)
+
+    $itemList = New-Object Windows.Controls.StackPanel
+    $itemStyle = $Root.FindResource('F1ComboItem')
+    for ($i = 0; $i -lt $sampleItem.Choices.Count; $i++) {
+        $cbi = New-Object Windows.Controls.ComboBoxItem
+        $cbi.Style = $itemStyle
+        $cbi.Content = $sampleItem.Choices[$i].Label
+        if ($i -eq $selIdx) { $cbi.IsSelected = $true }
+        [void]$itemList.Children.Add($cbi)
+    }
+    $popupBorder.Child = $itemList
+    [void]$stack.Children.Add($popupBorder)
+    $stage.Child = $stack
+
+    $stage.Measure((New-Object Windows.Size(340, 600)))
+    $desW = [Math]::Max(340.0, [Math]::Ceiling($stage.DesiredSize.Width))
+    $desH = [Math]::Max(180.0, [Math]::Ceiling($stage.DesiredSize.Height))
+    Save-VisualToPng $stage $desW $desH $Scale $OutPath
+}
+
+function Invoke-Snapshot {
+    $script:ReadOnlyMode = $true
+    New-Item -ItemType Directory -Force -Path $Snapshot | Out-Null
+    $outDir = (Resolve-Path -LiteralPath $Snapshot).Path
+    $w = [double][Math]::Max(400, $SnapshotWidth)
+    $h = [double][Math]::Max(300, $SnapshotHeight)
+    $scale = [double][Math]::Max(0.5, [Math]::Min(4.0, $SnapshotScale))
+
+    Write-Host ("snapshot mode: dir={0} size={1}x{2} scale={3:0.##} lang={4} settings={5}" -f $outDir, [int]$w, [int]$h, $scale, $(if ($SnapshotLang) { $SnapshotLang } else { '(from file/system)' }), $(if ($script:SettingsFileOverride) { $script:SettingsFileOverride } else { '(read-only repo)' }))
+
+    # Initialize data exactly as a normal start would, without ever showing a window or writing any file.
+    $ini = Read-LauncherIni $script:SettingsDir
+    $script:ModeSaved = $ModeIds -contains $ini['mode']
+    Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } else { '3' })
+    Sync-PrebuildPrefCombo
+    Update-SettingsUi
+    Update-SavesUi
+    Update-ModsUi
+
+    # Load F1 settings schema synchronously from the real victory.exe (or -SchemaFixture if explicitly supplied).
+    $exe = Resolve-VictoryBinary
+    $script:F1SchemaTriedExe = $exe
+    if ($SchemaFixture -and (Test-Path -LiteralPath $SchemaFixture -PathType Leaf)) {
+        $script:F1Schema = ConvertFrom-F1SchemaJson ([IO.File]::ReadAllText($SchemaFixture, [Text.Encoding]::UTF8))
+    } else {
+        $res = Get-F1SettingsSchema $exe $repo
+        if ($res.Ok) {
+            $script:F1Schema = $res.Schema
+        } else {
+            Show-F1Unavailable $res.Error
+        }
+    }
+
+    # Populate This PC & Shader Cache in background (hidden processes only) as normal start does.
+    Start-Readings
+    [void](Wait-Background 60)
+
+    if ($script:F1Schema) {
+        $entries = Read-SettingsFile (Get-SettingsPath)
+        Build-F1SettingsUi $entries
+        $script:SetStamp = ''
+        Update-SettingsUi
+    }
+
+    # Detach root visual from Window so no Win32 window is ever created or shown on screen.
+    $root = $window.Content
+    $window.Content = $null
+
+    try {
+        # 1. Play tab (viewport + full extent if scrollable)
+        $ui.NavPlay.IsChecked = $true
+        Show-Page 'Play'
+        Update-Layout ($w - 210 - 2)
+        Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'tab-play.png')
+
+        # 1b. Prebuild Choice dialog overlay & Progress overlay (off-screen, over Play tab)
+        $sampleStatus = @{
+            PrebuildScope = 'none'; DriverChanged = $false; V3Listed = 1
+            ListedTotal = 83604; WarmCount = 0; CommonTarget = 6545
+            CacheFreeMB = [int64]240000; DriverCacheFreeMB = [int64]20000; CacheDir = ''
+        }
+        $sampleDec = Resolve-PrebuildDecision $sampleStatus 'ask'
+        Show-PrebuildChoiceDialog $sampleDec $sampleStatus
+        Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'dialog-prebuild-choice.png')
+
+        $ui.PrebuildChoicePanel.Visibility = 'Collapsed'
+        $ui.PrebuildProgressPanel.Visibility = 'Visible'
+        $ui.PbProgTitle.Text = 'Building all shaders...'
+        $ui.PbProgBar.Value = 34.8
+        $ui.PbProgCount.Text = '29,094 / 83,604 (34.8%)'
+        $ui.PbProgRate.Text = '214.6 /s'
+        $ui.PbProgEta.Text = 'about 4 minutes left'
+        $ui.PbProgDetail.Text = 'Cached: 4,210 | Built: 24,884 | Elapsed: 136s'
+        $ui.PbProgWarnBox.Visibility = 'Collapsed'
+        $ui.PbProgCancelBtn.Content = 'Cancel (keep progress)'
+        $ui.PbProgCancelBtn.IsEnabled = $true
+        Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'dialog-prebuild-progress.png')
+        Hide-PrebuildOverlay
+
+        # 2. Saves tab
+        $ui.NavSaves.IsChecked = $true
+        Show-Page 'Saves'
+        Update-Layout ($w - 210 - 2)
+        Save-ScrollableSnapshot $root $ui.PageSaves $w $h $scale $outDir 'tab-saves'
+
+        # 3. Mods tab
+        $ui.NavMods.IsChecked = $true
+        Show-Page 'Mods'
+        Update-Layout ($w - 210 - 2)
+        Save-ScrollableSnapshot $root $ui.PageMods $w $h $scale $outDir 'tab-mods'
+
+        # 4. Report tab
+        $ui.NavReport.IsChecked = $true
+        Show-Page 'Report'
+        Update-Layout ($w - 210 - 2)
+        Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'tab-report.png')
+
+        # 4. Help tab
+        $ui.NavHelp.IsChecked = $true
+        Show-Page 'Help'
+        Update-Layout ($w - 210 - 2)
+        Save-ScrollableSnapshot $root $ui.PageHelp $w $h $scale $outDir 'tab-help'
+
+        # 5. Settings tab: every F1 page (xiaohu, picture, untested) + expanded Advanced + opened dropdown popup
+        $ui.NavSettings.IsChecked = $true
+        Show-Page 'Settings'
+        Update-Layout ($w - 210 - 2)
+        if ($script:F1Model) {
+            foreach ($p in @($script:F1Model.Pages)) {
+                foreach ($rb in @($ui.F1TabBar.Children)) {
+                    if ([string]$rb.Tag -eq $p.Id) {
+                        $script:F1Syncing = $true
+                        $rb.IsChecked = $true
+                        $script:F1Syncing = $false
+                    }
+                }
+                Show-F1SubPage $p.Id
+                $ui.AdvancedExpander.IsExpanded = $false
+                Save-ScrollableSnapshot $root $ui.PageSettings $w $h $scale $outDir ("settings-" + $p.Id)
+            }
+
+            # Settings -> Xiaohu with Advanced raw editor expanded
+            foreach ($rb in @($ui.F1TabBar.Children)) {
+                if ([string]$rb.Tag -eq 'xiaohu') {
+                    $script:F1Syncing = $true
+                    $rb.IsChecked = $true
+                    $script:F1Syncing = $false
+                }
+            }
+            Show-F1SubPage 'xiaohu'
+            $ui.AdvancedExpander.IsExpanded = $true
+            Save-ScrollableSnapshot $root $ui.PageSettings $w $h $scale $outDir 'settings-advanced'
+            $ui.AdvancedExpander.IsExpanded = $false
+
+            # Opened dropdown popup content rendered separately off-screen
+            Save-ComboPopupSnapshot $root $scale (Join-Path $outDir 'settings-dropdown-popup.png')
+        } else {
+            Save-VisualToPng $root $w $h $scale (Join-Path $outDir 'settings-unavailable.png')
+        }
+    } finally {
+        foreach ($j in @($script:Jobs)) { try { $j.Ps.Stop(); $j.Ps.Dispose(); $j.Rs.Dispose() } catch { } }
+    }
+    Write-Host 'snapshot: ok'
+    exit 0
+}
+
+if ($Snapshot) { Invoke-Snapshot }
 if ($SelfTest) { Invoke-SelfTest }
 
 $ErrorActionPreference = 'Continue'

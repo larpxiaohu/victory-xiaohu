@@ -115,6 +115,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - False positive: `victory.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p xiaohu` yourself.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
   - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Xiaohu's GPU layer.
+- **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
+  - Startup skips pipelines whose compiled blob is already on disk using `warm-map.bin` under `cache\pipelines\` (or `XIAOHU_PIPELINE_CACHE_DIR`). It rebuilds automatically for a new build, driver, static sampler table, view heap limit, or replacement shader change. If you suspect stale entries, close the game and delete just `warm-map.bin` (or run with `XIAOHU_WARM_MANIFEST=0`); do not delete the rest of `cache\`.
 - **Linux / Proton (`vkd3d-proton`):**
   - Xiaohu targets Windows 10/11 x64 D3D12 + NGX directly. For Linux/Proton, **Darner** currently includes dedicated Wine/Proton `/dev/shm` memory and compiler workarounds.
 
@@ -122,7 +124,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ## 5. How to Report a Bug Properly (`xiaohu zip-logs`)
 
-If your issue isn't solved above, bundle your logs safely in one click (this **automatically strips your Windows username** from all paths!):
+If your issue isn't solved above, bundle your logs with the following steps. The tool masks common Windows and Linux profile paths in text. Review file names and contents for personal information before sharing.
 
 1. Open **PowerShell** or **Command Prompt** and run:
    ```powershell

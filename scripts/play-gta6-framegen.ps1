@@ -19,10 +19,32 @@ param(
     # Enable facial mesh relocation compute to fix missing character face meshes.
     [switch]$FaceMeshFix,
     # 16 GB RAM profile: Series S, no frame generation, lower texture/worker/staging memory caps.
-    [switch]$Ram16
+    [switch]$Ram16,
+    # Console menu pre-check: print the Windows 10 NVIDIA driver update advice once before the mode menu, then exit.
+    [switch]$DriverAdvicePrompt
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+
+if ($DriverAdvicePrompt) {
+    $ErrorActionPreference = 'Continue'
+    try {
+        . (Join-Path $PSScriptRoot 'launch-checks.ps1')
+        $adapter = $env:VICTORY_ADAPTER
+        $menuFile = Join-Path $repo 'victory-settings.txt'
+        if (Test-Path -LiteralPath $menuFile) {
+            foreach ($line in Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue) {
+                if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
+            }
+        }
+        $sel = if (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue) { Get-SelectedCard $adapter } else { $null }
+        if ($sel -and (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue)) {
+            $adv = Get-NvidiaDriverAdvice (Get-WindowsBuildNumber) ([string]$sel.Name) ([string]$sel.DriverVersion)
+            $null = Show-ConsoleNvidiaDriverAdvice $adv
+        }
+    } catch { }
+    exit 0
+}
 
 # Title pipeline hashes: face mesh relocation and atmospheric scatter / heat haze.
 # Both now run by default (VICTORY_LEAVE_OUT is left unset).
@@ -129,13 +151,21 @@ if (Test-Path -LiteralPath $menuFile) {
 }
 $selectedCard = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapter } else { $null }
 $gpuName = if ($selectedCard) { [string]$selectedCard.Name } elseif ($checks) { Get-CardOwnMB $adapter -NameOnly } else { '' }
+$gpuDriver = if ($selectedCard) { [string]$selectedCard.DriverVersion } else { '' }
 if (-not $gpuName) {
     $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
-    $gpuName = ($gpus | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
-    if (-not $gpuName) {
-        $gpuName = ($gpus | Where-Object { $_.Name -match 'Radeon|\bAMD\b' } | Select-Object -First 1).Name
+    $pickedGpu = $gpus | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1
+    if (-not $pickedGpu) {
+        $pickedGpu = $gpus | Where-Object { $_.Name -match 'Radeon|\bAMD\b' } | Select-Object -First 1
+    }
+    if ($pickedGpu) {
+        $gpuName = [string]$pickedGpu.Name
+        if (-not $gpuDriver) { $gpuDriver = [string]$pickedGpu.DriverVersion }
     }
 }
+$driverAdvice = if ($checks -and (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue)) {
+    Get-NvidiaDriverAdvice (Get-WindowsBuildNumber) $gpuName $gpuDriver
+} else { $null }
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
 $amdFsr4 = $checks -and (Test-AmdFsr4Card $gpuName)
 if ($noDlss -and -not $amdFsr4) { $what = 'Series S, game upscaling, no frame generation' }
@@ -175,6 +205,7 @@ if ($Check) {
         try {
             $cardMB = if ($selectedCard) { [int64]$selectedCard.DedicatedMB } else { Get-CardOwnMB $adapter }
             $r = Get-LaunchReadings $GameDir (Get-CacheDir $env:VICTORY_CACHE_DIR $repo)
+            $r.DriverAdvice = $driverAdvice
             $small = $cardMB -gt 0 -and $cardMB -lt $card8BelowMB
             $found = @(Format-LaunchChecks $r ([bool]$opts.FrameGen -and -not $noDlss) $cardMB $small '(the launcher turns it on; -NoCard8GB there turns it off)')
             $pages = (@($r.PageDrives) | ForEach-Object { "$($_.TrimEnd('\')) $([int]($r.FreeMB[$_] / 1024)) GB free" }) -join ', '
@@ -200,6 +231,11 @@ if ($PreloadOnly) {
     $ErrorActionPreference = 'Continue'
     & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release -Dlss off -PreloadOnly
     exit $LASTEXITCODE
+}
+
+if ($driverAdvice -and $env:VICTORY_DRIVER_ADVICE_SHOWN -ne '1' -and (Get-Command Show-ConsoleNvidiaDriverAdvice -ErrorAction SilentlyContinue)) {
+    $null = Show-ConsoleNvidiaDriverAdvice $driverAdvice
+    $env:VICTORY_DRIVER_ADVICE_SHOWN = '1'
 }
 
 # 2. Saves backup, verified file by file.
