@@ -16,6 +16,8 @@ tracing-subscriber.workspace = true
 [features]
 # Lets `XIAOHU_LOG` enable debug and trace output.
 diagnostics = []
+# Per-test isolated home directory helper (enabled only in `[dev-dependencies]`).
+test-support = []
 
 [lints]
 workspace = true

@@ -1,5 +1,5 @@
 @echo off
-rem Xiaohu v3.0 Launcher (scripts\launcher-gui.ps1): modes, this PC's readiness, the settings
+rem Xiaohu Launcher (scripts\launcher-gui.ps1): modes, this PC's readiness, the settings
 rem file, the report and the guides in one window. ASCII only. PLAY_FRAMEGEN.cmd, PLAY_16GB.cmd and REPORT.cmd
 rem still work as before; the window starts them.
 rem   Xiaohu-Launcher.cmd            the window

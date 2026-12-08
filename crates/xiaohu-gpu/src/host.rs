@@ -14883,10 +14883,169 @@ fn buffers() -> u32 {
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The swap chain's window (its `HWND`), 0 before the swap chain is made.
+static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The swap chain's size now, `w << 32 | h`: set where it is made and at
+/// every resize.
+static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How an `output`-sized picture is shown in a `client`-sized window, if it
+/// is scaled down there along either axis: the scale of each axis (at most
+/// 1, what is kept of its samples) and the share of the picture's pixels
+/// beyond what the window shows, 1 - kept width x kept height. The swap
+/// chain resamples its whole picture into the client area
+/// (`DXGI_SCALING_STRETCH`, the default), each axis by itself: nothing is cut
+/// off, but along an axis it scales down, fewer samples are shown than were
+/// made. A 3840x2160 picture in a 5120x1440 window is scaled up across and
+/// to two thirds down: a third more pixels made than shown.
+fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64, f64, f64)> {
+    let (ow, oh) = output;
+    let (cw, ch) = client;
+    if ow == 0 || oh == 0 || cw == 0 || ch == 0 || (ow <= cw && oh <= ch) {
+        return None;
+    }
+    let kept = |c: u32, o: u32| (f64::from(c) / f64::from(o)).min(1.0);
+    let (kw, kh) = (kept(cw, ow), kept(ch, oh));
+    Some((kw, kh, 1.0 - kw * kh))
+}
+
+/// The warning for frame generation making `output`-sized frames shown in a
+/// `client`-sized window, if it scales them down.
+fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
+    let (kw, kh, surplus) = downscaled(output, client)?;
+    Some(format!(
+        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: XIAOHU_RESOLUTION={}x{} or the F10 Resolution row",
+        output.0,
+        output.1,
+        client.0,
+        client.1,
+        kw * 100.0,
+        kh * 100.0,
+        surplus * 100.0,
+        client.0,
+        client.1
+    ))
+}
+
+/// The client area of window `hwnd` in its own pixels (as the swap chain's
+/// are, whatever DPI awareness the process declared), if it can be read.
+fn client_size(hwnd: isize) -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    let mut rect = RECT::default();
+    // SAFETY: plain queries; the window may be gone, which only fails them.
+    let read = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let read = GetClientRect(HWND(hwnd as *mut std::ffi::c_void), &mut rect).is_ok();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        read
+    };
+    read.then(|| {
+        (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        )
+    })
+}
+
+/// Called when frame generation made a frame: once a run, warns if the
+/// swap chain is larger than the window it is shown in
+/// ([`oversized_generation_warning`]), the window read every 256th frame
+/// (it may be resized, or made the whole screen, while frames are made).
+pub(crate) fn frames_generated() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.load(Ordering::Relaxed) || !CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
+        return;
+    }
+    let (hwnd, size) = (
+        PRESENT_WINDOW.load(Ordering::Relaxed),
+        OUTPUT_SIZE.load(Ordering::Relaxed),
+    );
+    if hwnd == 0 || size == 0 {
+        return;
+    }
+    let output = ((size >> 32) as u32, size as u32);
+    if let Some(warning) =
+        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client))
+        && !SAID.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!("{warning}");
+    }
+}
+
+#[cfg(test)]
+mod oversized_generation_tests {
+    use super::{downscaled, oversized_generation_warning};
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn an_output_larger_than_its_window_names_the_downscale() {
+        // 4K frames in a 1440p window (a 1440p monitor's whole screen, or a
+        // 1440p window on a 4K monitor): two thirds each way, 56% more pixels
+        // made than shown.
+        let (kw, kh, surplus) = downscaled((3840, 2160), (2560, 1440)).unwrap();
+        assert!(close(kw, 2.0 / 3.0) && close(kh, 2.0 / 3.0) && close(surplus, 5.0 / 9.0));
+        let said = oversized_generation_warning((3840, 2160), (2560, 1440)).unwrap();
+        assert!(
+            said.starts_with(
+                "frame generation is making 3840x2160 frames shown in a 2560x1440 window, which scales them down (to 67% of their width and 67% of their height): 56% of each generated frame's pixels"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("XIAOHU_RESOLUTION=2560x1440"), "{said}");
+        // 4K in a 1080p window: three quarters.
+        assert!(close(
+            downscaled((3840, 2160), (1920, 1080)).unwrap().2,
+            0.75
+        ));
+    }
+
+    #[test]
+    fn a_stretched_window_scales_down_only_one_axis() {
+        // 4K stretched across a 5120x1440 ultrawide client: scaled up across
+        // (all its columns' samples shown), two thirds down.
+        let (kw, kh, surplus) = downscaled((3840, 2160), (5120, 1440)).unwrap();
+        assert!(close(kw, 1.0) && close(kh, 2.0 / 3.0) && close(surplus, 1.0 / 3.0));
+        let said = oversized_generation_warning((3840, 2160), (5120, 1440)).unwrap();
+        assert!(
+            said.contains("(to 100% of their width and 67% of their height): 33%"),
+            "{said}"
+        );
+        // A 5120x1440 output in a 3440x1440 window: across only.
+        let (kw, kh, _) = downscaled((5120, 1440), (3440, 1440)).unwrap();
+        assert!(close(kw, 3440.0 / 5120.0) && close(kh, 1.0));
+    }
+
+    #[test]
+    fn an_output_that_fits_its_window_or_an_unknown_size_says_nothing() {
+        assert_eq!(downscaled((2560, 1440), (2560, 1440)), None);
+        // A 1440p output in a 4K window is scaled up: nothing to say.
+        assert_eq!(downscaled((2560, 1440), (3840, 2160)), None);
+        assert_eq!(downscaled((3840, 2160), (0, 0)), None);
+        assert_eq!(
+            oversized_generation_warning((1920, 1080), (2560, 1440)),
+            None
+        );
+    }
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    crate::dxgi::effective_swap_chain_flags(TEARING.load(Ordering::Relaxed))
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -17477,6 +17636,10 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    OUTPUT_SIZE.store(
+                        u64::from(width) << 32 | u64::from(height),
+                        Ordering::Relaxed,
+                    );
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -17680,11 +17843,7 @@ impl Host {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // Presents that the screen's refresh does not hold, where the
             // system has them ([`TEARING`]).
-            let no_tearing = std::env::var("XIAOHU_NO_TEARING")
-                .or_else(|_| std::env::var("VICTORY_NO_TEARING"))
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
-            // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
+            // Disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
                 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
@@ -17706,14 +17865,27 @@ impl Host {
                 if known {
                     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
                     let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                    tracing::info!(
+                        "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
+                        if width > mw || height > mh {
+                            " (larger than the monitor: scaled down to show)"
+                        } else {
+                            ""
+                        }
+                    );
                     width > mw || height > mh
                 } else {
                     false
                 }
             };
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
+            PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+            OUTPUT_SIZE.store(
+                u64::from(width) << 32 | u64::from(height),
+                Ordering::Relaxed,
+            );
             TEARING.store(
-                !no_tearing && !oversized && crate::dxgi::tearing_allowed(&factory),
+                !oversized && crate::dxgi::tearing_allowed(&factory),
                 Ordering::Relaxed,
             );
             let buffers = buffers();
@@ -17797,14 +17969,87 @@ impl Host {
             }
             let copy = self.new_list()?;
             copy.close();
+            let tearing_on = TEARING.load(Ordering::Relaxed);
             tracing::info!(
                 width,
                 height,
                 format = format.0,
                 buffers,
-                tearing = TEARING.load(Ordering::Relaxed),
+                tearing = tearing_on,
                 "swap chain: presenting to a window"
             );
+            tracing::info!("{}", crate::dxgi::vsync_status_line(!tearing_on));
+            {
+                static DISPLAY_LOGGED: std::sync::Once = std::sync::Once::new();
+                DISPLAY_LOGGED.call_once(|| {
+                    let tearing_str = if tearing_on {
+                        "on (default)"
+                    } else if crate::dxgi::tearing_env_disabled() {
+                        "off (environment)"
+                    } else if oversized {
+                        "off (forced: larger than monitor)"
+                    } else {
+                        "off (unsupported)"
+                    };
+                    let dm_env = std::env::var("XIAOHU_DISPLAY_MODE")
+                        .ok()
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .filter(|v| !v.is_empty());
+                    let borderless_queued = matches!(
+                        display_mode.as_str(),
+                        "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive"
+                    );
+                    let window_str = if display_mode == "exclusive" {
+                        "borderless [exclusive requested] (environment)"
+                    } else if borderless_queued {
+                        if dm_env.is_some() {
+                            "borderless (environment)"
+                        } else {
+                            "borderless (F1 menu / settings.ini)"
+                        }
+                    } else if dm_env.is_some() {
+                        "windowed (environment)"
+                    } else {
+                        "windowed (default)"
+                    };
+                    let covers_str = if borderless_queued {
+                        let env_on = |name: &str| {
+                            std::env::var(name)
+                                .or_else(|_| match name.strip_prefix("XIAOHU_") {
+                                    Some(rest) => std::env::var(format!("VICTORY_{rest}")),
+                                    None => Err(std::env::VarError::NotPresent),
+                                })
+                                .ok()
+                                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+                        };
+                        let composed = oversized || env_on("XIAOHU_NO_TEARING") || env_on("XIAOHU_BORDERLESS_COMPOSED");
+                        let short = Borderless { exact: env_on("XIAOHU_BORDERLESS_EXACT"), composed, wine: on_wine() }.stays_short();
+                        if short { "no (1px short)" } else { "yes" }
+                    } else {
+                        match window_covers_monitor(hwnd) {
+                            Some(true) => "yes",
+                            Some(false) => "no",
+                            None => "unknown",
+                        }
+                    };
+                    let hdr_str = if crate::hdr::hdr_active() {
+                        "on (environment)"
+                    } else if crate::hdr::hdr_enabled() {
+                        "off (asked; display not in HDR)"
+                    } else {
+                        "off (default)"
+                    };
+                    tracing::info!(
+                        "in effect: display: output={}x{}; tearing={}; window={}; covers_monitor={}; hdr={}",
+                        width,
+                        height,
+                        tearing_str,
+                        window_str,
+                        covers_str,
+                        hdr_str
+                    );
+                });
+            }
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -18242,6 +18487,7 @@ impl Host {
         let kind = (*KIND.get_or_init(|| {
             if !card_mapped_allowed() {
                 tracing::info!(supported = false, "card memory the CPU maps");
+                record_card_mapped("off (XIAOHU_CARD_MAPPED=0)");
                 crate::nvapi::note_status("off or unavailable");
                 return None;
             }
@@ -18256,6 +18502,7 @@ impl Host {
             };
             if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
+                record_card_mapped("GPU_UPLOAD");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
                 Some(Kind::GpuUpload)
             } else if self.is_discrete_nvidia() {
@@ -18269,6 +18516,7 @@ impl Host {
                                 cvv_mib = mib,
                                 "card memory the CPU maps"
                             );
+                            record_card_mapped(&format!("CVV ({mib} MiB)"));
                             crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
                             Some(Kind::Cvv)
                         } else {
@@ -18278,6 +18526,7 @@ impl Host {
                                 cvv_mib = mib,
                                 "card memory the CPU maps (NVAPI CVV is not larger than 256 MiB)"
                             );
+                            record_card_mapped(&format!("off (BAR1 {mib} MiB)"));
                             crate::nvapi::note_status(format!("inactive: BAR1 only {mib} MiB (needs > 256 MiB)"));
                             None
                         }
@@ -18288,17 +18537,20 @@ impl Host {
                             cvv = "not_supported",
                             "card memory the CPU maps (this card and driver do not offer NVAPI CVV: nothing to turn on)"
                         );
+                        record_card_mapped("off (not offered by card/driver)");
                         crate::nvapi::note_status("not offered by this card/driver (nothing to turn on)");
                         None
                     }
                     crate::nvapi::CvvProbe::Unavailable => {
                         tracing::info!(supported = false, "card memory the CPU maps");
+                        record_card_mapped("off");
                         crate::nvapi::note_status("off or unavailable");
                         None
                     }
                 }
             } else {
                 tracing::info!(supported = false, "card memory the CPU maps");
+                record_card_mapped("off");
                 crate::nvapi::note_status("off or unavailable");
                 None
             }
@@ -18902,6 +19154,101 @@ pub fn is_borderless() -> bool {
     BORDERLESS_STATE.load(Ordering::Relaxed)
 }
 
+static CARD_MAPPED_SUMMARY: OnceLock<String> = OnceLock::new();
+
+fn record_card_mapped(summary: &str) {
+    if CARD_MAPPED_SUMMARY.set(summary.to_owned()).is_ok() {
+        tracing::info!("in effect: card_mapped: path={summary}");
+    }
+}
+
+/// Returns the resolved card-mapped memory path (`GPU_UPLOAD`, `CVV (N MiB)`, or `off`),
+/// probing the live host D3D12 device if it is already initialized.
+pub fn card_mapped_path() -> Option<String> {
+    if let Some(s) = CARD_MAPPED_SUMMARY.get() {
+        return Some(s.clone());
+    }
+    if !card_mapped_allowed() {
+        return Some("off (XIAOHU_CARD_MAPPED=0)".to_owned());
+    }
+    let h = HOST.get()?.as_ref()?;
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: plain query into a struct of its size.
+    let asked = unsafe {
+        h.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
+        return Some("GPU_UPLOAD".to_owned());
+    }
+    if h.is_discrete_nvidia() {
+        return Some(match crate::nvapi::probe_cpu_visible_vidmem(&h.device) {
+            crate::nvapi::CvvProbe::Available(total) => {
+                let mib = total >> 20;
+                if crate::nvapi::has_expanded_bar(total) {
+                    format!("CVV ({mib} MiB)")
+                } else {
+                    format!("off (BAR1 {mib} MiB)")
+                }
+            }
+            crate::nvapi::CvvProbe::NotSupported => "off (not offered by card/driver)".to_owned(),
+            crate::nvapi::CvvProbe::Unavailable => "off".to_owned(),
+        });
+    }
+    Some("off".to_owned())
+}
+
+/// Host D3D12 device's DXR ray-tracing tier (e.g. `11` for tier 1.1) if the host device
+/// has already been created.
+pub fn raytracing_tier_current() -> Option<i32> {
+    let h = HOST.get()?.as_ref()?;
+    raytracing_tier(&h.device)
+}
+
+/// Formats a DXR tier integer (`11` -> `"1.1"`).
+pub fn raytracing_tier_text(tier: i32) -> String {
+    tier_text(tier)
+}
+
+/// Current DXGI local video memory budget in MiB if the host device is already initialized.
+pub fn dxgi_budget_mb() -> Option<u64> {
+    let h = HOST.get()?.as_ref()?;
+    h.video_memory().map(|v| v[0] >> 20)
+}
+
+/// Whether `hwnd`'s window rectangle covers the full monitor it sits on (in physical pixels).
+fn window_covers_monitor(hwnd: HWND) -> Option<bool> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    const PER_MONITOR: isize = -4;
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut wr = RECT::default();
+    // SAFETY: plain queries on our window handle and stack structs.
+    let ok = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let m_ok = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        let r_ok = GetWindowRect(hwnd, &mut wr).is_ok();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        m_ok && r_ok
+    };
+    if !ok {
+        return None;
+    }
+    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0);
+    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0);
+    let ww = (wr.right - wr.left).max(0);
+    let wh = (wr.bottom - wr.top).max(0);
+    Some(mw > 0 && mh > 0 && ww >= mw && wh >= mh)
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
@@ -19324,7 +19671,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            crate::dxgi::WINDOW_TITLE_WIDE,
+            crate::dxgi::window_title_wide(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

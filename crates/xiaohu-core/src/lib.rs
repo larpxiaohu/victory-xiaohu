@@ -13,10 +13,14 @@ pub mod pad;
 pub mod pipeline_in_flight;
 pub mod policy;
 pub mod switch;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_home;
 pub mod threads;
+pub mod version;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
+pub use version::VERSION;
 
 /// Native ultrawide output selected and verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();

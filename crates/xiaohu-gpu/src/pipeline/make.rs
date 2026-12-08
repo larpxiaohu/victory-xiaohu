@@ -3462,13 +3462,30 @@ fn progress() {
                     super::blobs::set_preload_priority(false);
                     super::blobs::commit_driver_stamp();
                     maybe_start_tier2_trickle();
+                    let loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed);
+                    let skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+                    let created_without_blob = super::blobs::MADE.load(Ordering::Relaxed);
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
-                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
-                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        loaded_with_blob,
+                        skipped_with_blob,
+                        created_without_blob,
                         "pipelines: every queued one is made, the title gets its input"
+                    );
+                    let cold = if loaded_with_blob == 0 && skipped_with_blob == 0 && created_without_blob > 0 {
+                        "yes"
+                    } else if created_without_blob > (loaded_with_blob + skipped_with_blob) && created_without_blob >= 50 {
+                        "yes"
+                    } else {
+                        "no"
+                    };
+                    tracing::info!(
+                        "in effect: shaders_ready: cached={}; made={}; skipped={}; cold={}",
+                        loaded_with_blob,
+                        created_without_blob,
+                        skipped_with_blob,
+                        cold
                     );
                     if quad_prewarm() {
                         tracing::info!(

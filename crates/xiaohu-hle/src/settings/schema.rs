@@ -22,7 +22,7 @@ struct PageSpec {
     label_key: &'static str,
     label_fallback: &'static str,
     about_key: &'static str,
-    about_fallback: &'static str,
+    about_fallback: String,
 }
 
 struct SectionSpec {
@@ -265,10 +265,14 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             "2 levels down" => push_unique_str(&mut aliases, "2"),
             _ => {}
         },
-        "first_person" | "nvapi_cvv" | "antilag2" => match choice_text {
+        "first_person" | "nvapi_cvv" | "antilag2" | "vsync" => match choice_text {
             "off" => {
                 for a in ["0", "false", "no"] {
                     push_unique_str(&mut aliases, a);
+                }
+                if def.key == "vsync" {
+                    push_unique_str(&mut aliases, "");
+                    push_unique_str(&mut aliases, "default");
                 }
             }
             "on" => {
@@ -328,7 +332,7 @@ fn build_opt_spec(
         None => "Default".to_owned(),
     };
 
-    let is_toggle_opt = def.key == "antilag2";
+    let is_toggle_opt = matches!(def.key, "antilag2" | "vsync");
     let mut values = Vec::with_capacity(def.choices.len() + usize::from(!is_toggle_opt));
     if !is_toggle_opt {
         values.push(ValueSpec {
@@ -395,6 +399,17 @@ fn build_opt_spec(
                 }],
                 _ => Vec::new(),
             }
+        } else if def.key == "vsync" && choice.text == "on" {
+            vec![
+                MatchRule {
+                    key: "XIAOHU_TEARING",
+                    values: vec!["0", "off", "false", "no"],
+                },
+                MatchRule {
+                    key: "VICTORY_TEARING",
+                    values: vec!["0", "off", "false", "no"],
+                },
+            ]
         } else {
             Vec::new()
         };
@@ -532,21 +547,24 @@ fn build_schema() -> MenuSchema {
             label_key: "menu.page.xiaohu",
             label_fallback: "Xiaohu",
             about_key: "menu.page_about.xiaohu",
-            about_fallback: "Xiaohu v3.0 — Upscaling, Frame Gen, Overlays, DualSense & Saves.",
+            about_fallback: format!(
+                "{} — Upscaling, Frame Gen, Overlays, DualSense & Saves.",
+                xiaohu_core::version::brand()
+            ),
         },
         PageSpec {
             id: "picture",
             label_key: "menu.page.picture",
             label_fallback: "Picture",
             about_key: "menu.page_about.picture",
-            about_fallback: "Read in the title's code.",
+            about_fallback: "Read in the title's code.".to_owned(),
         },
         PageSpec {
             id: "untested",
             label_key: "menu.page.untested",
             label_fallback: "Untested",
             about_key: "menu.page_about.untested",
-            about_fallback: "Read by the title; their effect on this host is not known.",
+            about_fallback: "Read by the title; their effect on this host is not known.".to_owned(),
         },
     ];
 
@@ -657,7 +675,7 @@ pub fn menu_schema_json() -> String {
     out.push_str("{\n");
     out.push_str("  \"version\": 1,\n");
     out.push_str("  \"header\": ");
-    push_json_str(&mut out, victory_txt::HEADER);
+    push_json_str(&mut out, victory_txt::header());
     out.push_str(",\n");
 
     // pages
@@ -672,7 +690,7 @@ pub fn menu_schema_json() -> String {
         out.push_str(", \"about_key\": ");
         push_json_str(&mut out, p.about_key);
         out.push_str(", \"about_fallback\": ");
-        push_json_str(&mut out, p.about_fallback);
+        push_json_str(&mut out, &p.about_fallback);
         out.push('}');
         if i + 1 < schema.pages.len() {
             out.push(',');
@@ -840,7 +858,7 @@ mod tests {
 
     fn test_state() -> State {
         State {
-            path: PathBuf::from("settings.ini"),
+            path: PathBuf::new(),
             file: File::parse(""),
             opts: SETTINGS
                 .iter()
@@ -848,9 +866,11 @@ mod tests {
                     def,
                     wanted: None,
                     running: None,
+                    running_env: None,
                     queued: None,
                     title: None,
                     env: None,
+                    source: super::super::Source::Default,
                 })
                 .collect(),
             extras: EXTRAS
@@ -860,8 +880,10 @@ mod tests {
                     wanted: def.default_idx,
                     running: def.default_idx,
                     env_fixed: None,
+                    source: super::super::Source::Default,
                 })
                 .collect(),
+            unknown_keys: Vec::new(),
             menu: Menu::default(),
             manager: None,
             live: true,
@@ -926,6 +948,29 @@ mod tests {
                 "SETTINGS key {k} missing from managed_keys"
             );
         }
+
+        // V-Sync must export as a toggle (default off, restart_needed=true) with XIAOHU_TEARING=0 fallback match.
+        let vsync = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "vsync" && s.page == "xiaohu")
+            .expect("vsync in xiaohu page schema");
+        assert_eq!(vsync.kind, "toggle");
+        assert_eq!(vsync.default_id, "off");
+        assert!(vsync.restart_needed);
+        assert_eq!(vsync.key, "XIAOHU_VSYNC");
+        assert_eq!(vsync.section.as_deref(), Some("display"));
+        let on_val = vsync
+            .values
+            .iter()
+            .find(|v| v.id == "on")
+            .expect("vsync on value");
+        assert!(
+            on_val
+                .match_when
+                .iter()
+                .any(|m| m.key == "XIAOHU_TEARING" && m.values.contains(&"0"))
+        );
     }
 
     #[test]

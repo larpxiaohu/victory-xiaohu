@@ -401,10 +401,14 @@ pub(crate) fn say(why: &str) {
     // Into a file of its own first (`stalls.log` in `XIAOHU_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
-    if let Some(dir) = std::env::var_os("XIAOHU_DATA_DIR") {
+    #[cfg(test)]
+    let stall_dir = xiaohu_core::test_home::current().map(|h| h.join("data"));
+    #[cfg(not(test))]
+    let stall_dir = std::env::var_os("XIAOHU_DATA_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = stall_dir {
         use std::io::Write;
         if let Ok(mut file) =
-            std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
+            std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stalls.log"))
         {
             let _ = writeln!(file, "{head}");
             for line in lines.iter().chain(&queues) {

@@ -1,4 +1,4 @@
-# Xiaohu v3.0 pre-flight CPU check (before victory.exe / victory.exe starts): does this processor have AVX2?
+# Xiaohu pre-flight CPU check (before victory.exe starts): does this processor have AVX2?
 # Release builds target x86-64-v3 (Intel Haswell 2013+ / AMD Ryzen; AVX2, BMI1/2, FMA, F16C, LZCNT, POPCNT, MOVBE),
 # so on an older CPU the engine would stop at its first instruction before its own check could say why.
 # Exit 3: no AVX2 (the message is printed; the launcher does not start the exe). Exit 0: AVX2 there, the check
@@ -26,7 +26,17 @@ try {
 }
 catch { $has = $null }
 if ($has -eq $false) {
-    Write-Host 'Xiaohu v3.0 requires a 64-bit processor with AVX2 / x86-64-v3 support (Intel Haswell 2013+ or AMD Ryzen/Zen; some budget models lack AVX2). This PC''s processor does not have AVX2, so Xiaohu v3.0 cannot start.'
+    $brand = 'Xiaohu'
+    try {
+        $vf = Join-Path (Split-Path $PSScriptRoot -Parent) 'VERSION'
+        if (Test-Path -LiteralPath $vf -PathType Leaf) {
+            foreach ($line in [IO.File]::ReadAllLines($vf)) {
+                $t = "$line".Trim()
+                if ($t) { $brand = "Xiaohu v$t"; break }
+            }
+        }
+    } catch { }
+    Write-Host "$brand requires a 64-bit processor with AVX2 / x86-64-v3 support (Intel Haswell 2013+ or AMD Ryzen/Zen; some budget models lack AVX2). This PC's processor does not have AVX2, so $brand cannot start."
     exit 3
 }
 exit 0

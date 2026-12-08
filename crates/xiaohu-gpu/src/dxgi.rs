@@ -2,7 +2,7 @@
 //! the device by interface query. Tables follow the PC interfaces' order
 //! (IUnknown, the object methods, then each interface's methods).
 //!
-//! Also provides host-side DXGI helpers for Xiaohu v3.0:
+//! Also provides host-side DXGI helpers for Xiaohu:
 //! - Atomic dual-GPU laptop discrete GPU selection (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`,
 //!   partitioning discrete GPUs over hybrid iGPUs, honoring `VICTORY_ADAPTER` / `XIAOHU_ADAPTER`).
 //! - 8 GB / 10 GB VRAM adapter tier detection (`VramTier`).
@@ -13,14 +13,15 @@
 //! - Real foreground-window / focus-pause tracking (`focus`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
     DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
-    IDXGIAdapter1, IDXGIFactory1, IDXGIFactory2, IDXGIFactory5, IDXGIFactory6, IDXGISwapChain3,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, IDXGIAdapter1, IDXGIFactory1,
+    IDXGIFactory2, IDXGIFactory5, IDXGIFactory6, IDXGISwapChain3,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -358,15 +359,29 @@ static OUTPUT_FUNCTIONS: Table<32> = {
 // Present-loss recovery, tearing control, and foreground-focus tracking.
 // ============================================================================
 
-/// Default Xiaohu window title (UTF-8 and UTF-16).
-pub const WINDOW_TITLE: &str = "Xiaohu";
-pub const WINDOW_TITLE_WIDE: PCWSTR = w!("Xiaohu");
+/// Win32 window class name for the Xiaohu host window.
 pub const WINDOW_CLASS_WIDE: PCWSTR = w!("Xiaohu");
 
-/// Formats the window caption cleanly branded as **Xiaohu**.
+/// Default Xiaohu window title (UTF-8), derived from `xiaohu_core::VERSION`.
+pub fn window_title() -> &'static str {
+    xiaohu_core::version::brand()
+}
+
+/// Default Xiaohu window title (null-terminated UTF-16), derived from `xiaohu_core::VERSION`.
+pub fn window_title_wide() -> PCWSTR {
+    static WIDE: OnceLock<Vec<u16>> = OnceLock::new();
+    let buf = WIDE.get_or_init(|| {
+        let mut wide: Vec<u16> = window_title().encode_utf16().collect();
+        wide.push(0);
+        wide
+    });
+    PCWSTR(buf.as_ptr())
+}
+
+/// Formats the window caption cleanly branded with the Xiaohu version.
 ///
-/// Replaces any empty or legacy `"xiaohu"` base title with `"Xiaohu"` so the
-/// game window always presents clean Xiaohu branding.
+/// Replaces any empty or bare `"xiaohu"` base title with [`window_title()`] so
+/// the game window always presents clean Xiaohu branding.
 pub fn format_window_caption(
     base_title: &str,
     fps: f64,
@@ -376,8 +391,9 @@ pub fn format_window_caption(
     fg_why: Option<&str>,
 ) -> String {
     let base = base_title.trim();
+    let brand = window_title();
     let prefix = if base.is_empty() || base.eq_ignore_ascii_case("xiaohu") {
-        WINDOW_TITLE
+        brand
     } else {
         base
     };
@@ -385,10 +401,10 @@ pub fn format_window_caption(
         Some(shown) => {
             let why = fg_why.unwrap_or("");
             format!(
-                "{prefix} | Xiaohu {fps:.0} fps (shown {shown:.0} fps{why}) {ms:.1} ms/frame {draws:.0} draws/frame"
+                "{prefix} | {brand} {fps:.0} fps (shown {shown:.0} fps{why}) {ms:.1} ms/frame {draws:.0} draws/frame"
             )
         }
-        None => format!("{prefix} | Xiaohu {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+        None => format!("{prefix} | {brand} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
     }
 }
 
@@ -956,18 +972,116 @@ pub const fn classify_present_result(
     }
 }
 
-/// Whether tearing was explicitly disabled via `VICTORY_TEARING=0` or `XIAOHU_TEARING=0`.
+/// Menu / `settings.ini` V-Sync request (`0` = default/unset, `1` = off, `2` = on).
+static ASKED_VSYNC: AtomicU8 = AtomicU8::new(0);
+
+/// Records the `vsync` choice loaded from `settings.ini` / F1 menu at startup.
+/// `None` leaves the default (Off, tearing allowed); `Some(true)` enables V-Sync
+/// (no tearing); `Some(false)` explicitly keeps V-Sync off.
+pub fn ask_vsync(vsync: Option<bool>) {
+    let raw = match vsync {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    ASKED_VSYNC.store(raw, Ordering::Relaxed);
+}
+
+/// Returns the `vsync` choice recorded by [`ask_vsync`].
+pub fn asked_vsync() -> Option<bool> {
+    match ASKED_VSYNC.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Parses an on/off boolean flag (`1`/`on`/`true`/`yes` -> `Some(true)`,
+/// `0`/`off`/`false`/`no` -> `Some(false)`).
+pub fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolves whether V-Sync (no tearing) is requested from all configuration
+/// sources, highest precedence first:
+/// 1. `XIAOHU_VSYNC` (`1`/`on` = V-Sync on, `0`/`off` = V-Sync off)
+/// 2. `VICTORY_VSYNC` (alias of `XIAOHU_VSYNC`)
+/// 3. `XIAOHU_TEARING` (`0`/`off` = V-Sync on, `1`/`on` = V-Sync off)
+/// 4. `VICTORY_TEARING` (alias of `XIAOHU_TEARING`)
+/// 5. `XIAOHU_NO_TEARING` (`1`/`on` = V-Sync on)
+/// 6. `VICTORY_NO_TEARING` (alias of `XIAOHU_NO_TEARING`)
+/// 7. F1 menu / `settings.ini` choice (`vsync = on | off`)
+/// 8. Default: `false` (V-Sync off; tearing allowed when supported)
+pub fn resolve_vsync_choice(
+    xiaohu_vsync: Option<&str>,
+    victory_vsync: Option<&str>,
+    xiaohu_tearing: Option<&str>,
+    victory_tearing: Option<&str>,
+    xiaohu_no_tearing: Option<&str>,
+    victory_no_tearing: Option<&str>,
+    settings_vsync: Option<bool>,
+) -> bool {
+    if let Some(v) = xiaohu_vsync.and_then(parse_bool_flag) {
+        return v;
+    }
+    if let Some(v) = victory_vsync.and_then(parse_bool_flag) {
+        return v;
+    }
+    if let Some(tearing) = xiaohu_tearing.and_then(parse_bool_flag) {
+        return !tearing;
+    }
+    if let Some(tearing) = victory_tearing.and_then(parse_bool_flag) {
+        return !tearing;
+    }
+    if xiaohu_no_tearing.and_then(parse_bool_flag) == Some(true)
+        || victory_no_tearing.and_then(parse_bool_flag) == Some(true)
+    {
+        return true;
+    }
+    settings_vsync.unwrap_or(false)
+}
+
+/// Whether V-Sync (no tearing) is requested via environment variables or `settings.ini`.
+pub fn vsync_requested() -> bool {
+    let env_opt = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    };
+    let xv = env_opt("XIAOHU_VSYNC");
+    let vv = env_opt("VICTORY_VSYNC");
+    let xt = env_opt("XIAOHU_TEARING");
+    let vt = env_opt("VICTORY_TEARING");
+    let xnt = env_opt("XIAOHU_NO_TEARING");
+    let vnt = env_opt("VICTORY_NO_TEARING");
+    resolve_vsync_choice(
+        xv.as_deref(),
+        vv.as_deref(),
+        xt.as_deref(),
+        vt.as_deref(),
+        xnt.as_deref(),
+        vnt.as_deref(),
+        asked_vsync(),
+    )
+}
+
+/// Start-line description of the active V-Sync / tearing mode.
+pub const fn vsync_status_line(vsync_on: bool) -> &'static str {
+    if vsync_on {
+        "V-Sync: on (frames shown at the next refresh)"
+    } else {
+        "V-Sync: off (frames shown at once; tearing possible on a fixed-refresh screen)"
+    }
+}
+
+/// Whether tearing was disabled via V-Sync / tearing configuration (`XIAOHU_VSYNC=1`,
+/// `XIAOHU_TEARING=0`, `VICTORY_TEARING=0`, `XIAOHU_NO_TEARING=1`, or `settings.ini`).
 pub fn tearing_env_disabled() -> bool {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    *DISABLED.get_or_init(|| {
-        let off = std::env::var("VICTORY_TEARING")
-            .or_else(|_| std::env::var("XIAOHU_TEARING"))
-            .is_ok_and(|v| v.trim() == "0");
-        if off {
-            tracing::info!("swap chain: tearing disabled via VICTORY_TEARING=0 / XIAOHU_TEARING=0");
-        }
-        off
-    })
+    vsync_requested()
 }
 
 /// Whether a previous tearing present was refused by DXGI.
@@ -981,9 +1095,9 @@ pub fn mark_tearing_refused() {
 }
 
 /// Queries whether the swap chain should enable `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`,
-/// honoring `VICTORY_TEARING=0` / `XIAOHU_TEARING=0` and `IDXGIFactory5::CheckFeatureSupport`.
+/// honoring `XIAOHU_VSYNC` / `XIAOHU_TEARING` / `settings.ini` and `IDXGIFactory5::CheckFeatureSupport`.
 pub fn tearing_allowed(factory: &IDXGIFactory2) -> bool {
-    if tearing_env_disabled() || present_tearing_refused() {
+    if vsync_requested() || present_tearing_refused() {
         return false;
     }
     let Ok(factory5) = factory.cast::<IDXGIFactory5>() else {
@@ -1001,18 +1115,35 @@ pub fn tearing_allowed(factory: &IDXGIFactory2) -> bool {
     let ok = asked.is_ok() && allowed.as_bool();
     tracing::info!(
         tearing = ok,
-        "swap chain: frames shown as soon as presented (VICTORY_TEARING=0 / XIAOHU_TEARING=0: at the next refresh)"
+        "swap chain: frames shown as soon as presented (XIAOHU_VSYNC=1 or XIAOHU_TEARING=0: at the next refresh)"
     );
     ok
 }
 
-/// Effective `DXGI_PRESENT` flags at sync interval 0, accounting for tearing refusal.
-pub fn effective_present_flags(tearing_enabled: bool) -> DXGI_PRESENT {
-    if tearing_enabled && !present_tearing_refused() {
+/// Effective `DXGI_SWAP_CHAIN_FLAG` for swap-chain creation and `ResizeBuffers`.
+pub const fn effective_swap_chain_flags(tearing_enabled: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing_enabled {
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    }
+}
+
+/// Pure helper computing effective `DXGI_PRESENT` flags at sync interval 0.
+pub const fn effective_present_flags_with_refused(
+    tearing_enabled: bool,
+    tearing_refused: bool,
+) -> DXGI_PRESENT {
+    if tearing_enabled && !tearing_refused {
         DXGI_PRESENT_ALLOW_TEARING
     } else {
         DXGI_PRESENT(0)
     }
+}
+
+/// Effective `DXGI_PRESENT` flags at sync interval 0, accounting for tearing refusal.
+pub fn effective_present_flags(tearing_enabled: bool) -> DXGI_PRESENT {
+    effective_present_flags_with_refused(tearing_enabled, present_tearing_refused())
 }
 
 /// Classifies and logs an `IDXGISwapChain::Present` result without aborting.
@@ -1439,9 +1570,15 @@ mod tests {
 
     #[test]
     fn window_caption_brands_xiaohu() {
-        assert!(format_window_caption("", 60.0, 16.7, 1200.0, None, None).starts_with("Xiaohu | Xiaohu "));
-        assert!(format_window_caption("xiaohu", 60.0, 16.7, 1200.0, None, None).starts_with("Xiaohu | Xiaohu "));
-        let with_fg = format_window_caption("Xiaohu", 45.0, 22.2, 1500.0, Some(90.0), Some(" (focus paused)"));
+        let brand = format!("Xiaohu v{}", xiaohu_core::VERSION);
+        assert_eq!(window_title(), brand);
+        let wide = unsafe { window_title_wide().to_string().expect("valid UTF-16 title") };
+        assert_eq!(wide, brand);
+        let expected_prefix = format!("{brand} | {brand} ");
+        assert!(format_window_caption("", 60.0, 16.7, 1200.0, None, None).starts_with(&expected_prefix));
+        assert!(format_window_caption("xiaohu", 60.0, 16.7, 1200.0, None, None).starts_with(&expected_prefix));
+        let with_fg = format_window_caption("Title", 45.0, 22.2, 1500.0, Some(90.0), Some(" (focus paused)"));
+        assert!(with_fg.starts_with(&format!("Title | {brand} ")));
         assert!(with_fg.contains("shown 90 fps (focus paused)"));
     }
 
@@ -1468,5 +1605,66 @@ mod tests {
         assert!(!focus::paused_out_of_focus(true, 40, 40));
         assert!(!focus::paused_out_of_focus(false, 40, 80));
         assert_eq!(focus::file_name(r"C:\Dir\other.exe"), "other.exe");
+    }
+
+    #[test]
+    fn vsync_precedence_env_over_tearing_over_settings_over_default() {
+        // Default: V-Sync off (tearing allowed).
+        assert!(!resolve_vsync_choice(None, None, None, None, None, None, None));
+
+        // Menu / settings.ini alone.
+        assert!(resolve_vsync_choice(None, None, None, None, None, None, Some(true)));
+        assert!(!resolve_vsync_choice(None, None, None, None, None, None, Some(false)));
+
+        // Legacy XIAOHU_NO_TEARING / VICTORY_NO_TEARING wins over settings.ini off.
+        assert!(resolve_vsync_choice(None, None, None, None, Some("1"), None, Some(false)));
+        assert!(resolve_vsync_choice(None, None, None, None, None, Some("on"), Some(false)));
+        // XIAOHU_NO_TEARING=0 falls through to settings.ini.
+        assert!(resolve_vsync_choice(None, None, None, None, Some("0"), None, Some(true)));
+
+        // XIAOHU_TEARING / VICTORY_TEARING wins over settings.ini and NO_TEARING.
+        assert!(resolve_vsync_choice(None, None, Some("0"), None, None, None, Some(false)));
+        assert!(!resolve_vsync_choice(None, None, Some("1"), None, Some("1"), None, Some(true)));
+        assert!(resolve_vsync_choice(None, None, None, Some("0"), None, None, Some(false)));
+        // XIAOHU_TEARING wins over VICTORY_TEARING.
+        assert!(!resolve_vsync_choice(None, None, Some("1"), Some("0"), None, None, Some(true)));
+        assert!(resolve_vsync_choice(None, None, Some("0"), Some("1"), None, None, Some(false)));
+
+        // XIAOHU_VSYNC / VICTORY_VSYNC wins over XIAOHU_TEARING, NO_TEARING, and settings.ini.
+        assert!(resolve_vsync_choice(Some("1"), None, Some("1"), Some("1"), None, None, Some(false)));
+        assert!(!resolve_vsync_choice(Some("0"), None, Some("0"), Some("0"), Some("1"), None, Some(true)));
+        assert!(resolve_vsync_choice(Some("on"), Some("0"), Some("1"), None, None, None, Some(false)));
+        assert!(!resolve_vsync_choice(Some("off"), Some("1"), Some("0"), None, None, None, Some(true)));
+        assert!(resolve_vsync_choice(None, Some("1"), Some("1"), None, None, None, Some(false)));
+        assert!(!resolve_vsync_choice(None, Some("0"), Some("0"), None, None, None, Some(true)));
+
+        // Unrecognized XIAOHU_VSYNC falls through cleanly to lower-precedence sources.
+        assert!(resolve_vsync_choice(Some("maybe"), None, Some("0"), None, None, None, Some(false)));
+        assert!(resolve_vsync_choice(Some("invalid"), None, None, None, None, None, Some(true)));
+    }
+
+    #[test]
+    fn effective_flags_and_status_line_match_each_vsync_case() {
+        // Tearing allowed (V-Sync off), not refused: both swap chain and Present carry ALLOW_TEARING.
+        assert_eq!(effective_swap_chain_flags(true), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        assert_eq!(effective_present_flags_with_refused(true, false), DXGI_PRESENT_ALLOW_TEARING);
+
+        // Tearing allowed on swap chain, but DXGI refused tearing at Present: Present falls back to 0.
+        assert_eq!(effective_present_flags_with_refused(true, true), DXGI_PRESENT(0));
+
+        // V-Sync on (tearing not allowed): both swap chain and Present flags are 0.
+        assert_eq!(effective_swap_chain_flags(false), DXGI_SWAP_CHAIN_FLAG(0));
+        assert_eq!(effective_present_flags_with_refused(false, false), DXGI_PRESENT(0));
+        assert_eq!(effective_present_flags_with_refused(false, true), DXGI_PRESENT(0));
+
+        // Exact startup log lines.
+        assert_eq!(
+            vsync_status_line(true),
+            "V-Sync: on (frames shown at the next refresh)"
+        );
+        assert_eq!(
+            vsync_status_line(false),
+            "V-Sync: off (frames shown at once; tearing possible on a fixed-refresh screen)"
+        );
     }
 }

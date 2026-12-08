@@ -303,14 +303,21 @@ fn controls_path(
 /// Resolves `%LOCALAPPDATA%\victory\controls.txt` (or `VICTORY_CONTROLS_FILE` /
 /// `VICTORY_HOME\controls.txt`), creating and seeding it with defaults on first use.
 pub fn file() -> io::Result<PathBuf> {
-    let controls_file = std::env::var_os("VICTORY_CONTROLS_FILE")
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var_os("XIAOHU_CONTROLS_FILE").filter(|s| !s.is_empty()));
-    let home = std::env::var_os("VICTORY_HOME")
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var_os("XIAOHU_HOME").filter(|s| !s.is_empty()));
-    let path = controls_path(controls_file, home, std::env::var_os("LOCALAPPDATA"))?;
-    ensure_file(path)
+    #[cfg(test)]
+    {
+        ensure_file(xiaohu_core::test_home::require("controls.txt").join("controls.txt"))
+    }
+    #[cfg(not(test))]
+    {
+        let controls_file = std::env::var_os("VICTORY_CONTROLS_FILE")
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var_os("XIAOHU_CONTROLS_FILE").filter(|s| !s.is_empty()));
+        let home = std::env::var_os("VICTORY_HOME")
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var_os("XIAOHU_HOME").filter(|s| !s.is_empty()));
+        let path = controls_path(controls_file, home, std::env::var_os("LOCALAPPDATA"))?;
+        ensure_file(path)
+    }
 }
 
 fn ensure_file(path: PathBuf) -> io::Result<PathBuf> {

@@ -64,6 +64,138 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
+/// Summarises connected gamepads by kind (`Xbox`, `DualSense`, `DualShock 4`, `other`)
+/// without opening HID handles or touching DualSense output reports. Returns `"none"`
+/// when no gamepad is connected.
+#[cfg(windows)]
+pub fn connected_pads_summary() -> String {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
+        RIDI_DEVICEINFO, RIDI_DEVICENAME, RIM_TYPEHID,
+    };
+
+    let mut xbox: u32 = 0;
+    for slot in 0..4u32 {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: room for the state.
+        if unsafe { XInputGetState(slot, &mut state) == 0 } {
+            xbox += 1;
+        }
+    }
+
+    let mut dualsense: u32 = 0;
+    let mut dualshock4: u32 = 0;
+    let mut other: u32 = 0;
+    let mut count: u32 = 0;
+    let elem_size = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+    // SAFETY: standard two-call Raw Input enumeration; never opens device handles.
+    let rc = unsafe { GetRawInputDeviceList(std::ptr::null_mut(), &mut count, elem_size) };
+    if rc != u32::MAX && count > 0 {
+        let mut list = vec![
+            RAWINPUTDEVICELIST {
+                hDevice: std::ptr::null_mut(),
+                dwType: 0,
+            };
+            count as usize
+        ];
+        let got = unsafe { GetRawInputDeviceList(list.as_mut_ptr(), &mut count, elem_size) };
+        if got != u32::MAX {
+            for dev in list.iter().take(got as usize) {
+                if dev.dwType != RIM_TYPEHID {
+                    continue;
+                }
+                let mut info: RID_DEVICE_INFO = unsafe { std::mem::zeroed() };
+                info.cbSize = std::mem::size_of::<RID_DEVICE_INFO>() as u32;
+                let mut sz = info.cbSize;
+                let ok = unsafe {
+                    GetRawInputDeviceInfoW(
+                        dev.hDevice,
+                        RIDI_DEVICEINFO,
+                        (&raw mut info).cast(),
+                        &mut sz,
+                    )
+                };
+                if ok == u32::MAX {
+                    continue;
+                }
+                // SAFETY: `dwType == RIM_TYPEHID` guarantees the `hid` union variant.
+                let hid = unsafe { info.Anonymous.hid };
+                // Generic Desktop (0x01): Joystick (0x04) or Gamepad (0x05).
+                if hid.usUsagePage != 0x01 || !matches!(hid.usUsage, 0x04 | 0x05) {
+                    continue;
+                }
+                let vid = hid.dwVendorId as u16;
+                let pid = hid.dwProductId as u16;
+                match (vid, pid) {
+                    (0x054C, 0x0CE6 | 0x0DF2) => dualsense += 1,
+                    (0x054C, 0x05C4 | 0x09CC | 0x0BA0) => dualshock4 += 1,
+                    _ => {
+                        // Exclude XInput HID interfaces (`IG_`) already counted via XInputGetState.
+                        let mut name_len: u32 = 0;
+                        let nrc = unsafe {
+                            GetRawInputDeviceInfoW(
+                                dev.hDevice,
+                                RIDI_DEVICENAME,
+                                std::ptr::null_mut(),
+                                &mut name_len,
+                            )
+                        };
+                        let is_xinput = if nrc != u32::MAX && name_len > 0 && name_len < 1024 {
+                            let mut buf = vec![0u16; name_len as usize];
+                            let got_n = unsafe {
+                                GetRawInputDeviceInfoW(
+                                    dev.hDevice,
+                                    RIDI_DEVICENAME,
+                                    buf.as_mut_ptr().cast(),
+                                    &mut name_len,
+                                )
+                            };
+                            got_n != u32::MAX
+                                && String::from_utf16_lossy(&buf)
+                                    .to_ascii_uppercase()
+                                    .contains("IG_")
+                        } else {
+                            false
+                        };
+                        if !is_xinput {
+                            other += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    format_pad_counts(xbox, dualsense, dualshock4, other)
+}
+
+#[cfg(not(windows))]
+pub fn connected_pads_summary() -> String {
+    "none".to_owned()
+}
+
+fn format_pad_counts(xbox: u32, dualsense: u32, dualshock4: u32, other: u32) -> String {
+    let mut parts = Vec::new();
+    for (name, n) in [
+        ("Xbox", xbox),
+        ("DualSense", dualsense),
+        ("DualShock 4", dualshock4),
+        ("other", other),
+    ] {
+        match n {
+            0 => {}
+            1 => parts.push(name.to_owned()),
+            k => parts.push(format!("{name} x{k}")),
+        }
+    }
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// Installs the DualSense adaptive-trigger hook when `VICTORY_DUALSENSE_TRIGGERS`
 /// (`VICTORY_DS5_TRIGGERS` / `XIAOHU_DS_TRIGGERS`) is enabled, plus a console
 /// control handler so Ctrl+C / console close releases active triggers cleanly.

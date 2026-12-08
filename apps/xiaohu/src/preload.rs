@@ -44,12 +44,19 @@ pub enum DiskSpaceAdvice {
 /// Resolves the cache root directory (`XIAOHU_CACHE_DIR` / `VICTORY_CACHE_DIR`
 /// / `Config::load().cache_dir`).
 fn resolve_cache_dir() -> Result<PathBuf> {
-    for var in ["XIAOHU_CACHE_DIR", "VICTORY_CACHE_DIR"] {
-        if let Some(v) = std::env::var_os(var).filter(|s| !s.is_empty()) {
-            return Ok(PathBuf::from(v));
-        }
+    #[cfg(test)]
+    {
+        Ok(xiaohu_core::test_home::require("cache-v3").join("cache-v3"))
     }
-    Ok(xiaohu_core::Config::load()?.cache_dir)
+    #[cfg(not(test))]
+    {
+        for var in ["XIAOHU_CACHE_DIR", "VICTORY_CACHE_DIR"] {
+            if let Some(v) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+                return Ok(PathBuf::from(v));
+            }
+        }
+        Ok(xiaohu_core::Config::load()?.cache_dir)
+    }
 }
 
 /// Parses `XIAOHU_*` / `VICTORY_*` key-value lines from a settings file.
@@ -605,7 +612,8 @@ pub fn run(
             listed_file.display()
         );
         println!(
-            "Launch the game once to the main menu so Xiaohu v3.0 can record the title's pipelines, then Preload Shaders can warm or rebuild them anytime."
+            "Launch the game once to the main menu so {} can record the title's pipelines, then Preload Shaders can warm or rebuild them anytime.",
+            xiaohu_core::version::brand()
         );
         return Ok(PreloadOutcome::Completed);
     }
@@ -697,7 +705,7 @@ pub fn export_common(caches: Vec<PathBuf>, includes: Vec<PathBuf>, out: &Path) -
 
 /// Runs `xiaohu shader-key`: prints the deterministic 64-hex BLAKE3 fingerprint
 /// of the shader translator sources, version, and normalized shader switches.
-/// With `--probe-cache`, also reports v3.0 cache state, driver stamp, and disk headroom.
+/// With `--probe-cache`, also reports v3 cache state, driver stamp, and disk headroom.
 pub fn shader_key(settings_file: Option<&Path>, probe_cache: bool) -> Result<()> {
     let hash = compute_shader_key(settings_file);
     println!("{hash}");

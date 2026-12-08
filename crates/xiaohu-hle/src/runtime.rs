@@ -112,8 +112,11 @@ impl Title {
     }
 
     /// The layer's settings file for the title (`crate::settings`): beside
-    /// the saves.
+    /// the saves, unless `XIAOHU_SETTINGS_INI` overrides its path.
     pub fn settings_file(&self) -> PathBuf {
+        if let Some(p) = std::env::var_os("XIAOHU_SETTINGS_INI").filter(|v| !v.is_empty()) {
+            return PathBuf::from(p);
+        }
         self.storage.with_file_name("settings.ini")
     }
 }

@@ -1,4 +1,4 @@
-//! `xiaohu`: the Xiaohu v3.0 command-line front end.
+//! `xiaohu`: the Xiaohu command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache/data/logs directories (outside the repository).
@@ -10,6 +10,7 @@ mod copyback;
 mod heap_events;
 mod hooks;
 mod host_name;
+mod in_effect;
 mod inspect;
 mod mips;
 mod mods;
@@ -42,11 +43,18 @@ static HEAP: xiaohu_gpu::Counting<std::alloc::System> = xiaohu_gpu::Counting(std
 /// Default Xbox Series title executable name searched by `xiaohu play`.
 const DEFAULT_GAME_EXE: &str = "game_scarlett_master.exe";
 
+fn cli_about() -> String {
+    format!(
+        "{} — Run an Xbox Series title natively on Windows",
+        xiaohu_core::version::brand()
+    )
+}
+
 #[derive(Parser)]
 #[command(
     name = "xiaohu",
-    version = "3.0.0",
-    about = "Xiaohu v3.0 — Run an Xbox Series title natively on Windows"
+    version = xiaohu_core::VERSION,
+    about = cli_about()
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
@@ -153,13 +161,13 @@ enum Command {
         #[arg(long = "out", value_name = "FILE")]
         out: PathBuf,
     },
-    /// Print the deterministic 64-hex shader cache key (and optional v3.0 cache probe)
+    /// Print the deterministic 64-hex shader cache key (and optional v3 cache probe)
     /// for the launcher's Preload Shaders status badge.
     ShaderKey {
         /// Path to `victory-settings.txt`.
         #[arg(long, value_name = "FILE")]
         settings: Option<PathBuf>,
-        /// Also inspect `<cache>\pipelines` for existing v3.0 cached blobs.
+        /// Also inspect `<cache>\pipelines` for existing v3 cached blobs.
         #[arg(long = "probe-cache")]
         probe_cache: bool,
     },
@@ -214,7 +222,7 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Launch a title directly with Xiaohu v3.0 defaults (compatible with
+    /// Launch a title directly with Xiaohu defaults (compatible with
     /// Xiaohu v2.3 launcher invocations and `victory-settings.txt`).
     Play {
         /// Path to the title executable or game folder (defaults to
@@ -277,7 +285,7 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Show Xiaohu v3.0 paths (`VICTORY_HOME`, `XIAOHU_GAME_DIR`/`VICTORY_GAME_DIR`,
+    /// Show Xiaohu paths (`VICTORY_HOME`, `XIAOHU_GAME_DIR`/`VICTORY_GAME_DIR`,
     /// `cache_dir`, `data_dir`, `logs_dir`), `victory-settings.txt` status, and
     /// detected hardware.
     Config,
@@ -759,6 +767,11 @@ unsafe fn prepare_hardware_profile(
         // SAFETY: caller guarantees single-threaded startup before threads exist.
         unsafe { std::env::set_var(k, v) };
     }
+    if !applied_env.is_empty() {
+        xiaohu_core::config::record_profile_env_keys(
+            applied_env.iter().map(|(k, _)| k.clone()),
+        );
+    }
 
     HardwareSummary {
         info,
@@ -919,7 +932,8 @@ fn main() -> Result<()> {
             path = %settings_file.display(),
             entries = settings_report.file_entries,
             applied = settings_report.env_applied,
-            "Xiaohu v3.0: loaded victory-settings.txt"
+            "{}: loaded victory-settings.txt",
+            xiaohu_core::version::brand()
         );
     }
 
@@ -1122,7 +1136,7 @@ fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Res
     let lang_name = xiaohu_core::i18n::language_name(tag).unwrap_or(tag);
     let hw = advisor::detect_hardware();
 
-    println!("Xiaohu v3.0 configuration");
+    println!("{} configuration", xiaohu_core::version::brand());
     println!("language    : {tag} ({lang_name})");
     println!("home_dir    : {home}");
     println!("settings    : {settings_file}");
@@ -1699,5 +1713,37 @@ mod budget_tests {
             super::resolve_run_console_from_env(super::Console::SeriesS, |_| None),
             super::Console::SeriesS
         );
+    }
+
+    #[test]
+    fn cli_banner_and_window_title_use_root_version() {
+        use clap::CommandFactory;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("apps/xiaohu has repository root two levels up");
+        let file_ver = std::fs::read_to_string(root.join("VERSION"))
+            .expect("root VERSION file must exist");
+        let ver = file_ver.trim();
+        assert_eq!(xiaohu_core::VERSION, ver);
+
+        let brand = format!("Xiaohu v{ver}");
+        let cmd = Cli::command();
+        assert_eq!(cmd.get_version(), Some(ver));
+        assert!(
+            cmd.get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default()
+                .contains(&brand)
+        );
+        assert!(super::run::start_banner().starts_with(&brand));
+        assert_eq!(xiaohu_gpu::dxgi::window_title(), brand);
+        assert!(
+            xiaohu_gpu::dxgi::format_window_caption("", 60.0, 16.7, 1200.0, None, None)
+                .contains(&brand)
+        );
+        let schema = xiaohu_hle::settings::menu_schema_json();
+        assert!(schema.contains(&format!("# Saved by {brand} F1 settings menu")));
     }
 }

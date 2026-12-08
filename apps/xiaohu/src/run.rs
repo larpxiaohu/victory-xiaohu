@@ -4,6 +4,14 @@ use anyhow::{Context, Result};
 
 use crate::{Console, HardwareSummary, Unimplemented};
 
+/// Start banner printed when launching a title.
+pub(crate) fn start_banner() -> String {
+    format!(
+        "{}    Xbox Series native runtime for Windows",
+        xiaohu_core::version::brand()
+    )
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -22,7 +30,7 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     xiaohu_hle::modules::lifecycle::wait_for_previous();
-    crate::outln!("Xiaohu v3.0    Xbox Series native runtime for Windows");
+    crate::outln!("{}", start_banner());
     if let Some(log) = log_path {
         crate::outln!("log            {}", log.display());
     }
@@ -45,7 +53,10 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = xiaohu_hle::runtime::Title::from_manifest(&manifest);
-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let settings = std::env::var_os("XIAOHU_SETTINGS_INI")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"));
     // Decide hardware ray tracing ONCE before shader cache keying, replacement
     // loading, warmup key stamping, settings menu load, or BVH hooks.
     let ini_ray_tracing = xiaohu_hle::settings::layer_value(&settings, "ray_tracing");
@@ -65,6 +76,7 @@ pub fn run(
     ));
     let images = cfg.cache_subdir("images")?;
     let pipelines = pipelines_dir(&cfg, &settings)?;
+    let pipelines_for_report = pipelines.clone();
     xiaohu_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines);
     // Our replacement shaders, before warmup key stamping or the title starts.
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -226,6 +238,10 @@ pub fn run(
     xiaohu_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     xiaohu_hle::settings::load(xiaohu_hle::runtime::title().settings_file());
+    crate::outln!(
+        "vsync          {}",
+        xiaohu_gpu::dxgi::vsync_status_line(xiaohu_gpu::dxgi::vsync_requested())
+    );
     if let Some(res) = xiaohu_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if matches!(res, (3440, 1440) | (5120, 1440)) {
@@ -280,6 +296,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::audio_lock_fix(&hash, image.base());
@@ -315,6 +332,17 @@ pub fn run(
     xiaohu_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Emit the start-time `in effect:` summary block once every setting and hook is final.
+    crate::in_effect::log_startup(
+        console,
+        stream_budget,
+        card_budget,
+        hardware,
+        &pipelines_for_report,
+        build.map_or("unknown", |b| b.label),
+        &hash,
+        &title_id,
+    );
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

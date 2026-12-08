@@ -142,10 +142,12 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use ambient::{PictureSwitch, picture_switches};
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, is_borderless, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
-    on_window_close, set_borderless, set_startup_borderless,
+    WindowMessageHandler, alt_enter, card_mapped_path, dispatch_presenter_message, dxgi_budget_mb,
+    is_borderless, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, on_window_close, raytracing_tier_current,
+    raytracing_tier_text, set_borderless, set_startup_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

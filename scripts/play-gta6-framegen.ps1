@@ -1,4 +1,4 @@
-# One-click GTA VI on Xiaohu v3.0: DLSS / FSR Super Resolution + frame generation.
+# One-click GTA VI on Xiaohu: DLSS / FSR Super Resolution + frame generation.
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in this folder, else near this folder, else a search of every drive; asks if none)
 #   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A) and checks every file by SHA-256
@@ -269,8 +269,9 @@ if (-not $noDlss -and -not $slCustom -and -not $hasDlssFiles) {
 # (GPU scheduling off with frame generation: play-foxhound.ps1's checks say it, with the others, before the game loads.)
 
 # 4. Start (play-foxhound.ps1 locates target\release\victory.exe or target\release\victory.exe, building the first time).
-if (-not $victory -or -not (Test-Path -LiteralPath $victory)) { Write-Host 'First start: building Xiaohu v3.0, a few minutes ...' }
-Write-Host "Starting GTA VI on Xiaohu v3.0: $what"
+$xiaohuBrand = if ($checks -and (Get-Command Get-XiaohuBrand -ErrorAction SilentlyContinue)) { Get-XiaohuBrand $repo } else { 'Xiaohu' }
+if (-not $victory -or -not (Test-Path -LiteralPath $victory)) { Write-Host "First start: building $xiaohuBrand, a few minutes ..." }
+Write-Host "Starting GTA VI on ${xiaohuBrand}: $what"
 Write-Host 'In the game: F1 / F10 settings menu, F3 stats panel. Keep this window open while playing.'
 $env:VICTORY_GAME_DIR = $GameDir
 $env:XIAOHU_GAME_DIR = $GameDir
@@ -278,7 +279,7 @@ $ErrorActionPreference = 'Continue'
 # foxhound reads these but play-foxhound.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
 # (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. GTA6_NO_TUNE=1: leave them out.
 $cpus = [Environment]::ProcessorCount
-$more = @{ VICTORY_PLACED_ORDER = '1' }
+$more = @{ VICTORY_PLACED_ORDER = '1'; VICTORY_LAUNCHER_MODE = $(if ($Ram16) { '16gb' } else { $Mode }) }
 if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.

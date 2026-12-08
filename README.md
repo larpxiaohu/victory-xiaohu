@@ -1,8 +1,8 @@
-# Xiaohu v3.0
+# Xiaohu v3.1.1
 
-**Xiaohu v3.0** is an open-source Xbox Series compatibility layer and launcher
+**Xiaohu** is an open-source Xbox Series compatibility layer and launcher
 tuned for **NVIDIA RTX** and **AMD Radeon (RDNA 2/3/3.5/4)** GPUs on Windows.
-Built on a clean, stable v3.0 engine base with **Xiaohu Launcher**, one-click
+Built on a clean, stable v3 engine base with **Xiaohu Launcher**, one-click
 SDK fetchers, automatic 8 GB VRAM / 16 GB RAM profiles, and full backwards
 compatibility with existing `%LOCALAPPDATA%\victory\data` saves,
 `victory-settings.txt`, `VICTORY_*` / `XIAOHU_*` environment switches, and the
@@ -14,7 +14,7 @@ affiliated with or endorsed by the game's developer or publisher.
 
 ---
 
-## Quick Start (Xiaohu v3.0)
+## Quick Start (Xiaohu v3.1.1)
 
 ### 1. Recommended: `Xiaohu-Launcher.cmd` (GUI Launcher)
 
@@ -35,7 +35,7 @@ PowerShell and WPF.
   (handling hybrid iGPU + dGPU laptops cleanly), physical RAM and commit
   headroom, Hardware-Accelerated GPU Scheduling (HAGS), CPU AVX2 / x86-64-v3
   support (`scripts\cpu-check.ps1`), game folder (`game_dir.txt`), DLSS/FSR
-  SDKs, and the built Xiaohu v3.0 engine (`victory.exe` / `victory.exe`).
+  SDKs, and the built Xiaohu engine (`victory.exe`).
 - **Mods:** Open the **Mods** tab to install `.dll`, `.asi`, or `.zip` mods,
   switch individual mods or all mods off (`XIAOHU_NO_MODS=1`), move unused mods
   out of the way, and see plain-English load errors from the last run.
@@ -55,7 +55,7 @@ Every action in the GUI also works directly from the `.cmd` entrypoints:
 
 | Script | What It Does |
 | --- | --- |
-| **`Xiaohu-Launcher.cmd`** | Opens the **Xiaohu v3.0 Launcher** GUI (`Xiaohu-Launcher.cmd selftest` runs headless verification). |
+| **`Xiaohu-Launcher.cmd`** | Opens the **Xiaohu Launcher** GUI (`Xiaohu-Launcher.cmd selftest` runs headless verification). |
 | **`VIctory-Launcher.cmd`** | Backwards-compatible shim forwarding to `Xiaohu-Launcher.cmd`. |
 | **`PLAY_FRAMEGEN.cmd`** | Interactive console launcher (`1`..`7`, default `3` Recommended, `check`, `preload`, `report`). |
 | **`PLAY_16GB.cmd`** | 16 GB RAM profile (Series S, frame generation off, lower `--stream-budget` / worker caps; ignores stale `VICTORY_MENU_FRAMEGEN`). |
@@ -105,7 +105,7 @@ loading screen. Run once from an **Administrator PowerShell** (using
 
 - **8 GB VRAM GPUs (`< 10 GB` detected) / Mode 7 (`LOW SPEC`):**
   Automatically passes `--stream-budget 2500` (`1500` on 6 GB cards) and a
-  hardware-matched `--card-budget` to the Xiaohu v3.0 engine, caps Frame Gen at
+  hardware-matched `--card-budget` to the Xiaohu engine, caps Frame Gen at
   2x on 8 GB cards, and keeps safe VRAM headroom.
 - **16 GB RAM PCs (`< 20 GiB` detected) / `PLAY_16GB.cmd`:**
   Runs Series S with Frame Generation off, passes `--stream-budget 2000..2500`,
@@ -152,7 +152,7 @@ offline, and if something breaks, switch mods off first and try again.
 ## Save & Settings Compatibility
 
 - **Saves:** Stored in `%LOCALAPPDATA%\victory\data\7952987A\` (`XIAOHU_DATA_DIR`
-  is auto-wired there by the Xiaohu v3.0 launcher so existing saves carry over
+  is auto-wired there by the Xiaohu launcher so existing saves carry over
   seamlessly). Automatic verified backups are saved before launch unless
   `-NoBackup` is passed.
 - **Settings:** `victory-settings.txt` in the repository folder accepts both

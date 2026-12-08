@@ -121,5 +121,6 @@ Enhanced `victory.exe` loads `.dll` and `.asi` mods natively at startup — no `
 
 1. Create a **`mods`** folder inside your `Xiaohu\` folder (`Xiaohu\mods\`).
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Xiaohu\mods\`.
+   - **Script-hook plugin folders:** when a recognized script-hook plugin host DLL is present in a mods folder and loads successfully, `victory.exe` leaves every `.asi` file in that same folder to the host so plugins are not loaded twice or before the host they import. If the host DLL fails to load, `victory.exe` falls back to loading those `.asi` files itself. To have a standalone `.asi` loaded directly without a plugin host in the same folder, put it in another mods folder, such as `%LOCALAPPDATA%\victory\mods`.
 3. **Z-ROX Controller Hold (`XIAOHU_TRAINER=1`):** When `XIAOHU_TRAINER=1` is set, `victory.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:XIAOHU_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.

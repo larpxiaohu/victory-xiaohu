@@ -1,4 +1,4 @@
-//! `xiaohu zip-logs`: bundles the latest Xiaohu v3.0 logs and settings into a
+//! `xiaohu zip-logs`: bundles the latest Xiaohu logs and settings into a
 //! single `.zip` with the user's own profile path and common profile paths
 //! redacted in text entries.
 
@@ -711,7 +711,7 @@ pub fn run() -> Result<()> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    // 1. Xiaohu v3.0 logs (%LOCALAPPDATA%\victory\logs\*.log) plus portable logs\*.log and bin\logs\*.log
+    // 1. Xiaohu v3 logs (%LOCALAPPDATA%\victory\logs\*.log) plus portable logs\*.log and bin\logs\*.log
     add_logs(
         &mut entries,
         &mut seen,
@@ -775,7 +775,7 @@ pub fn run() -> Result<()> {
     };
     let zip_path = write_zip_unique(&out_dir, stamp, &entries)?;
 
-    println!("Xiaohu v3.0 bug-report log bundle:");
+    println!("{} bug-report log bundle:", xiaohu_core::version::brand());
     for (name, _) in &entries {
         println!("  included     {name}");
     }

@@ -1,6 +1,6 @@
 @echo off
-rem One-click GTA VI on Xiaohu v3.0 (DLSS + frame generation). ASCII only.
-rem Tip: double-click Xiaohu-Launcher.cmd for the Xiaohu v3.0 Launcher window.
+rem One-click GTA VI on Xiaohu (DLSS + frame generation). ASCII only.
+rem Tip: double-click Xiaohu-Launcher.cmd for the Xiaohu Launcher window.
 rem   PLAY_FRAMEGEN.cmd          menu
 rem   PLAY_FRAMEGEN.cmd 1..7     start that mode directly
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
@@ -40,8 +40,13 @@ if not "%VICTORY_DRIVER_ADVICE_SHOWN%"=="1" (
   set "VICTORY_DRIVER_ADVICE_SHOWN=1"
 )
 
+set "XIAOHU_VER="
+if exist "%~dp0VERSION" set /p "XIAOHU_VER="<"%~dp0VERSION"
+set "XIAOHU_BRAND=Xiaohu"
+for /f "tokens=1" %%V in ("%XIAOHU_VER%") do set "XIAOHU_BRAND=Xiaohu v%%V"
+
 echo ================================================
-echo   GTA VI - Xiaohu v3.0, DLSS + frame generation
+echo   GTA VI - %XIAOHU_BRAND%, DLSS + frame generation
 echo   (RTX 50: frame generation 4x automatically)
 echo   (GUI: double-click Xiaohu-Launcher.cmd)
 echo ================================================

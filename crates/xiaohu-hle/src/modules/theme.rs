@@ -1,4 +1,4 @@
-//! Xiaohu v3.0 window title bar theme (follows the Windows dark/light system theme).
+//! Xiaohu window title bar theme (follows the Windows dark/light system theme).
 //!
 //! `VICTORY_DARK_TITLE` / `XIAOHU_DARK_TITLE`: unset or `auto` follows the system
 //! theme, `1` is always dark, `0` leaves the window alone. Ported from Darner

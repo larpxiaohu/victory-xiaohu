@@ -1,4 +1,4 @@
-//! Xiaohu v3.0 startup hardware & driver health advisor.
+//! Xiaohu startup hardware & driver health advisor.
 //!
 //! Checks (read-only, sub-millisecond, no admin required):
 //! 1. Physical RAM and primary hardware GPU VRAM detection (for automatic

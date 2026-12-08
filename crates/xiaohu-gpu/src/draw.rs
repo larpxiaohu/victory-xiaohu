@@ -5364,8 +5364,7 @@ impl State {
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
             DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R24G8_TYPELESS,
-            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
-            DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
         };
         let Some(used) = p.stages.first().map(|s| &s.meta().used) else {
             return false;
@@ -5391,38 +5390,19 @@ impl State {
         self.ensure_heaps(list);
 
         if role == Role::Reflect {
-            let fits_2d = |d: &D3D12_RESOURCE_DESC, fmt| {
-                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                    && d.Format == fmt
-                    && d.DepthOrArraySize == 1
-                    && d.SampleDesc.Count == 1
-                    && d.Width >= 160
-                    && d.Height >= 90
-            };
             let mut ran = false;
-            if let Some((desc, _, slot, table, off, raw)) =
-                self.find_table_entry(used, ResourceType::Uav, REFLECT_PACKED)
-                && fits_2d(&desc, DXGI_FORMAT_R32_UINT)
-                && let Some(handle) = self.resolve_ambient_handle(heap_key, host_heap, slot, table, off, &raw)
-            {
-                let size = [desc.Width as u32, desc.Height];
-                ran |= crate::ambient::clamp_reflect_after(
-                    list,
-                    &Views { image: handle, depth: handle, size, slices: 1, depth_size: size },
-                    true,
-                );
-            }
-            if let Some((desc, _, slot, table, off, raw)) =
-                self.find_table_entry(used, ResourceType::Uav, REFLECT_FLOAT)
-                && fits_2d(&desc, DXGI_FORMAT_R11G11B10_FLOAT)
-                && let Some(handle) = self.resolve_ambient_handle(heap_key, host_heap, slot, table, off, &raw)
-            {
-                let size = [desc.Width as u32, desc.Height];
-                ran |= crate::ambient::clamp_reflect_after(
-                    list,
-                    &Views { image: handle, depth: handle, size, slices: 1, depth_size: size },
-                    false,
-                );
+            for at in [REFLECT_PACKED, REFLECT_FLOAT] {
+                if let Some((desc, _, slot, table, off, raw)) = self.find_table_entry(used, ResourceType::Uav, at)
+                    && let Some(packed) = reflect_uav_packed(&desc)
+                    && let Some(handle) = self.resolve_ambient_handle(heap_key, host_heap, slot, table, off, &raw)
+                {
+                    let size = [desc.Width as u32, desc.Height];
+                    ran |= crate::ambient::clamp_reflect_after(
+                        list,
+                        &Views { image: handle, depth: handle, size, slices: 1, depth_size: size },
+                        packed,
+                    );
+                }
             }
             return ran;
         }
@@ -5711,6 +5691,7 @@ impl State {
             },
             seed,
             false,
+            layer,
         );
         if ran && depth_title.is_some() {
             record_global_barrier(list, ambient_depth_barrier_after());
@@ -8421,10 +8402,10 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             if !xiaohu_shader::emit::hw_rt()
-                && let Some(role @ crate::ambient::Role::Miss) =
+                && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Reflect)) =
                     p.stages.first().and_then(|s| crate::ambient::role_by_hash(&s.shader.hash))
             {
-                if self.maybe_fast_clamp_miss(list, p) {
+                if role == crate::ambient::Role::Miss && self.maybe_fast_clamp_miss(list, p) {
                     // Clamped u31 in place via reflect_fast.
                 } else if crate::ambient::on() && self.ambient_with(list, p, role, false) {
                     self.host_pipeline = 0;
@@ -8436,6 +8417,26 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+}
+
+/// Returns `Some(true)` if a `Role::Reflect` UAV is a 2D packed `R32_UINT`
+/// (`R9G9B9E5`) reflection target, `Some(false)` for `R11G11B10_FLOAT`, and
+/// `None` for any other dimension, format, or non-screen-sized texture.
+fn reflect_uav_packed(desc: &D3D12_RESOURCE_DESC) -> Option<bool> {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT};
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Width < 160
+        || desc.Height < 90
+    {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R32_UINT => Some(true),
+        DXGI_FORMAT_R11G11B10_FLOAT => Some(false),
+        _ => None,
     }
 }
 
@@ -9945,5 +9946,31 @@ mod tests {
         assert!(!State::should_drain_mid_frame_heap_buffers(true, true, false));
         assert!(!State::should_drain_mid_frame_heap_buffers(true, false, true));
         assert!(!State::should_drain_mid_frame_heap_buffers(false, true, true));
+    }
+
+    #[test]
+    fn reflect_uav_accepts_packed_r32_uint_and_float11() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 960,
+            Height: 544,
+            DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Format: DXGI_FORMAT_R32_UINT,
+            ..Default::default()
+        };
+        assert_eq!(reflect_uav_packed(&base), Some(true));
+        let mut float11 = base;
+        float11.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+        assert_eq!(reflect_uav_packed(&float11), Some(false));
+        let mut stats = base;
+        stats.Format = DXGI_FORMAT_R8G8_UNORM;
+        assert_eq!(reflect_uav_packed(&stats), None);
+        let mut tiny = base;
+        tiny.Width = 64;
+        assert_eq!(reflect_uav_packed(&tiny), None);
     }
 }

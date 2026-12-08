@@ -8,7 +8,9 @@
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<xiaohu-root>\mods`, `<exe-dir>\mods`,
 //!   `%LOCALAPPDATA%\victory\mods` (this program's home folder: where installers of mods made for
 //!   that folder put their files) and `%LOCALAPPDATA%\xiaohu\mods` (deduplicated by filename).
-//!   Set `XIAOHU_NO_MODS=1` to disable.
+//!   Set `XIAOHU_NO_MODS=1` to disable. When a recognized script-hook plugin host DLL
+//!   ([`ASI_HOSTS`]) is present and loads, `.asi` files beside it are left to that host; if the
+//!   host fails to load, xiaohu loads them as without it.
 //! - A `winmm.dll` proxy beside `victory.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
 //!   loaded here, first, by its full path, instead of while Windows starts the process (the
 //!   log and the run summary say which `winmm.dll` was loaded and from where).
@@ -21,6 +23,40 @@ use std::sync::OnceLock;
 
 /// Non-system `winmm.dll` proxy loaded beside `xiaohu.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
+/// File names (never folder paths) of `.dll` / `.asi` mods loaded from `mods\`.
+static LOADED_MOD_FILES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// File name (never folder path) of an external MFG unlocker DLL if loaded.
+static MFG_FILE_NAME: OnceLock<String> = OnceLock::new();
+
+/// Read-only summary of loaded mods (file names only, no folders).
+#[derive(Debug, Clone, Default)]
+pub struct ModsSummary {
+    pub no_mods: bool,
+    pub loaded_files: Vec<String>,
+    pub mfg_external_file: Option<String>,
+    pub winmm_proxy_file: Option<String>,
+}
+
+pub fn summary() -> ModsSummary {
+    let no_mods = std::env::var("XIAOHU_NO_MODS")
+        .or_else(|_| std::env::var("VICTORY_NO_MODS"))
+        .is_ok_and(|v| v.trim() == "1");
+    let loaded_files = LOADED_MOD_FILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mfg_external_file = MFG_FILE_NAME.get().cloned();
+    let winmm_proxy_file = WINMM_PROXY
+        .get()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    ModsSummary {
+        no_mods,
+        loaded_files,
+        mfg_external_file,
+        winmm_proxy_file,
+    }
+}
 
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
@@ -233,6 +269,9 @@ pub fn load_mfg() {
         && let Some(proxy) = beside_proxy
     {
         xiaohu_hle::mfg::set_external_loaded(true);
+        if let Some(fname) = proxy.file_name() {
+            let _ = MFG_FILE_NAME.set(fname.to_string_lossy().into_owned());
+        }
         if choice.streamline
             && let Ok(dir) = &streamline
         {
@@ -261,6 +300,9 @@ pub fn load_mfg() {
     match load_library(&dll) {
         Ok(()) => {
             xiaohu_hle::mfg::set_external_loaded(true);
+            if let Some(fname) = dll.file_name() {
+                let _ = MFG_FILE_NAME.set(fname.to_string_lossy().into_owned());
+            }
             if choice.streamline
                 && let Ok(dir) = &streamline
             {
@@ -296,10 +338,94 @@ fn warn_ampere_external_unlocker_dlss() {
     );
 }
 
+/// Lowercase file names of script-hook plugin hosts that load every `.asi` in
+/// their own folder themselves.
+const ASI_HOSTS: &[&str] = &["vicehook.dll"];
+
+/// What happened to one mod file in [`load_folders`].
+#[derive(Debug, PartialEq, Eq)]
+enum ModEvent {
+    /// xiaohu loaded it.
+    Loaded(PathBuf),
+    /// xiaohu's `LoadLibraryW` failed with this Windows error.
+    Failed(PathBuf, u32),
+    /// An `.asi` beside a plugin host ([`ASI_HOSTS`]) that xiaohu loaded: the
+    /// host loads it. Loaded by xiaohu as well, it would run twice (once from the
+    /// mods folder, once from the host's copy), or fail with error 126 when it
+    /// sorts before the host DLL it imports.
+    LeftToHost { asi: PathBuf, host: PathBuf },
+}
+
+fn has_ext(path: &Path, ext: &str) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Loads the mods of `folders` (each one's `.dll` and `.asi` files, the
+/// folders in search order) with `load`, by file name within a folder, a file
+/// name already seen in an earlier folder skipped, and tells `event` what
+/// happened to each. In a folder with a plugin host xiaohu loads (one that is
+/// not a duplicate of a host in an earlier folder), the `.asi` files wait for
+/// the host's result: left to the host once it has loaded, else loaded by
+/// xiaohu after it, as without a host.
+fn load_folders(
+    folders: Vec<Vec<PathBuf>>,
+    mut load: impl FnMut(&Path) -> Result<(), u32>,
+    mut event: impl FnMut(ModEvent),
+) {
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
+        match load(&path) {
+            Ok(()) => {
+                event(ModEvent::Loaded(path));
+                true
+            }
+            Err(code) => {
+                event(ModEvent::Failed(path, code));
+                false
+            }
+        }
+    };
+    for mut files in folders {
+        files.sort();
+        let host = files
+            .iter()
+            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
+            .cloned();
+        let mut waiting: Vec<PathBuf> = Vec::new();
+        let mut host_loaded = false;
+        for path in files {
+            let Some(name) = lower(&path) else { continue };
+            if !seen.insert(name) {
+                continue;
+            }
+            if host.is_some() && has_ext(&path, "asi") {
+                waiting.push(path);
+            } else if host.as_ref() == Some(&path) {
+                host_loaded = load_one(path, &mut event);
+            } else {
+                load_one(path, &mut event);
+            }
+        }
+        for asi in waiting {
+            match &host {
+                Some(host) if host_loaded => event(ModEvent::LeftToHost { asi, host: host.clone() }),
+                _ => {
+                    load_one(asi, &mut event);
+                }
+            }
+        }
+    }
+}
+
 /// Loads `.dll` and `.asi` mods from `<xiaohu-root>\mods`, `<exe-dir>\mods`, the release
 /// folder's own `mods` (two above `target\release`), `%LOCALAPPDATA%\victory\mods` and
-/// `%LOCALAPPDATA%\xiaohu\mods`. Says in the log which folders were looked in when none
-/// holds a mod, so a mod put in the wrong folder shows at once.
+/// `%LOCALAPPDATA%\xiaohu\mods` ([`load_folders`]). Says in the log which folders were
+/// looked in when none holds a mod, so a mod put in the wrong folder shows at once.
 pub fn load_mods() {
     if std::env::var("XIAOHU_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         return;
@@ -327,53 +453,54 @@ pub fn load_mods() {
         dirs.push(local.join("xiaohu").join("mods"));
     }
 
-    let mut seen_names: HashSet<String> = HashSet::new();
-    let mut dlls: Vec<PathBuf> = Vec::new();
     let looked_in = folders(&dirs);
+    let mod_folders: Vec<Vec<PathBuf>> = dirs
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .collect()
+        })
+        .collect();
 
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi")
-                    })
-            })
-            .collect();
-        found.sort();
-        for path in found {
-            if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
-                if seen_names.insert(file_name) {
-                    dlls.push(path);
-                }
-            }
-        }
-    }
-
-    if dlls.is_empty() {
+    if mod_folders.iter().all(Vec::is_empty) {
         tracing::info!(looked_in = %looked_in, "mods: none found");
+        return;
     }
-    for dll in dlls {
-        let name = dll
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match load_library(&dll) {
-            Ok(()) => {
-                tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-                eprintln!("Mod {name} loaded ({}).", dll.display());
-            }
-            Err(code) => {
-                tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-                eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
-            }
+    load_folders(mod_folders, load_library, |event| match event {
+        ModEvent::Loaded(dll) => {
+            let name = file_stem(&dll);
+            let file_name = dll
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name.clone());
+            LOADED_MOD_FILES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(file_name);
+            tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
+            eprintln!("Mod {name} loaded ({}).", dll.display());
         }
-    }
+        ModEvent::Failed(dll, code) => {
+            let name = file_stem(&dll);
+            tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
+            eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+        }
+        ModEvent::LeftToHost { asi, host } => {
+            let name = file_stem(&asi);
+            let host_file = host.file_name().unwrap_or_default().to_string_lossy();
+            tracing::info!(
+                mod_name = %name,
+                path = %asi.display(),
+                host = %host.display(),
+                "mod left to its plugin host"
+            );
+            eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
+        }
+    });
 }
 
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `victory.exe`, else Windows'
@@ -465,6 +592,174 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+#[cfg(test)]
+mod load_folders_tests {
+    use super::*;
+
+    fn folder(dir: &str, files: &[&str]) -> Vec<PathBuf> {
+        files.iter().map(|f| Path::new(dir).join(f)).collect()
+    }
+
+    /// Runs [`load_folders`] with a stand-in loader that fails with error 126
+    /// for the file names in `failing`: the paths it was asked to load, in
+    /// order, and the events.
+    fn run(folders: Vec<Vec<PathBuf>>, failing: &[&str]) -> (Vec<PathBuf>, Vec<ModEvent>) {
+        let mut asked = Vec::new();
+        let mut events = Vec::new();
+        load_folders(
+            folders,
+            |path| {
+                asked.push(path.to_path_buf());
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if failing.iter().any(|f| f.eq_ignore_ascii_case(&name)) { Err(126) } else { Ok(()) }
+            },
+            |event| events.push(event),
+        );
+        (asked, events)
+    }
+
+    fn loaded(path: &str) -> ModEvent {
+        ModEvent::Loaded(PathBuf::from(path))
+    }
+
+    fn left(asi: &str, host: &str) -> ModEvent {
+        ModEvent::LeftToHost { asi: PathBuf::from(asi), host: PathBuf::from(host) }
+    }
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    fn host_path(dir: &str, name: &str) -> String {
+        format!(r"{dir}\{name}")
+    }
+
+    #[test]
+    fn asi_beside_a_loaded_host_are_left_to_it_whatever_their_name_sorts_as() {
+        // One plugin sorts before the host DLL (would fail with error 126);
+        // another sorts after it (would be loaded twice).
+        let host = ASI_HOSTS[0];
+        let mods = folder(r"C:\Xiaohu\mods", &["zeta.asi", host, "Alpha.asi"]);
+        let (asked, events) = run(vec![mods], &[]);
+        let host_full = host_path(r"C:\Xiaohu\mods", host);
+        assert_eq!(asked, paths(&[&host_full]));
+        assert_eq!(
+            events,
+            [
+                loaded(&host_full),
+                left(r"C:\Xiaohu\mods\Alpha.asi", &host_full),
+                left(r"C:\Xiaohu\mods\zeta.asi", &host_full),
+            ]
+        );
+    }
+
+    #[test]
+    fn when_host_fails_to_load_xiaohu_loads_the_asi_itself_as_before() {
+        // Host DLL missing a dependency (126): nothing will load its folder's
+        // .asi, so xiaohu tries each, after the host, as it did without a host.
+        let host = ASI_HOSTS[0];
+        let mods = folder(r"C:\Xiaohu\mods", &["zeta.asi", host, "Alpha.asi"]);
+        let (asked, events) = run(vec![mods], &[host]);
+        let host_full = host_path(r"C:\Xiaohu\mods", host);
+        assert_eq!(
+            asked,
+            paths(&[&host_full, r"C:\Xiaohu\mods\Alpha.asi", r"C:\Xiaohu\mods\zeta.asi"])
+        );
+        assert_eq!(
+            events,
+            [
+                ModEvent::Failed(PathBuf::from(&host_full), 126),
+                loaded(r"C:\Xiaohu\mods\Alpha.asi"),
+                loaded(r"C:\Xiaohu\mods\zeta.asi"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_dlls_of_a_host_folder_still_load_in_name_order() {
+        let host = ASI_HOSTS[0];
+        let mods = folder(r"C:\Xiaohu\mods", &["zeta.dll", "Alpha.asi", host, "Beta.dll", "alpha.dll"]);
+        let (asked, _) = run(vec![mods], &[]);
+        let host_full = host_path(r"C:\Xiaohu\mods", host);
+        // Byte order, as before: upper case sorts before lower case.
+        assert_eq!(
+            asked,
+            paths(&[r"C:\Xiaohu\mods\Beta.dll", r"C:\Xiaohu\mods\alpha.dll", &host_full, r"C:\Xiaohu\mods\zeta.dll"])
+        );
+    }
+
+    #[test]
+    fn the_host_is_found_whatever_its_case() {
+        let host_upper = ASI_HOSTS[0].to_ascii_uppercase();
+        let mods = folder(r"C:\Xiaohu\mods", &[&host_upper, "Plugin.ASI"]);
+        let (_, events) = run(vec![mods], &[]);
+        let host_full = host_path(r"C:\Xiaohu\mods", &host_upper);
+        assert_eq!(
+            events,
+            [loaded(&host_full), left(r"C:\Xiaohu\mods\Plugin.ASI", &host_full)]
+        );
+    }
+
+    #[test]
+    fn without_a_host_every_dll_and_asi_is_loaded_as_before() {
+        let mods = folder(r"C:\Xiaohu\mods", &["helper.dll", "Trainer.asi"]);
+        let (asked, events) = run(vec![mods], &["helper.dll"]);
+        assert_eq!(asked, paths(&[r"C:\Xiaohu\mods\Trainer.asi", r"C:\Xiaohu\mods\helper.dll"]));
+        assert_eq!(
+            events,
+            [loaded(r"C:\Xiaohu\mods\Trainer.asi"), ModEvent::Failed(PathBuf::from(r"C:\Xiaohu\mods\helper.dll"), 126)]
+        );
+    }
+
+    #[test]
+    fn a_host_leaves_only_the_asi_of_its_own_folder() {
+        // The plugin host loads .asi beside it, not those of the other mods folders.
+        let host = ASI_HOSTS[0];
+        let root = folder(r"C:\Xiaohu\mods", &[host, "Plugin.asi", "helper.dll"]);
+        let local = folder(r"C:\Users\me\AppData\Local\xiaohu\mods", &["Other.asi"]);
+        let (_, events) = run(vec![root, local], &[]);
+        let host_full = host_path(r"C:\Xiaohu\mods", host);
+        assert_eq!(
+            events,
+            [
+                loaded(r"C:\Xiaohu\mods\helper.dll"),
+                loaded(&host_full),
+                left(r"C:\Xiaohu\mods\Plugin.asi", &host_full),
+                loaded(r"C:\Users\me\AppData\Local\xiaohu\mods\Other.asi"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_host_xiaohu_skips_does_not_leave_its_folders_asi() {
+        // The second host DLL is skipped as a duplicate, so it loads nothing:
+        // the .asi beside it is loaded by xiaohu.
+        let host = ASI_HOSTS[0];
+        let root = folder(r"C:\Xiaohu\mods", &[host]);
+        let bin = folder(r"C:\Xiaohu\bin\mods", &[host, "Plugin.asi"]);
+        let (_, events) = run(vec![root, bin], &[]);
+        let root_host = host_path(r"C:\Xiaohu\mods", host);
+        assert_eq!(events, [loaded(&root_host), loaded(r"C:\Xiaohu\bin\mods\Plugin.asi")]);
+    }
+
+    #[test]
+    fn a_file_name_seen_in_an_earlier_folder_is_skipped() {
+        let host = ASI_HOSTS[0];
+        let root = folder(r"C:\Xiaohu\mods", &[host, "Plugin.asi"]);
+        let local = folder(r"C:\Users\me\AppData\Local\xiaohu\mods", &["plugin.asi", "helper.dll"]);
+        let (_, events) = run(vec![root, local], &[]);
+        let host_full = host_path(r"C:\Xiaohu\mods", host);
+        assert_eq!(
+            events,
+            [
+                loaded(&host_full),
+                left(r"C:\Xiaohu\mods\Plugin.asi", &host_full),
+                loaded(r"C:\Users\me\AppData\Local\xiaohu\mods\helper.dll"),
+            ]
+        );
+    }
+}
 
 #[cfg(test)]
 mod fg_choice_tests {

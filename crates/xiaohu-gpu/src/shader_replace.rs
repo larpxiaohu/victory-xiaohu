@@ -7,6 +7,9 @@
 //! - `<exe_dir>\..\shader-replace` (`target\<profile>\victory.exe` -> `target\shader-replace`)
 //! - `<exe_dir>\..\..\shader-replace` (`target\<triple>\<profile>\victory.exe` -> `target\shader-replace`)
 //!
+//! The folder taken is logged, with any other set that exists beside it, so a package's older
+//! shaders shadowing a local build are visible instead of inferred.
+//!
 //! If no environment variable was explicitly set and none of those folders exists,
 //! [`open`] succeeds with an empty table so generic translation continues seamlessly.
 //!
@@ -781,14 +784,24 @@ fn folder() -> Result<Option<PathBuf>, String> {
     };
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
-    if let Some(found) = first_folder(&looked) {
-        return Ok(Some(found));
+    let Some(taken) = first_folder(&looked) else {
+        tracing::info!(
+            looked = %looked.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "),
+            "shader replacements: no shader-replace folder found; using generic translator only"
+        );
+        return Ok(None);
+    };
+    tracing::info!(folder = %taken.display(), "shader replacements: the folder taken");
+    let cwd = std::env::current_dir().ok();
+    let others = other_sets(&taken, &looked, cwd.as_deref());
+    if !others.is_empty() {
+        let others: Vec<String> = others.iter().map(|d| d.display().to_string()).collect();
+        tracing::info!(
+            folders = %others.join(", "),
+            "shader replacements: these other sets exist and are not the one taken"
+        );
     }
-    tracing::info!(
-        looked = %looked.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "),
-        "shader replacements: no shader-replace folder found; using generic translator only"
-    );
-    Ok(None)
+    Ok(Some(taken))
 }
 
 /// Where the replacements' folder is looked for, in order, from the
@@ -812,6 +825,30 @@ fn candidates(at: &Path) -> Vec<PathBuf> {
 /// The first of `looked` that is a folder.
 fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
     looked.iter().find(|d| d.is_dir()).cloned()
+}
+
+/// The sets that exist and are not `taken`: the candidates after it, and the
+/// checkout's own build output when the working directory `cwd` is a
+/// repository root -- a set a package's layout never searches. Named in the
+/// log only: the folder taken stays [`first_folder`]'s, so a distribution's
+/// install is never overridden by whichever checkout the shell happens to be in.
+fn other_sets(taken: &Path, looked: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut others: Vec<PathBuf> =
+        looked.iter().filter(|dir| dir.as_path() != taken && dir.is_dir()).cloned().collect();
+    let built = cwd
+        .and_then(checkout_build_output)
+        .filter(|built| built != taken && !others.contains(built));
+    if let Some(built) = built {
+        others.push(built);
+    }
+    others
+}
+
+/// A checkout's own `target\shader-replace`, when `cwd` is the repository root
+/// (`Cargo.toml` beside it). `build.rs` writes that folder.
+fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
+    let built = cwd.join("target").join("shader-replace");
+    (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -1738,6 +1775,49 @@ pub fn digest() -> [u8; 32] {
     })
 }
 
+/// Startup summary of loaded replacement shaders (no paths).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub switched_off: bool,
+    pub folder_found: bool,
+    pub total: usize,
+    pub rt_total: usize,
+    pub rt_active: usize,
+    pub non_rt: usize,
+    pub refused: u64,
+}
+
+/// Summary of the shader-replacement table loaded at startup (no folder paths).
+pub fn summary() -> Summary {
+    if switched_off() {
+        return Summary { switched_off: true, ..Default::default() };
+    }
+    let hw_rt = xiaohu_shader::emit::hw_rt();
+    match FOLDER.get() {
+        Some(Ok(map)) => {
+            let rt_total = map.values().filter(|f| f.is_rt()).count();
+            let total = map.len();
+            let non_rt = total.saturating_sub(rt_total);
+            let rt_active = if hw_rt { rt_total } else { 0 };
+            Summary {
+                switched_off: false,
+                folder_found: total > 0,
+                total,
+                rt_total,
+                rt_active,
+                non_rt,
+                refused: REFUSED.load(Relaxed),
+            }
+        }
+        _ => Summary {
+            switched_off: false,
+            folder_found: false,
+            refused: REFUSED.load(Relaxed),
+            ..Default::default()
+        },
+    }
+}
+
 /// Programs replaced, files refused and files for programs that do not
 /// translate (and have no interface of their own), since the start.
 pub fn counts() -> [u64; 3] {
@@ -1799,6 +1879,51 @@ mod tests {
         let found = super::first_folder(&super::candidates(&triple.join("release")));
         std::fs::remove_dir_all(&repo).unwrap();
         assert_eq!(found, Some(built));
+    }
+
+    #[test]
+    fn the_sets_that_lose_or_are_never_searched_are_named_and_the_taken_one_is_not() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("xiaohu-shader-replace-others-{}-{unique}", std::process::id()));
+        let repo = root.join("repo");
+        let package_bin = root.join("Xiaohu").join("bin");
+        let packaged = package_bin.join("shader-replace");
+        let sibling = root.join("Xiaohu").join("shader-replace");
+        let built = repo.join("target").join("shader-replace");
+        std::fs::create_dir_all(&packaged).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let looked = vec![packaged.clone(), sibling.clone()];
+        // Started from the checkout: its build output is named although the
+        // search path never reached it, and the candidates after `taken` too.
+        let from_checkout = super::other_sets(&packaged, &looked, Some(&repo));
+        // Started from a package: nothing of the checkout is named.
+        let from_package = super::other_sets(&packaged, &looked, Some(&package_bin));
+        // A build output that is already a candidate is not named twice.
+        let candidate_copy = super::other_sets(&packaged, &looked, Some(&repo));
+        let deduplicated = super::other_sets(&built, &[packaged.clone(), built.clone()], Some(&repo));
+        // Every set is the taken one: nothing to say.
+        let alone = super::other_sets(&packaged, std::slice::from_ref(&packaged), None);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(from_checkout, vec![sibling.clone(), built.clone()]);
+        assert_eq!(from_package, vec![sibling.clone()]);
+        assert_eq!(candidate_copy, from_checkout);
+        assert_eq!(deduplicated, vec![packaged]);
+        assert!(alone.is_empty());
+    }
+
+    #[test]
+    fn no_set_that_exists_is_reported_as_none() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("xiaohu-shader-replace-none-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let looked = vec![root.join("bin").join("shader-replace"), root.join("target").join("shader-replace")];
+        let taken = super::first_folder(&looked);
+        let others = super::other_sets(&root, &looked, Some(&root));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(taken, None);
+        assert!(others.is_empty());
     }
 
     #[test]

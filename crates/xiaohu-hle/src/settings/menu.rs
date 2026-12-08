@@ -1,4 +1,4 @@
-//! Xiaohu v3.0 Modern Glass Settings Menu (`XIAOHU // SETTINGS`).
+//! Xiaohu Modern Glass Settings Menu (`XIAOHU // SETTINGS`).
 //!
 //! Toggled with F1 / F10 (or controller View+Menu / LB+RB+View), driven by
 //! keyboard arrows / Enter / Escape / Tab / PageUp / PageDown or gamepad
@@ -33,6 +33,8 @@ pub const FIRST_PERSON: u32 = 0x200;
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Duration the non-interactive restart reminder notice remains on screen after closing the menu.
+const RESTART_NOTICE_DURATION: Duration = Duration::from_secs(6);
 
 /// Upper bound on post-close input swallowing: long enough for a slow
 /// controller close chord (e.g. holding View+Menu for ~1 s so View does not
@@ -144,6 +146,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("frame_rate"),
     Page0Item::Section("menu.section.display"),
     Page0Item::Extra("display_mode"),
+    Page0Item::Opt("vsync"),
     Page0Item::Extra("fps_pill"),
     Page0Item::Extra("perf_panel"),
     Page0Item::Opt("first_person"),
@@ -425,6 +428,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             OPEN.store(true, Ordering::Release);
             s.menu.swallow = None;
+            overlay::hide_notice();
             show(s);
         }
         return true;
@@ -528,6 +532,13 @@ fn close(s: &mut State) {
         Instant::now(),
     ));
     overlay::hide();
+    let pending = pending_restarts(s);
+    if let Some(log_line) = format_pending_log_line(&pending) {
+        tracing::info!("{log_line}");
+    }
+    if let Some(notice) = format_pending_notice(&pending) {
+        overlay::show_notice(notice, RESTART_NOTICE_DURATION);
+    }
 }
 
 fn keep_in_view(entries: &[Entry], flat_idx: usize, top: &mut usize) {
@@ -982,9 +993,16 @@ fn step_entry(s: &mut State, current: Entry, delta: isize) {
 }
 
 fn restart_marker_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(|b| std::path::PathBuf::from(b).join("victory").join("menu-restarted.txt"))
+    #[cfg(test)]
+    {
+        Some(xiaohu_core::test_home::require("menu-restarted.txt").join("menu-restarted.txt"))
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|b| std::path::PathBuf::from(b).join("victory").join("menu-restarted.txt"))
+    }
 }
 
 fn write_restart_marker() {
@@ -1091,6 +1109,13 @@ fn reset_all_settings(s: &mut State) {
             change_extra(s, i, def_idx);
         }
     }
+    #[cfg(test)]
+    {
+        if let Some(path) = file::victory_txt::path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    #[cfg(not(test))]
     if let Ok(path) = std::env::var("VICTORY_MENU_FILE")
         && !path.trim().is_empty()
     {
@@ -1377,6 +1402,7 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
+    opt.source = super::Source::F1Menu;
     let pick_text = to.map(|i| def.choices[i].text);
     let text = pick_text.unwrap_or("default");
     s.file.set(def.key, text, def.page);
@@ -1430,11 +1456,23 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
+    let when_short = match opt.when(s.live) {
+        When::Now | When::Reset => "now",
+        When::Start(_) => "next start",
+    };
+    let now_text = opt.text(to);
+    tracing::info!(
+        "in effect: changed: key={}; was={}; now={}; source=F1 menu; when={}",
+        def.key,
+        was,
+        now_text,
+        when_short
+    );
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        now_text
     );
 }
 
@@ -1442,12 +1480,21 @@ fn change_extra(s: &mut State, idx: usize, to: usize) {
     let ex = &mut s.extras[idx];
     let to = to.min(ex.def.choices.len() - 1);
     let def = ex.def;
+    let was_val = def.choices.get(ex.wanted).map_or("default", |c| c.0);
     let (ini_val, victory_val, _) = def.choices[to];
     ex.wanted = to;
+    ex.source = super::Source::F1Menu;
     if def.live {
         ex.running = to;
         apply_extra(def, to);
     }
+    tracing::info!(
+        "in effect: changed: key={}; was={}; now={}; source=F1 menu; when={}",
+        def.key,
+        was_val,
+        ini_val,
+        if def.live { "now" } else { "next start" }
+    );
     s.file.set_in_section(def.key, ini_val, "xiaohu");
     let _ = save(&s.path, &s.file.text());
     match file::victory_txt::update(def.victory_var, victory_val) {
@@ -1459,19 +1506,12 @@ fn change_extra(s: &mut State, idx: usize, to: usize) {
                 def.victory_var,
                 p.display()
             );
-            s.menu.note = Some(if def.live {
-                format!("Saved & active now ({} = {ini_val})", def.victory_var)
-            } else {
-                format!("Saved to victory-settings.txt ({} = {ini_val}) — applies next start", def.victory_var)
-            });
         }
         Err(e) => {
-            println!("settings       menu: {}={} (settings.ini saved; victory-settings.txt: {e})", def.key, ini_val);
-            s.menu.note = Some(if def.live {
-                format!("Saved & active now ({ini_val})")
-            } else {
-                format!("Saved to settings.ini ({ini_val}) — applies next start")
-            });
+            println!(
+                "settings       menu: {}={} (settings.ini saved; victory-settings.txt: {e})",
+                def.key, ini_val
+            );
         }
     }
 }
@@ -1492,6 +1532,158 @@ fn extra_label(def: &super::ExtraDef) -> &str {
 
 fn extra_about(def: &super::ExtraDef) -> &str {
     xiaohu_core::i18n::lookup(def.about_key).unwrap_or(def.about_fallback)
+}
+
+fn format_locale(key: &str, fallback: &str, args: &[&dyn std::fmt::Display]) -> String {
+    if xiaohu_core::i18n::lookup(key).is_some() {
+        return xiaohu_core::i18n::format(key, args);
+    }
+    let mut out = fallback.to_owned();
+    for (idx, val) in args.iter().enumerate() {
+        out = out.replace(&format!("{{{idx}}}"), &val.to_string());
+    }
+    out
+}
+
+fn restart_tag() -> String {
+    xiaohu_core::i18n::lookup("menu.restart.tag")
+        .unwrap_or("(restart to apply)")
+        .to_owned()
+}
+
+fn restart_legend() -> String {
+    xiaohu_core::i18n::lookup("menu.restart.legend")
+        .unwrap_or("* takes effect after a restart")
+        .to_owned()
+}
+
+fn format_pending_about(about: &str, in_effect: &str, saved: &str) -> String {
+    let lead = format_locale(
+        "menu.restart.now_after",
+        "Now: {0}. After a restart: {1}.",
+        &[&in_effect, &saved],
+    );
+    format!("{lead} {about}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingRestart {
+    key: &'static str,
+    label: String,
+    in_effect_canonical: String,
+    saved_canonical: String,
+}
+
+/// Collects every restart-only setting whose saved value currently differs from
+/// the value in effect in this run, in deterministic menu order.
+fn pending_restarts(s: &State) -> Vec<PendingRestart> {
+    let mut out = Vec::new();
+    let mut seen_opts = vec![false; s.opts.len()];
+    let mut seen_extras = vec![false; s.extras.len()];
+
+    let push_opt = |o: usize, out: &mut Vec<PendingRestart>| {
+        let opt = &s.opts[o];
+        if opt.pending_restart(s.live) {
+            out.push(PendingRestart {
+                key: opt.def.key,
+                label: setting_label(opt.def).to_owned(),
+                in_effect_canonical: opt.in_effect_canonical(),
+                saved_canonical: opt.saved_canonical(),
+            });
+        }
+    };
+    let push_extra = |ex_i: usize, out: &mut Vec<PendingRestart>| {
+        let ex = &s.extras[ex_i];
+        if ex.pending_restart() {
+            out.push(PendingRestart {
+                key: ex.def.key,
+                label: extra_label(ex.def).to_owned(),
+                in_effect_canonical: ex.in_effect_canonical().to_owned(),
+                saved_canonical: ex.saved_canonical().to_owned(),
+            });
+        }
+    };
+
+    for &item in PAGE0_LAYOUT {
+        match item {
+            Page0Item::Opt(key) => {
+                if let Some(o) = find_opt(s, key)
+                    && !seen_opts[o]
+                {
+                    seen_opts[o] = true;
+                    push_opt(o, &mut out);
+                }
+            }
+            Page0Item::Extra(key) => {
+                if let Some(ex_i) = find_extra(s, key)
+                    && !seen_extras[ex_i]
+                {
+                    seen_extras[ex_i] = true;
+                    push_extra(ex_i, &mut out);
+                }
+            }
+            Page0Item::Section(_) | Page0Item::Action(_) => {}
+        }
+    }
+    for (o, seen) in seen_opts.into_iter().enumerate() {
+        if !seen {
+            push_opt(o, &mut out);
+        }
+    }
+    for (ex_i, seen) in seen_extras.into_iter().enumerate() {
+        if !seen {
+            push_extra(ex_i, &mut out);
+        }
+    }
+    out
+}
+
+/// Formats the structured log line emitted when closing the menu with pending
+/// restart-only changes. Preserves the exact prefix `settings: pending until restart:`.
+fn format_pending_log_line(pending: &[PendingRestart]) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = pending
+        .iter()
+        .map(|p| {
+            format!(
+                "{}={} (in effect: {})",
+                p.key, p.saved_canonical, p.in_effect_canonical
+            )
+        })
+        .collect();
+    Some(format!("settings: pending until restart: {}", items.join(", ")))
+}
+
+/// Formats the short localized on-screen notice shown when closing the menu
+/// with one or more pending restart-only changes.
+fn format_pending_notice(pending: &[PendingRestart]) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+    const MAX_NAMES: usize = 3;
+    let list = if pending.len() <= MAX_NAMES {
+        pending
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        let head = pending[..MAX_NAMES]
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = pending.len() - MAX_NAMES;
+        let more = format_locale("menu.restart.more", "+{0} more", &[&extra]);
+        format!("{head} ({more})")
+    };
+    Some(format_locale(
+        "menu.restart.notice",
+        "Restart the game to apply: {0}",
+        &[&list],
+    ))
 }
 
 pub(super) fn section_fallback(key: &str) -> &str {
@@ -1536,6 +1728,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
         "first_person" => MenuIcon::Eye,
         "language" => MenuIcon::Globe,
         "nvapi_cvv" => MenuIcon::Bolt,
+        "vsync" => MenuIcon::Monitor,
         _ => match target {
             Target::OutputSize { .. } => MenuIcon::Monitor,
             Target::Upscaler | Target::UpscalerScale => MenuIcon::Eye,
@@ -1608,27 +1801,42 @@ fn action_badge(a: Action, confirming: bool) -> &'static str {
     }
 }
 
-fn action_about(a: Action) -> &'static str {
+fn action_about(a: Action) -> String {
+    let brand = xiaohu_core::version::brand();
     match a {
         Action::PerformancePreset => xiaohu_core::i18n::lookup("look.start.graphics_preset.about")
-            .unwrap_or("Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values."),
-        Action::ControlsEditor => "Live M&K controls editor: profile (Modern/Classic/Custom), sensitivity, keyboard driving, vehicle auto-center, ADS sens, and press-a-key rebinding.",
-        Action::SaveAndRestart => "Saves all changes, closes cleanly (flushing saves & shader blobs), and relaunches Xiaohu.",
-        Action::ExitGame => "Closes the game cleanly to desktop without restarting (flushes saves & pipeline cache). Press Enter/A twice.",
-        Action::PreloadShaders => "Saves, closes cleanly, and runs Xiaohu v3.0 shader/pipeline preload before restarting the game. Press Enter/A twice.",
-        Action::ResetDefaults => "Resets all F1 menu overrides back to Xiaohu defaults and clears victory-settings.txt. Press Enter/A twice.",
-        Action::ExportSave => "Creates a timestamped .zip of your save in Saves beside the game exe (excludes local profile settings).",
-        Action::ImportSave => "Pick a save .zip or folder from Saves; backs up your current save first and stages the import for next start.",
-        Action::Close => "Close the Xiaohu v3.0 glass settings overlay and return to the game.",
+            .unwrap_or("Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.")
+            .to_owned(),
+        Action::ControlsEditor => "Live M&K controls editor: profile (Modern/Classic/Custom), sensitivity, keyboard driving, vehicle auto-center, ADS sens, and press-a-key rebinding.".to_owned(),
+        Action::SaveAndRestart => "Saves all changes, closes cleanly (flushing saves & shader blobs), and relaunches Xiaohu.".to_owned(),
+        Action::ExitGame => "Closes the game cleanly to desktop without restarting (flushes saves & pipeline cache). Press Enter/A twice.".to_owned(),
+        Action::PreloadShaders => format!(
+            "Saves, closes cleanly, and runs {brand} shader/pipeline preload before restarting the game. Press Enter/A twice."
+        ),
+        Action::ResetDefaults => "Resets all F1 menu overrides back to Xiaohu defaults and clears victory-settings.txt. Press Enter/A twice.".to_owned(),
+        Action::ExportSave => "Creates a timestamped .zip of your save in Saves beside the game exe (excludes local profile settings).".to_owned(),
+        Action::ImportSave => "Pick a save .zip or folder from Saves; backs up your current save first and stages the import for next start.".to_owned(),
+        Action::Close => format!("Close the {brand} glass settings overlay and return to the game."),
     }
 }
 
-/// Splits a localized header title (e.g. `"XIAOHU // SETTINGS"`) into `(brand, title)`.
+fn brand_header() -> String {
+    format!("XIAOHU {}", xiaohu_core::version::vtag())
+}
+
+/// Splits a localized header title (e.g. `"XIAOHU // SETTINGS"`) into `(brand, title)`,
+/// appending the current Xiaohu version to the `"XIAOHU"` brand label.
 fn split_title(raw: &str, fallback_title: &str) -> (String, String) {
     if let Some((l, r)) = raw.split_once("//") {
-        (l.trim().to_owned(), r.trim().to_owned())
+        let left = l.trim();
+        let brand = if left.eq_ignore_ascii_case("XIAOHU") {
+            brand_header()
+        } else {
+            left.to_owned()
+        };
+        (brand, r.trim().to_owned())
     } else {
-        ("XIAOHU".to_owned(), fallback_title.to_owned())
+        (brand_header(), fallback_title.to_owned())
     }
 }
 
@@ -1730,11 +1938,13 @@ fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
             label: xiaohu_core::i18n::lookup("menu.import.empty")
                 .unwrap_or("No save .zip found yet in Saves folder.")
                 .to_owned(),
+            restart_only: false,
             selected: false,
             control: RowControl::Choice {
                 value: "Empty".to_owned(),
                 live: false,
                 amber_dot: false,
+                pending_tag: None,
             },
         });
     }
@@ -1768,6 +1978,7 @@ fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
         rows.push(MenuRow::Item {
             icon: if is_back { MenuIcon::Close } else { MenuIcon::Import },
             label,
+            restart_only: false,
             selected,
             control: RowControl::Action {
                 badge: badge.to_owned(),
@@ -1806,6 +2017,7 @@ fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
         footer_page: None,
         footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "IMPORT".to_owned()),
         footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
+        restart_legend: None,
     }
 }
 
@@ -1841,6 +2053,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                     value: mouse::profile().label().to_owned(),
                     live: true,
                     amber_dot: false,
+                    pending_tag: None,
                 },
             ),
             1 => (
@@ -1850,6 +2063,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                     value: format!("{:.3}", mouse::saved_sensitivity()),
                     live: true,
                     amber_dot: false,
+                    pending_tag: None,
                 },
             ),
             2 => {
@@ -1862,6 +2076,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                         state_label: if on { "On" } else { "Off" }.to_owned(),
                         live: true,
                         amber_dot: false,
+                        pending_tag: None,
                     },
                 )
             }
@@ -1875,6 +2090,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                         state_label: if on { "On" } else { "Off" }.to_owned(),
                         live: true,
                         amber_dot: false,
+                        pending_tag: None,
                     },
                 )
             }
@@ -1889,6 +2105,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                     },
                     live: true,
                     amber_dot: false,
+                    pending_tag: None,
                 },
             ),
             5 => {
@@ -1901,6 +2118,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                         state_label: if on { "On" } else { "Off" }.to_owned(),
                         live: crate::vehicle::keyboard_driving() == on,
                         amber_dot: crate::vehicle::keyboard_driving() != on,
+                        pending_tag: None,
                     },
                 )
             }
@@ -1914,6 +2132,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                         state_label: if on { "On" } else { "Off" }.to_owned(),
                         live: true,
                         amber_dot: false,
+                        pending_tag: None,
                     },
                 )
             }
@@ -1924,6 +2143,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                     value: format!("{:.2}x", mouse::ads_sensitivity()),
                     live: true,
                     amber_dot: false,
+                    pending_tag: None,
                 },
             ),
             8 => {
@@ -1936,6 +2156,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                         state_label: if on { "On" } else { "Off" }.to_owned(),
                         live: true,
                         amber_dot: false,
+                        pending_tag: None,
                     },
                 )
             }
@@ -1946,6 +2167,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                     value: mouse::mouse_look_mode().label().to_owned(),
                     live: true,
                     amber_dot: false,
+                    pending_tag: None,
                 },
             ),
             10 => {
@@ -1958,6 +2180,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                         state_label: if on { "On" } else { "Off" }.to_owned(),
                         live: true,
                         amber_dot: false,
+                        pending_tag: None,
                     },
                 )
             }
@@ -1968,6 +2191,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                     value: mouse::wheel_mode().label().to_owned(),
                     live: true,
                     amber_dot: false,
+                    pending_tag: None,
                 },
             ),
             12 => (
@@ -1977,6 +2201,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                     value: format!("{:.2}x", mouse::menu_stick_scale()),
                     live: true,
                     amber_dot: false,
+                    pending_tag: None,
                 },
             ),
             r if r >= CTRL_OPT_ROWS && r < reset_row => {
@@ -1994,6 +2219,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                         value: val,
                         live: true,
                         amber_dot: ed.capturing == Some(ctrl_idx),
+                        pending_tag: None,
                     },
                 )
             }
@@ -2021,6 +2247,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         rows.push(MenuRow::Item {
             icon,
             label,
+            restart_only: false,
             selected,
             control,
         });
@@ -2050,7 +2277,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
     let info_amber = ed.capturing.is_some() || ed.confirm_reset || s.menu.note.is_some();
 
     MenuView {
-        brand: "XIAOHU".to_owned(),
+        brand: brand_header(),
         title: "CONTROLS".to_owned(),
         close_keys: "ESC / B".to_owned(),
         close_label: "BACK".to_owned(),
@@ -2073,6 +2300,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         footer_page: None,
         footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "REBIND".to_owned()),
         footer_close: ("ESC".to_owned(), "BACK".to_owned()),
+        restart_legend: None,
     }
 }
 
@@ -2117,9 +2345,10 @@ fn build_menu_view(s: &State) -> MenuView {
             }
             Entry::Opt(o) => {
                 let opt = &s.opts[o];
-                let when = opt.when(s.live);
-                let live = matches!(when, When::Now | When::Reset);
-                let pending_restart = !live && opt.wanted != opt.running;
+                let restart_only = opt.is_restart_only(s.live);
+                let live = !restart_only;
+                let pending_restart = opt.pending_restart(s.live);
+                let pending_tag = pending_restart.then(restart_tag);
                 let icon = opt_icon(opt.def.key, opt.def.target);
                 let label = setting_label(opt.def).to_owned();
 
@@ -2135,6 +2364,7 @@ fn build_menu_view(s: &State) -> MenuView {
                         state_label: super::title_case_choice(raw_state),
                         live,
                         amber_dot: pending_restart,
+                        pending_tag,
                     }
                 } else {
                     let value = if let Some((text, _)) = &opt.env {
@@ -2146,20 +2376,24 @@ fn build_menu_view(s: &State) -> MenuView {
                         value,
                         live,
                         amber_dot: pending_restart || opt.env.is_some(),
+                        pending_tag,
                     }
                 };
 
                 rows.push(MenuRow::Item {
                     icon,
                     label,
+                    restart_only,
                     selected,
                     control,
                 });
             }
             Entry::Extra(ex_i) => {
                 let ex = &s.extras[ex_i];
-                let live = ex.def.live;
-                let pending_restart = !live && ex.wanted != ex.running;
+                let restart_only = ex.is_restart_only();
+                let live = !restart_only;
+                let pending_restart = ex.pending_restart();
+                let pending_tag = pending_restart.then(restart_tag);
                 let icon = extra_icon(ex.def.key);
                 let label = extra_label(ex.def).to_owned();
 
@@ -2171,18 +2405,21 @@ fn build_menu_view(s: &State) -> MenuView {
                         state_label: ex.display_idx(cur),
                         live,
                         amber_dot: pending_restart,
+                        pending_tag,
                     }
                 } else {
                     RowControl::Choice {
                         value: ex.display_idx(if live { ex.current_live_idx() } else { ex.wanted }),
                         live,
                         amber_dot: pending_restart || ex.env_fixed.is_some(),
+                        pending_tag,
                     }
                 };
 
                 rows.push(MenuRow::Item {
                     icon,
                     label,
+                    restart_only,
                     selected,
                     control,
                 });
@@ -2206,6 +2443,7 @@ fn build_menu_view(s: &State) -> MenuView {
                 rows.push(MenuRow::Item {
                     icon: action_icon(action),
                     label: action_label(action).to_owned(),
+                    restart_only: false,
                     selected,
                     control: RowControl::Action {
                         badge,
@@ -2216,12 +2454,16 @@ fn build_menu_view(s: &State) -> MenuView {
         }
     }
 
+    let page_has_restart_only = entries.iter().any(|entry| match *entry {
+        Entry::Opt(o) => s.opts[o].is_restart_only(s.live),
+        Entry::Extra(ex_i) => s.extras[ex_i].is_restart_only(),
+        Entry::Section(_) | Entry::Action(_) => false,
+    });
+    let restart_legend = page_has_restart_only.then(restart_legend);
+
     // Bottom info card text & amber highlight state.
     let selected_entry = entries.get(selected_flat).copied();
-    let restart_pending = s.extras.iter().any(|e| !e.def.live && e.wanted != e.running)
-        || s.opts
-            .iter()
-            .any(|o| o.wanted != o.running && matches!(o.when(s.live), When::Start(_)));
+    let restart_pending = !pending_restarts(s).is_empty();
 
     let (info_text, info_amber) = if let Some(note) = &s.menu.note {
         (note.clone(), true)
@@ -2231,7 +2473,7 @@ fn build_menu_view(s: &State) -> MenuView {
                 let opt = &s.opts[o];
                 let no_hooks = s.manager.is_none() && opt.def.target.in_block();
                 let when = opt.when(s.live);
-                let mismatch = opt.wanted != opt.running && !matches!(when, When::Now | When::Reset);
+                let pending = opt.pending_restart(s.live);
                 if no_hooks {
                     (
                         format!(
@@ -2250,13 +2492,12 @@ fn build_menu_view(s: &State) -> MenuView {
                         ),
                         true,
                     )
-                } else if mismatch {
+                } else if pending {
                     (
-                        format!(
-                            "{} {} {}",
+                        format_pending_about(
                             setting_about(opt.def),
-                            xiaohu_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)]),
-                            file::when_localized(when),
+                            &opt.in_effect_display(),
+                            &opt.saved_display(),
                         ),
                         true,
                     )
@@ -2272,30 +2513,8 @@ fn build_menu_view(s: &State) -> MenuView {
             }
             Some(Entry::Extra(ex_i)) => {
                 let ex = &s.extras[ex_i];
-                let mismatch = !ex.def.live && ex.wanted != ex.running;
-                if ex.def.key == "ray_tracing" {
-                    let rt = xiaohu_gpu::hwrt_policy::decision();
-                    let active = if rt.enabled { "on" } else { "off" };
-                    if mismatch {
-                        (
-                            format!(
-                                "{} Active this run: {active} ({}). Applies at next start — select Save & Restart.",
-                                extra_about(ex.def),
-                                rt.reason_short()
-                            ),
-                            true,
-                        )
-                    } else {
-                        (
-                            format!(
-                                "{} Active this run: {active} ({}).",
-                                extra_about(ex.def),
-                                rt.reason_short()
-                            ),
-                            false,
-                        )
-                    }
-                } else if let Some(val) = &ex.env_fixed {
+                let pending = ex.pending_restart();
+                if let Some(val) = &ex.env_fixed {
                     (
                         format!(
                             "{} {}",
@@ -2304,21 +2523,32 @@ fn build_menu_view(s: &State) -> MenuView {
                         ),
                         true,
                     )
-                } else if mismatch {
+                } else if pending {
                     (
-                        format!(
-                            "{} {} Applies at next start — select Save & Restart.",
+                        format_pending_about(
                             extra_about(ex.def),
-                            xiaohu_core::i18n::format("menu.status.this_run", &[&ex.display_idx(ex.running)])
+                            &ex.in_effect_display(),
+                            &ex.saved_display(),
                         ),
                         true,
+                    )
+                } else if ex.def.key == "ray_tracing" {
+                    let rt = xiaohu_gpu::hwrt_policy::decision();
+                    let active = if rt.enabled { "on" } else { "off" };
+                    (
+                        format!(
+                            "{} Active this run: {active} ({}).",
+                            extra_about(ex.def),
+                            rt.reason_short()
+                        ),
+                        false,
                     )
                 } else {
                     (extra_about(ex.def).to_owned(), false)
                 }
             }
             Some(Entry::Action(a)) => (
-                action_about(a).to_owned(),
+                action_about(a),
                 s.menu.confirm_action.is_some() || (a == Action::SaveAndRestart && restart_pending),
             ),
             _ => (
@@ -2384,6 +2614,7 @@ fn build_menu_view(s: &State) -> MenuView {
         footer_page,
         footer_apply,
         footer_close,
+        restart_legend,
     }
 }
 
@@ -2407,9 +2638,11 @@ mod tests {
                 def,
                 wanted: None,
                 running: None,
+                running_env: None,
                 queued: None,
                 title: None,
                 env: None,
+                source: super::super::Source::Default,
             })
             .collect();
         let set_opt = |opts: &mut [super::super::Opt], key: &str, choice: &str| {
@@ -2436,6 +2669,7 @@ mod tests {
                 wanted: def.default_idx,
                 running: def.default_idx,
                 env_fixed: None,
+                source: super::super::Source::Default,
             })
             .collect();
         let set_extra = |extras: &mut [super::super::ExtraOpt], key: &str, idx: usize| {
@@ -2455,10 +2689,12 @@ mod tests {
         menu.cursor[0] = 1;
 
         State {
-            path: PathBuf::from("settings.ini"),
+            path: xiaohu_core::test_home::current()
+                .map_or_else(PathBuf::new, |h| h.join("settings.ini")),
             file: file::File::parse(""),
             opts,
             extras,
+            unknown_keys: Vec::new(),
             menu,
             manager: None,
             live: true,
@@ -2691,6 +2927,7 @@ mod tests {
     #[test]
     fn page_navigation_wraps_at_both_ends_and_left_right_rules_agree() {
         let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = xiaohu_core::test_home::TestHome::new("menu-page-nav");
         xiaohu_core::i18n::set_language(Some("en"));
         let mut s = sample_state();
         assert_eq!(s.menu.page, 0);
@@ -2712,9 +2949,12 @@ mod tests {
         assert_eq!(s.menu.page, 0);
 
         // On an option row, Left/Right edits the option and stays on page 0.
+        // All resulting settings writes must land strictly inside `TestHome`.
         s.menu.cursor[0] = 0;
         act_on(&mut s, RIGHT);
         assert_eq!(s.menu.page, 0);
+        assert!(home.victory_settings().is_file(), "victory-settings.txt must be written inside TestHome");
+        assert!(home.settings_ini().is_file(), "settings.ini must be written inside TestHome");
 
         // On an action row (e.g., Close Menu at the end of Page 0), Left/Right wraps pages.
         let entries = entries_for_page(&s, 0);
@@ -2915,6 +3155,451 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn restart_only_in_effect_vs_saved_comparison_tracks_pending_changes() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        // Ray Tracing (3-choice: 0=default, 1=off, 2=on).
+        // Start with explicit off (1) in effect and saved.
+        let rt = find_extra(&s, "ray_tracing").unwrap();
+        s.extras[rt].running = 1;
+        s.extras[rt].wanted = 1;
+        assert!(s.extras[rt].is_restart_only());
+        assert!(!s.extras[rt].pending_restart());
+        assert!(pending_restarts(&s).is_empty());
+
+        // Switching ray_tracing On (2) makes it pending; switching back Off (1) clears pending.
+        s.extras[rt].wanted = 2;
+        assert!(s.extras[rt].pending_restart());
+        let pending = pending_restarts(&s);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].key, "ray_tracing");
+        assert_eq!(pending[0].in_effect_canonical, "off");
+        assert_eq!(pending[0].saved_canonical, "on");
+
+        s.extras[rt].wanted = 1;
+        assert!(!s.extras[rt].pending_restart());
+        assert!(pending_restarts(&s).is_empty());
+
+        // Default choice (0) respects the card default on both non-RTX 50 and RTX 50 GPUs.
+        s.extras[rt].running = 0; // default
+        s.extras[rt].wanted = 1; // off
+        assert!(!s.extras[rt].pending_restart_with_rt_default(false));
+        assert!(s.extras[rt].pending_restart_with_rt_default(true));
+        s.extras[rt].wanted = 2; // on
+        assert!(s.extras[rt].pending_restart_with_rt_default(false));
+        assert!(!s.extras[rt].pending_restart_with_rt_default(true));
+        assert_eq!(super::super::ray_tracing_state_display(0, false), "Off (default)");
+        assert_eq!(super::super::ray_tracing_state_display(0, true), "On (default)");
+        assert_eq!(super::super::ray_tracing_state_display(1, false), "Off");
+        assert_eq!(super::super::ray_tracing_state_display(2, false), "On");
+        assert_eq!(super::super::ray_tracing_canonical(0, false), "off (default)");
+        assert_eq!(super::super::ray_tracing_canonical(0, true), "on (default)");
+        assert_eq!(super::super::ray_tracing_canonical(1, false), "off");
+        assert_eq!(super::super::ray_tracing_canonical(2, true), "on");
+        s.extras[rt].running = 1;
+        s.extras[rt].wanted = 1;
+
+        // M&K controls preset (live: false in v304) also tracks pending changes.
+        let mnk_preset = find_extra(&s, "mnk_preset").unwrap();
+        assert!(s.extras[mnk_preset].is_restart_only());
+        assert!(!s.extras[mnk_preset].pending_restart());
+        s.extras[mnk_preset].wanted = 1; // suggested
+        assert!(s.extras[mnk_preset].pending_restart());
+        s.extras[mnk_preset].wanted = 0;
+        assert!(!s.extras[mnk_preset].pending_restart());
+
+        // Resolution (When::Start Opt): changing away from running marks pending; matching clears it.
+        let res = find_opt(&s, "resolution").unwrap();
+        assert!(s.opts[res].is_restart_only(s.live));
+        assert!(!s.opts[res].pending_restart(s.live));
+        let idx_1080 = s.opts[res]
+            .def
+            .choices
+            .iter()
+            .position(|c| c.text == "1920x1080")
+            .unwrap();
+        s.opts[res].wanted = Some(idx_1080);
+        assert!(s.opts[res].pending_restart(s.live));
+        s.opts[res].wanted = s.opts[res].running;
+        assert!(!s.opts[res].pending_restart(s.live));
+
+        // nvapi_cvv (When::Start Opt with layer_default = "off"): explicit Off equals Default (Off).
+        let cvv = find_opt(&s, "nvapi_cvv").unwrap();
+        assert!(s.opts[cvv].is_restart_only(s.live));
+        s.opts[cvv].running = None;
+        s.opts[cvv].wanted = Some(0); // explicit off == default off
+        assert!(!s.opts[cvv].pending_restart(s.live));
+        s.opts[cvv].wanted = Some(1); // on != off
+        assert!(s.opts[cvv].pending_restart(s.live));
+        assert_eq!(s.opts[cvv].in_effect_canonical(), "off");
+        assert_eq!(s.opts[cvv].saved_canonical(), "on");
+    }
+
+    #[test]
+    fn restart_only_row_tag_about_text_marker_and_legend() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        let rt = find_extra(&s, "ray_tracing").unwrap();
+        s.extras[rt].running = 1; // explicit off
+        s.extras[rt].wanted = 1;
+
+        // Focus ray_tracing row on Page 0.
+        let entries = entries_for_page(&s, 0);
+        let sel = selectable_rows(&entries);
+        let rt_sel = sel
+            .iter()
+            .position(|&flat| entries[flat] == Entry::Extra(rt))
+            .expect("ray_tracing on page 0");
+        s.menu.cursor[0] = rt_sel;
+
+        // When saved == in effect: steady marker & legend present, no pending tag, no Now/After prefix.
+        let view_eq = build_menu_view(&s);
+        assert_eq!(
+            view_eq.restart_legend.as_deref(),
+            Some("* takes effect after a restart")
+        );
+        let rt_row_eq = view_eq
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                MenuRow::Item {
+                    label,
+                    restart_only,
+                    control,
+                    ..
+                } if label.contains("Ray Tracing") => Some((*restart_only, control)),
+                _ => None,
+            })
+            .expect("ray_tracing row visible");
+        assert!(rt_row_eq.0, "restart-only row carries steady marker");
+        match rt_row_eq.1 {
+            RowControl::Choice {
+                value,
+                pending_tag,
+                ..
+            } => {
+                assert_eq!(value, "Off (chosen)");
+                assert_eq!(*pending_tag, None);
+            }
+            other => panic!("expected Choice for ray_tracing, got {other:?}"),
+        }
+        assert!(!view_eq.info_text.contains("Now:"));
+        assert!(!view_eq.info_amber);
+
+        // When saved != in effect: highlighted tag + "Now: Off. After a restart: On." about-text.
+        s.extras[rt].wanted = 2; // explicit on
+        let view_diff = build_menu_view(&s);
+        let rt_row_diff = view_diff
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                MenuRow::Item {
+                    label,
+                    restart_only,
+                    control,
+                    ..
+                } if label.contains("Ray Tracing") => Some((*restart_only, control)),
+                _ => None,
+            })
+            .expect("ray_tracing row visible");
+        assert!(rt_row_diff.0);
+        match rt_row_diff.1 {
+            RowControl::Choice {
+                value,
+                pending_tag,
+                ..
+            } => {
+                assert_eq!(value, "On (chosen)");
+                assert_eq!(pending_tag.as_deref(), Some("(restart to apply)"));
+            }
+            other => panic!("expected Choice for ray_tracing, got {other:?}"),
+        }
+        assert!(
+            view_diff.info_text.starts_with("Now: Off. After a restart: On."),
+            "unexpected about-text: {:?}",
+            view_diff.info_text
+        );
+        assert!(view_diff.info_amber);
+
+        // Default choice in effect: about-text clearly states whether default is On or Off.
+        assert!(
+            format_pending_about(
+                extra_about(s.extras[rt].def),
+                &super::super::ray_tracing_state_display(0, false),
+                &super::super::ray_tracing_state_display(2, false),
+            )
+            .starts_with("Now: Off (default). After a restart: On.")
+        );
+        assert!(
+            format_pending_about(
+                extra_about(s.extras[rt].def),
+                &super::super::ray_tracing_state_display(0, true),
+                &super::super::ray_tracing_state_display(1, true),
+            )
+            .starts_with("Now: On (default). After a restart: Off.")
+        );
+
+        // Choice restart-only row (Resolution): also shows tag & Now/After when changed.
+        let res = find_opt(&s, "resolution").unwrap();
+        let res_sel = sel
+            .iter()
+            .position(|&flat| entries[flat] == Entry::Opt(res))
+            .expect("resolution on page 0");
+        let idx_1080 = s.opts[res]
+            .def
+            .choices
+            .iter()
+            .position(|c| c.text == "1920x1080")
+            .unwrap();
+        s.opts[res].wanted = Some(idx_1080);
+        s.menu.cursor[0] = res_sel;
+        // Provide a dummy non-None manager so `no_hooks` doesn't override the pending about-text.
+        s.manager = Some(Box::leak(Box::new(xiaohu_game::hooks::SettingsManager {
+            apply: xiaohu_game::hooks::Function { rva: 0, entry: &[], rip_relative: &[] },
+            needs_update: xiaohu_game::hooks::Function { rva: 0, entry: &[], rip_relative: &[] },
+            update: xiaohu_game::hooks::Function { rva: 0, entry: &[], rip_relative: &[] },
+            current_at: 0,
+            pending_flag_at: 0,
+            restart_flag_at: 0,
+            set_slot: 0,
+        })));
+        let view_res = build_menu_view(&s);
+        assert!(
+            view_res
+                .info_text
+                .starts_with("Now: 2560x1440. After a restart: 1920x1080."),
+            "unexpected resolution about-text: {:?}",
+            view_res.info_text
+        );
+        let res_tag = view_res.rows.iter().find_map(|r| match r {
+            MenuRow::Item {
+                label,
+                control: RowControl::Choice { value, pending_tag, .. },
+                ..
+            } if label == "Resolution" => Some((value.clone(), pending_tag.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            res_tag,
+            Some(("1920x1080".to_owned(), Some("(restart to apply)".to_owned())))
+        );
+
+        // Optional local preview export for visual inspection across smallest & largest scales.
+        if let Ok(dir) = std::env::var("XIAOHU_RESTART_PREVIEW_DIR")
+            && !dir.trim().is_empty()
+        {
+            let dir = std::path::Path::new(dir.trim());
+            s.menu.cursor[0] = rt_sel;
+            let v = build_menu_view(&s);
+            for (w, h, tag) in [(1280u32, 720u32, "720p"), (1920, 1080, "1080p"), (3840, 2160, "4k")] {
+                let (rw, rh, rgba) = overlay::render_menu_rgba(&v, w, h);
+                write_composited_preview(&dir.join(format!("menu-pending-{tag}.png")), rw, rh, &rgba);
+            }
+            let notice = format_pending_notice(&pending_restarts(&s)).unwrap();
+            let (nw, nh, nrgba) = overlay::render_notice_rgba(&notice, 1920, 1080);
+            write_composited_preview(&dir.join("notice-1080p.png"), nw, nh, &nrgba);
+        }
+    }
+
+    #[test]
+    fn restart_pending_notice_and_log_line_handle_none_one_and_several() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        let rt = find_extra(&s, "ray_tracing").unwrap();
+        let dlss = find_extra(&s, "dlss_preset").unwrap();
+        let mnk = find_extra(&s, "mnk_mode").unwrap();
+        let ds_icons = find_extra(&s, "ds5_icons").unwrap();
+        let res = find_opt(&s, "resolution").unwrap();
+
+        // None pending -> no notice, no log line.
+        s.extras[rt].running = 1; // explicit off
+        s.extras[rt].wanted = 1;
+        let none = pending_restarts(&s);
+        assert!(none.is_empty());
+        assert_eq!(format_pending_notice(&none), None);
+        assert_eq!(format_pending_log_line(&none), None);
+
+        // One pending row (ray_tracing off -> on).
+        s.extras[rt].wanted = 2; // explicit on
+        let one = pending_restarts(&s);
+        assert_eq!(
+            format_pending_log_line(&one).as_deref(),
+            Some("settings: pending until restart: ray_tracing=on (in effect: off)")
+        );
+        assert_eq!(
+            format_pending_notice(&one).as_deref(),
+            Some("Restart the game to apply: Ray Tracing (HW DXR)")
+        );
+
+        // Two pending rows (resolution + ray_tracing).
+        let idx_1080 = s.opts[res]
+            .def
+            .choices
+            .iter()
+            .position(|c| c.text == "1920x1080")
+            .unwrap();
+        s.opts[res].wanted = Some(idx_1080);
+        let two = pending_restarts(&s);
+        assert_eq!(
+            format_pending_log_line(&two).as_deref(),
+            Some("settings: pending until restart: resolution=1920x1080 (in effect: 2560x1440), ray_tracing=on (in effect: off)")
+        );
+        assert_eq!(
+            format_pending_notice(&two).as_deref(),
+            Some("Restart the game to apply: Resolution, Ray Tracing (HW DXR)")
+        );
+
+        // Five pending rows -> notice summarizes overflow with "(+2 more)", log lists every row.
+        s.extras[dlss].running = 0;
+        s.extras[dlss].wanted = 2; // k
+        s.extras[mnk].running = 0;
+        s.extras[mnk].wanted = 2; // foxhound
+        s.extras[ds_icons].running = 0;
+        s.extras[ds_icons].wanted = 1; // on
+        let five = pending_restarts(&s);
+        assert_eq!(five.len(), 5);
+        let log_five = format_pending_log_line(&five).unwrap();
+        assert!(log_five.starts_with("settings: pending until restart: "));
+        assert!(log_five.contains("dlss_preset=k (in effect: auto)"));
+        assert!(log_five.contains("resolution=1920x1080 (in effect: 2560x1440)"));
+        assert!(log_five.contains("ray_tracing=on (in effect: off)"));
+        assert!(log_five.contains("mnk_mode=foxhound (in effect: off)"));
+        assert!(log_five.contains("ds5_icons=on (in effect: off)"));
+        let notice_five = format_pending_notice(&five).unwrap();
+        assert_eq!(
+            notice_five,
+            "Restart the game to apply: DLSS Preset, Resolution, Ray Tracing (HW DXR) (+2 more)"
+        );
+    }
+
+    #[test]
+    fn vsync_f1_menu_round_trip_persists_settings_ini_and_victory_txt() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = xiaohu_core::test_home::TestHome::new("vsync-f1-menu-rt");
+        xiaohu_core::i18n::set_language(Some("en"));
+
+        let ini_path = home.settings_ini();
+        let vic_path = home.victory_settings();
+
+        let mut s = State {
+            path: ini_path.clone(),
+            file: file::File::parse(&file::default_text()),
+            opts: xiaohu_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    running_env: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                    source: super::super::Source::Default,
+                })
+                .collect(),
+            extras: super::super::EXTRAS
+                .iter()
+                .map(|def| super::super::ExtraOpt {
+                    def,
+                    wanted: def.default_idx,
+                    running: def.default_idx,
+                    env_fixed: None,
+                    source: super::super::Source::Default,
+                })
+                .collect(),
+            unknown_keys: Vec::new(),
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        };
+
+        let vsync_opt_idx = find_opt(&s, "vsync").expect("vsync opt exists");
+        assert!(s.opts[vsync_opt_idx].is_toggle());
+        assert!(!s.opts[vsync_opt_idx].toggle_on());
+
+        // Present on Page 0 (Display section) and Page 1 (Picture).
+        let p0 = entries_for_page(&s, 0);
+        let p0_pos = p0
+            .iter()
+            .position(|e| *e == Entry::Opt(vsync_opt_idx))
+            .expect("vsync on Page 0");
+        let p0_sel = selectable_rows(&p0);
+        let p0_cursor = p0_sel.iter().position(|&r| r == p0_pos).unwrap();
+        let p1 = entries_for_page(&s, 1);
+        assert!(p1.contains(&Entry::Opt(vsync_opt_idx)), "vsync on Page 1 (Picture)");
+
+        // Focus vsync on Page 0 and verify initial view (Off, not live, no pending restart).
+        s.menu.open = true;
+        s.menu.page = 0;
+        s.menu.cursor[0] = p0_cursor;
+        s.menu.top[0] = p0_pos.saturating_sub(2);
+        let view0 = build_menu_view(&s);
+        let row0 = view0
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                MenuRow::Item { label, control, .. } if label == "V-Sync (no tearing)" => Some(control),
+                _ => None,
+            })
+            .expect("V-Sync (no tearing) row visible");
+        assert!(
+            matches!(row0, RowControl::Toggle { on: false, live: false, amber_dot: false, pending_tag: None, .. }),
+            "unexpected initial control: {row0:?}"
+        );
+
+        // Toggle On via F1 CONFIRM: saves `vsync = on` to settings.ini and `XIAOHU_VSYNC=1` to victory-settings.txt.
+        act_on(&mut s, CONFIRM);
+        let ini_on = std::fs::read_to_string(&ini_path).unwrap_or_default();
+        let vic_on = std::fs::read_to_string(&vic_path).unwrap_or_default();
+        let view1 = build_menu_view(&s);
+        let row1 = view1
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                MenuRow::Item { label, control, .. } if label == "V-Sync (no tearing)" => Some(control),
+                _ => None,
+            })
+            .expect("V-Sync (no tearing) row visible after toggle");
+
+        // Reload settings.ini text and confirm `vsync = on` parses back to Some(1).
+        let reparsed_on = file::File::parse(&ini_on)
+            .get("vsync")
+            .and_then(|v| super::super::parse(s.opts[vsync_opt_idx].def, v));
+
+        // Toggle back Off via F1 CONFIRM.
+        act_on(&mut s, CONFIRM);
+        let ini_off = std::fs::read_to_string(&ini_path).unwrap_or_default();
+        let vic_off = std::fs::read_to_string(&vic_path).unwrap_or_default();
+        let reparsed_off = file::File::parse(&ini_off)
+            .get("vsync")
+            .and_then(|v| super::super::parse(s.opts[vsync_opt_idx].def, v));
+
+        assert!(
+            matches!(
+                row1,
+                RowControl::Toggle {
+                    on: true,
+                    live: false,
+                    amber_dot: true,
+                    pending_tag: Some(_),
+                    ..
+                }
+            ),
+            "unexpected toggled control: {row1:?}"
+        );
+        assert!(ini_on.contains("vsync = on"), "{ini_on}");
+        assert!(vic_on.contains("XIAOHU_VSYNC=1"), "{vic_on}");
+        assert_eq!(reparsed_on, Some(Some(1)));
+        assert!(ini_off.contains("vsync = off"), "{ini_off}");
+        assert!(vic_off.contains("XIAOHU_VSYNC=0"), "{vic_off}");
+        assert_eq!(reparsed_off, Some(Some(0)));
+    }
 }
 
 #[cfg(test)]
@@ -3006,5 +3691,15 @@ mod swallow_tests {
         let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
         assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
         assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+    }
+
+    #[test]
+    fn menu_header_and_about_texts_use_core_version() {
+        let expected_brand = format!("XIAOHU v{}", xiaohu_core::VERSION);
+        assert_eq!(split_title("XIAOHU // SETTINGS", "SETTINGS"), (expected_brand.clone(), "SETTINGS".to_owned()));
+        assert_eq!(split_title("Settings", "SETTINGS"), (expected_brand, "SETTINGS".to_owned()));
+        let brand = format!("Xiaohu v{}", xiaohu_core::VERSION);
+        assert!(action_about(Action::PreloadShaders).contains(&brand));
+        assert!(action_about(Action::Close).contains(&brand));
     }
 }

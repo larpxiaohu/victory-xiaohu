@@ -1223,10 +1223,17 @@ fn trigger(frame: u64, why: String, named: u64) {
 /// The folder records go under: the run's capture folder, else the data
 /// folder, else the working folder.
 fn base() -> PathBuf {
-    crate::capture::folder()
-        .cloned()
-        .or_else(|| std::env::var_os("XIAOHU_DATA_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(test)]
+    {
+        xiaohu_core::test_home::require("passrec").join("data")
+    }
+    #[cfg(not(test))]
+    {
+        crate::capture::folder()
+            .cloned()
+            .or_else(|| std::env::var_os("XIAOHU_DATA_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
 }
 
 // ----------------------------------------------------------------------------

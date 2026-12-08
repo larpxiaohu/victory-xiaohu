@@ -54,6 +54,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+xiaohu-core = { workspace = true, features = ["test-support"] }
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp"] }
+
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["xiaohu-gpu/diagnostics", "xiaohu-loader/diagnostics"]

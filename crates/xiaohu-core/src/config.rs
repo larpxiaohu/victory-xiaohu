@@ -1,9 +1,9 @@
-//! Xiaohu v3.0 configuration: user paths and `victory-settings.txt` compatibility.
+//! Xiaohu configuration: user paths and `victory-settings.txt` compatibility.
 //!
 //! Resolution order for each path:
 //! 1. `XIAOHU_*` environment variable
 //! 2. `VICTORY_*` environment variable alias (from process env or `victory-settings.txt`)
-//! 3. Xiaohu v3.0 defaults under `VICTORY_HOME` (or `%LOCALAPPDATA%\victory`):
+//! 3. Xiaohu v3 defaults under `VICTORY_HOME` (or `%LOCALAPPDATA%\victory`):
 //!    - `data_dir`  -> `<home>\data` (100% compatible with Xiaohu v2.3 saves)
 //!    - `cache_dir` -> `<home>\cache-v3` (cleanly separated from v2.3 cache)
 //!    - `logs_dir`  -> `<home>\logs` (`xiaohu-v3-*.log`)
@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 
 use crate::policy::{ROOT_MARKER, ensure_outside_repo, is_within};
 
-/// Name of the Xiaohu v2.3 / v3.0 settings file loaded at startup.
+/// Name of the Xiaohu v2.3 / v3 settings file loaded at startup.
 pub const SETTINGS_FILE_NAME: &str = "victory-settings.txt";
 
 #[derive(Debug, Default, Clone)]
@@ -31,7 +31,7 @@ pub struct Config {
     /// may be deleted at any time. Defaults to `<home>/data` for full Xiaohu
     /// v2.3 save compatibility.
     pub data_dir: PathBuf,
-    /// Directory for Xiaohu v3.0 run logs (`XIAOHU_LOGS_DIR` / `VICTORY_LOGS_DIR`).
+    /// Directory for Xiaohu v3 run logs (`XIAOHU_LOGS_DIR` / `VICTORY_LOGS_DIR`).
     /// Defaults to `<home>/logs`.
     pub logs_dir: PathBuf,
 }
@@ -40,7 +40,18 @@ impl Config {
     /// Loads configuration from the environment (honoring both `XIAOHU_*` and
     /// `VICTORY_*` aliases).
     pub fn load() -> Result<Self> {
-        Self::load_with(|k| std::env::var_os(k))
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let home = crate::test_home::require("Config::load");
+            Self::load_with(|k| match k {
+                "VICTORY_HOME" => Some(home.clone().into_os_string()),
+                _ => None,
+            })
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            Self::load_with(|k| std::env::var_os(k))
+        }
     }
 
     fn load_with(env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
@@ -139,7 +150,14 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
 
 /// Explicit Xiaohu/Victory home folder when `VICTORY_HOME` (or `XIAOHU_HOME`) is set.
 pub fn home_override() -> Option<PathBuf> {
-    home_override_with(|k| std::env::var_os(k))
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        crate::test_home::current()
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        home_override_with(|k| std::env::var_os(k))
+    }
 }
 
 fn home_override_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -152,7 +170,14 @@ fn home_override_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf>
 /// `%LOCALAPPDATA%\victory` (elsewhere `$XDG_CACHE_HOME/victory` or
 /// `$HOME/.cache/victory`), or the folder named by `VICTORY_HOME` / `XIAOHU_HOME`.
 pub fn home_dir() -> Result<PathBuf> {
-    home_dir_with(|k| std::env::var_os(k))
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        Ok(crate::test_home::require("home_dir"))
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        home_dir_with(|k| std::env::var_os(k))
+    }
 }
 
 fn home_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
@@ -189,6 +214,122 @@ pub struct SettingsLoadReport {
     pub env_applied: usize,
     /// Keys that were already set (non-empty) in the process environment before startup loading.
     pub explicit_env_keys: BTreeSet<String>,
+    /// Keys populated from `victory-settings.txt` (including aliases derived from it).
+    pub file_applied_keys: BTreeSet<String>,
+    /// Unknown / non-`VICTORY_*`/`XIAOHU_*` `key = value` keys ignored in `victory-settings.txt`.
+    pub ignored_keys: Vec<String>,
+}
+
+/// Where an active environment variable's value originated at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvSource {
+    /// Not set (built-in default).
+    Default,
+    /// Loaded from `victory-settings.txt` (saved by F1 menu or edited by the user).
+    SettingsFile,
+    /// Already present in the process environment or passed by the launcher / CLI.
+    EnvOrLauncher,
+    /// Forced by an automatic or CLI hardware profile (8/10 GB VRAM or 16 GB RAM).
+    Profile,
+}
+
+impl EnvSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::SettingsFile => "F1 menu / settings.ini",
+            Self::EnvOrLauncher => "environment / launcher",
+            Self::Profile => "forced by profile",
+        }
+    }
+}
+
+#[derive(Default)]
+struct StartupSources {
+    explicit_env_keys: BTreeSet<String>,
+    file_applied_keys: BTreeSet<String>,
+    profile_keys: BTreeSet<String>,
+    ignored_keys: Vec<String>,
+}
+
+static STARTUP_SOURCES: std::sync::Mutex<Option<StartupSources>> = std::sync::Mutex::new(None);
+
+/// Records keys forced by a startup hardware profile (e.g. 8/10 GB VRAM or 16 GB RAM).
+pub fn record_profile_env_keys(keys: impl IntoIterator<Item = String>) {
+    let mut guard = STARTUP_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let s = guard.get_or_insert_with(StartupSources::default);
+    s.profile_keys.extend(keys);
+}
+
+/// Returns the startup source for `key`, checking whether it is currently set non-empty.
+pub fn env_source(key: &str) -> EnvSource {
+    let is_set = std::env::var_os(key).is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !is_set {
+        return EnvSource::Default;
+    }
+    let guard = STARTUP_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_ref() else {
+        return EnvSource::EnvOrLauncher;
+    };
+    if s.profile_keys.contains(key) {
+        EnvSource::Profile
+    } else if s.explicit_env_keys.contains(key) {
+        EnvSource::EnvOrLauncher
+    } else if s.file_applied_keys.contains(key) {
+        EnvSource::SettingsFile
+    } else {
+        EnvSource::EnvOrLauncher
+    }
+}
+
+/// Returns the startup source for the first non-empty key in `keys`, or [`EnvSource::Default`].
+pub fn env_source_any(keys: &[&str]) -> EnvSource {
+    for &k in keys {
+        if std::env::var_os(k).is_some_and(|v| !v.to_string_lossy().trim().is_empty()) {
+            return env_source(k);
+        }
+    }
+    EnvSource::Default
+}
+
+/// Returns unknown keys ignored while parsing `victory-settings.txt` at startup.
+pub fn startup_ignored_settings_keys() -> Vec<String> {
+    let guard = STARTUP_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or_else(Vec::new, |s| s.ignored_keys.clone())
+}
+
+/// Returns any `key = value` keys in `victory-settings.txt` that are not valid
+/// `VICTORY_*` / `XIAOHU_*` settings keys (e.g. a misspelled key or a `settings.ini`
+/// key placed in `victory-settings.txt` by mistake). Paths are never returned.
+pub fn parse_ignored_settings_keys(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with(';')
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
+            continue;
+        }
+        let Some((raw_k, _)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let k = raw_k.trim();
+        if k.is_empty() || is_settings_key(k) {
+            continue;
+        }
+        // Reject path-like or suspicious keys so no path can ever leak through key names.
+        if k.contains('\\') || k.contains('/') || k.contains(':') || k.len() > 64 {
+            continue;
+        }
+        if k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+            && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(k))
+        {
+            out.push(k.to_owned());
+        }
+    }
+    out
 }
 
 /// Parses `KEY=VALUE` lines from `victory-settings.txt`.
@@ -313,8 +454,18 @@ pub fn resolve_settings_updates(
     }
 
     // Start with all non-empty file entries that do not override process_env.
+    // Do not promote saved V-Sync entries from victory-settings.txt over an
+    // explicit process-env tearing override (`XIAOHU_TEARING` / `VICTORY_TEARING`
+    // / `XIAOHU_NO_TEARING` / `VICTORY_NO_TEARING`).
+    let explicit_tearing_env = has_non_empty(process_env, "XIAOHU_TEARING")
+        || has_non_empty(process_env, "VICTORY_TEARING")
+        || has_non_empty(process_env, "XIAOHU_NO_TEARING")
+        || has_non_empty(process_env, "VICTORY_NO_TEARING");
     let mut updates: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in &file_map {
+        if explicit_tearing_env && (k == "XIAOHU_VSYNC" || k == "VICTORY_VSYNC") {
+            continue;
+        }
         if !has_non_empty(process_env, k) {
             updates.insert(k.clone(), v.clone());
         }
@@ -398,8 +549,15 @@ pub fn resolve_settings_updates(
         ("VICTORY_PIPELINE_WORKERS", "XIAOHU_PRELOAD_THREADS"),
         ("VICTORY_CVV", "XIAOHU_CVV"),
         ("VICTORY_HDR", "XIAOHU_HDR"),
+        ("VICTORY_VSYNC", "XIAOHU_VSYNC"),
     ];
     for &(src, dst) in DIRECT_ALIASES {
+        if explicit_tearing_env
+            && dst == "XIAOHU_VSYNC"
+            && !has_non_empty(process_env, src)
+        {
+            continue;
+        }
         if let Some(v) = effective.get(src) {
             set_mapped(&mut updates, dst, v.clone());
         }
@@ -757,16 +915,37 @@ pub unsafe fn load_victory_settings_at_startup() -> SettingsLoadReport {
         .collect();
 
     let file = find_settings_file();
-    let entries = file
+    let file_text = file
         .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|text| parse_settings_file(&text))
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    let entries = file_text
+        .as_deref()
+        .map(parse_settings_file)
+        .unwrap_or_default();
+    let ignored_keys = file_text
+        .as_deref()
+        .map(parse_ignored_settings_keys)
         .unwrap_or_default();
 
+    let env_only_updates = resolve_settings_updates(&process_env, &[]);
     let updates = resolve_settings_updates(&process_env, &entries);
+    let mut file_applied_keys = BTreeSet::new();
     for (k, v) in &updates {
+        if env_only_updates.get(k) != Some(v) {
+            file_applied_keys.insert(k.clone());
+        }
         // SAFETY: caller guarantees single-threaded startup before threads exist.
         unsafe { std::env::set_var(k, v) };
+    }
+
+    {
+        let mut guard = STARTUP_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(StartupSources {
+            explicit_env_keys: explicit_env_keys.clone(),
+            file_applied_keys: file_applied_keys.clone(),
+            profile_keys: BTreeSet::new(),
+            ignored_keys: ignored_keys.clone(),
+        });
     }
 
     SettingsLoadReport {
@@ -774,6 +953,8 @@ pub unsafe fn load_victory_settings_at_startup() -> SettingsLoadReport {
         file_entries: entries.len(),
         env_applied: updates.len(),
         explicit_env_keys,
+        file_applied_keys,
+        ignored_keys,
     }
 }
 
@@ -1194,5 +1375,44 @@ mod pipeline_dir_tests {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
         assert!(cache_dir_at(&inside).is_err());
         assert!(!inside.exists());
+    }
+
+    #[test]
+    #[should_panic(expected = "TestHome")]
+    fn home_dir_refuses_real_profile_without_test_home() {
+        let _ = home_dir();
+    }
+
+    #[test]
+    fn config_load_and_home_dir_resolve_inside_test_home() {
+        let home = crate::test_home::TestHome::new("core-config");
+        assert_eq!(home_dir().unwrap(), home.path());
+        assert_eq!(home_override().as_deref(), Some(home.path()));
+        let cfg = Config::load().unwrap();
+        assert_eq!(cfg.data_dir, home.data_dir());
+        assert_eq!(cfg.cache_dir, home.cache_dir());
+        assert_eq!(cfg.logs_dir, home.logs_dir());
+    }
+
+    #[test]
+    fn victory_vsync_maps_to_xiaohu_vsync_and_shell_tearing_beats_file_vsync() {
+        let env_empty: BTreeMap<String, String> = BTreeMap::new();
+        let from_file = vec![("VICTORY_VSYNC".to_owned(), "1".to_owned())];
+        let u = resolve_settings_updates(&env_empty, &from_file);
+        assert_eq!(u.get("XIAOHU_VSYNC").map(String::as_str), Some("1"));
+
+        // Explicit shell XIAOHU_TEARING=0 must not be overridden by a saved XIAOHU_VSYNC=0 in victory-settings.txt.
+        let mut env_tearing = BTreeMap::new();
+        env_tearing.insert("XIAOHU_TEARING".to_owned(), "0".to_owned());
+        let file_vsync_off = vec![("XIAOHU_VSYNC".to_owned(), "0".to_owned())];
+        let u2 = resolve_settings_updates(&env_tearing, &file_vsync_off);
+        assert_eq!(u2.get("XIAOHU_VSYNC"), None);
+
+        // Explicit shell VICTORY_VSYNC=0 still maps to XIAOHU_VSYNC=0 even when XIAOHU_TEARING=0 is set.
+        let mut env_both = BTreeMap::new();
+        env_both.insert("XIAOHU_TEARING".to_owned(), "0".to_owned());
+        env_both.insert("VICTORY_VSYNC".to_owned(), "0".to_owned());
+        let u3 = resolve_settings_updates(&env_both, &[]);
+        assert_eq!(u3.get("XIAOHU_VSYNC").map(String::as_str), Some("0"));
     }
 }

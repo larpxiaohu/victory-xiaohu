@@ -102,6 +102,12 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// Explicitly asked card memory budget in MiB (`--card-budget`), if any.
+pub fn asked_budget_mb() -> Option<u64> {
+    let b = ASKED.load(Relaxed);
+    (b > 0).then_some(b >> 20)
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {

@@ -1,5 +1,5 @@
 //! `XIAOHU_HOST_NAME=<file name>` (alias `VICTORY_HOST_NAME`): the name the
-//! Xiaohu v3.0 main module goes by while mods load.
+//! Xiaohu main module goes by while mods load.
 //!
 //! Some proxy DLLs and mods only start in a host program they know: in
 //! `DllMain` they read their host's file name (`GetModuleFileNameW(NULL)`)

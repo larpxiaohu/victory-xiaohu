@@ -59,6 +59,11 @@
 //! - `XIAOHU_AMBIENT_SPECULAR_ALPHA` / `VICTORY_AMBIENT_SPECULAR_ALPHA`
 //! - `XIAOHU_AMBIENT_SPECULAR_BOUND` / `VICTORY_AMBIENT_SPECULAR_BOUND`
 //! - `XIAOHU_REFLECT_MISS_SEED` / `VICTORY_REFLECT_MISS_SEED`
+//! - `XIAOHU_INDOOR_LIGHT` / `VICTORY_INDOOR_LIGHT`:
+//!   - sky-occlusion-aware RT-off indoor reflection stand-in (strictly off when
+//!     `hw_rt()` is true). Uses the title's own pre-raise diffuse screen-probe
+//!     sky visibility to replace leaked outdoor sky/sun radiance in `CS_RayMiss`
+//!     indoors while leaving outdoor daylight and night reflections intact.
 
 use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -281,10 +286,128 @@ fn set() -> Set {
     })
 }
 
+/// One RT-off picture switch's effective value and environment keys, for the
+/// startup `in effect:` log block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureSwitch {
+    pub name: &'static str,
+    pub value: String,
+    pub env_keys: (&'static str, &'static str),
+    pub forced_by_rt: bool,
+}
+
+/// Effective values of every picture switch that changes the look when hardware
+/// ray tracing is off (and whether hardware RT forces any of them off).
+pub fn picture_switches() -> Vec<PictureSwitch> {
+    let hw_rt = xiaohu_shader::emit::hw_rt();
+    let fmt_f32 = |v: f32| {
+        let s = format!("{v:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    };
+    let ambient_val = match set() {
+        Set::Off => "off".to_owned(),
+        Set::Estimate(v) => fmt_f32(v),
+        Set::Constant(v) => format!("constant:{}", fmt_f32(v)),
+    };
+    let air_val = {
+        let a = air();
+        if a <= 0.0 { "off".to_owned() } else { fmt_f32(a) }
+    };
+    let spec_val = match specular() {
+        None => "off".to_owned(),
+        Some(sp) => format!("{},{},{}", fmt_f32(sp.share), fmt_f32(sp.sky), fmt_f32(sp.cap)),
+    };
+    let on_off = |b: bool| if b { "on".to_owned() } else { "off".to_owned() };
+    vec![
+        PictureSwitch {
+            name: "ambient",
+            value: ambient_val,
+            env_keys: ("XIAOHU_AMBIENT", "VICTORY_AMBIENT"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
+            name: "ambient_air",
+            value: air_val,
+            env_keys: ("XIAOHU_AMBIENT_AIR", "VICTORY_AMBIENT_AIR"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
+            name: "ambient_specular",
+            value: spec_val,
+            env_keys: ("XIAOHU_AMBIENT_SPECULAR", "VICTORY_AMBIENT_SPECULAR"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
+            name: "ambient_guard",
+            value: on_off(guard()),
+            env_keys: ("XIAOHU_AMBIENT_GUARD", "VICTORY_AMBIENT_GUARD"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
+            name: "ambient_air_room",
+            value: on_off(air_room()),
+            env_keys: ("XIAOHU_AMBIENT_AIR_ROOM", "VICTORY_AMBIENT_AIR_ROOM"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
+            name: "raymiss_keep",
+            value: on_off(raymiss_keep()),
+            env_keys: ("XIAOHU_RAYMISS_KEEP", "VICTORY_RAYMISS_KEEP"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
+            name: "bvh_miss",
+            value: on_off(xiaohu_shader::emit::bvh_miss()),
+            env_keys: ("XIAOHU_BVH_MISS", "VICTORY_BVH_MISS"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
+            name: "bvh_miss_shade",
+            value: on_off(xiaohu_shader::emit::bvh_miss_shade()),
+            env_keys: ("XIAOHU_BVH_MISS_SHADE", "VICTORY_BVH_MISS_SHADE"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
+            name: "nan_scrub",
+            value: on_off(xiaohu_shader::emit::nan_scrub()),
+            env_keys: ("XIAOHU_NAN_SCRUB", "VICTORY_NAN_SCRUB"),
+            forced_by_rt: false,
+        },
+    ]
+}
+
 /// Whether a stand-in is on (for the diffuse light or for reflections):
 /// strictly OFF whenever hardware ray tracing is active.
 pub(crate) fn on() -> bool {
-    !xiaohu_shader::emit::hw_rt() && (set() != Set::Off || specular().is_some())
+    !xiaohu_shader::emit::hw_rt()
+        && (set() != Set::Off || specular().is_some() || indoor_light())
+}
+
+/// `XIAOHU_INDOOR_LIGHT` / `VICTORY_INDOOR_LIGHT`: sky-occlusion-aware RT-off
+/// indoor reflection stand-in (default ON when `!hw_rt()`, strictly OFF
+/// whenever `hw_rt()` is true; set `0` / `off` to disable). Uses the title's
+/// own pre-raise diffuse screen-probe sky visibility
+/// (`CS_ScreenProbes_TemporalResolve`) combined with the ray-miss-to-diffuse
+/// ratio to replace unoccluded outdoor sky leaks indoors while leaving outdoor
+/// daylight, sunset, and night reflections intact.
+pub(crate) fn indoor_light() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = indoor_light_from(
+            env_os("XIAOHU_INDOOR_LIGHT", "VICTORY_INDOOR_LIGHT").as_deref(),
+            xiaohu_shader::emit::hw_rt(),
+        );
+        if on {
+            tracing::info!(
+                "sky-occlusion-aware RT-off indoor reflection stand-in enabled (XIAOHU_INDOOR_LIGHT)"
+            );
+        }
+        on
+    })
+}
+
+fn indoor_light_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
+    !hw_rt && opt_bool(raw, true)
 }
 
 /// `XIAOHU_AMBIENT_SPECULAR` / `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>[,<cap>]]`:
@@ -746,6 +869,7 @@ const SOURCE: &str = r#"
 #define PX 160
 #define PY 90
 #define POINTS_READY (PX * PY * 3)
+#define POINTS_SKY (POINTS_READY + 1)
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -807,6 +931,9 @@ void mean() {
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
 #else
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+#endif
+#if defined(AMBIENT_GUARD) || defined(INDOOR_LIGHT)
+    points[POINTS_READY].z = dot(max(now, 0.0), LUMA);
 #endif
 }
 #endif
@@ -871,8 +998,8 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         points[at0] = float4(red / whole - light.r * toward, light.r);
         points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
         points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
-#ifdef AMBIENT_GUARD
-        if (at.x == 0 && at.y == 0) points[POINTS_READY] = float4(1.0, 0.0, 0.0, 0.0);
+#if defined(AMBIENT_GUARD) || defined(INDOOR_LIGHT)
+        if (at.x == 0 && at.y == 0) points[POINTS_READY].x = 1.0;
 #endif
     }
 }
@@ -909,8 +1036,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
-#ifdef AMBIENT_GUARD
-    if (at.x == 0 && at.y == 0) points[POINTS_READY] = float4(1.0, 0.0, 0.0, 0.0);
+#if defined(AMBIENT_GUARD) || defined(INDOOR_LIGHT)
+    if (at.x == 0 && at.y == 0) points[POINTS_READY].x = 1.0;
 #endif
 }
 #endif
@@ -1079,7 +1206,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#if defined(RAISE) || defined(CLAMP_REFLECT)
+#if defined(RAISE) || defined(CLAMP_REFLECT) || defined(SKY_MAP)
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -1285,15 +1412,195 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+#ifdef SKY_MAP
+RWTexture2D<uint> light : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 4, 1)]
+void sky_map(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= CX || at.y >= CY) return;
+    uint w, h;
+    light.GetDimensions(w, h);
+    if (w == 0 || h == 0) return;
+    float2 size = float2(width, height);
+    float was_sum = 0.0, found_sum = 0.0, cnt = 0.0;
+    for (uint sy = 0; sy < 3; sy++) {
+        for (uint sx = 0; sx < 3; sx++) {
+            uint2 p = min(
+                uint2((float2(at.xy) + (float2(sx, sy) + 0.5) / 3.0) * float2(w, h) / float2(CX, CY)),
+                uint2(w - 1, h - 1)
+            );
+            float z = seen(int2((float2(p) + 0.5) * size / float2(w, h)), size).z;
+            if (z >= 999.0) continue;
+            float3 was = unpack(light[p]);
+            was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+            uint2 q = min(uint2((float2(p) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+            uint at0 = (q.y * PX + q.x) * 3;
+            float3 f3 = max(float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w), 0.0);
+            was_sum += dot(was, LUMA);
+            found_sum += dot(f3, LUMA);
+            cnt += 1.0;
+        }
+    }
+    float ratio = 4.0;
+    float cell_was = max(points[POINTS_READY].z * 2.0, 10.0);
+    float cell_found = 0.0;
+    if (cnt > 0.0) {
+        cell_was = was_sum / cnt;
+        cell_found = found_sum / cnt;
+        ratio = clamp(cell_was / max(cell_found, 1e-4), 0.0, 4.0);
+    }
+    points[POINTS_SKY + at.y * CX + at.x] = float4(ratio, cell_was, cell_found, 1.0);
+    if (at.x == 0 && at.y == 0) {
+        points[POINTS_READY].w = 1.0;
+    }
+}
+#endif
+
+#ifdef MISS_METER
+RWTexture2D<float3> reflected : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void miss_meter() {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (w == 0 || h == 0) return;
+    float2 size = float2(width, height);
+    float m_sum = 0.0, n_surf = 0.0;
+    for (uint sy = 0; sy < 9; sy++) {
+        for (uint sx = 0; sx < 16; sx++) {
+            uint2 p = uint2((sx * w + w / 2) / 16, (sy * h + h / 2) / 9);
+            float z = seen(int2((float2(p) + 0.5) * size / float2(w, h)), size).z;
+            if (z >= 999.0) continue;
+            n_surf += 1.0;
+            float3 c = reflected[p];
+            c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
+            m_sum += dot(c, LUMA);
+        }
+    }
+    float cells_now = points[POINTS_READY].z;
+    float ref_luma = cells_now > 1e-5 ? cells_now : dot(max(cells[CELLS].rgb, 0.0), LUMA);
+    float raw_ratio = (m_sum / max(n_surf, 1.0)) / max(ref_luma, 1e-4);
+    float prev = points[POINTS_READY].y;
+    float next = (prev <= 0.0 || abs(raw_ratio - prev) > 0.5 * max(raw_ratio, prev))
+        ? raw_ratio
+        : lerp(prev, raw_ratio, 0.25);
+    points[POINTS_READY].y = next;
+}
+#endif
+
+#ifdef REFLECT_INDOOR
+RWTexture2D<float3> reflected : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void reflect_light_indoor(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0 || points[POINTS_READY].w == 0.0) return;
+    float3 was = reflected[at.xy];
+    if (any(isnan(was)) || any(isinf(was))) {
+        reflected[at.xy] = 0.0;
+        return;
+    }
+    was = max(was, 0.0);
+    float has = dot(was, LUMA);
+    // Leave SSR hits and empty alpha texels untouched.
+    if (has <= 1e-5) return;
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    float3 c = seen(p, size);
+    if (c.z >= 999.0) return;
+    float2 sg = (float2(at.xy) + 0.5) / float2(w, h) * float2(CX, CY) - 0.5;
+    int2 s0 = int2(floor(sg));
+    float2 sf = sg - float2(s0);
+    float diff_ratio = 0.0;
+    float cell_was = 0.0;
+    for (int sk = 0; sk < 4; sk++) {
+        int2 sq = clamp(s0 + int2(sk & 1, sk >> 1), int2(0, 0), int2(CX, CY) - 1);
+        float bw = (sk & 1 ? sf.x : 1.0 - sf.x) * (sk >> 1 ? sf.y : 1.0 - sf.y);
+        float4 sky_info = points[POINTS_SKY + uint(sq.y * CX + sq.x)];
+        diff_ratio += bw * sky_info.x;
+        cell_was += bw * sky_info.y;
+    }
+    // A pixel whose ray-miss radiance is 14..32x brighter than the title's own
+    // diffuse sky irradiance at this cell is sky-occluded even if a very dark
+    // indoor corner made diff_ratio noisy (outdoors: 1.4..7.3x, indoors: 50..8500x).
+    float sky_mismatch = smoothstep(14.0, 32.0, has / max(cell_was, 1e-4));
+    float title_open = smoothstep(1.30, 2.20, diff_ratio) * (1.0 - sky_mismatch);
+    float3 room_rgb = max(cells[CELLS].rgb, 0.0);
+    float room_luma = dot(room_rgb, LUMA);
+    float cells_now = points[POINTS_READY].z;
+    float scene_luma = max(room_luma, cells_now);
+    if (title_open >= 0.999) {
+        float out_cap = max(scene_luma * 16.0, 25.0);
+        if (has > out_cap) {
+            reflected[at.xy] = was * (out_cap / has);
+        }
+        return;
+    }
+    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+    float3 v = normalize(c);
+    float3 ray = v - 2.0 * dot(v, n) * n;
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float4 sr = 0, sg_v = 0, sb = 0;
+    float sum = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1.0 - f.x, k >> 1 ? f.y : 1.0 - f.y);
+        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        uint at0 = (q.y * PX + q.x) * 3;
+        sr += wgt * points[at0];
+        sg_v += wgt * points[at0 + 1];
+        sb += wgt * points[at0 + 2];
+        sum += wgt;
+    }
+    float3 all = float3(sr.w, sg_v.w, sb.w) / sum;
+    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg_v.xyz, ray), dot(sb.xyz, ray)) / sum;
+    found = clamp(found, 0.1 * all, 3.0 * all);
+    if (cells_now > 1e-5 && room_luma > cells_now * 1.5) {
+        room_rgb *= (cells_now * 1.5) / room_luma;
+    }
+    found = lerp(found, room_rgb, MEAN_SHARE) * level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float frame_miss_ratio = points[POINTS_READY].y;
+    float daylight_indoor = smoothstep(10.0, 22.0, frame_miss_ratio);
+    float local_luma = max(dot(all, LUMA), max(cells_now, 1e-4));
+    float pixel_excess = smoothstep(2.5, 8.0, has / local_luma);
+    float indoor_leak = (1.0 - title_open) * max(max(daylight_indoor, pixel_excess), sky_mismatch);
+    float out_cap = max(max(local_luma * 12.0, scene_luma * 16.0), 25.0);
+    float3 kept = has > out_cap ? was * (out_cap / has) : was;
+    reflected[at.xy] = lerp(kept, found, indoor_leak);
+}
+#endif
 "#;
 
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 const POINT_BYTES_GUARDED: u64 = (160 * 90 * 3 + 1) * 16;
+const POINT_BYTES_INDOOR: u64 = (160 * 90 * 3 + 1 + CELLS) * 16;
 
+fn point_bytes_for(guarded: bool, indoor: bool) -> u64 {
+    if indoor {
+        POINT_BYTES_INDOOR
+    } else if guarded {
+        POINT_BYTES_GUARDED
+    } else {
+        POINT_BYTES
+    }
+}
+
+#[cfg(test)]
 fn point_bytes(guarded: bool) -> u64 {
-    if guarded { POINT_BYTES_GUARDED } else { POINT_BYTES }
+    point_bytes_for(guarded, false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1305,6 +1612,7 @@ struct ShaderOpts {
     sky_cap: bool,
     indoor_cap: bool,
     clamp_reflect: bool,
+    indoor_light: bool,
 }
 
 impl ShaderOpts {
@@ -1317,6 +1625,7 @@ impl ShaderOpts {
             sky_cap: specular().is_some_and(|s| s.cap != 1.0),
             indoor_cap: indoor_bloom_fix(),
             clamp_reflect: reflect_cap() > 0.0,
+            indoor_light: indoor_light(),
         }
     }
 }
@@ -1340,6 +1649,9 @@ fn shader_source_for(part: &str, opts: ShaderOpts) -> String {
     }
     if opts.indoor_cap {
         src.push_str("#define INDOOR_BLOOM_CAP 1\n");
+    }
+    if opts.indoor_light {
+        src.push_str("#define INDOOR_LIGHT 1\n");
     }
     src.push_str(SOURCE);
     src
@@ -1378,6 +1690,9 @@ struct Pass {
     bound: Option<ID3D12PipelineState>,
     clamp_reflect: Option<ID3D12PipelineState>,
     clamp_reflect_f32: Option<ID3D12PipelineState>,
+    sky_map: Option<ID3D12PipelineState>,
+    miss_meter: Option<ID3D12PipelineState>,
+    reflect_indoor: Option<ID3D12PipelineState>,
     fast: bool,
     cells: ID3D12Resource,
     points: ID3D12Resource,
@@ -1438,6 +1753,30 @@ fn make_with(
                 .ok()
         })
         .flatten();
+    let sky_map = opts
+        .indoor_light
+        .then(|| {
+            pipeline("SKY_MAP", s!("sky_map"))
+                .inspect_err(|e| tracing::warn!(error = %e, "no indoor sky-visibility map pass"))
+                .ok()
+        })
+        .flatten();
+    let miss_meter = opts
+        .indoor_light
+        .then(|| {
+            pipeline("MISS_METER", s!("miss_meter"))
+                .inspect_err(|e| tracing::warn!(error = %e, "no indoor ray-miss meter pass"))
+                .ok()
+        })
+        .flatten();
+    let reflect_indoor = opts
+        .indoor_light
+        .then(|| {
+            pipeline("REFLECT_INDOOR", s!("reflect_light_indoor"))
+                .inspect_err(|e| tracing::warn!(error = %e, "no indoor reflection stand-in pass"))
+                .ok()
+        })
+        .flatten();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1451,9 +1790,12 @@ fn make_with(
         bound,
         clamp_reflect,
         clamp_reflect_f32,
+        sky_map,
+        miss_meter,
+        reflect_indoor,
         fast: opts.fast,
         cells: made(CELL_BYTES)?,
-        points: made(point_bytes(opts.guard))?,
+        points: made(point_bytes_for(opts.guard, opts.indoor_light))?,
     })
 }
 
@@ -1860,6 +2202,7 @@ pub(crate) fn after_with(
     views: &Views,
     force_zero_sky: bool,
     skip_gather: bool,
+    miss_layer: u32,
 ) -> bool {
     if role == Role::Reflect {
         return clamp_reflect_after(list, views, true);
@@ -1868,10 +2211,15 @@ pub(crate) fn after_with(
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant, sky_cap) = match (role, set(), miss_params(specular(), force_zero_sky)) {
+    let indoor = indoor_light();
+    let miss_mode = miss_params(specular(), force_zero_sky);
+    let use_indoor_miss = role == Role::Miss && miss_mode.is_none() && indoor && pass.reflect_indoor.is_some();
+    let (level, constant, sky_cap) = match (role, set(), miss_mode) {
         (Role::Miss, _, Some((share, sky, cap))) => (share, sky, cap),
+        (Role::Miss, _, None) if use_indoor_miss => (0.75, 0.0, 1.0),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0, 1.0),
+        (Role::Radiance | Role::Resolve, Set::Off, None) if indoor => (0.0, 0.0, 1.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32, 1.0),
         (_, Set::Constant(level), _) => (0.0, level, 1.0),
@@ -1955,14 +2303,19 @@ pub(crate) fn after_with(
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, gx, gy, gz);
                     GATHERED.store(true, Relaxed);
+                    if let Some(sky_map) = pass.sky_map.as_ref() {
+                        run(sky_map, 8, 9, 1);
+                    }
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if set() != Set::Off {
+                    run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
             Role::Miss => {
                 let need_gather = should_gather_in_miss(
                     pass.fast,
                     skip_gather,
-                    matches!(set(), Set::Estimate(_)),
+                    matches!(set(), Set::Estimate(_)) || indoor,
                     guarded,
                     GATHERED.load(Relaxed),
                 );
@@ -1971,7 +2324,18 @@ pub(crate) fn after_with(
                     run(&pass.gather, gx, gy, gz);
                     GATHERED.store(true, Relaxed);
                 }
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if use_indoor_miss {
+                    if miss_layer == MISS_OPAQUE
+                        && let Some(meter) = pass.miss_meter.as_ref()
+                    {
+                        run(meter, 1, 1, 1);
+                    }
+                    if let Some(reflect_indoor) = pass.reflect_indoor.as_ref() {
+                        run(reflect_indoor, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    }
+                } else {
+                    run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
         }
     }
@@ -2034,6 +2398,16 @@ mod tests {
         assert!(!indoor_bloom_fix_from(Some(s("off")), false));
         assert!(!indoor_bloom_fix_from(None, true));
         assert!(!indoor_bloom_fix_from(Some(s("1")), true));
+
+        // Sky-occlusion-aware indoor reflection stand-in: default ON when RT is off, strictly OFF when HW RT is on.
+        assert!(indoor_light_from(None, false));
+        assert!(indoor_light_from(Some(s("1")), false));
+        assert!(!indoor_light_from(Some(s("0")), false));
+        assert!(!indoor_light_from(Some(s("off")), false));
+        assert!(!indoor_light_from(None, true));
+        assert!(!indoor_light_from(Some(s("1")), true));
+        assert_eq!(point_bytes_for(true, true), POINT_BYTES_INDOOR);
+        assert_eq!(point_bytes_for(false, true), POINT_BYTES_INDOOR);
 
         assert!(!rt_shadow_skip_from(None, false));
         assert!(!rt_shadow_skip_from(Some(s("0")), false));
@@ -2150,6 +2524,9 @@ mod tests {
             ("BOUND", s!("bound_light")),
             ("CLAMP_REFLECT", s!("clamp_reflect")),
             ("CLAMP_REFLECT_F32", s!("clamp_reflect_f32")),
+            ("SKY_MAP", s!("sky_map")),
+            ("MISS_METER", s!("miss_meter")),
+            ("REFLECT_INDOOR", s!("reflect_light_indoor")),
         ];
         let legacy = ShaderOpts {
             fast: false,
@@ -2159,6 +2536,7 @@ mod tests {
             sky_cap: false,
             indoor_cap: false,
             clamp_reflect: true,
+            indoor_light: false,
         };
         let bloom_fix = ShaderOpts {
             fast: true,
@@ -2168,6 +2546,7 @@ mod tests {
             sky_cap: true,
             indoor_cap: true,
             clamp_reflect: true,
+            indoor_light: true,
         };
         for opts in [legacy, bloom_fix] {
             for (part, entry) in passes {

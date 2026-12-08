@@ -1,4 +1,4 @@
-//! Xiaohu v3.0 settings for the title (`xiaohu_game::settings`) and Xiaohu
+//! Xiaohu settings for the title (`xiaohu_game::settings`) and Xiaohu
 //! overlay/upscaler/controller extensions:
 //! - Reads and writes `settings.ini` beside the saves AND syncs Xiaohu
 //!   options to `victory-settings.txt` (preserving all other `VICTORY_*` keys).
@@ -12,7 +12,7 @@ mod schema;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use xiaohu_game::hooks::SettingsManager;
 use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -33,16 +33,57 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
 /// An option's value: one of its choices, or `None`, the title's/layer's own default.
 type Pick = Option<usize>;
 
+/// Where an active setting's value came from at startup or after a live change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    Default,
+    SettingsIni,
+    VictorySettings,
+    EnvOrLauncher,
+    Profile,
+    F1Menu,
+    AltEnter,
+    CardDefault,
+}
+
+impl Source {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::SettingsIni => "settings.ini",
+            Self::VictorySettings => "F1 menu / settings.ini",
+            Self::EnvOrLauncher => "environment / launcher",
+            Self::Profile => "forced by profile",
+            Self::F1Menu => "F1 menu",
+            Self::AltEnter => "Alt+Enter",
+            Self::CardDefault => "this card's default",
+        }
+    }
+
+    fn from_env_source(s: xiaohu_core::config::EnvSource) -> Self {
+        match s {
+            xiaohu_core::config::EnvSource::Default => Self::Default,
+            xiaohu_core::config::EnvSource::SettingsFile => Self::VictorySettings,
+            xiaohu_core::config::EnvSource::EnvOrLauncher => Self::EnvOrLauncher,
+            xiaohu_core::config::EnvSource::Profile => Self::Profile,
+        }
+    }
+}
+
 struct Opt {
     def: &'static Setting,
     wanted: Pick,
     running: Pick,
+    /// Environment value captured when startup settings became final (preserved
+    /// if the user later edits the row in the menu and clears `env`).
+    running_env: Option<(String, f64)>,
     queued: Option<Pick>,
     title: Option<f64>,
     env: Option<(String, f64)>,
+    source: Source,
 }
 
-/// A Xiaohu v3.0 user-facing setting hosted cleanly alongside Xiaohu's
+/// A Xiaohu user-facing setting hosted cleanly alongside Xiaohu's
 /// `xiaohu_game::settings::SETTINGS` (e.g. DLSS preset, 1 Hz FPS pill,
 /// DualSense icons/triggers, Mouse & Keyboard mode).
 pub(super) struct ExtraDef {
@@ -216,6 +257,7 @@ pub(super) struct ExtraOpt {
     pub(super) wanted: usize,
     pub(super) running: usize,
     pub(super) env_fixed: Option<String>,
+    pub(super) source: Source,
 }
 
 pub(super) fn title_case_choice(s: &str) -> String {
@@ -305,6 +347,50 @@ pub(super) fn resolve_ray_tracing_menu_idx(
     }
     idx
 }
+/// Effective on/off state of a `ray_tracing` choice index (`0=default`, `1=off`, `2=on`)
+/// given whether this GPU's automatic default is on (`card_default_on`).
+pub(super) fn ray_tracing_effective_on(idx: usize, card_default_on: bool) -> bool {
+    match idx {
+        0 => card_default_on,
+        1 => false,
+        _ => true,
+    }
+}
+
+/// Human-readable "Now / After a restart" value text for `ray_tracing`, resolving
+/// the `default` choice to `On (default)` or `Off (default)` for this GPU.
+pub(super) fn ray_tracing_state_display(idx: usize, card_default_on: bool) -> String {
+    let on_word = title_case_choice(xiaohu_core::i18n::text("menu.choice.on"));
+    let off_word = title_case_choice(xiaohu_core::i18n::text("menu.choice.off"));
+    let def_word = xiaohu_core::i18n::text("menu.value.default");
+    match idx {
+        0 => {
+            if card_default_on {
+                format!("{on_word} ({def_word})")
+            } else {
+                format!("{off_word} ({def_word})")
+            }
+        }
+        1 => off_word,
+        _ => on_word,
+    }
+}
+
+/// Canonical protocol value for `ray_tracing` in structured log lines.
+pub(super) fn ray_tracing_canonical(idx: usize, card_default_on: bool) -> &'static str {
+    match idx {
+        0 => {
+            if card_default_on {
+                "on (default)"
+            } else {
+                "off (default)"
+            }
+        }
+        1 => "off",
+        _ => "on",
+    }
+}
+
 impl ExtraOpt {
     pub(super) fn display_idx(&self, idx: usize) -> String {
         if self.def.key == "ray_tracing" {
@@ -327,6 +413,70 @@ impl ExtraOpt {
             "perf_panel" => usize::from(xiaohu_gpu::overlay::perf::stats_open()),
             _ => self.wanted,
         }
+    }
+
+    pub(super) fn is_restart_only(&self) -> bool {
+        !self.def.live
+    }
+
+    pub(super) fn pending_restart_with_rt_default(&self, card_default_on: bool) -> bool {
+        if self.def.live {
+            return false;
+        }
+        if self.def.key == "ray_tracing" {
+            return ray_tracing_effective_on(self.wanted, card_default_on)
+                != ray_tracing_effective_on(self.running, card_default_on);
+        }
+        self.wanted != self.running
+    }
+
+    pub(super) fn pending_restart(&self) -> bool {
+        let card_default_on = if self.def.key == "ray_tracing" {
+            xiaohu_gpu::hwrt_policy::decision().card_default_on
+        } else {
+            false
+        };
+        self.pending_restart_with_rt_default(card_default_on)
+    }
+
+    pub(super) fn in_effect_display(&self) -> String {
+        if self.def.key == "ray_tracing" {
+            return ray_tracing_state_display(
+                self.running,
+                xiaohu_gpu::hwrt_policy::decision().card_default_on,
+            );
+        }
+        self.display_idx(self.running)
+    }
+
+    pub(super) fn saved_display(&self) -> String {
+        if self.def.key == "ray_tracing" {
+            return ray_tracing_state_display(
+                self.wanted,
+                xiaohu_gpu::hwrt_policy::decision().card_default_on,
+            );
+        }
+        self.display_idx(self.wanted)
+    }
+
+    pub(super) fn in_effect_canonical(&self) -> &'static str {
+        if self.def.key == "ray_tracing" {
+            return ray_tracing_canonical(
+                self.running,
+                xiaohu_gpu::hwrt_policy::decision().card_default_on,
+            );
+        }
+        self.def.choices[self.running.min(self.def.choices.len() - 1)].0
+    }
+
+    pub(super) fn saved_canonical(&self) -> &'static str {
+        if self.def.key == "ray_tracing" {
+            return ray_tracing_canonical(
+                self.wanted,
+                xiaohu_gpu::hwrt_policy::decision().card_default_on,
+            );
+        }
+        self.def.choices[self.wanted.min(self.def.choices.len() - 1)].0
     }
 }
 
@@ -395,6 +545,7 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
         "first_person" => "XIAOHU_FIRST_PERSON".to_owned(),
         "language" => "XIAOHU_LANGUAGE".to_owned(),
         "nvapi_cvv" => "XIAOHU_CVV".to_owned(),
+        "vsync" => "XIAOHU_VSYNC".to_owned(),
         other => format!("XIAOHU_SETTING_{}", other.to_ascii_uppercase()),
     }
 }
@@ -499,6 +650,14 @@ pub(super) fn victory_writes_for_opt(key: &str, pick_text: Option<&str>) -> Vec<
             };
             vec![("VICTORY_ANTILAG2".to_owned(), v.to_owned())]
         }
+        "vsync" => {
+            let v = match pick_text {
+                Some("on") => "1",
+                Some("off") => "0",
+                _ => "",
+            };
+            vec![("XIAOHU_VSYNC".to_owned(), v.to_owned())]
+        }
         other => vec![(victory_key_for_opt(other), pick_text.unwrap_or("").to_owned())],
     }
 }
@@ -546,6 +705,7 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_ANTILAG2" => Some("VICTORY_ANTILAG2"),
         "XIAOHU_TEXTURE_DETAIL" => Some("VICTORY_TEXTURE_DETAIL"),
         "XIAOHU_CVV" => Some("VICTORY_CVV"),
+        "XIAOHU_VSYNC" => Some("VICTORY_VSYNC"),
         "XIAOHU_FIRST_PERSON" => Some("VICTORY_FIRST_PERSON"),
         _ => None,
     }
@@ -616,12 +776,111 @@ impl Opt {
 
     /// Effective boolean state for a toggle switch option.
     fn toggle_on(&self) -> bool {
-        match self.wanted {
+        self.toggle_state(self.wanted)
+    }
+
+    fn toggle_state(&self, pick: Pick) -> bool {
+        match pick {
             Some(i) => self.def.choices[i].value != 0.0,
             None => self
                 .title
                 .map(|v| v != 0.0)
                 .unwrap_or_else(|| self.def.target.layer_default() == Some("on")),
+        }
+    }
+
+    pub(super) fn is_restart_only(&self, live: bool) -> bool {
+        matches!(self.when(live), When::Start(_))
+    }
+
+    fn effective_value(&self, pick: Pick, env_override: Option<&(String, f64)>) -> Option<f64> {
+        if let Some((_, v)) = env_override {
+            return Some(*v);
+        }
+        if let Some(i) = pick {
+            return Some(self.def.choices[i].value);
+        }
+        if let Some(v) = self.title {
+            return Some(v);
+        }
+        self.def
+            .target
+            .layer_default()
+            .and_then(|d| parse(self.def, d).flatten())
+            .map(|i| self.def.choices[i].value)
+    }
+
+    pub(super) fn pending_restart(&self, live: bool) -> bool {
+        if !self.is_restart_only(live) || self.env.is_some() {
+            return false;
+        }
+        if self.running_env.is_none() && self.wanted == self.running {
+            return false;
+        }
+        match (
+            self.effective_value(self.running, self.running_env.as_ref()),
+            self.effective_value(self.wanted, None),
+        ) {
+            (Some(in_effect), Some(saved)) => (in_effect - saved).abs() >= 1e-4,
+            _ => true,
+        }
+    }
+
+    pub(super) fn in_effect_display(&self) -> String {
+        if let Some((raw, _)) = &self.running_env {
+            return title_case_choice(raw);
+        }
+        if self.is_toggle() {
+            let key = if self.toggle_state(self.running) {
+                "menu.choice.on"
+            } else {
+                "menu.choice.off"
+            };
+            return title_case_choice(xiaohu_core::i18n::text(key));
+        }
+        self.display_text(self.running)
+    }
+
+    pub(super) fn saved_display(&self) -> String {
+        if let Some((raw, _)) = &self.env {
+            return title_case_choice(raw);
+        }
+        if self.is_toggle() {
+            let key = if self.toggle_on() {
+                "menu.choice.on"
+            } else {
+                "menu.choice.off"
+            };
+            return title_case_choice(xiaohu_core::i18n::text(key));
+        }
+        self.display_text(self.wanted)
+    }
+
+    pub(super) fn in_effect_canonical(&self) -> String {
+        if let Some((raw, _)) = &self.running_env {
+            return raw.clone();
+        }
+        match self.running {
+            Some(i) => self.def.choices[i].text.to_owned(),
+            None => self
+                .title
+                .map(|v| self.number(v))
+                .or_else(|| self.def.target.layer_default().map(str::to_owned))
+                .unwrap_or_else(|| "default".to_owned()),
+        }
+    }
+
+    pub(super) fn saved_canonical(&self) -> String {
+        if let Some((raw, _)) = &self.env {
+            return raw.clone();
+        }
+        match self.wanted {
+            Some(i) => self.def.choices[i].text.to_owned(),
+            None => self
+                .title
+                .map(|v| self.number(v))
+                .or_else(|| self.def.target.layer_default().map(str::to_owned))
+                .unwrap_or_else(|| "default".to_owned()),
         }
     }
 
@@ -643,14 +902,113 @@ struct State {
     file: file::File,
     opts: Vec<Opt>,
     extras: Vec<ExtraOpt>,
+    unknown_keys: Vec<String>,
     menu: menu::Menu,
     manager: Option<&'static SettingsManager>,
     live: bool,
     applied: bool,
 }
 
+/// One setting's effective value and source, for the startup `in effect:` log block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingEntry {
+    pub key: &'static str,
+    pub value: String,
+    pub source: &'static str,
+    pub is_default: bool,
+}
+
+/// Read-only snapshot of finalized settings and unknown `settings.ini` keys.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsSnapshot {
+    pub entries: Vec<SettingEntry>,
+    pub unknown_keys: Vec<String>,
+}
+
+impl SettingsSnapshot {
+    pub fn get(&self, key: &str) -> Option<&SettingEntry> {
+        self.entries.iter().find(|e| e.key == key)
+    }
+}
+
+/// Returns a snapshot of every loaded setting's value & source plus any unknown
+/// keys ignored in `settings.ini`.
+pub fn snapshot() -> SettingsSnapshot {
+    let guard = state();
+    let Some(s) = guard.as_ref() else {
+        return SettingsSnapshot::default();
+    };
+    let mut entries = Vec::with_capacity(s.opts.len() + s.extras.len());
+    for o in &s.opts {
+        let (value, is_default) = match (&o.env, o.running) {
+            (Some((raw, v)), _) => (o.number(*v), raw.is_empty()),
+            (None, Some(i)) => (o.def.choices[i].text.to_owned(), false),
+            (None, None) => {
+                let def_val = o
+                    .def
+                    .target
+                    .layer_default()
+                    .map(str::to_owned)
+                    .or_else(|| o.title.map(|v| o.number(v)))
+                    .unwrap_or_else(|| "default".to_owned());
+                (def_val, true)
+            }
+        };
+        entries.push(SettingEntry {
+            key: o.def.key,
+            value,
+            source: o.source.label(),
+            is_default,
+        });
+    }
+    for ex in &s.extras {
+        let ini_val = ex
+            .def
+            .choices
+            .get(ex.running)
+            .map_or("default", |c| c.0)
+            .to_owned();
+        entries.push(SettingEntry {
+            key: ex.def.key,
+            value: ini_val,
+            source: ex.source.label(),
+            is_default: ex.source == Source::Default,
+        });
+    }
+    SettingsSnapshot {
+        entries,
+        unknown_keys: s.unknown_keys.clone(),
+    }
+}
+
+fn sanitize_unknown_key(key: &str) -> Option<String> {
+    let k = key.trim();
+    if k.is_empty() || k.len() > 64 || k.contains('\\') || k.contains('/') || k.contains(':') {
+        return None;
+    }
+    if k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+        Some(k.to_owned())
+    } else {
+        None
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// The title's settings manager update's condition was hooked: a change
+/// made while the title runs takes effect at once, and [`asking`] runs
+/// every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The world LOD scale the `object_detail_distance` (`lod_scale`) option asked
+/// for, as f32 bits (`0` = nothing asked): the title's LOD start-up stores 1.0
+/// over it and a subsystem init 0.0, and its per-frame consumer divides by it,
+/// so [`lod_scale_once`] puts the asked value back.
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (the table's global; `0`
+/// until `apps/xiaohu` `hooks.rs` `lod_scale` installed it).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -698,6 +1056,30 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+fn env_source_for_setting(s: &Setting) -> Source {
+    let Some(var) = s.env else {
+        return Source::Default;
+    };
+    let src = if matches!(s.target, Target::OutputSize { .. }) {
+        let mut keys = vec![
+            "XIAOHU_NATIVE_OUTPUT",
+            "VICTORY_NATIVE_OUTPUT",
+            "XIAOHU_NATIVE_SIZE",
+            "VICTORY_NATIVE_SIZE",
+            var,
+        ];
+        if let Some(alias) = victory_env_alias(var) {
+            keys.push(alias);
+        }
+        xiaohu_core::config::env_source_any(&keys)
+    } else if let Some(alias) = victory_env_alias(var) {
+        xiaohu_core::config::env_source_any(&[var, alias])
+    } else {
+        xiaohu_core::config::env_source(var)
+    };
+    Source::from_env_source(src)
+}
+
 /// The environment's value for `s`, checking both `XIAOHU_*` and `VICTORY_*`.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -717,6 +1099,26 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .ok()
                 .filter(|t| !t.trim().is_empty())
                 .map(|t| (name, t))
+        })?
+    } else if s.target == Target::Vsync {
+        [
+            Some(var),
+            victory_env_alias(var),
+            Some("XIAOHU_TEARING"),
+            Some("VICTORY_TEARING"),
+            Some("XIAOHU_NO_TEARING"),
+            Some("VICTORY_NO_TEARING"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|name| {
+            let val = std::env::var(name).ok().filter(|t| !t.trim().is_empty())?;
+            if matches!(name, "XIAOHU_NO_TEARING" | "VICTORY_NO_TEARING")
+                && xiaohu_gpu::dxgi::parse_bool_flag(&val) != Some(true)
+            {
+                return None;
+            }
+            Some((name, val))
         })?
     } else {
         match std::env::var(var) {
@@ -812,6 +1214,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::Vsync => {
+            let parsed = xiaohu_gpu::dxgi::parse_bool_flag(&text);
+            match used_var {
+                "XIAOHU_TEARING" | "VICTORY_TEARING" => parsed.map(|t| if t { 0.0 } else { 1.0 }),
+                "XIAOHU_NO_TEARING" | "VICTORY_NO_TEARING" => {
+                    (parsed == Some(true)).then_some(1.0)
+                }
+                _ => parsed.map(|on| if on { 1.0 } else { 0.0 }),
+            }
+        }
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -861,6 +1273,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => xiaohu_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => xiaohu_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => xiaohu_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::Vsync => xiaohu_gpu::dxgi::ask_vsync(value.map(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
@@ -915,7 +1328,11 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => xiaohu_gpu::dlssfg::status(),
         Target::TextureDetail => xiaohu_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => xiaohu_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Vsync
+        | Target::Language
+        | Target::FirstPerson
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -1031,6 +1448,8 @@ mod layer_tests {
     }
 }
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    xiaohu_core::test_home::assert_safe_write_path(path, "settings.ini");
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path)
@@ -1096,13 +1515,23 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
-        .map(|def| Opt {
-            def,
-            wanted: None,
-            running: None,
-            queued: None,
-            title: None,
-            env: env(def),
+        .map(|def| {
+            let env_val = env(def);
+            let source = if env_val.is_some() {
+                env_source_for_setting(def)
+            } else {
+                Source::Default
+            };
+            Opt {
+                def,
+                wanted: None,
+                running: None,
+                running_env: None,
+                queued: None,
+                title: None,
+                env: env_val,
+                source,
+            }
         })
         .collect();
 
@@ -1117,8 +1546,10 @@ pub fn load(path: PathBuf) {
             wanted: def.default_idx,
             running: def.default_idx,
             env_fixed: None,
+            source: Source::Default,
         })
         .collect();
+    let mut unknown_keys: Vec<String> = Vec::new();
 
     for line in file.strays() {
         tracing::warn!(
@@ -1133,7 +1564,12 @@ pub fn load(path: PathBuf) {
         }
         if let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) {
             match parse(o.def, e.value) {
-                Some(pick) => o.wanted = pick,
+                Some(pick) => {
+                    o.wanted = pick;
+                    if o.env.is_none() && pick.is_some() {
+                        o.source = Source::SettingsIni;
+                    }
+                }
                 None => tracing::warn!(
                     "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
                     path.display(),
@@ -1151,11 +1587,17 @@ pub fn load(path: PathBuf) {
             {
                 ex.wanted = idx;
                 ex.running = idx;
+                ex.source = Source::SettingsIni;
             }
             continue;
         }
         if e.key == "performance_preset_backup" || e.key.starts_with("performance_preset_backup_") {
             continue;
+        }
+        if let Some(clean) = sanitize_unknown_key(e.key)
+            && !unknown_keys.iter().any(|k| k.eq_ignore_ascii_case(&clean))
+        {
+            unknown_keys.push(clean);
         }
         tracing::warn!(
             "settings: {} line {}: unknown key `{}`, ignored",
@@ -1189,6 +1631,22 @@ pub fn load(path: PathBuf) {
             let idx = resolve_ray_tracing_menu_idx(ini_val, vic_val, env_val.as_deref());
             ex.wanted = idx;
             ex.running = idx;
+            ex.source = if env_val.is_some() {
+                let env_name = ex
+                    .def
+                    .xiaohu_var
+                    .filter(|v| std::env::var(v).ok().is_some_and(|s| !s.trim().is_empty()))
+                    .unwrap_or(ex.def.victory_var);
+                Source::from_env_source(xiaohu_core::config::env_source(env_name))
+            } else if vic_val.is_some_and(|s| !s.trim().is_empty()) {
+                Source::VictorySettings
+            } else if ini_val.is_some_and(|s| !s.trim().is_empty()) {
+                Source::SettingsIni
+            } else if xiaohu_gpu::hwrt_policy::decision().is_default_on() {
+                Source::CardDefault
+            } else {
+                Source::Default
+            };
             continue;
         }
         if let Some((_, val)) = victory_map
@@ -1199,25 +1657,34 @@ pub fn load(path: PathBuf) {
             if val.trim().is_empty() {
                 ex.wanted = ex.def.default_idx;
                 ex.running = ex.def.default_idx;
+                ex.source = Source::Default;
             } else if let Some(idx) = parse_extra(ex.def, val) {
                 ex.wanted = idx;
                 ex.running = idx;
+                ex.source = Source::VictorySettings;
             }
         }
-        let env_val = ex
+        let env_pair = ex
             .def
             .xiaohu_var
-            .and_then(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty()))
+            .and_then(|v| {
+                std::env::var(v)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|val| (v, val))
+            })
             .or_else(|| {
                 std::env::var(ex.def.victory_var)
                     .ok()
                     .filter(|s| !s.trim().is_empty())
+                    .map(|val| (ex.def.victory_var, val))
             });
-        if let Some(v) = env_val
+        if let Some((var_name, v)) = env_pair
             && let Some(idx) = parse_extra(ex.def, &v)
         {
             ex.wanted = idx;
             ex.running = idx;
+            ex.source = Source::from_env_source(xiaohu_core::config::env_source(var_name));
         }
     }
 
@@ -1237,8 +1704,10 @@ pub fn load(path: PathBuf) {
             if let Some(val) = victory_last(&vkey) {
                 if val.trim().is_empty() {
                     o.wanted = None;
+                    o.source = Source::Default;
                 } else if let Some(pick) = parse(o.def, val) {
                     o.wanted = pick;
+                    o.source = if pick.is_some() { Source::VictorySettings } else { Source::Default };
                 }
             }
             if let Ok(val) = std::env::var(&vkey)
@@ -1246,6 +1715,7 @@ pub fn load(path: PathBuf) {
                 && let Some(pick) = parse(o.def, &val)
             {
                 o.wanted = pick;
+                o.source = Source::from_env_source(xiaohu_core::config::env_source(&vkey));
             }
         } else if o.env.is_none() {
             // Respect explicit empty reset (`KEY=`) in victory-settings.txt over stale settings.ini.
@@ -1267,6 +1737,7 @@ pub fn load(path: PathBuf) {
             };
             if explicitly_cleared {
                 o.wanted = None;
+                o.source = Source::Default;
             }
         }
 
@@ -1281,6 +1752,7 @@ pub fn load(path: PathBuf) {
             o.env = None;
         }
         o.running = o.wanted;
+        o.running_env = o.env.clone();
         if o.def.key == "frame_rate" && o.written().is_some() {
             apply_frame_rate_pacing(o.written());
         }
@@ -1346,6 +1818,7 @@ pub fn load(path: PathBuf) {
         file,
         opts,
         extras,
+        unknown_keys,
         menu: menu::Menu::default(),
         manager: None,
         live: false,
@@ -1397,8 +1870,10 @@ fn alt_enter_switched_state(s: &mut State, borderless: bool, sync_victory: bool)
     if ex.wanted == to && ex.running == to {
         return;
     }
+    let was_val = def.choices.get(ex.running).map_or("windowed", |c| c.0);
     ex.wanted = to;
     ex.running = to;
+    ex.source = Source::AltEnter;
     let (ini_val, victory_val, label) = def.choices[to];
     if to == def.default_idx {
         s.file.remove(def.key);
@@ -1409,12 +1884,19 @@ fn alt_enter_switched_state(s: &mut State, borderless: bool, sync_victory: bool)
     if sync_victory {
         let _ = file::victory_txt::update(def.victory_var, victory_val);
     }
+    tracing::info!(
+        "in effect: changed: key={}; was={}; now={}; source=Alt+Enter; when=now",
+        def.key,
+        was_val,
+        ini_val
+    );
     println!(
         "settings       Alt+Enter: display_mode -> {label} (kept for the next start)"
     );
 }
 
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -1426,6 +1908,79 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     }
 }
 
+/// Whether the title's update's condition is hooked: a change made while
+/// the title runs takes effect at once, and [`asking`] (with the LOD
+/// scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`xiaohu_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the `object_detail_distance` (`lod_scale`) option asks this run
+/// for, `None` for the title's own: as much of it as the hold needs (`0` =
+/// nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's RVA plus the base, before the title ran): a f32,
+    // read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `object_detail_distance`
+/// (`lod_scale`) option asked for is put back whenever the title has replaced
+/// it (its LOD start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at
+/// +0x5c7c855, and the per-frame consumer divides by it, so 0.0 is worse than
+/// 1.0).
+///
+/// Called at the entry of the settings manager update's condition, which
+/// the title asks every frame in the world, so the correction lands before
+/// the next frame; from a thread's loop when that condition is not watched
+/// (no hook of it in this build).
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
+    }
+}
 #[cfg(feature = "diagnostics")]
 mod count {
     use std::sync::OnceLock;
@@ -1539,6 +2094,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Vsync
             | Target::FirstPerson
             | Target::Language => None,
         }
@@ -1571,6 +2127,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Vsync
             | Target::FirstPerson
             | Target::Language => {}
         }
@@ -1587,6 +2144,9 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if matches!(o.def.key, "object_detail_distance" | "lod_scale") {
+            lod_want(o.written());
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1623,6 +2183,27 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     if first {
+        let mut title_fps = String::new();
+        let mut title_sync = String::new();
+        let mut title_out = String::new();
+        for o in &s.opts {
+            if let Some(v) = o.title {
+                match o.def.key {
+                    "frame_rate" => title_fps = o.number(v),
+                    "sync_interval" => title_sync = o.number(v),
+                    "resolution" => title_out = o.number(v),
+                    _ => {}
+                }
+            }
+        }
+        if !title_fps.is_empty() || !title_sync.is_empty() || !title_out.is_empty() {
+            tracing::info!(
+                "in effect: title_defaults: fps_cap={}; sync_interval={}; output={}",
+                if title_fps.is_empty() { "unknown" } else { &title_fps },
+                if title_sync.is_empty() { "unknown" } else { &title_sync },
+                if title_out.is_empty() { "unknown" } else { &title_out }
+            );
+        }
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
@@ -1642,10 +2223,16 @@ pub unsafe fn updating(manager: usize) {
     unsafe { count::entered(manager) };
 }
 
+/// The frame's ask is also where the world LOD scale is held
+/// ([`lod_scale_once`]): before any return, so a frame that hands nothing
+/// over still corrects the scale the title's LOD start-up or its
+/// subsystem init has replaced.
+///
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1826,24 +2413,38 @@ pub mod save_share {
     }
 
     fn data_dir() -> Option<PathBuf> {
-        if let Some(v) = std::env::var_os("VICTORY_SAVE_DATA").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(v));
+        #[cfg(test)]
+        {
+            Some(xiaohu_core::test_home::require("save_share data_dir").join("data"))
         }
-        let saves = crate::runtime::title().saves();
-        saves.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
+        #[cfg(not(test))]
+        {
+            if let Some(v) = std::env::var_os("VICTORY_SAVE_DATA").filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(v));
+            }
+            let saves = crate::runtime::title().saves();
+            saves.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
+        }
     }
 
     fn share_dir() -> Option<PathBuf> {
-        if let Some(v) = std::env::var_os("VICTORY_SAVE_SHARE").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(v));
-        }
-        if let Some(base) = crate::runtime::main_image()
-            && let Some(exe) = crate::runtime::image_path(base)
-            && let Some(dir) = exe.parent()
+        #[cfg(test)]
         {
-            return Some(dir.join("Saves"));
+            Some(xiaohu_core::test_home::require("save_share share_dir").join("Saves"))
         }
-        data_dir().map(|d| d.join("Saves"))
+        #[cfg(not(test))]
+        {
+            if let Some(v) = std::env::var_os("VICTORY_SAVE_SHARE").filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(v));
+            }
+            if let Some(base) = crate::runtime::main_image()
+                && let Some(exe) = crate::runtime::image_path(base)
+                && let Some(dir) = exe.parent()
+            {
+                return Some(dir.join("Saves"));
+            }
+            data_dir().map(|d| d.join("Saves"))
+        }
     }
 
     /// UTC timestamp safe for Windows file names (`YYYY-MM-DD HH-MM-SS`).
@@ -2782,12 +3383,14 @@ pub mod save_share {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     use xiaohu_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
         EXTRAS, ExtraOpt, Opt, Pick, State, alt_enter_switched_state, applying,
-        display_mode_fixed_by_env, env, file, get, legacy_ui_size, menu, parse, put, state,
+        display_mode_fixed_by_env, env, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse,
+        put, state,
     };
 
     #[test]
@@ -2817,6 +3420,32 @@ mod tests {
         assert_eq!(legacy_ui_size(None), (3840, 2160));
         assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
     }
+    /// The hold writes only when the title's value differs from what was
+    /// asked for: a correction says its line once, an equal value and a run
+    /// with nothing asked for are silent, and the log stops at sixteen.
+    #[test]
+    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        // The title's LOD start-up stored 1.0: the asked 2.0 goes back, once.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // Already the asked value: nothing written, nothing said.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
+        // Nothing asked for: the title's own value stays as it is.
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // No global installed yet: nothing.
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
+        let said = std::sync::atomic::AtomicU8::new(0);
+        for i in 0..16 {
+            assert!(lod_say(&said), "line {i}");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+        assert!(!lod_say(&said), "sixteen lines a run");
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
@@ -2842,11 +3471,14 @@ mod tests {
                     def: taa,
                     wanted: pick,
                     running: pick,
+                    running_env: None,
                     queued: None,
                     title: None,
                     env: None,
+                    source: super::Source::Default,
                 }],
                 extras: Vec::new(),
+                unknown_keys: Vec::new(),
                 menu: menu::Menu::default(),
                 manager: None,
                 live: false,
@@ -2888,6 +3520,7 @@ mod tests {
                 wanted: def.default_idx,
                 running: def.default_idx,
                 env_fixed: None,
+                source: super::Source::Default,
             })
             .collect();
         let mut s = State {
@@ -2895,6 +3528,7 @@ mod tests {
             file: file::File::parse(""),
             opts: Vec::new(),
             extras,
+            unknown_keys: Vec::new(),
             menu: menu::Menu::default(),
             manager: None,
             live: false,
@@ -3111,19 +3745,72 @@ mod tests {
             def,
             wanted: Some(0),
             running: Some(0),
+            running_env: None,
             queued: None,
             title: None,
             env: Some(("1".to_owned(), 1.0)),
+            source: super::Source::Default,
         };
         assert_eq!(opt_env_wins.written(), Some(1.0));
         let opt_env_off_wins = Opt {
             def,
             wanted: Some(1),
             running: Some(1),
+            running_env: None,
             queued: None,
             title: None,
             env: Some(("0".to_owned(), 0.0)),
+            source: super::Source::Default,
         };
         assert_eq!(opt_env_off_wins.written(), Some(0.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "relative path")]
+    fn save_refuses_relative_settings_ini_in_tests() {
+        let _ = super::save(std::path::Path::new("settings.ini"), "[picture]\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "real user profile")]
+    fn save_refuses_real_profile_settings_ini_in_tests() {
+        if let Some(real) = xiaohu_core::test_home::real_user_victory_dir() {
+            let _ = super::save(&real.join("data").join("7952987A").join("settings.ini"), "");
+        } else {
+            panic!("real user profile");
+        }
+    }
+
+    #[test]
+    fn vsync_setting_parses_defaults_and_writes_victory_txt() {
+        let def = SETTINGS.iter().find(|s| s.key == "vsync").expect("vsync setting");
+        assert_eq!(def.label, "V-Sync (no tearing)");
+        assert_eq!(def.target, Target::Vsync);
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert!(matches!(def.when, super::When::Start(_)));
+        assert_eq!(def.env, Some("XIAOHU_VSYNC"));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "off"), Some(Some(0)));
+        assert_eq!(parse(def, "on"), Some(Some(1)));
+        assert_eq!(parse(def, "0"), Some(Some(0)));
+        assert_eq!(parse(def, "1"), Some(Some(1)));
+        assert_eq!(parse(def, "bogus"), None);
+
+        assert_eq!(super::victory_key_for_opt("vsync"), "XIAOHU_VSYNC");
+        assert_eq!(
+            super::victory_writes_for_opt("vsync", None),
+            vec![("XIAOHU_VSYNC".to_owned(), String::new())]
+        );
+        assert_eq!(
+            super::victory_writes_for_opt("vsync", Some("off")),
+            vec![("XIAOHU_VSYNC".to_owned(), "0".to_owned())]
+        );
+        assert_eq!(
+            super::victory_writes_for_opt("vsync", Some("on")),
+            vec![("XIAOHU_VSYNC".to_owned(), "1".to_owned())]
+        );
+
+        let default_ini = file::default_text();
+        assert!(default_ini.contains("vsync = default"), "{default_ini}");
     }
 }

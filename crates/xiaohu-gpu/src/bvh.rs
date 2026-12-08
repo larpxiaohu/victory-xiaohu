@@ -30,6 +30,11 @@ pub(crate) fn hooked() -> bool {
     HOOKED.load(Ordering::Relaxed)
 }
 
+/// Public read-only query of whether the BVH builder hooks are installed.
+pub fn is_hooked() -> bool {
+    hooked()
+}
+
 /// Reads a `T` of title memory at `at` (any title address); None if it is
 /// not readable.
 fn read<T: Copy + Default>(at: u64) -> Option<T> {

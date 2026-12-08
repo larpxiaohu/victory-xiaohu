@@ -369,6 +369,9 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
 }
 
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
+    if cfg!(test) {
+        panic!("test attempted to modify NVIDIA DRS driver profile via nvprofile::install");
+    }
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
     }
@@ -402,6 +405,9 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
 }
 
 pub fn remove() -> Result<()> {
+    if cfg!(test) {
+        panic!("test attempted to modify NVIDIA DRS driver profile via nvprofile::remove");
+    }
     let drs = Drs::open()?;
     let mut removed = Vec::new();
     for name in std::iter::once(PROFILE).chain(LEGACY_PROFILES) {

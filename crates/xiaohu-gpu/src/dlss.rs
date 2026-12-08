@@ -497,6 +497,25 @@ pub fn active_preset() -> u32 {
     }
 }
 
+/// Short human-readable name for a DLSS preset code.
+pub fn preset_label(p: u32) -> &'static str {
+    match p {
+        PRESET_AUTO => "auto",
+        PRESET_E => "E",
+        PRESET_F => "F",
+        PRESET_J => "J",
+        PRESET_K => "K",
+        PRESET_L => "L",
+        PRESET_M => "M",
+        _ => "custom",
+    }
+}
+
+/// Currently configured upscaler render scale (`0.33..=1.0`).
+pub fn current_scale() -> f64 {
+    f64::from(f32::from_bits(ASKED_SCALE.load(Relaxed)))
+}
+
 /// `VICTORY_DLSS_FAST_RECORD=1` (or `XIAOHU_DLSS_FAST_RECORD=1`): opt-in steady-state
 /// NGX parameter deduplication (skips redundant C++ parameter-map writes on
 /// unchanged inputs/scalars while holding the NGX lock). Off by default.

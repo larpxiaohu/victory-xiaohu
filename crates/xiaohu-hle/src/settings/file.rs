@@ -1,4 +1,4 @@
-//! Xiaohu v3.0 settings persistence:
+//! Xiaohu settings persistence:
 //! - `settings.ini` beside the title's saves (`[picture]`, `[untested]`, and
 //!   `[xiaohu]`), preserved line-by-line so user comments remain intact.
 //! - `victory-settings.txt` (`VICTORY_MENU_FILE` / `VICTORY_HOME` /
@@ -199,8 +199,8 @@ fn localize_start_reason(why: &str) -> &str {
 }
 
 pub(super) fn default_text() -> String {
-    let mut out = String::from(
-        "; Xiaohu v3.0 settings for this title: graphics settings, upscaler/frame-gen options,
+    let mut out = format!(
+        "; {} settings for this title: graphics settings, upscaler/frame-gen options,
 ; and Xiaohu overlay/controller/input preferences.
 ;
 ; `default` leaves the title's own value (or Xiaohu's built-in default). The in-game
@@ -208,6 +208,7 @@ pub(super) fn default_text() -> String {
 ; victory-settings.txt while preserving comments. Environment variables (VICTORY_* / XIAOHU_*)
 ; take precedence over this file.
 ",
+        xiaohu_core::version::brand()
     );
     for page in [Page::Picture, Page::Untested] {
         out.push('\n');
@@ -251,29 +252,48 @@ pub(super) fn default_text() -> String {
 
 /// Backwards-compatible `victory-settings.txt` reader & atomic writer.
 pub(super) mod victory_txt {
+    use std::sync::OnceLock;
+
     use super::PathBuf;
 
     /// Standard header line written at the top of `victory-settings.txt`.
-    pub(crate) const HEADER: &str = "# Saved by Xiaohu v3.0 F1 settings menu; applied over play settings at start (empty = unset).";
+    pub(crate) fn header() -> &'static str {
+        static HEADER: OnceLock<String> = OnceLock::new();
+        HEADER
+            .get_or_init(|| {
+                format!(
+                    "# Saved by {} F1 settings menu; applied over play settings at start (empty = unset).",
+                    xiaohu_core::version::brand()
+                )
+            })
+            .as_str()
+    }
 
     /// Locates `victory-settings.txt` (`VICTORY_MENU_FILE` -> `VICTORY_HOME` ->
     /// `%LOCALAPPDATA%\victory\victory-settings.txt`).
     pub(crate) fn path() -> Option<PathBuf> {
-        let env_path = |name: &str| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        env_path("VICTORY_MENU_FILE")
-            .or_else(|| env_path("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
-            .or_else(|| {
-                env_path("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt"))
-            })
+        #[cfg(test)]
+        {
+            Some(xiaohu_core::test_home::require("victory-settings.txt").join("victory-settings.txt"))
+        }
+        #[cfg(not(test))]
+        {
+            let env_path = |name: &str| {
+                std::env::var_os(name)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            };
+            env_path("VICTORY_MENU_FILE")
+                .or_else(|| env_path("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
+                .or_else(|| {
+                    env_path("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt"))
+                })
+        }
     }
 
     fn is_header_line(line: &str) -> bool {
         let t = line.trim();
-        t == HEADER
+        t == header()
             || t.starts_with("# Saved by Xiaohu ")
             || t.starts_with("# Saved by the F1 menu;")
     }
@@ -334,7 +354,7 @@ pub(super) mod victory_txt {
 
         // Ensure a single standard header at line 0 while preserving all other comments in place.
         if let Some(first_hdr) = lines.iter().position(|l| is_header_line(l)) {
-            lines[first_hdr] = HEADER.to_owned();
+            lines[first_hdr] = header().to_owned();
             let mut idx = 0usize;
             lines.retain(|l| {
                 let keep = idx == first_hdr || !is_header_line(l);
@@ -342,7 +362,7 @@ pub(super) mod victory_txt {
                 keep
             });
         } else {
-            lines.insert(0, HEADER.to_owned());
+            lines.insert(0, header().to_owned());
         }
 
         for &(var, value) in updates {
@@ -450,7 +470,8 @@ mod tests {
         assert!(!saved.starts_with('\u{FEFF}'), "must not write UTF-8 BOM");
         let lines: Vec<&str> = saved.split("\r\n").collect();
         assert_eq!(lines.last(), Some(&""), "must end with CRLF");
-        assert_eq!(lines[0], victory_txt::HEADER);
+        assert_eq!(lines[0], victory_txt::header());
+        assert!(lines[0].contains(xiaohu_core::VERSION));
         assert_eq!(lines[1], "# Hand-tuned switches for boat benchmark");
         assert_eq!(lines[2], "VICTORY_CUSTOM_TEST=42");
         assert_eq!(lines[3], "XIAOHU_DISPLAY_MODE=borderless");
@@ -479,8 +500,23 @@ mod tests {
             saved,
             format!(
                 "{}\r\n# User note at top\r\nCUSTOM_SWITCH=yes\r\nVICTORY_MNK=foxhound\r\n",
-                victory_txt::HEADER
+                victory_txt::header()
             )
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "TestHome")]
+    fn victory_txt_path_refuses_real_profile_without_test_home() {
+        let _ = victory_txt::path();
+    }
+
+    #[test]
+    fn victory_txt_update_writes_inside_test_home_only() {
+        let home = xiaohu_core::test_home::TestHome::new("victory-txt");
+        let written = victory_txt::update("VICTORY_TEST_KEY", "1").expect("write inside TestHome");
+        assert_eq!(written, home.victory_settings());
+        let text = std::fs::read_to_string(&written).unwrap();
+        assert!(text.contains("VICTORY_TEST_KEY=1"), "{text:?}");
     }
 }

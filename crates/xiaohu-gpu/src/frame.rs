@@ -6,7 +6,7 @@
 //! with "token on time-out" (starting its next frame at once) and is paced
 //! by a blocking wait for the flip before each present.
 //!
-//! Xiaohu v3.0 pacing, env aliases & telemetry:
+//! Xiaohu pacing, env aliases & telemetry:
 //! - `VICTORY_FRAME_INTERVAL_MS` / `XIAOHU_FRAME_INTERVAL_MS`: override interval in ms (`0` = no wait).
 //! - `VICTORY_FRAME_INTERVAL_US` / `XIAOHU_FRAME_INTERVAL_US`: override interval in us (`1000..=1_000_000`).
 //! - `VICTORY_FPS_CAP` / `XIAOHU_FPS_CAP`: FPS cap (`1..=1000`, `0` = uncapped), plus live `set_fps_cap()`.

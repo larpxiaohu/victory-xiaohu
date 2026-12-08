@@ -431,16 +431,23 @@ fn default_controls_save_path_for(
 }
 
 fn default_controls_save_path() -> Option<PathBuf> {
-    let explicit_bindings = std::env::var_os("VICTORY_MNK_BINDINGS");
-    let explicit_controls = std::env::var("XIAOHU_CONTROLS_INI").ok();
-    let victory_home = std::env::var_os("VICTORY_HOME");
-    let local_appdata = std::env::var_os("LOCALAPPDATA");
-    default_controls_save_path_for(
-        explicit_bindings.as_deref(),
-        explicit_controls.as_deref(),
-        victory_home.as_deref(),
-        local_appdata.as_deref(),
-    )
+    #[cfg(test)]
+    {
+        xiaohu_core::test_home::current().map(|h| h.join("controls.ini"))
+    }
+    #[cfg(not(test))]
+    {
+        let explicit_bindings = std::env::var_os("VICTORY_MNK_BINDINGS");
+        let explicit_controls = std::env::var("XIAOHU_CONTROLS_INI").ok();
+        let victory_home = std::env::var_os("VICTORY_HOME");
+        let local_appdata = std::env::var_os("LOCALAPPDATA");
+        default_controls_save_path_for(
+            explicit_bindings.as_deref(),
+            explicit_controls.as_deref(),
+            victory_home.as_deref(),
+            local_appdata.as_deref(),
+        )
+    }
 }
 
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
@@ -1196,6 +1203,8 @@ fn temp_save_path(path: &Path) -> PathBuf {
 }
 
 fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    xiaohu_core::test_home::assert_safe_write_path(path, "controls/bindings");
     use std::io::Write;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -2123,10 +2132,20 @@ fn store() -> &'static Mutex<LiveStore> {
                 .as_deref(),
         );
 
-        let explicit_victory = std::env::var_os("VICTORY_MNK_BINDINGS");
-        let mnk_env = std::env::var("VICTORY_MNK").ok();
-        let victory_home = std::env::var_os("VICTORY_HOME");
-        let local_appdata = std::env::var_os("LOCALAPPDATA");
+        #[cfg(test)]
+        let (explicit_victory, mnk_env, victory_home, local_appdata) = (
+            None::<std::ffi::OsString>,
+            None::<String>,
+            xiaohu_core::test_home::current().map(PathBuf::into_os_string),
+            None::<std::ffi::OsString>,
+        );
+        #[cfg(not(test))]
+        let (explicit_victory, mnk_env, victory_home, local_appdata) = (
+            std::env::var_os("VICTORY_MNK_BINDINGS"),
+            std::env::var("VICTORY_MNK").ok(),
+            std::env::var_os("VICTORY_HOME"),
+            std::env::var_os("LOCALAPPDATA"),
+        );
 
         // Each candidate carries whether edits may be written back in place.
         // User-config paths and explicit env overrides are writable; legacy
@@ -2145,6 +2164,7 @@ fn store() -> &'static Mutex<LiveStore> {
         ) {
             push_unique(&mut candidates, p, true);
         }
+        #[cfg(not(test))]
         if let Ok(explicit) = std::env::var("XIAOHU_CONTROLS_INI") {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {

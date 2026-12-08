@@ -228,6 +228,21 @@ pub fn set_explicit(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// Effective Reflex low-latency mode name (`"off"`, `"on"`, or `"boost"`).
+pub fn current_mode_name() -> &'static str {
+    let (mode, _) = wanted_effective();
+    match mode {
+        x if x == Mode::Off as u8 => "off",
+        x if x == Mode::Boost as u8 => "boost",
+        _ => "on",
+    }
+}
+
+/// Optional Reflex hardware frame limiter (`VICTORY_REFLEX_FPS` / `XIAOHU_REFLEX_FPS`).
+pub fn current_fps_limit() -> Option<u32> {
+    env_fps_limit()
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let (wanted, _) = wanted_effective();

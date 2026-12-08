@@ -648,6 +648,8 @@ pub(crate) fn save_warm_map() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// Number of pipeline blobs found on disk when the cache index opened (`u64::MAX` = not indexed yet).
+pub(crate) static INDEXED_AT_START: AtomicU64 = AtomicU64::new(u64::MAX);
 
 const CALL_IDLE: u8 = 0;
 const CALL_LOAD: u8 = 1;
@@ -1188,6 +1190,7 @@ impl PackStore {
             .iter_mut()
             .map(|s| s.get_mut().unwrap_or_else(|e| e.into_inner()).len())
             .sum();
+        INDEXED_AT_START.store((pack_count + loose_count) as u64, Relaxed);
         if pack_count > 0 || loose_count > 0 {
             tracing::info!(
                 pack_blobs = pack_count,

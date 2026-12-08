@@ -1,4 +1,4 @@
-# Xiaohu v3.0 Launcher: Xiaohu-Launcher.cmd starts this. A WPF window (Windows PowerShell 5.1 and PowerShell 7, nothing
+# Xiaohu Launcher: Xiaohu-Launcher.cmd starts this. A WPF window (Windows PowerShell 5.1 and PowerShell 7, nothing
 # to install, no compiled code) for what PLAY_FRAMEGEN.cmd, PLAY_16GB.cmd and REPORT.cmd do in a console. ASCII only.
 #
 #   PLAY      starts PLAY_FRAMEGEN.cmd <mode> (or PLAY_16GB.cmd) in its own console window: that .cmd's handling of the
@@ -43,6 +43,8 @@ param(
     [string]$SnapshotLog = '',
     # With -SelfTest: leave the report run out (it reads the newest log; it never saves or touches the clipboard).
     [switch]$NoReport,
+    # With -SelfTest: optional injected temporary root for all self-test writes (defaults to [IO.Path]::GetTempPath()).
+    [string]$SelfTestTempRoot = '',
     # Tests only: the real window, shown off-screen without taking the focus, closed after this many seconds; prints what
     # it read (exit 0 when This PC was read).
     [int]$CloseAfter = 0
@@ -53,10 +55,13 @@ $repo = Split-Path $scripts -Parent
 $script:ReadOnlyMode = [bool]$Snapshot
 $script:SettingsFileOverride = if ($Snapshot -and $SnapshotSettings) { $SnapshotSettings } else { '' }
 try { . (Join-Path $scripts 'launch-checks.ps1') } catch { }
+$script:XiaohuVersion = if (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue) { Get-XiaohuVersion $repo } else { '' }
+$script:XiaohuBrand = if ($script:XiaohuVersion) { "Xiaohu v$($script:XiaohuVersion)" } else { 'Xiaohu' }
+$script:LauncherTitle = "$($script:XiaohuBrand) Launcher"
 
 function Show-Fatal([string]$Text) {
     try {
-        if (-not $Snapshot) {
+        if (-not $Snapshot -and -not $SelfTest) {
             $dir = Join-Path $env:LOCALAPPDATA 'victory\logs'
             New-Item -ItemType Directory -Force $dir | Out-Null
             [IO.File]::WriteAllText((Join-Path $dir 'launcher-error.txt'), $Text, (New-Object Text.UTF8Encoding($false)))
@@ -64,7 +69,7 @@ function Show-Fatal([string]$Text) {
     } catch { }
     Write-Host $Text
     if (-not $SelfTest -and -not $Snapshot) {
-        try { [void][System.Windows.MessageBox]::Show($Text, 'Xiaohu v3.0 Launcher') } catch { }
+        try { [void][System.Windows.MessageBox]::Show($Text, $script:LauncherTitle) } catch { }
     }
 }
 
@@ -75,7 +80,7 @@ $SettingsName = 'victory-settings.txt'
 # Only the self-test points it elsewhere (a TEMP copy).
 $script:SettingsDir = $repo
 $IniName = 'launcher.ini'
-$DefaultSettingsHeader = '# Saved by Xiaohu v3.0 F1 settings menu; applied over play settings at start (empty = unset).'
+$DefaultSettingsHeader = "# Saved by $($script:XiaohuBrand) F1 settings menu; applied over play settings at start (empty = unset)."
 
 # Keys managed by the F1 menu: populated dynamically from `victory.exe settings-schema` (never hand-copied).
 $script:ManagedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -365,7 +370,7 @@ function ConvertFrom-F1SchemaJson([string]$JsonText) {
 # Calls `victory.exe settings-schema` hidden (no console window) and parses its JSON definition.
 function Get-F1SettingsSchema([string]$ExePath, [string]$WorkingDir) {
     if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
-        return @{ Ok = $false; Schema = $null; Error = 'victory.exe was not found yet (build or extract Xiaohu v3.0 first).' }
+        return @{ Ok = $false; Schema = $null; Error = "victory.exe was not found yet (build or extract $($script:XiaohuBrand) first)." }
     }
     try {
         $psi = New-Object Diagnostics.ProcessStartInfo($ExePath, 'settings-schema')
@@ -441,11 +446,17 @@ function Read-LocaleCatalog([string]$RepoRoot, [string]$LangTag = '') {
     return @{ Tag = $resolved; Messages = $cat }
 }
 
+function Expand-VersionTokens([string]$Text) {
+    if (-not $Text -or $Text.IndexOf('{version}') -lt 0) { return $Text }
+    if ($script:XiaohuVersion) { return $Text.Replace('{version}', $script:XiaohuVersion) }
+    return $Text.Replace(' v{version}', '').Replace('v{version}', '').Replace('{version}', '')
+}
+
 function Resolve-LocaleText([hashtable]$Messages, [string]$Key, [string]$Fallback) {
     if ($Key -and $Messages -and $Messages.ContainsKey($Key) -and $Messages[$Key]) {
-        return [string]$Messages[$Key]
+        return (Expand-VersionTokens ([string]$Messages[$Key]))
     }
-    return $Fallback
+    return (Expand-VersionTokens $Fallback)
 }
 
 # Mirrors Rust `settings::title_case_choice` so choice texts read identically to the F1 menu.
@@ -732,12 +743,13 @@ function Invoke-LegacyIniMigration([string]$Dir, $Model, $Entries) {
 }
 
 function Get-SelfTestSchemaFixture {
-    return @'
+    $brand = $script:XiaohuBrand
+    $raw = @'
 {
   "version": 1,
-  "header": "# Saved by Xiaohu v3.0 F1 settings menu; applied over play settings at start (empty = unset).",
+  "header": "# Saved by @@BRAND@@ F1 settings menu; applied over play settings at start (empty = unset).",
   "pages": [
-    {"id": "xiaohu", "label_key": "menu.page.xiaohu", "label_fallback": "Xiaohu", "about_key": "menu.page_about.xiaohu", "about_fallback": "Xiaohu v3.0 - Upscaling, Frame Gen, Overlays, DualSense & Saves."},
+    {"id": "xiaohu", "label_key": "menu.page.xiaohu", "label_fallback": "Xiaohu", "about_key": "menu.page_about.xiaohu", "about_fallback": "@@BRAND@@ - Upscaling, Frame Gen, Overlays, DualSense & Saves."},
     {"id": "picture", "label_key": "menu.page.picture", "label_fallback": "Picture", "about_key": "menu.page_about.picture", "about_fallback": "Read in the title's code."},
     {"id": "untested", "label_key": "menu.page.untested", "label_fallback": "Untested", "about_key": "menu.page_about.untested", "about_fallback": "Read by the title; their effect on this host is not known."}
   ],
@@ -753,7 +765,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
-    "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY"
+    "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_VSYNC"
   ],
   "settings": [
     {
@@ -878,6 +890,18 @@ function Get-SelfTestSchemaFixture {
       ]
     },
     {
+      "id": "vsync", "page": "xiaohu", "section": "display",
+      "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
+      "label_key": "setting.vsync.label", "label_fallback": "V-Sync (no tearing)",
+      "about_key": "setting.vsync.about", "about_fallback": "Shows each frame at the next screen refresh to stop tearing on fixed-refresh screens; leave off for G-Sync / FreeSync (applies at next start).",
+      "key": "XIAOHU_VSYNC", "read_keys": ["XIAOHU_VSYNC", "VICTORY_VSYNC"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no", "", "default"], "writes": [{"key": "XIAOHU_VSYNC", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_VSYNC", "value": "1"}], "match_when": [{"key": "XIAOHU_TEARING", "values": ["0", "off", "false", "no"]}, {"key": "VICTORY_TEARING", "values": ["0", "off", "false", "no"]}]}
+      ]
+    },
+    {
       "id": "fps_pill", "page": "xiaohu", "section": "display",
       "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
       "label_key": "setting.fps_pill.label", "label_fallback": "Corner FPS Pill (1 Hz)",
@@ -958,6 +982,7 @@ function Get-SelfTestSchemaFixture {
   ]
 }
 '@
+    return $raw.Replace('@@BRAND@@', $brand)
 }
 
 # ---- Native mods management (matches apps\xiaohu\src\mods.rs load_mods) -----------------------------------------
@@ -1416,10 +1441,55 @@ function Read-ModFailuresFromLog([string]$LogPath) {
 }
 
 # Headless self-test: never creates or shows a window and never starts a console program.
+# Read-only last-write stamp snapshot of real settings files (real USERPROFILE\AppData\Local\victory
+# plus the repo's real launcher/settings paths). Never creates, opens, or modifies any file.
+function Get-RealSettingsWatchStamps([string]$RepoDir) {
+    $stamps = [ordered]@{}
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($rf in @('victory-settings.txt', 'launcher.ini', 'game_dir.txt', 'victory-report.txt')) {
+        if ($RepoDir) { $paths.Add((Join-Path $RepoDir $rf)) }
+    }
+    $realProfile = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'AppData\Local\victory' } else { '' }
+    if ($realProfile) {
+        foreach ($pf in @('victory-settings.txt', 'bindings.ini', 'controls.txt', 'controls.custom.bak.ini', 'menu-restarted.txt', 'logs\launcher-error.txt')) {
+            $paths.Add((Join-Path $realProfile $pf))
+        }
+        $dataDir = Join-Path $realProfile 'data'
+        if (Test-Path -LiteralPath $dataDir -PathType Container) {
+            foreach ($fi in @(Get-ChildItem -LiteralPath $dataDir -Recurse -Filter 'settings.ini' -File -ErrorAction SilentlyContinue)) {
+                $paths.Add($fi.FullName)
+            }
+        }
+    }
+    foreach ($p in ($paths | Select-Object -Unique)) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            $fi = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+            $stamps[$p] = if ($fi) { "$($fi.LastWriteTimeUtc.Ticks)/$($fi.Length)" } else { 'missing' }
+        } else {
+            $stamps[$p] = 'missing'
+        }
+    }
+    return $stamps
+}
+
+function Compare-RealSettingsWatchStamps($Before, $After) {
+    $diffs = New-Object System.Collections.Generic.List[string]
+    $allKeys = @($Before.Keys) + @($After.Keys) | Select-Object -Unique
+    foreach ($k in $allKeys) {
+        $b = if ($Before.Contains($k)) { $Before[$k] } else { 'missing' }
+        $a = if ($After.Contains($k)) { $After[$k] } else { 'missing' }
+        if ($b -cne $a) {
+            $diffs.Add("$k (before=$b, after=$a)")
+        }
+    }
+    return , $diffs
+}
+
 function Invoke-SelfTestHeadless {
     $fails = New-Object System.Collections.Generic.List[string]
     $check = { param($cond, [string]$what) if ($cond) { Write-Host "ok: $what" } else { Write-Host "FAIL: $what"; $fails.Add($what) } }
     Write-Host "headless self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
+    $realStampsBefore = Get-RealSettingsWatchStamps $repo
 
     # 1. Script ASCII-only and PowerShell AST parse check.
     $nonAscii = [IO.File]::ReadAllBytes($PSCommandPath) | Where-Object { $_ -gt 127 } | Select-Object -First 1
@@ -1449,7 +1519,8 @@ function Invoke-SelfTestHeadless {
     $missing = Get-F1SettingsSchema (Join-Path $repo 'nonexistent-victory-selftest.exe') $repo
     & $check ((-not $missing.Ok) -and $null -eq $missing.Schema -and $missing.Error -like '*victory.exe*') "missing victory.exe handled cleanly: $($missing.Error)"
 
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('victory-launcher-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $tempRoot = if ($SelfTestTempRoot) { $SelfTestTempRoot } else { [IO.Path]::GetTempPath() }
+    $tmp = Join-Path $tempRoot ('victory-launcher-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force $tmp | Out-Null
     try {
         $sp = Join-Path $tmp $SettingsName
@@ -1463,6 +1534,7 @@ function Invoke-SelfTestHeadless {
         & $check ($model0.ItemsById['fps_pill'].Kind -eq 'toggle' -and $model0.ItemsById['fps_pill'].CurrentId -eq 'on' -and (-not $model0.ItemsById['fps_pill'].RestartNeeded)) 'fps_pill: toggle, default on, restart_needed=false'
         & $check ($model0.ItemsById['reflex'].Kind -eq 'choice' -and $model0.ItemsById['antilag2'].Kind -eq 'toggle' -and $model0.ItemsById['antilag2'].CurrentId -eq 'off' -and (-not $model0.ItemsById['antilag2'].RestartNeeded) -and $model0.ItemsById['antilag2'].Label -eq 'Radeon Anti-Lag 2') 'antilag2: toggle beside reflex, default off, restart_needed=false, localized label'
         & $check ($model0.ItemsById['display_mode'].Label -eq 'Window mode' -and $model0.ItemsById['display_mode'].Choices[1].Label -eq 'Full screen') 'display_mode uses locales\en.json labels (Window mode / Full screen)'
+        & $check ($model0.ItemsById['vsync'].Kind -eq 'toggle' -and $model0.ItemsById['vsync'].CurrentId -eq 'off' -and $model0.ItemsById['vsync'].RestartNeeded -and $model0.ItemsById['vsync'].Label -eq 'V-Sync (no tearing)') 'vsync: toggle, default off, restart_needed=true, localized label V-Sync (no tearing)'
 
         # Verify German model mirrors German locale keys.
         $modelDe = New-F1SettingsModel $schema $emptyEntries $locDe @{}
@@ -1489,6 +1561,7 @@ function Invoke-SelfTestHeadless {
         Apply-F1SettingToEntries $model0.ItemsById['antilag2'].Spec 'on' $entries $model0.Header
         Apply-F1SettingToEntries $model0.ItemsById['frame_rate'].Spec 'uncapped' $entries $model0.Header
         Apply-F1SettingToEntries $model0.ItemsById['display_mode'].Spec 'borderless' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['vsync'].Spec 'on' $entries $model0.Header
         Apply-F1SettingToEntries $model0.ItemsById['language'].Spec 'de' $entries $model0.Header
         Apply-F1SettingToEntries $model0.ItemsById['mnk_mode'].Spec 'foxhound' $entries $model0.Header
         Apply-F1SettingToEntries $model0.ItemsById['mnk_preset'].Spec 'suggested' $entries $model0.Header
@@ -1509,14 +1582,25 @@ function Invoke-SelfTestHeadless {
         & $check (($outLines -ccontains 'VICTORY_MENU_FPS=1000') -and ($outLines -ccontains 'VICTORY_FRAME_INTERVAL_MS=0')) 'multi-key frame_rate=uncapped writes both VICTORY_MENU_FPS and VICTORY_FRAME_INTERVAL_MS'
         & $check ($outLines -ccontains 'XIAOHU_DISPLAY_MODE=borderless') 'XIAOHU_DISPLAY_MODE written and preserved'
         & $check (($outLines -ccontains 'VICTORY_REFLEX=boost') -and ($outLines -ccontains 'VICTORY_ANTILAG2=1')) 'reflex=boost and antilag2=on write VICTORY_REFLEX=boost and VICTORY_ANTILAG2=1'
+        & $check ($outLines -ccontains 'XIAOHU_VSYNC=1') 'XIAOHU_VSYNC=1 written for vsync=on'
 
         # Re-read and rebuild model to confirm lossless round-trip.
         $reEntries = Read-SettingsFile $sp
         $model1 = New-F1SettingsModel $schema $reEntries $locEn @{}
         & $check ($model1.ItemsById['ray_tracing'].CurrentId -eq 'on' -and $model1.ItemsById['upscaler'].CurrentId -eq 'fsr' -and $model1.ItemsById['upscaler_mode'].CurrentId -eq 'ultra performance') 'round-trip read: ray_tracing, upscaler, upscaler_mode match'
         & $check ($model1.ItemsById['resolution'].CurrentId -eq '2560x1440' -and $model1.ItemsById['frame_generation'].CurrentId -eq '4x' -and $model1.ItemsById['reflex'].CurrentId -eq 'boost' -and $model1.ItemsById['antilag2'].CurrentId -eq 'on' -and $model1.ItemsById['frame_rate'].CurrentId -eq 'uncapped') 'round-trip read: resolution, frame_generation, reflex, antilag2, frame_rate match'
-        & $check ($model1.ItemsById['display_mode'].CurrentId -eq 'borderless' -and $model1.ItemsById['language'].CurrentId -eq 'de' -and $model1.ItemsById['mnk_mode'].CurrentId -eq 'foxhound' -and $model1.ItemsById['mnk_preset'].CurrentId -eq 'suggested') 'round-trip read: display_mode, language, mnk_mode, mnk_preset match'
+        & $check ($model1.ItemsById['display_mode'].CurrentId -eq 'borderless' -and $model1.ItemsById['vsync'].CurrentId -eq 'on' -and $model1.ItemsById['language'].CurrentId -eq 'de' -and $model1.ItemsById['mnk_mode'].CurrentId -eq 'foxhound' -and $model1.ItemsById['mnk_preset'].CurrentId -eq 'suggested') 'round-trip read: display_mode, vsync, language, mnk_mode, mnk_preset match'
         & $check ($model1.ItemsById['gamma'].CurrentId -eq '18' -and $model1.ItemsById['water_quality'].CurrentId -eq 'low') 'round-trip read: Picture (gamma) and Untested (water_quality) match'
+
+        # Verify vsync=off round-trip and legacy XIAOHU_TEARING=0 detection when XIAOHU_VSYNC is absent.
+        Apply-F1SettingToEntries $model1.ItemsById['vsync'].Spec 'off' $reEntries $model1.Header
+        Write-SettingsFile $sp $reEntries
+        $mVsyncOff = New-F1SettingsModel $schema (Read-SettingsFile $sp) $locEn @{}
+        & $check ($mVsyncOff.ItemsById['vsync'].CurrentId -eq 'off') 'vsync=off round-trips via XIAOHU_VSYNC=0'
+        $spLegacy = Join-Path $tmp 'legacy-tearing.txt'
+        [IO.File]::WriteAllText($spLegacy, "XIAOHU_TEARING=0`r`n", (New-Object Text.UTF8Encoding($false)))
+        $mLegacyVsync = New-F1SettingsModel $schema (Read-SettingsFile $spLegacy) $locEn @{}
+        & $check ($mLegacyVsync.ItemsById['vsync'].CurrentId -eq 'on') 'legacy XIAOHU_TEARING=0 reflects as vsync=on when XIAOHU_VSYNC is unset'
 
         # Verify upscaler off -> default clears stale VICTORY_MENU_DLSS=off cleanly.
         Apply-F1SettingToEntries $model1.ItemsById['upscaler'].Spec 'off' $reEntries $model1.Header
@@ -1679,6 +1763,27 @@ function Invoke-SelfTestHeadless {
         $pLine = ConvertFrom-PreloadProgressLine '[preload] 12450 / 83604 (14.9%) | cached: 1000 | compiled: 11450 | failed: 0 | 185.4/s | 67s | eta: 365s'
         $pTr   = ConvertFrom-PreloadProgressLine '[preload] phase=translate 1200 / 4332 (27.7%) | 85.0/s | 14s'
         & $check ($pLine.Kind -eq 'compile' -and $pLine.Done -eq 12450 -and $pLine.EtaSec -eq 365 -and $pTr.Kind -eq 'translate' -and $pTr.Done -eq 1200) 'preload progress parser extracts count, rate, and ETA for translate and compile phases'
+
+        # One bar for both steps: it never moves back, and the percent in the text is the bar's value.
+        $barShown = 0.0; $barOk = $true; $barSeen = $false
+        $barLines = @(
+            '[preload] phase=translate 10 / 6158 (0.2%) | 40.0/s | 1s',
+            '[preload] phase=translate 3079 / 6158 (50.0%) | 41.0/s | 75s',
+            '[preload] phase=translate 6158 / 6158 (100.0%) | 41.0/s | 150s',
+            '[preload] 34 / 6567 (0.5%) | cached: 0 | compiled: 34 | failed: 0 | 30.0/s | 151s',
+            '[preload] 3284 / 6567 (50.0%) | cached: 0 | compiled: 3284 | failed: 0 | 31.0/s | 256s | eta: 105s',
+            '[preload] 6567 / 6567 (100.0%) | cached: 0 | compiled: 6533 | failed: 34 | 31.0/s | 362s | eta: 0s'
+        )
+        $barValues = @()
+        foreach ($bl in $barLines) {
+            $bp = ConvertFrom-PreloadProgressLine $bl
+            if ($bp.Kind -eq 'translate') { $barSeen = $true }
+            $bs = Get-PrebuildBarState $bp $barSeen $barShown
+            if ($bs.Value -lt $barShown -or -not $bs.Count.StartsWith($bs.Value.ToString('N1', [Globalization.CultureInfo]::InvariantCulture) + '%')) { $barOk = $false }
+            $barShown = $bs.Value; $barValues += $bs.Value
+        }
+        $barWarm = Get-PrebuildBarState (ConvertFrom-PreloadProgressLine '[preload] 3284 / 6567 (50.0%) | cached: 3000 | compiled: 284 | failed: 0 | 31.0/s | 9s | eta: 105s') $false 0.0
+        & $check ($barOk -and [Math]::Abs($barValues[1] - 20.0) -lt 0.01 -and [Math]::Abs($barValues[2] - 40.0) -lt 0.01 -and [Math]::Abs($barValues[4] - 70.0) -lt 0.01 -and $barValues[5] -eq 100.0 -and $barWarm.Value -eq 50.0 -and $barWarm.Count -eq '50.0%') 'shader-build bar: one bar for both steps, never moves back, the percent shown is the bar''s value'
 
         $dwLow = Get-PrebuildDiskWarning 1000 20000 $false
         $dwOk  = Get-PrebuildDiskWarning 50000 25000 $false
@@ -1988,9 +2093,39 @@ function Invoke-SelfTestHeadless {
         $null = Set-DriverNoticeDismissed $drvIniDir '610.88' $false
         $ini2 = Read-LauncherIni $drvIniDir
         & $check ($ini2['mode'] -eq '4' -and (-not (Test-DriverNoticeDismissed $ini2 '610.88'))) 'unchecking driver notice dismissal clears key in launcher.ini'
+
+        # 12. Single-source VERSION, launcher badge (checkout vs release manifest), locale {version}, and no hard-coded v3.<digit> in scripts.
+        $repoVer = Get-XiaohuVersion $repo
+        & $check ($repoVer -match '^\d+\.\d+\.\d+$' -and $script:XiaohuVersion -eq $repoVer -and $script:XiaohuBrand -eq "Xiaohu v$repoVer" -and $script:LauncherTitle -eq "Xiaohu v$repoVer Launcher") "root VERSION ($repoVer) drives brand and launcher title"
+
+        $verTmp = Join-Path $tmp 'version-cases'
+        $coDir = Join-Path $verTmp 'checkout'
+        $relDir = Join-Path $verTmp 'release'
+        $plainDir = Join-Path $verTmp 'plain'
+        $emptyDir = Join-Path $verTmp 'empty'
+        New-Item -ItemType Directory -Force $coDir, (Join-Path $relDir 'RELEASE'), $plainDir, $emptyDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $coDir 'VERSION'), "9.8.7`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $relDir 'VERSION'), "9.8.7`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $relDir 'RELEASE\MANIFEST.txt'), "# Xiaohu v9.8.7 (08 Dec 2026)`n# source: commit 1234567`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $plainDir 'VERSION'), "9.8.7`n", (New-Object Text.UTF8Encoding($false)))
+        $bCo = Get-XiaohuBadgeText $coDir 'safe-v2.4-10-gabcdef'
+        $bRel = Get-XiaohuBadgeText $relDir
+        $bPlain = Get-XiaohuBadgeText $plainDir
+        $bEmpty = Get-XiaohuBadgeText $emptyDir
+        & $check ($bCo -eq 'Xiaohu v9.8.7 (safe-v2.4-10-gabcdef)' -and $bRel -eq 'Xiaohu v9.8.7 (08 Dec 2026)' -and $bPlain -eq 'Xiaohu v9.8.7' -and $bEmpty -eq 'Xiaohu') "launcher badge formats checkout ($bCo), release manifest ($bRel), plain ($bPlain), and missing VERSION ($bEmpty)"
+
+        $locExpanded = Resolve-LocaleText @{ 'menu.page_about.xiaohu' = 'Xiaohu v{version} - Test.' } 'menu.page_about.xiaohu' ''
+        & $check ($locExpanded -eq "Xiaohu v$repoVer - Test.") "Resolve-LocaleText substitutes {version} -> $repoVer"
+
+        $hardcoded = @(Find-HardcodedScriptVersions $repo)
+        & $check ($hardcoded.Count -eq 0) "no hard-coded v3.<digit> version strings in scripts or root .cmd files$(if ($hardcoded.Count) { ": $($hardcoded -join '; ')" })"
     } finally {
         try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     }
+
+    $realStampsAfter = Get-RealSettingsWatchStamps $repo
+    $stampDiffs = Compare-RealSettingsWatchStamps $realStampsBefore $realStampsAfter
+    & $check ($stampDiffs.Count -eq 0) ("real profile and repo settings files untouched during headless self-test" + $(if ($stampDiffs.Count) { ": $($stampDiffs -join '; ')" } else { '' }))
 
     if ($fails.Count) {
         Write-Host "headless self-test: $($fails.Count) FAILED"
@@ -2200,17 +2335,12 @@ $ReadPc = {
         } catch { }
     }
 
-    # Xiaohu v3.0 version label (with git tag / short commit when inside a git checkout).
-    $gitDesc = ''
-    try {
-        if ((Test-Path -LiteralPath (Join-Path $Repo '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
-            $v = & git -C $Repo describe --tags --always 2>$null
-            if ($LASTEXITCODE -eq 0 -and "$v".Trim()) { $gitDesc = "$v".Trim() }
-        }
-    } catch { }
-    if ($gitDesc -match '(?i)^v?3\.') { $o.Version = "Xiaohu $gitDesc" }
-    elseif ($gitDesc) { $o.Version = "Xiaohu v3.0 ($gitDesc)" }
-    else { $o.Version = 'Xiaohu v3.0' }
+    # Xiaohu version label (from VERSION: git describe inside a checkout; manifest release date in a release folder).
+    if ($o.Checks -and (Get-Command Get-XiaohuBadgeText -ErrorAction SilentlyContinue)) {
+        $o.Version = Get-XiaohuBadgeText $Repo
+    } else {
+        $o.Version = 'Xiaohu'
+    }
     $o.ShaderStatus = $null
     if ($o.Checks -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
         try { $o.ShaderStatus = Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile -CacheNamed $cacheNamed } catch { }
@@ -2233,10 +2363,11 @@ $ReadShaders = {
 
 # Calls `victory.exe settings-schema` hidden (CreateNoWindow = true, UseShellExecute = false) once at start.
 $ReadF1Schema = {
-    param([string]$ExePath, [string]$Repo)
+    param([string]$ExePath, [string]$Repo, [string]$Brand = 'Xiaohu')
     $ErrorActionPreference = 'Continue'
     if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
-        return @{ Ok = $false; Json = ''; Error = 'victory.exe was not found yet (build or extract Xiaohu v3.0 first).' }
+        $b = if ($Brand) { $Brand } else { 'Xiaohu' }
+        return @{ Ok = $false; Json = ''; Error = "victory.exe was not found yet (build or extract $b first)." }
     }
     try {
         $psi = New-Object Diagnostics.ProcessStartInfo($ExePath, 'settings-schema')
@@ -2416,7 +2547,7 @@ $SysRows = @(
     @{ Id = 'Game'; Label = 'GAME FOLDER' }
     @{ Id = 'Dlss'; Label = 'DLSS / FSR FILES' }
     @{ Id = 'D3d12'; Label = 'D3D12 AGILITY SDK' }
-    @{ Id = 'Built'; Label = 'XIAOHU v3.0 ENGINE' }
+    @{ Id = 'Built'; Label = $(if ($script:XiaohuVersion) { "XIAOHU v$($script:XiaohuVersion) ENGINE" } else { 'XIAOHU ENGINE' }) }
 )
 function New-SysRowXaml($r) {
     $extra = ''
@@ -2453,7 +2584,7 @@ $presetXaml = ($Presets | ForEach-Object { "<Button x:Name=`"$($_.Id)`" Content=
 $Xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Xiaohu v3.0 Launcher" Width="1200" Height="800" MinWidth="720" MinHeight="460"
+        Title="@@LAUNCHER_TITLE@@" Width="1200" Height="800" MinWidth="720" MinHeight="460"
         WindowStartupLocation="CenterScreen" Background="#0B0E14" Foreground="#E9ECF2"
         FontFamily="Segoe UI" FontSize="14" UseLayoutRounding="True" SnapsToDevicePixels="True" ResizeMode="CanResize">
   <WindowChrome.WindowChrome>
@@ -2871,7 +3002,7 @@ $Xaml = @'
               <Path Data="M10.2,21 L13.8,21 L12,17.6 Z" Fill="#D97706"/>
             </Canvas>
           </Viewbox>
-          <TextBlock Text="Xiaohu v3.0" FontWeight="Bold" FontSize="15.5" Foreground="#F8FAFC" Margin="10,0,0,0" VerticalAlignment="Center"/>
+          <TextBlock x:Name="HeaderBrandText" Text="@@XIAOHU_BRAND@@" FontWeight="Bold" FontSize="15.5" Foreground="#F8FAFC" Margin="10,0,0,0" VerticalAlignment="Center"/>
           <TextBlock Text=" Launcher" FontWeight="SemiBold" FontSize="15.5" Foreground="#98A2B3" VerticalAlignment="Center"/>
           <Border Background="#1D1810" BorderBrush="#4A3716" BorderThickness="1" CornerRadius="9" Padding="9,2" Margin="12,0,0,0" VerticalAlignment="Center">
             <TextBlock x:Name="VersionText" Text="reading version..." FontSize="12" Foreground="#FCD34D"/>
@@ -3323,7 +3454,7 @@ $Xaml = @'
               <Border Style="{StaticResource Card}" Margin="0,0,12,0">
                 <StackPanel>
                   <TextBlock Text="The console launchers still work" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="PLAY_FRAMEGEN.cmd (the same modes as a menu), PLAY_16GB.cmd (the 16 GB RAM profile) and REPORT.cmd (the report) do what Xiaohu v3.0 Launcher does. Xiaohu v3.0 Launcher starts them for you."/>
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="PLAY_FRAMEGEN.cmd (the same modes as a menu), PLAY_16GB.cmd (the 16 GB RAM profile) and REPORT.cmd (the report) do what @@LAUNCHER_TITLE@@ does. @@LAUNCHER_TITLE@@ starts them for you."/>
                 </StackPanel>
               </Border>
             </StackPanel>
@@ -3431,6 +3562,8 @@ $Xaml = @'
 </Window>
 '@
 
+$Xaml = $Xaml.Replace('@@LAUNCHER_TITLE@@', (ConvertTo-XmlText $script:LauncherTitle))
+$Xaml = $Xaml.Replace('@@XIAOHU_BRAND@@', (ConvertTo-XmlText $script:XiaohuBrand))
 $Xaml = $Xaml.Replace('@@SYSROWS@@', (($SysRows | ForEach-Object { New-SysRowXaml $_ }) -join "`r`n"))
 $Xaml = $Xaml.Replace('@@MODECARDS@@', (($Modes | ForEach-Object { New-ModeCardXaml $_ }) -join "`r`n"))
 $Xaml = $Xaml.Replace('@@PRESETS@@', $presetXaml)
@@ -3832,7 +3965,7 @@ function Start-SaveImport([string]$ChosenPath) {
     }
     $exe = Resolve-VictoryBinary
     if (-not $exe) {
-        $msg = 'Xiaohu v3.0 engine (victory.exe) is not built yet. Build it first, then try importing again.'
+        $msg = "$($script:XiaohuBrand) engine (victory.exe) is not built yet. Build it first, then try importing again."
         $ui.SavesStatus.Text = $msg
         $ui.SavesStatus.Foreground = $Brush.warn
         Set-Status $msg
@@ -3969,10 +4102,10 @@ function Show-ShaderStatus($s) {
         $ui.ShaderPillText.Text = 'UNAVAILABLE'
         $ui.ShaderHashPill.Visibility = 'Collapsed'
         $ui.ShaderTitle.Text = 'Shaders: status unavailable'
-        $ui.ShaderDetail.Text = 'Build Xiaohu v3.0 (victory.exe) first (or press F5) to check shader cache status.'
+        $ui.ShaderDetail.Text = "Build $($script:XiaohuBrand) (victory.exe) first (or press F5) to check shader cache status."
         $ui.ShaderDetail.Visibility = 'Visible'
         $ui.SetShaderBox.Background = $Brush.cardBg; $ui.SetShaderBox.BorderBrush = $Brush.cardBd
-        $ui.SetShaderText.Text = 'Shader status unavailable (Xiaohu v3.0 engine not built yet).'
+        $ui.SetShaderText.Text = "Shader status unavailable ($($script:XiaohuBrand) engine not built yet)."
         $ui.SetShaderText.Foreground = $Brush.muted
         $ui.PreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
         $ui.SetPreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
@@ -4073,7 +4206,7 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true) {
         return
     }
     if (-not $HasExe) {
-        Set-Row 'NvHeap' 'none' 'Build engine first' 'Build Xiaohu v3.0 (victory.exe) first, then press F5 to check or run Fix-NVIDIA-ShaderHeap.cmd.'
+        Set-Row 'NvHeap' 'none' 'Build engine first' "Build $($script:XiaohuBrand) (victory.exe) first, then press F5 to check or run Fix-NVIDIA-ShaderHeap.cmd."
         $ui.NvHeapActions.Visibility = 'Collapsed'
         $ui.NvHeapFixBtn.IsEnabled = $false
         return
@@ -4178,7 +4311,7 @@ function Show-Readings($r, $err) {
     } else {
         Set-Row 'D3d12' 'warn' 'Not installed' 'Required for ID3D12Device15 on Windows 10/11. Click Get D3D12 below (about 25 MB, once).'
     }
-    # Xiaohu v3.0 engine (victory.exe preferred, victory.exe fallback)
+    # Xiaohu engine (victory.exe)
     if ($r.Built) {
         $bp = if ($r.BuiltPath) { $r.BuiltPath } else { 'target\release\victory.exe' }
         Set-Row 'Built' 'ok' 'Built' "$bp, $($r.Built)"
@@ -4561,10 +4694,10 @@ function Start-F1SchemaLoad {
     $exe = Resolve-VictoryBinary
     $script:F1SchemaTriedExe = $exe
     if (-not $exe) {
-        Show-F1Unavailable 'victory.exe was not found yet (build or extract Xiaohu v3.0 first).'
+        Show-F1Unavailable "victory.exe was not found yet (build or extract $($script:XiaohuBrand) first)."
         return
     }
-    Start-Background $ReadF1Schema @($exe, $repo) {
+    Start-Background $ReadF1Schema @($exe, $repo, $script:XiaohuBrand) {
         param($res, $err)
         if ($err -or -not $res -or -not $res.Ok) {
             $why = if ($err) { $err } elseif ($res -and $res.Error) { $res.Error } else { 'Could not load F1 settings definition.' }
@@ -4909,6 +5042,7 @@ function Start-PrebuildOverlay([string]$Choice) {
     $ui.PbProgTitle.Text = if ($wantAll) { 'Building all shaders...' } else { 'Building common shaders...' }
     $ui.PbProgSub.Text = 'Running at below-normal priority (leaving CPU cores free). The game starts by itself when done.'
     $ui.PbProgBar.Value = 0
+    $script:PbTranslateSeen = $false
     $ui.PbProgCount.Text = 'Starting...'
     $ui.PbProgRate.Text = '--'
     $ui.PbProgEta.Text = 'Estimating...'
@@ -4945,7 +5079,7 @@ $PbTimer.Add_Tick({
                 if (-not $parsed) {
                     if ($line -match '^Preloading\s+(\d+)\s+') {
                         $script:PbLastTotal = [int]$Matches[1]
-                        $ui.PbProgCount.Text = "0 / $($script:PbLastTotal.ToString('N0')) (0.0%)"
+                        $ui.PbProgCount.Text = '0.0%'
                     }
                     continue
                 }
@@ -4954,26 +5088,30 @@ $PbTimer.Add_Tick({
                         $ui.PbProgDetail.Text = "Resuming: $($parsed.Cached.ToString('N0')) / $($parsed.Total.ToString('N0')) already built on disk."
                     }
                     'translate' {
-                        $ui.PbProgBar.Value = [Math]::Min(100.0, [Math]::Max(0.0, $parsed.Percent * 0.20))
-                        $ui.PbProgCount.Text = "$($parsed.Done.ToString('N0')) / $($parsed.Total.ToString('N0')) shaders"
+                        # One bar for both steps; the percent shown is the bar's own value (Get-PrebuildBarState).
+                        $script:PbTranslateSeen = $true
+                        $bar = Get-PrebuildBarState $parsed $true ([double]$ui.PbProgBar.Value)
+                        $ui.PbProgBar.Value = $bar.Value
+                        $ui.PbProgCount.Text = $bar.Count
                         $ui.PbProgRate.Text = ("{0:N1} /s" -f $parsed.Rate)
                         $ui.PbProgEta.Text = 'Translating...'
-                        $ui.PbProgDetail.Text = "Phase 1: translating unique shaders ($($parsed.ElapsedSec)s elapsed)."
+                        $ui.PbProgDetail.Text = $bar.Detail
                     }
                     'compile' {
                         $script:PbLastDone = $parsed.Done
                         $script:PbLastTotal = $parsed.Total
                         $script:PbLastRate = $parsed.Rate
                         $script:PbLastEtaSec = $parsed.EtaSec
-                        $ui.PbProgBar.Value = [Math]::Min(100.0, [Math]::Max(0.0, $parsed.Percent))
-                        $ui.PbProgCount.Text = ("{0:N0} / {1:N0} ({2:N1}%)" -f $parsed.Done, $parsed.Total, $parsed.Percent)
+                        $bar = Get-PrebuildBarState $parsed ([bool]$script:PbTranslateSeen) ([double]$ui.PbProgBar.Value)
+                        $ui.PbProgBar.Value = $bar.Value
+                        $ui.PbProgCount.Text = $bar.Count
                         $ui.PbProgRate.Text = ("{0:N1} /s" -f $parsed.Rate)
                         if ($parsed.EtaSec -ge 0) {
                             $ui.PbProgEta.Text = (Format-ApproxDuration ([double]$parsed.EtaSec) -Left)
                         } else {
                             $ui.PbProgEta.Text = 'Measuring...'
                         }
-                        $ui.PbProgDetail.Text = ("Cached: {0:N0} | Built: {1:N0} | Elapsed: {2}s" -f $parsed.Cached, $parsed.Compiled, $parsed.ElapsedSec)
+                        $ui.PbProgDetail.Text = $bar.Detail
                     }
                     'warning' {
                         $ui.PbProgWarnText.Text = [string]$parsed.Message
@@ -5462,8 +5600,9 @@ function Invoke-SelfTest {
     $fails = New-Object System.Collections.Generic.List[string]
     $check = { param($cond, [string]$what) if ($cond) { Write-Host "ok: $what" } else { Write-Host "FAIL: $what"; $fails.Add($what) } }
     Write-Host "self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
+    $realStampsBefore = Get-RealSettingsWatchStamps $repo
     & $check ($null -ne $window) 'window built from the XAML'
-    $need = @('RootBorder', 'VersionText', 'NavPlay', 'NavSaves', 'NavMods', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+    $need = @('RootBorder', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSaves', 'NavMods', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
@@ -5478,11 +5617,14 @@ function Invoke-SelfTest {
     & $check (@($Modes).Count -eq 8 -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_FRAMEGEN.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_16GB.cmd'))) '8 mode cards; PLAY_FRAMEGEN.cmd and PLAY_16GB.cmd are here'
     & $check ((Test-Path -LiteralPath (Join-Path $repo 'Get-NVIDIA-DLSS.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-AMD-FSR.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-D3D12.cmd'))) 'Get-NVIDIA-DLSS.cmd, Get-AMD-FSR.cmd, and Get-D3D12.cmd present'
     & $check ((Test-Path -LiteralPath (Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd')) -and (Test-Path -LiteralPath (Join-Path $scripts 'fix-nvidia-shader-heap.ps1'))) 'Fix-NVIDIA-ShaderHeap.cmd and scripts\fix-nvidia-shader-heap.ps1 present'
-    & $check ($window.Title -eq 'Xiaohu v3.0 Launcher' -and (Test-Path -LiteralPath (Join-Path $repo 'Xiaohu-Launcher.cmd'))) 'Xiaohu v3.0 Launcher branding and Xiaohu-Launcher.cmd present'
+    & $check ($window.Title -eq $script:LauncherTitle -and $ui.HeaderBrandText.Text -eq $script:XiaohuBrand -and (Test-Path -LiteralPath (Join-Path $repo 'Xiaohu-Launcher.cmd'))) "$($script:LauncherTitle) branding and Xiaohu-Launcher.cmd present"
+    $hardcodedScripts = @(Find-HardcodedScriptVersions $repo)
+    & $check ($hardcodedScripts.Count -eq 0) "no hard-coded v3.<digit> version strings in scripts or root .cmd files$(if ($hardcodedScripts.Count) { ": $($hardcodedScripts -join '; ')" })"
     $ascii = [IO.File]::ReadAllBytes($PSCommandPath) | Where-Object { $_ -gt 127 } | Select-Object -First 1
     & $check ($null -eq $ascii) 'this file is ASCII only'
 
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('victory-launcher-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $tempRoot = if ($SelfTestTempRoot) { $SelfTestTempRoot } else { [IO.Path]::GetTempPath() }
+    $tmp = Join-Path $tempRoot ('victory-launcher-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force $tmp | Out-Null
     $realDir = $script:SettingsDir
     try {
@@ -5658,12 +5800,19 @@ function Invoke-SelfTest {
         # (Gone before the real readings: the drive search would find it, as PowerShell 7 has a Temp: drive.)
         Remove-Item -LiteralPath $fake -Recurse -Force
     } finally {
-        if ($script:SettingsDir -eq $tmp) { $script:SettingsDir = $realDir }
+        $script:SettingsDir = $tmp
     }
 
-    # The real readings into the panels.
-    Initialize-Window
-    $done = Wait-Background 180
+    # The real readings into the panels (read-only against settings files so Initialize-Window cannot migrate/write real files).
+    $prevReadOnly = $script:ReadOnlyMode
+    $script:ReadOnlyMode = $true
+    try {
+        Initialize-Window
+        $done = Wait-Background 180
+    } finally {
+        $script:ReadOnlyMode = $prevReadOnly
+        $script:SettingsDir = $realDir
+    }
     & $check ($done -and $null -ne $script:Readings) "This PC read in the background (status bar: $($ui.StatusText.Text))"
     foreach ($r in $SysRows) {
         $v = $ui["Val$($r.Id)"].Text; $s = $ui["Sub$($r.Id)"].Text
@@ -5708,6 +5857,9 @@ function Invoke-SelfTest {
         } catch { & $check $false "preview: $($_.Exception.Message)" }
     }
     try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    $realStampsAfter = Get-RealSettingsWatchStamps $repo
+    $stampDiffs = Compare-RealSettingsWatchStamps $realStampsBefore $realStampsAfter
+    & $check ($stampDiffs.Count -eq 0) ("real profile and repo settings files untouched during self-test" + $(if ($stampDiffs.Count) { ": $($stampDiffs -join '; ')" } else { '' }))
     if ($fails.Count) { Write-Host "self-test: $($fails.Count) FAILED"; exit 1 }
     Write-Host 'self-test: ok'
     exit 0

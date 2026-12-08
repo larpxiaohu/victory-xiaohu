@@ -1,6 +1,6 @@
-# Xiaohu v3.0: fetches Microsoft's Direct3D 12 Agility SDK runtime (D3D12Core.dll and d3d12SDKLayers.dll from
+# Xiaohu: fetches Microsoft's Direct3D 12 Agility SDK runtime (D3D12Core.dll and d3d12SDKLayers.dll from
 # Microsoft's NuGet package Microsoft.Direct3D.D3D12, about 25 MB) into a D3D12 folder beside the built engine
-# (by default target\release\D3D12). Xiaohu v3.0 exports D3D12SDKVersion = 620 (package 1.620.2) and
+# (by default target\release\D3D12). Xiaohu exports D3D12SDKVersion = 620 (package 1.620.2) and
 # D3D12SDKPath = .\D3D12\ because Windows 10 and Windows 11 24H2 do not ship ID3D12Device15 in system D3D12.
 # It is Microsoft's, under Microsoft's licence (saved beside it: read it); this repository does not carry it.
 # D3D12Core.dll is always verified against Microsoft's Authenticode signature and requested version. ASCII only.

@@ -1,4 +1,4 @@
-//! Xiaohu v3.0 Corner Performance Overlay ([`super::show_in_corner`]).
+//! Xiaohu Corner Performance Overlay ([`super::show_in_corner`]).
 //!
 //! Two modes share the top-left corner:
 //! 1. **Compact 1 Hz FPS + FG Pill** (default ON unless `VICTORY_FPS_LINE=0` /
@@ -622,7 +622,7 @@ mod sampler {
                 band: Band::Section,
                 spans: vec![
                     span(1, "XIAOHU // PERF", Tone::Value),
-                    right("v3.0", Tone::Dim),
+                    right(xiaohu_core::version::vtag(), Tone::Dim),
                 ],
             }];
 

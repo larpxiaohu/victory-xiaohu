@@ -1,4 +1,4 @@
-//! One tracing setup for every Xiaohu v3.0 binary.
+//! One tracing setup for every Xiaohu binary.
 //!
 //! Filter with `XIAOHU_LOG` (falls back to `VICTORY_LOG`, then `RUST_LOG`), e.g.
 //! `XIAOHU_LOG=xiaohu_loader=trace,info`. A plain release build logs info
@@ -30,7 +30,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::policy::ensure_outside_repo;
 
-/// Filename prefix for Xiaohu v3.0 run log files under `%LOCALAPPDATA%\victory\logs`.
+/// Filename prefix for Xiaohu v3 run log files under `%LOCALAPPDATA%\victory\logs`.
 pub const LOG_PREFIX: &str = "xiaohu-v3-";
 
 /// The most verbose level this build can log.

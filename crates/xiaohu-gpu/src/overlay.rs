@@ -1,4 +1,4 @@
-//! Xiaohu v3.0 Modern Glass Overlay Renderer.
+//! Xiaohu Modern Glass Overlay Renderer.
 //!
 //! Draws panels over the presented frame:
 //! - The Xiaohu settings menu (`Place::Middle`, `xiaohu_hle::settings`) rendered
@@ -18,10 +18,13 @@ mod font;
 mod menu_ui;
 pub mod perf;
 
-pub use menu_ui::{MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab, render_menu_rgba};
+pub use menu_ui::{
+    MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab, render_menu_rgba, render_notice_rgba,
+};
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,19 +104,22 @@ pub struct Panel {
 /// - `Middle`: settings menu ([`show`]) — translucent obsidian glass via blitter
 /// - `Corner`: 1 Hz FPS pill or F9 perf panel ([`show_in_corner`])
 /// - `Top`: pipeline compilation progress ([`show_at_top`])
+/// - `Notice`: timed non-interactive toast notice ([`show_notice`])
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Notice = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Notice];
 
 #[derive(Clone)]
 enum Content {
     Grid(Panel),
     Menu(MenuView),
+    Notice(String),
 }
 
 struct Slot {
@@ -121,7 +127,9 @@ struct Slot {
     content: Mutex<Option<(u64, Content)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), content: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), content: Mutex::new(None) } }; 4];
+/// Expiry instant for the timed [`Place::Notice`] banner, if any.
+static NOTICE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 /// Whether any panel shows: the one thing present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
@@ -181,6 +189,19 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows a short non-interactive on-screen notice banner for `duration` using
+/// the obsidian + warm-amber pill overlay path (no dialog, no pause, no input).
+pub fn show_notice(text: impl Into<String>, duration: Duration) {
+    *NOTICE_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + duration);
+    put_content(Place::Notice, Content::Notice(text.into()));
+}
+
+/// Hides the active timed on-screen notice immediately.
+pub fn hide_notice() {
+    *NOTICE_DEADLINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    take_away(Place::Notice);
 }
 
 /// Whether any panel is currently shown.
@@ -861,7 +882,7 @@ impl<'a> Canvas<'a> {
 
     /// Full-bleed Xiaohu corner obsidian + warm amber pill backdrop (zero black
     /// corners under `CopyTextureRegion`, `0.000 ms` GPU cost when menu is closed).
-    fn draw_pill_backdrop(&mut self, s: f32) {
+    pub(super) fn draw_pill_backdrop(&mut self, s: f32) {
         let (pw, ph) = (self.width, self.height);
         let border = (1.0 * s).round().max(1.0) as i32;
         let bar_w = (4.0 * s).round().max(2.0) as i32;
@@ -1648,7 +1669,7 @@ float4 ps(V v) : SV_Target {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1670,11 +1691,27 @@ float4 ps(V v) : SV_Target {
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
         let mut buffers = Vec::new();
+        let mut occupied: Vec<(u32, u32, u32, u32)> = Vec::new();
         for &place in &PLACES {
             if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
-            if let Some(mut resources) = record_one(host, list, back, format, texel, width, height, place) {
+            if place == Place::Notice {
+                let expired = super::NOTICE_DEADLINE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|until| std::time::Instant::now() >= until);
+                if expired {
+                    super::hide_notice();
+                    continue;
+                }
+            }
+            if let Some((mut resources, rect)) =
+                record_one(host, list, back, format, texel, width, height, place, &occupied)
+            {
+                if matches!(place, Place::Corner | Place::Top) {
+                    occupied.push(rect);
+                }
                 buffers.append(&mut resources);
             }
         }
@@ -1691,7 +1728,8 @@ float4 ps(V v) : SV_Target {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<Vec<ID3D12Resource>> {
+        occupied: &[(u32, u32, u32, u32)],
+    ) -> Option<(Vec<ID3D12Resource>, (u32, u32, u32, u32))> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
@@ -1727,7 +1765,13 @@ float4 ps(V v) : SV_Target {
                         .then_some(())?;
                     (raster(panel, look), look.px(inset_logical))
                 }
-                (Place::Corner | Place::Top, Content::Menu(_)) => return None,
+                (Place::Notice, Content::Notice(text)) => {
+                    let pic = menu_ui::raster_notice(text, width, height);
+                    let inset = (14.0 * menu_ui::menu_scale(width, height)).round().max(8.0) as u32;
+                    (pic.width + 2 * inset <= width && pic.height + 2 * inset <= height).then_some(())?;
+                    (pic, inset)
+                }
+                _ => return None,
             };
             Some((squeeze(picture, fx, fy), inset))
         };
@@ -1781,7 +1825,20 @@ float4 ps(V v) : SV_Target {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Notice => {
+                let x = (width - f.Width) / 2;
+                let gap = inset.max(8);
+                let mut y = inset;
+                for &(ox, oy, ow, oh) in occupied {
+                    if ox < x + f.Width + gap && ox + ow + gap > x {
+                        y = y.max(oy + oh + gap);
+                    }
+                }
+                let y = y.min(height.saturating_sub(f.Height + inset));
+                (x, y)
+            }
         };
+        let rect = (x, y, f.Width, f.Height);
 
         if d.alpha_blend {
             let need_upload = d.uploaded_number != d.number;
@@ -1791,7 +1848,7 @@ float4 ps(V v) : SV_Target {
                 && let Some(kept) = blitter.draw(host, list, back, &upload_buf, &fp, x, y, need_upload)
             {
                 d.uploaded_number = d.number;
-                return Some(kept);
+                return Some((kept, rect));
             }
         }
 
@@ -1809,6 +1866,6 @@ float4 ps(V v) : SV_Target {
         };
         // SAFETY: open list; back buffer is COPY_DEST and holds the footprint at (x, y).
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(vec![buffer.clone()])
+        Some((vec![buffer.clone()], rect))
     }
 }

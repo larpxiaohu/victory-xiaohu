@@ -1,4 +1,4 @@
-# Xiaohu v3.0 launcher script: starts your own copy of the title with tuned profiles (Series X 1440p, Series S,
+# Xiaohu launcher script: starts your own copy of the title with tuned profiles (Series X 1440p, Series S,
 # 8 GB / 10 GB VRAM, 16 GB RAM, DLSS / AMD FSR Super Resolution & Frame Generation).
 #
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
@@ -1231,11 +1231,13 @@ if (-not $victory) {
     $candL = Join-Path $repo "target\$Build\victory.exe"
     $victory = if (Test-Path -LiteralPath $candV -PathType Leaf) { $candV } elseif (Test-Path -LiteralPath $candL -PathType Leaf) { $candL } else { '' }
 }
+$xiaohuVer = if ($checks -and (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue)) { Get-XiaohuVersion $repo } else { '' }
+$xiaohuBrand = if ($xiaohuVer) { "Xiaohu v$xiaohuVer" } else { 'Xiaohu' }
 if (-not $victory -or -not (Test-Path -LiteralPath $victory -PathType Leaf)) {
-    # Not built yet: build here once (prefers crate `victory` if present, else Xiaohu v3.0's `xiaohu`).
+    # Not built yet: build here once (prefers crate `victory` if present, else Xiaohu's `xiaohu`).
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No target\$Build\victory.exe, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
     $pkg = if (Test-Path -LiteralPath (Join-Path $repo 'apps\victory') -PathType Container) { 'victory' } else { 'xiaohu' }
-    Write-Host "Building Xiaohu v3.0 ($pkg, a few minutes the first time) ..."
+    Write-Host "Building $xiaohuBrand ($pkg, a few minutes the first time) ..."
     Push-Location $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p $pkg --features diagnostics }
@@ -1293,7 +1295,8 @@ function Initialize-D3D12Runtime([int]$WindowsBuild, [string]$ExeDir, [string]$R
                 return
             }
         }
-        Write-Host "Xiaohu v3.0 needs Microsoft's Direct3D 12 Agility SDK (1.620.2 / SDK 620). Fetching it once from Microsoft's NuGet (about 25 MB)."
+        $d3dBrand = if (Get-Command Get-XiaohuBrand -ErrorAction SilentlyContinue) { Get-XiaohuBrand $RepoRoot } else { 'Xiaohu' }
+        Write-Host "$d3dBrand needs Microsoft's Direct3D 12 Agility SDK (1.620.2 / SDK 620). Fetching it once from Microsoft's NuGet (about 25 MB)."
         & (Join-Path $PSScriptRoot 'get-d3d12.ps1') -To $dir
         if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'D3D12Core.dll is missing.' }
     } catch {
@@ -1331,7 +1334,7 @@ $exeParentDir = [IO.Path]::GetDirectoryName($Exe)
 $given.Exe = $Exe
 $settings.VICTORY_MENU_ARGS = Format-RestartArgs $given $More
 
-# Auto-wire Xiaohu v3.0 (XIAOHU_*) paths & SDKs while preserving full VICTORY_* and %LOCALAPPDATA%\victory compatibility.
+# Auto-wire Xiaohu (XIAOHU_*) paths & SDKs while preserving full VICTORY_* and %LOCALAPPDATA%\victory compatibility.
 $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
 $victoryHome = if ($settings['VICTORY_HOME']) { $settings['VICTORY_HOME'] } elseif ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($localAppData) { Join-Path $localAppData 'victory' } else { '' }
 if (-not $settings['XIAOHU_GAME_DIR'] -and -not $env:XIAOHU_GAME_DIR) { $settings['XIAOHU_GAME_DIR'] = $exeParentDir }
@@ -1421,7 +1424,7 @@ if ($card12On -and ($settings['XIAOHU_HW_RT'] -eq '1' -or $settings['VICTORY_HW_
     $launchReasons += '12 GB profile note: Series X + Ray Tracing may exceed a 10-10.8 GB budget (turn RT off or use Mode 3 if VRAM is tight)'
 }
 
-# Compute Xiaohu v3.0 CLI budgets (--stream-budget / --card-budget).
+# Compute Xiaohu CLI budgets (--stream-budget / --card-budget).
 # --stream-budget is opt-in only (XIAOHU_STREAM_BUDGET / VICTORY_STREAM_BUDGET): leaving it unset lets
 # the title keep its safe default (3977 MB) streaming category budgets so pause menus and Manual Save
 # (strStreamingEngine pool 0x29, upstream #352) never wedge or stall. VRAM headroom is handled natively
@@ -1528,12 +1531,13 @@ function Save-PreloadedShaderStamp([string]$ExePath, [string]$SettingsPath, [str
 $budgetNote = ''
 if ($streamBudgetMB) { $budgetNote += " stream_budget=$streamBudgetMB" }
 if ($cardBudgetMB) { $budgetNote += " card_budget=$cardBudgetMB" }
-Write-RunLog ("# xiaohu=v3.0 exe=$([IO.Path]::GetFileName($victory)) console=$console build=$Build preload=$preload card_mb=$cardMB card8=$(if ($card8On) { 'on' } else { 'off' }) card12=$(if ($card12On) { 'on' } else { 'off' })$budgetNote switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+$xiaohuLogTag = if ($xiaohuVer) { "v$xiaohuVer" } else { 'v3' }
+Write-RunLog ("# xiaohu=$xiaohuLogTag exe=$([IO.Path]::GetFileName($victory)) console=$console build=$Build preload=$preload card_mb=$cardMB card8=$(if ($card8On) { 'on' } else { 'off' }) card12=$(if ($card12On) { 'on' } else { 'off' })$budgetNote switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 if ($card12On) { Write-RunLog "# launcher: 12 GB profile: on ($cardMB MB VRAM, Series X; -NoCard12GB turns it off)" }
 if ($reportDetails) {
     if ($card8On) { $launchReasons += "8 GB profile on $card8How." }
-    if ($streamBudgetMB) { $launchReasons += "Xiaohu v3.0 stream budget: $streamBudgetMB MB." }
-    if ($cardBudgetMB) { $launchReasons += "Xiaohu v3.0 card budget: $cardBudgetMB MB." }
+    if ($streamBudgetMB) { $launchReasons += "$xiaohuBrand stream budget: $streamBudgetMB MB." }
+    if ($cardBudgetMB) { $launchReasons += "$xiaohuBrand card budget: $cardBudgetMB MB." }
     foreach ($reason in ($launchReasons | Where-Object { -not ($card12On -and $_ -like '12 GB profile: on*') })) { Write-RunLog "# launcher: $reason" }
 }
 if ($checkRead) { Write-RunLog "# check: $checkRead" }
@@ -1544,8 +1548,8 @@ try {
     $preloadArgs = @('preload')
     if ($settings.VICTORY_PRELOAD_USED -eq '0') { $preloadArgs += '--all' } else { $preloadArgs += '--used' }
     if ($PreloadOnly) {
-        # Preload missing cached D3D12 pipelines via Xiaohu v3.0 `preload` and exit cleanly without starting the game.
-        Write-Host 'Preloading cached D3D12 pipelines for Xiaohu v3.0. This may take a few minutes if new pipelines need compiling.'
+        # Preload missing cached D3D12 pipelines via Xiaohu `preload` and exit cleanly without starting the game.
+        Write-Host "Preloading cached D3D12 pipelines for $xiaohuBrand. This may take a few minutes if new pipelines need compiling."
         $began = Get-Date
         & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; $line }
         $preloadCode = $LASTEXITCODE
@@ -1677,7 +1681,7 @@ try {
     }
     elseif ($settings.VICTORY_PRELOAD_AUTO -eq '1') {
         $need = Get-ShaderPreloadNeed $libDir $victory
-        Write-RunLog "# shaders: $need (Xiaohu v3.0 compiles pipelines automatically on startup)"
+        Write-RunLog "# shaders: $need ($xiaohuBrand compiles pipelines automatically on startup)"
     }
 }
 finally { Pop-Location }

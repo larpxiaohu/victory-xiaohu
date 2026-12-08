@@ -55,6 +55,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// Wait for the next screen refresh instead of allowing tearing (`xiaohu_gpu::dxgi`):
+    /// 0 off (tearing allowed, default), 1 on (no tearing).
+    Vsync,
     /// The title's first-person view (`xiaohu_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -84,6 +87,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::Vsync => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
@@ -104,6 +108,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Vsync
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -306,6 +311,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("uncapped", 1000.0)],
         when: When::Now,
         env: Some("XIAOHU_FRAME_RATE"),
+    },
+    Setting {
+        key: "vsync",
+        page: Page::Picture,
+        label: "V-Sync (no tearing)",
+        about: "Shows each frame at the next screen refresh to stop tearing on fixed-refresh screens; leave off for G-Sync / FreeSync (applies at next start).",
+        target: Target::Vsync,
+        choices: SWITCH,
+        when: When::Start("the swap chain's tearing flag is set once when the swap chain is made"),
+        env: Some("XIAOHU_VSYNC"),
     },
     Setting {
         key: "upscaler",

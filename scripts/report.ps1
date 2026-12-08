@@ -26,7 +26,9 @@ param(
     [int]$AfterMinutes = 30,
     # Not written to victory-report.txt and not put on the clipboard (tests).
     [switch]$NoSave,
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    # With -SelfTest: optional injected temporary root for all self-test writes (defaults to [IO.Path]::GetTempPath()).
+    [string]$SelfTestTempRoot = ''
 )
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -392,6 +394,268 @@ function Get-HeaderExePath([string]$Header) {
     return ''
 }
 
+# Parses a `; `-separated `key=value` payload from an `in effect:` log line into an ordered map.
+function Parse-InEffectMap([string]$Body) {
+    $map = [ordered]@{}
+    if (-not $Body) { return $map }
+    foreach ($part in ($Body -split ';\s*')) {
+        $p = $part.Trim()
+        if (-not $p) { continue }
+        $eq = $p.IndexOf('=')
+        if ($eq -gt 0) {
+            $k = $p.Substring(0, $eq).Trim()
+            $v = $p.Substring($eq + 1).Trim()
+            if ($k) { $map[$k] = $v }
+        }
+    }
+    return $map
+}
+
+# Converts a Windows WDDM driver version into the vendor's own release numbering where derivable:
+#   NVIDIA `32.0.16.2147` -> `621.47`
+#   Intel  `32.0.101.6078` -> `101.6078`
+#   AMD    uses registry RadeonSoftwareVersion (e.g. `Adrenalin 24.10.24`) if available.
+function Format-VendorDriverVersion([string]$AdapterName, [string]$RawVersion, [string]$RadeonSoftwareVersion = '') {
+    $rv = "$RawVersion".Trim()
+    $an = "$AdapterName".Trim()
+    if ($an -match 'NVIDIA|GeForce|Quadro|RTX|GTX|TITAN') {
+        if ($rv -match '^\d+\.\d+\.(\d+)\.(\d{4})$') {
+            $third = $Matches[1]
+            $d = $third.Substring($third.Length - 1, 1) + $Matches[2]
+            return ($d.Substring(0, 3) + '.' + $d.Substring(3, 2))
+        }
+    } elseif ($an -match 'AMD|Radeon') {
+        $rad = "$RadeonSoftwareVersion".Trim()
+        if ($rad -and $rad -match '^[0-9]+(?:\.[0-9]+){1,3}$') { return "Adrenalin $rad" }
+    } elseif ($an -match 'Intel|Arc|Iris|UHD') {
+        if ($rv -match '^\d+\.\d+\.(\d+\.\d+)$') { return $Matches[1] }
+    }
+    return ''
+}
+
+# Formats a registry or WMI driver date into ISO yyyy-MM-dd ('' if unparseable).
+function Format-DriverDate($RawDate) {
+    if ($null -eq $RawDate) { return '' }
+    if ($RawDate -is [datetime]) { return $RawDate.ToString('yyyy-MM-dd', $inv) }
+    $s = "$RawDate".Trim()
+    if (-not $s) { return '' }
+    if ($s -match '^(\d{1,2})-(\d{1,2})-(\d{4})$') {
+        return ('{0:D4}-{1:D2}-{2:D2}' -f [int]$Matches[3], [int]$Matches[1], [int]$Matches[2])
+    }
+    if ($s -match '^(\d{4})-(\d{1,2})-(\d{1,2})') {
+        return ('{0:D4}-{1:D2}-{2:D2}' -f [int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+    }
+    if ($s -match '^(\d{4})(\d{2})(\d{2})') {
+        return "$($Matches[1])-$($Matches[2])-$($Matches[3])"
+    }
+    try {
+        $dt = [datetime]::Parse($s, $inv)
+        return $dt.ToString('yyyy-MM-dd', $inv)
+    } catch { return '' }
+}
+
+# Reads non-elevated GPU driver date and AMD RadeonSoftwareVersion from the display class registry key.
+function Get-CardRegistryInfo([string]$AdapterName) {
+    $res = @{ DriverVersion = ''; DriverDate = ''; RadeonVersion = '' }
+    if (-not $AdapterName) { return $res }
+    try {
+        $cls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+        foreach ($key in (Get-ChildItem $cls -ErrorAction SilentlyContinue)) {
+            if ($key.PSChildName -notmatch '^\d{4}$') { continue }
+            $p = Get-ItemProperty $key.PSPath -ErrorAction SilentlyContinue
+            if (-not $p -or -not $p.DriverDesc) { continue }
+            $desc = "$($p.DriverDesc)".Trim()
+            if ($desc -eq $AdapterName -or $desc -like "*$AdapterName*" -or $AdapterName -like "*$desc*") {
+                if ($p.DriverVersion) { $res.DriverVersion = "$($p.DriverVersion)".Trim() }
+                if ($p.DriverDate) { $res.DriverDate = Format-DriverDate $p.DriverDate }
+                if ($p.RadeonSoftwareVersion) { $res.RadeonVersion = "$($p.RadeonSoftwareVersion)".Trim() }
+                break
+            }
+        }
+    } catch { }
+    return $res
+}
+
+# Reads monitor resolution, refresh rate, display scaling, Windows VRR and HDR state without elevation.
+function Get-DisplayInfo([string]$AdapterName) {
+    $info = @{ Width = 0; Height = 0; RefreshHz = 0; ScalingPct = 0; Vrr = ''; Hdr = ''; DriverDate = ''; MatchedAdapter = $false }
+    try {
+        $vcs = @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 3 -ErrorAction SilentlyContinue)
+        $pick = $null
+        if ($AdapterName) {
+            $pick = $vcs | Where-Object { $_.Name -eq $AdapterName -and $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
+            if (-not $pick) {
+                $pick = $vcs | Where-Object { $_.Name -like "*$AdapterName*" -and $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
+            }
+            if ($pick) {
+                $info.MatchedAdapter = $true
+            } else {
+                $anyNamed = $vcs | Where-Object { $_.Name -eq $AdapterName } | Select-Object -First 1
+                if ($anyNamed) {
+                    $info.MatchedAdapter = $true
+                    if ($anyNamed.DriverDate) { $info.DriverDate = Format-DriverDate $anyNamed.DriverDate }
+                }
+            }
+        }
+        if (-not $pick) {
+            $pick = $vcs | Where-Object { $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
+        }
+        if ($pick) {
+            $info.Width = [int]$pick.CurrentHorizontalResolution
+            $info.Height = [int]$pick.CurrentVerticalResolution
+            if ($pick.CurrentRefreshRate -and [int]$pick.CurrentRefreshRate -gt 0) { $info.RefreshHz = [int]$pick.CurrentRefreshRate }
+            if ($info.MatchedAdapter -and -not $info.DriverDate -and $pick.DriverDate) { $info.DriverDate = Format-DriverDate $pick.DriverDate }
+        }
+    } catch { }
+    try {
+        $dpi = (Get-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' -ErrorAction SilentlyContinue).AppliedDPI
+        if (-not $dpi) { $dpi = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue).LogPixels }
+        if ($dpi -and [int]$dpi -ge 72 -and [int]$dpi -le 480) {
+            $info.ScalingPct = [int][math]::Round([double]$dpi * 100.0 / 96.0)
+        }
+    } catch { }
+    try {
+        $ugp = (Get-ItemProperty 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' -ErrorAction SilentlyContinue).DirectXUserGlobalSettings
+        if ("$ugp" -match 'VRROptimizeEnable=1') { $info.Vrr = 'on' }
+        elseif ("$ugp" -match 'VRROptimizeEnable=0') { $info.Vrr = 'off' }
+        else { $info.Vrr = 'default' }
+    } catch { }
+    try {
+        $mds = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MonitorDataStore' -ErrorAction SilentlyContinue)
+        $sawOn = $false; $sawOff = $false
+        foreach ($m in $mds) {
+            $mp = Get-ItemProperty $m.PSPath -ErrorAction SilentlyContinue
+            if ($null -eq $mp) { continue }
+            if ($mp.HDREnabled -eq 1 -or $mp.AdvancedColorEnabled -eq 1) { $sawOn = $true }
+            elseif ($mp.HDREnabled -eq 0 -or $mp.AdvancedColorEnabled -eq 0) { $sawOff = $true }
+        }
+        if ($sawOn) { $info.Hdr = 'on' } elseif ($sawOff) { $info.Hdr = 'off' }
+    } catch { }
+    return $info
+}
+
+# Pure check for whether a folder sits under a protected or synced place (yes/no flags only, no path output).
+function Test-ProtectedOrSyncedFolder([string]$FolderPath, [string[]]$OneDriveRoots = @()) {
+    $p = "$FolderPath".Trim()
+    $pf = $false; $od = $false; $dt = $false; $net = $false
+    if ($p) {
+        if ($p -match '^[A-Za-z]:\\Program Files(?: \(x86\))?(?:\\|$)') { $pf = $true }
+        if ($p -match '(?i)\\OneDrive(?:\s*-\s*[^\\]+)?(?:\\|$)') { $od = $true }
+        foreach ($r in $OneDriveRoots) {
+            $rt = "$r".Trim().TrimEnd('\')
+            if ($rt.Length -ge 3 -and ($p.Equals($rt, [StringComparison]::OrdinalIgnoreCase) -or $p.StartsWith("$rt\", [StringComparison]::OrdinalIgnoreCase))) { $od = $true }
+        }
+        if ($p -match '(?i)\\Desktop(?:\\|$)') { $dt = $true }
+        if ($p.StartsWith('\\') -or $p.StartsWith('//')) { $net = $true }
+        elseif ($p -match '^([A-Za-z]:)') {
+            try {
+                $di = [IO.DriveInfo]::new($Matches[1])
+                if ($di.DriveType -eq [IO.DriveType]::Network) { $net = $true }
+            } catch { }
+        }
+    }
+    return @{ ProgramFiles = $pf; OneDrive = $od; Desktop = $dt; Network = $net }
+}
+
+# Free disk space in GB for the drive holding $FolderPath (drive letter and number only, never a path).
+function Get-DriveFreeGB([string]$FolderPath) {
+    if (-not $FolderPath -or $FolderPath -notmatch '^([A-Za-z]:)') { return $null }
+    $drv = $Matches[1].ToUpperInvariant()
+    try {
+        $di = [IO.DriveInfo]::new($drv)
+        if ($di.IsReady) {
+            return @{ Drive = $drv; FreeGB = [math]::Round(($di.AvailableFreeSpace / 1GB), 1) }
+        }
+    } catch { }
+    return $null
+}
+
+# Fixed allow-list of overlay / capture process names known to hook Direct3D.
+# Never emits any process name outside this fixed list.
+function Get-MatchingOverlays([string[]]$ProcessNames) {
+    $allow = [ordered]@{
+        'rtss'                              = 'RTSS'
+        'rtsshooksloader64'                 = 'RTSS'
+        'msiafterburner'                    = 'MSI Afterburner'
+        'obs64'                             = 'OBS'
+        'obs32'                             = 'OBS'
+        'streamlabs obs'                    = 'Streamlabs'
+        'discord'                           = 'Discord'
+        'discordptb'                        = 'Discord'
+        'discordcanary'                     = 'Discord'
+        'gameoverlayui'                     = 'Steam Overlay'
+        'eosoverlayrenderer-win64-shipping' = 'Epic Overlay'
+        'overwolf'                          = 'Overwolf'
+        'overwolfbrowser'                   = 'Overwolf'
+        'medal'                             = 'Medal'
+        'medalencoder'                      = 'Medal'
+        'specialk'                          = 'SpecialK'
+        'specialk64'                        = 'SpecialK'
+        'nvidia overlay'                    = 'NVIDIA Overlay'
+        'nvidia share'                      = 'NVIDIA Overlay'
+        'gamebar'                           = 'Xbox Game Bar'
+        'capframex'                         = 'CapFrameX'
+        'presentmon'                        = 'PresentMon'
+        'losslessscaling'                   = 'Lossless Scaling'
+        'fraps'                             = 'Fraps'
+        'bdcam'                             = 'Bandicam'
+        'bandicam'                          = 'Bandicam'
+        'dxtory'                            = 'Dxtory'
+        'razercortex'                       = 'Razer Cortex'
+        'outplayed'                         = 'Outplayed'
+        'reshade'                           = 'ReShade'
+    }
+    $hits = New-Object System.Collections.Generic.List[string]
+    foreach ($pn in @($ProcessNames)) {
+        $key = "$pn".Trim().ToLowerInvariant() -replace '\.exe$', ''
+        if ($key -and $allow.Contains($key)) {
+            $label = $allow[$key]
+            if (-not $hits.Contains($label)) { $hits.Add($label) }
+        }
+    }
+    return @($hits)
+}
+
+# Reads Windows Game Mode, active power plan name, and Defender Controlled Folder Access without elevation.
+function Get-WindowsGameEnv {
+    $res = @{ GameMode = ''; PowerPlan = ''; DefenderCfa = '' }
+    try {
+        $gm = (Get-ItemProperty 'HKCU:\Software\Microsoft\GameBar' -ErrorAction SilentlyContinue).AutoGameModeEnabled
+        if ($null -eq $gm) { $res.GameMode = 'on (default)' }
+        elseif ([int]$gm -eq 0) { $res.GameMode = 'off' }
+        else { $res.GameMode = 'on' }
+    } catch { }
+    try {
+        $guid = "$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -ErrorAction SilentlyContinue).ActivePowerScheme)".Trim().ToLowerInvariant()
+        if ($guid) {
+            $known = @{
+                '381b4222-f694-41f0-9685-ff5bb260df2e' = 'Balanced'
+                '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' = 'High performance'
+                'a1841308-3541-4fab-bc81-f71556f20b4a' = 'Power saver'
+                'e9a42b02-d5df-448d-aa00-03f14749eb61' = 'Ultimate Performance'
+            }
+            if ($known.ContainsKey($guid)) {
+                $res.PowerPlan = $known[$guid]
+            } else {
+                $fn = "$((Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$guid" -ErrorAction SilentlyContinue).FriendlyName)".Trim()
+                if ($fn -match '^@.*,\s*(.+)$') { $fn = $Matches[1].Trim() }
+                if ($fn -and $fn -notmatch '[\\/]') { $res.PowerPlan = $fn }
+            }
+        }
+    } catch { }
+    try {
+        $cfa = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Windows Defender Exploit Guard\Controlled Folder Access' -ErrorAction SilentlyContinue).EnableControlledFolderAccess
+        if ($null -eq $cfa -and (Get-Command Get-MpPreference -ErrorAction SilentlyContinue)) {
+            $cfa = (Get-MpPreference -ErrorAction Stop).EnableControlledFolderAccess
+        }
+        if ($null -ne $cfa) {
+            $ci = [int]$cfa
+            $res.DefenderCfa = if ($ci -eq 0) { 'off' } elseif ($ci -eq 1) { 'on' } elseif ($ci -eq 2) { 'audit' } else { "state $ci" }
+        }
+    } catch { }
+    return $res
+}
+
 # The numbers of one run log (supports both Xiaohu v2.3 victory_gpu and Xiaohu/Xiaohu v3 xiaohu_gpu lines).
 function Read-RunLog([string]$Path) {
     $r = @{ Header = ''; First = $null; Last = $null; World = $null; Fps = (New-Object Collections.Generic.List[double]); HostFps = (New-Object Collections.Generic.List[double]); Shown = (New-Object Collections.Generic.List[double]); FgOn = $false; Over50 = 0; Over100 = 0; Over33 = 0; Micro33To50 = 0; HasHealth = $false; HasFrameTimeCounts = $false
@@ -405,7 +669,7 @@ function Read-RunLog([string]$Path) {
         # Startup / config
         BuildRev = ''; BuildProfile = ''; StartupConsole = ''; StartupDlssMode = ''; StartupDlssAvail = $null; StartupFgSummary = ''
         StartupDriver = ''; StartupVramMB = 0; StartupDxgiBudgetMB = 0; StartupRamTotalMB = 0; StartupRamAvailMB = 0; StartupCommitMB = 0
-        ShaderKey = ''; EffectiveSwitches = ''; StreamBound = ''; HwRtSwitch = ''; RtSwitches = @()
+        ShaderKey = ''; EffectiveSwitches = ''; StreamBound = ''; HwRtSwitch = ''; RtSwitches = @(); VsyncState = ''
         # Hitches & CPU saturation
         WorldHitches = (New-Object Collections.Generic.List[object]); AllHitches = (New-Object Collections.Generic.List[object])
         MinIdleCores = $null; TotalCores = 0.0; MaxBgSteal = 0.0; LowIdleSecs = 0; CpuSecs = 0
@@ -442,6 +706,21 @@ function Read-RunLog([string]$Path) {
         # Device removed / DRED
         DeviceRemoved = ''; DredState = ''; DredFault = ''; DredBreadcrumb = ''; LastSubmission = ''
         AmdSwitches = [ordered]@{}
+        # Structured `in effect:` startup block, runtime updates, live changes, Anti-Lag 2, and legacy inference
+        InEffectMode = $null; InEffectDisplay = $null; InEffectTitleDefaults = $null
+        InEffectRt = $null; InEffectPictureSwitches = $null; InEffectMemory = $null; InEffectCardMapped = ''
+        InEffectLatency = $null; AntiLag2 = ''
+        InEffectInput = $null; InEffectShaders = $null; InEffectShadersReady = $null
+        InEffectMods = $null; InEffectSwitches = ''; InEffectUnknownSettings = (New-Object System.Collections.Generic.List[string])
+        InEffectTitle = $null; ChangedSettings = (New-Object System.Collections.Generic.List[object])
+        # Legacy inference fields (for logs from older builds without `in effect:`)
+        DoNotTranslateCount = 0; RtReplaceTotal = 0; RtReplaceHwRt = $null; BvhOffLine = $false
+        PresentInvisible = 0; UnfocusedFrames = 0; HdrActiveLog = $null
+        SwapChainWidth = 0; SwapChainHeight = 0; SwapChainTearing = $null
+        DlssRenderSize = ''; DlssOutputSize = ''; VramTierLog = ''; PromptControls = ''
+        LoadedModNames = (New-Object System.Collections.Generic.List[string])
+        InferredUnknownSettings = (New-Object System.Collections.Generic.List[string])
+        InferredTitleHash = ''
         # Native mods loader (apps\xiaohu\src\mods.rs)
         ModsOff = $false; ModsLoaded = (New-Object Collections.Generic.List[string]); ModsFailed = (New-Object Collections.Generic.List[object]) }
     $stampRe = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+(\S+?):\s(.*)$'
@@ -570,7 +849,89 @@ function Read-RunLog([string]$Path) {
                 continue
             }
         }
+        if ($msg -match '^V-Sync:\s*(on|off)\b') {
+            $r.VsyncState = $Matches[1].ToLowerInvariant()
+        } elseif (-not $r.VsyncState -and $nt -eq 'victory_gpu::host' -and $msg -match 'swap chain: presenting to a window' -and $msg -match '\btearing=(true|false)\b') {
+            $r.VsyncState = if ($Matches[1] -eq 'true') { 'off' } else { 'on' }
+        } elseif ($msg -match 'tearing Present refused; falling back to VSync') {
+            $r.VsyncState = 'on (tearing refused)'
+        }
         if ($msg.IndexOf('textures picked by index: the card has no room for more') -ge 0) { $r.TextureNoRoom++ }
+        # Structured `in effect:` startup block, runtime updates, live changes, and Anti-Lag 2 hook.
+        if ($msg.StartsWith('in effect: ')) {
+            $body = $msg.Substring(11)
+            if ($body -match '^mode:\s*(.+)$') { $r.InEffectMode = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^display:\s*(.+)$') { $r.InEffectDisplay = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^title_defaults:\s*(.+)$') { $r.InEffectTitleDefaults = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^ray_tracing:\s*(.+)$') { $r.InEffectRt = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^picture_switches:\s*(.+)$') { $r.InEffectPictureSwitches = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^memory:\s*(.+)$') { $r.InEffectMemory = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^card_mapped:\s*(.+)$') {
+                $cm = Parse-InEffectMap $Matches[1]
+                if ($cm.Contains('path')) { $r.InEffectCardMapped = $cm['path'] }
+                continue
+            }
+            if ($body -match '^latency:\s*(.+)$') { $r.InEffectLatency = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^input:\s*(.+)$') { $r.InEffectInput = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^shaders:\s*(.+)$') { $r.InEffectShaders = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^shaders_ready:\s*(.+)$') { $r.InEffectShadersReady = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^mods:\s*(.+)$') { $r.InEffectMods = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^switches:\s*(.+)$') { $r.InEffectSwitches = $Matches[1].Trim(); continue }
+            if ($body -match '^unknown_settings:\s*(.+)$') {
+                foreach ($uk in ($Matches[1] -split ',\s*')) {
+                    $u = $uk.Trim()
+                    if ($u -and $u -match '^[A-Za-z0-9_.-]{1,64}$' -and -not $r.InEffectUnknownSettings.Contains($u)) {
+                        $r.InEffectUnknownSettings.Add($u)
+                    }
+                }
+                continue
+            }
+            if ($body -match '^title:\s*(.+)$') { $r.InEffectTitle = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^changed:\s*(.+)$') {
+                $ch = Parse-InEffectMap $Matches[1]
+                $secs = if ($r.First) { [math]::Max(0, [int][math]::Floor(($at - $r.First).TotalSeconds)) } else { 0 }
+                if ($ch.Contains('key') -and $ch.Contains('now')) {
+                    $r.ChangedSettings.Add([pscustomobject]@{
+                        Secs = $secs; Key = $ch['key']; Was = $ch['was']; Now = $ch['now']
+                        Source = $ch['source']; When = $ch['when']
+                    })
+                }
+                continue
+            }
+        }
+        if ($nt -ne 'victory_gpu::antilag2' -and $msg -match '^Anti-Lag 2:\s*(on(?:\s*\([^)]*\))?|off(?:\s*\([^)]*\))?|not available(?:\s*\([^)]*\))?)$') {
+            $r.AntiLag2 = $Matches[1].Trim()
+            continue
+        }
+        # Legacy inference signals (for logs of older builds without `in effect:`).
+        if ($msg -match 'shader: does not translate|shader does not translate') { $r.DoNotTranslateCount++ }
+        if ($msg -match 'The Present operation was invisible to the user|0x087a0001|DXGI_STATUS_OCCLUDED') { $r.PresentInvisible++ }
+        if ($msg -match '\bforeground false\b') { $r.UnfocusedFrames++ }
+        if ($msg -match 'shader replacements: folder read.*\bwith_structure_views=(\d+).*\bhw_rt=(true|false)') {
+            $r.RtReplaceTotal = [int]$Matches[1]
+            $r.RtReplaceHwRt = ($Matches[2] -eq 'true')
+        }
+        if ($msg -match 'ray-tracing structure builder: hardware ray tracing is off') { $r.BvhOffLine = $true }
+        if ($msg -match 'swap chain: HDR10 .* active') { $r.HdrActiveLog = $true }
+        elseif ($msg -match 'HDR: Windows display is not in HDR mode') { $r.HdrActiveLog = $false }
+        if ($msg -match 'swap chain: presenting to a window') {
+            if ($msg -match '\bwidth=(\d+)\s+height=(\d+)') { $r.SwapChainWidth = [int]$Matches[1]; $r.SwapChainHeight = [int]$Matches[2] }
+            if ($msg -match '\btearing=(true|false)') { $r.SwapChainTearing = ($Matches[1] -eq 'true') }
+        }
+        if ($msg -match 'Xiaohu host device:.*\bvram_tier="([^"]+)"') { $r.VramTierLog = $Matches[1] }
+        elseif (-not $r.VramTierLog -and $msg -match 'host adapter VRAM tier detected.*\btier=([A-Za-z0-9+]+)') { $r.VramTierLog = $Matches[1] }
+        if ($msg -match 'prompts: auto picked button style.*\bcontrols="([^"]+)"') { $r.PromptControls = $Matches[1] }
+        if ($msg -match '^mod loaded\b.*\bmod_name=([A-Za-z0-9._-]+)' -or $msg -match '^mod_name=([A-Za-z0-9._-]+)\s.*mod loaded') {
+            $mn = $Matches[1]
+            if ($mn -and -not $r.LoadedModNames.Contains($mn)) { $r.LoadedModNames.Add($mn) }
+        }
+        if ($msg -match 'settings: .* line \d+: unknown key `([A-Za-z0-9_.-]{1,64})`, ignored') {
+            $uk = $Matches[1]
+            if (-not $r.InferredUnknownSettings.Contains($uk)) { $r.InferredUnknownSettings.Add($uk) }
+        }
+        if (-not $r.InferredTitleHash -and $msg -match 'image mapped\b.*(?:xiaohu|victory)-image-([0-9a-f]{16})(?:-p[0-9a-f]{8})?\.dll') {
+            $r.InferredTitleHash = $Matches[1]
+        }
         if ($details) {
             if ($nt -eq 'victory_gpu::host') {
                 if ($msg -match '^host device on .* adapter=(.+) own_memory_mb=') {
@@ -1008,6 +1369,8 @@ function Read-RunLog([string]$Path) {
                 $pr = if ($msg -match 'preset=(\S+)') { $Matches[1] } else { '' }
                 $ren = if ($msg -match 'render=(\d+x\d+)') { $Matches[1] } else { '' }
                 $outRes = if ($msg -match 'output=(\d+x\d+)') { $Matches[1] } else { '' }
+                if ($ren) { $r.DlssRenderSize = $ren }
+                if ($outRes) { $r.DlssOutputSize = $outRes }
                 $uParts = @('DLSS')
                 if ($pq) { $uParts += $pq }
                 if ($pr) { $uParts += "preset $pr" }
@@ -1315,6 +1678,14 @@ function Read-RunLog([string]$Path) {
     if ($hSw.Contains('VICTORY_ADAPTER')) { $r.HeaderAdapter = Get-HeaderPathValue $r.Header 'VICTORY_ADAPTER' }
     elseif ($hSw.Contains('XIAOHU_ADAPTER')) { $r.HeaderAdapter = Get-HeaderPathValue $r.Header 'XIAOHU_ADAPTER' }
     if ($hSw.Contains('XIAOHU_NO_MODS') -and "$($hSw['XIAOHU_NO_MODS'])".Trim() -eq '1') { $r.ModsOff = $true }
+    if (-not $r.VsyncState) {
+        if ($hSw.Contains('XIAOHU_VSYNC') -and $hSw['XIAOHU_VSYNC'] -match '^(?i:1|on|true|yes)$') { $r.VsyncState = 'on' }
+        elseif ($hSw.Contains('XIAOHU_VSYNC') -and $hSw['XIAOHU_VSYNC'] -match '^(?i:0|off|false|no)$') { $r.VsyncState = 'off' }
+        elseif ($hSw.Contains('VICTORY_VSYNC') -and $hSw['VICTORY_VSYNC'] -match '^(?i:1|on|true|yes)$') { $r.VsyncState = 'on' }
+        elseif ($hSw.Contains('VICTORY_VSYNC') -and $hSw['VICTORY_VSYNC'] -match '^(?i:0|off|false|no)$') { $r.VsyncState = 'off' }
+        elseif ($hSw.Contains('XIAOHU_TEARING') -and $hSw['XIAOHU_TEARING'] -match '^(?i:0|off|false|no)$') { $r.VsyncState = 'on' }
+        elseif ($hSw.Contains('VICTORY_TEARING') -and $hSw['VICTORY_TEARING'] -match '^(?i:0|off|false|no)$') { $r.VsyncState = 'on' }
+    }
     return $r
 }
 
@@ -1446,6 +1817,7 @@ function Get-SettingsSummary($Run) {
 
     $parts = @("FPS cap=$capText", "FG=$fgText", "upscaler=$upText")
     if ($reflexPart) { $parts += "Reflex=$reflexPart" }
+    if ($Run.VsyncState) { $parts += "V-Sync=$($Run.VsyncState)" }
     return ($parts -join '; ')
 }
 
@@ -1478,7 +1850,7 @@ function Get-ModeText([string]$Header) {
 }
 
 # This fork's version, '' where none is found (never throws): git describe where the folder is a clone; else, in a
-# copy from a public zip, RELEASE\MANIFEST.txt's header ("# Xiaohu v3.0 (5 Dec 2026)" and optional "# source: ..."),
+# copy from a public zip, RELEASE\MANIFEST.txt's header ("# Xiaohu v3 (5 Dec 2026)" and optional "# source: ..."),
 # HOW-TO-RUN.md's opening lines, FORK.md's heading, or the newest release named in docs\STABLE-V1.md.
 function Get-ForkVersion([string]$Root = $repo) {
     try {
@@ -1807,6 +2179,441 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
     }
 }
 
+# ---- Structured `in effect:` & fallback line formatters ------------------------------------------------------
+
+function Format-ElapsedShort([int]$Secs) {
+    if ($Secs -lt 0) { $Secs = 0 }
+    if ($Secs -lt 60) { return "+${Secs}s" }
+    $m = [int][math]::Floor($Secs / 60)
+    $s = $Secs % 60
+    return "+${m}m$($s.ToString('00', $inv))s"
+}
+
+function Format-RunModeLine($Run) {
+    if ($Run.InEffectMode) {
+        $m = $Run.InEffectMode
+        $d = $Run.InEffectDisplay
+        $parts = @()
+        if ($m['console']) {
+            $c = $m['console']
+            if ($m['launcher_mode'] -and $m['launcher_mode'] -notmatch '^none\b') {
+                $c += ", launcher mode $($m['launcher_mode'])"
+            }
+            $parts += $c
+        }
+        if ($m['fg']) { $parts += "FG $($m['fg'])" }
+        $td = $Run.InEffectTitleDefaults
+        $cap = $m['fps_cap']
+        if ($cap -match '^title default\b' -and $td -and $td['fps_cap']) { $cap = "$($td['fps_cap']) fps (title default)" }
+        if ($cap) { $parts += "cap $cap" }
+        $sync = $m['sync_interval']
+        if ($sync -match '^title default\b' -and $td -and $td['sync_interval']) { $sync = "$($td['sync_interval']) (title default)" }
+        $tear = if ($d -and $d['tearing']) { $d['tearing'] } else { $m['tearing'] }
+        if ($sync -or $tear) {
+            $st = @()
+            if ($sync) { $st += "sync $sync" }
+            if ($tear) { $st += "tearing $tear" }
+            $parts += ($st -join ', ')
+        }
+        $win = if ($d -and $d['window']) { $d['window'] } else { $m['window'] }
+        $cov = if ($d -and $d['covers_monitor']) { $d['covers_monitor'] } else { '' }
+        if ($win) {
+            if ($cov -and $cov -ne 'unknown') { $parts += "$win (covers monitor: $cov)" }
+            else { $parts += $win }
+        }
+        if ($parts.Count -gt 0) { return ($parts -join '; ') }
+    }
+    $mode = Get-ModeText $Run.Header
+    if (-not $mode -and $Run.StartupConsole) {
+        $con = if ($Run.StartupConsole -eq 'series-s') { 'Series S' } else { 'Series X' }
+        $dlssTxt = if ($Run.StartupDlssAvail) { "DLSS $($Run.StartupDlssMode)" } else { 'no DLSS' }
+        $fgTxt = if ($Run.StartupFgSummary -and $Run.StartupFgSummary -ne 'off') { "frame gen $($Run.StartupFgSummary)" } else { 'no frame gen' }
+        $mode = "$con, $dlssTxt, $fgTxt"
+    }
+    return $mode
+}
+
+function Format-PictureLine($Run) {
+    if ($Run.InEffectMode -or $Run.InEffectDisplay) {
+        $m = $Run.InEffectMode
+        $d = $Run.InEffectDisplay
+        $parts = @()
+        $outVal = if ($m -and $m['output']) { $m['output'] } else { '' }
+        if ($d -and $d['output']) {
+            if ($outVal -match '\(([^)]+)\)$') {
+                $src = $Matches[1]
+                $outVal = "$($d['output']) ($src)"
+            } else {
+                $outVal = $d['output']
+            }
+        }
+        if ($outVal) { $parts += "output $outVal" }
+        $renVal = if ($m -and $m['render']) { $m['render'] } else { '' }
+        if ($Run.DlssRenderSize -and $renVal -match '^scale\b') { $renVal = "$($Run.DlssRenderSize) ($renVal)" }
+        elseif (-not $renVal -and $Run.DlssRenderSize) { $renVal = $Run.DlssRenderSize }
+        if ($renVal) { $parts += "render $renVal" }
+        if ($m -and $m['upscaler']) { $parts += $m['upscaler'] }
+        $hdr = if ($d -and $d['hdr']) { $d['hdr'] } elseif ($m -and $m['hdr']) { $m['hdr'] } else { '' }
+        if ($hdr) { $parts += "HDR $hdr" }
+        if ($parts.Count -gt 0) { return ($parts -join '; ') }
+    }
+    $inf = @()
+    if ($Run.SwapChainWidth -gt 0 -and $Run.SwapChainHeight -gt 0) {
+        $inf += "output $($Run.SwapChainWidth)x$($Run.SwapChainHeight)"
+    } elseif ($Run.DlssOutputSize) {
+        $inf += "output $($Run.DlssOutputSize)"
+    }
+    $cleanUp = if ($Run.UpscalerNote) { ($Run.UpscalerNote -replace 'preset "([^"]+)"', 'preset $1') } else { '' }
+    if ($Run.DlssRenderSize -and $cleanUp.IndexOf('->') -lt 0) { $inf += "render $($Run.DlssRenderSize)" }
+    if ($cleanUp) { $inf += $cleanUp }
+    if ($null -ne $Run.HdrActiveLog) { $inf += "HDR $(if ($Run.HdrActiveLog) { 'on' } else { 'off' })" }
+    if ($null -ne $Run.SwapChainTearing) { $inf += "tearing $(if ($Run.SwapChainTearing) { 'on' } else { 'off' })" }
+    if ($inf.Count -gt 0) { return (($inf -join '; ') + ' (inferred)') }
+    return ''
+}
+
+function Format-RayTracingLine($Run) {
+    if ($Run.InEffectRt) {
+        $rt = $Run.InEffectRt
+        $parts = @()
+        $asked = if ($rt['asked']) { $rt['asked'] } else { 'unknown' }
+        $inEff = if ($rt['in_effect']) { $rt['in_effect'] } else { 'unknown' }
+        $head = "asked $asked, in effect $inEff"
+        if ($rt['why_not']) { $head += " ($($rt['why_not']))" }
+        $parts += $head
+        if ($rt['rt_shaders']) { $parts += "shaders $($rt['rt_shaders'])" }
+        if ($inEff -ne 'yes' -and $Run.InEffectPictureSwitches -and $Run.InEffectPictureSwitches.Count -gt 0) {
+            $swList = @()
+            foreach ($e in $Run.InEffectPictureSwitches.GetEnumerator()) {
+                $val = "$($e.Value)"
+                if ($val -notmatch '\(default\)$') {
+                    $swList += "$($e.Key)=$val"
+                }
+            }
+            if ($swList.Count -gt 0) {
+                $swText = ($swList -join ', ')
+                if ($swText.Length -gt 75) {
+                    $shortNames = @{
+                        'ambient' = 'amb'; 'ambient_air' = 'air'; 'ambient_specular' = 'spec'
+                        'ambient_guard' = 'guard'; 'ambient_air_room' = 'room'; 'raymiss_keep' = 'raymiss'
+                        'bvh_miss' = 'bvh'; 'bvh_miss_shade' = 'bvh_shade'; 'nan_scrub' = 'nan'
+                    }
+                    $shortSw = @($Run.InEffectPictureSwitches.GetEnumerator() | Where-Object { "$($_.Value)" -notmatch '\(default\)$' } | ForEach-Object {
+                        $v = "$($_.Value)" -replace '\s*\([^)]*\)$', ''
+                        $k = if ($shortNames.ContainsKey($_.Key)) { $shortNames[$_.Key] } else { $_.Key }
+                        "$k=$v"
+                    })
+                    $swText = ($shortSw -join ',')
+                }
+                $parts += "RT-off look: $swText"
+            }
+        }
+        return ($parts -join '; ')
+    }
+    # Legacy / post/v304 fallback for logs without `in effect: ray_tracing:`
+    if ($Run.RtInit -eq 'DXR 1.1 active' -or $Run.RtReplaceHwRt -eq $true) {
+        $s = if ($Run.RtReason) { "in effect yes ($($Run.RtReason))" } else { 'in effect yes (DXR 1.1 active)' }
+        if ($Run.RtReplaceTotal -gt 0) { $s += "; $($Run.RtReplaceTotal) RT replacement shaders" }
+        return "$s (inferred)"
+    }
+    if ($Run.RtInit -match 'lacks DXR|init failed') {
+        return "asked yes, in effect no ($($Run.RtInit)) (inferred)"
+    }
+    if ($Run.RtReason) {
+        $s = $Run.RtReason
+        if ($Run.RtReplaceTotal -gt 0) { $s += "; $($Run.RtReplaceTotal) RT shaders in folder" }
+        return "$s (inferred)"
+    }
+    if ($Run.BvhOffLine -or $Run.RtReplaceHwRt -eq $false -or $Run.HwRtSwitch -eq '0') {
+        $s = 'in effect no'
+        if ($Run.RtReplaceTotal -gt 0) { $s += "; 0 active / $($Run.RtReplaceTotal) RT shaders in folder" }
+        return "$s (inferred)"
+    }
+    if ($Run.DoNotTranslateCount -ge 3) {
+        return "in effect no ($($Run.DoNotTranslateCount)x shader does not translate warnings) (inferred)"
+    }
+    if ($Run.HwRtSwitch -eq '1') {
+        return 'asked yes (VICTORY_HW_RT=1), active state not logged (inferred)'
+    }
+    return ''
+}
+
+function Format-ProfileLine($Run) {
+    if ($Run.InEffectMemory) {
+        $m = $Run.InEffectMemory
+        $parts = @()
+        if ($Run.Card12Profile) {
+            $parts += "12 GB profile: $($Run.Card12Profile)"
+        } elseif ($m['card_profile']) {
+            $parts += "card $($m['card_profile'])"
+        }
+        if ($m['ram_16gb']) { $parts += "16 GB RAM $($m['ram_16gb'])" }
+        if ($m['card_budget'] -and (-not $Run.Card12Profile -or $Run.Card12Profile -notmatch '\bbudget\b')) {
+            $parts += "budget $($m['card_budget'])"
+        }
+        if ($m['stream_budget']) { $parts += "stream $($m['stream_budget'])" }
+        $cm = if ($Run.InEffectCardMapped) { $Run.InEffectCardMapped } elseif ($m['card_mapped']) { $m['card_mapped'] } else { $Run.Bar1Note }
+        if ($cm) { $parts += "card-mapped $cm" }
+        if ($parts.Count -gt 0) { return ($parts -join '; ') }
+    }
+    $inf = @()
+    if ($Run.Card12Profile) { $inf += "12 GB profile: $($Run.Card12Profile)" }
+    elseif ($Run.VramTierLog) { $inf += "card $($Run.VramTierLog)" }
+    elseif ($Run.Header -match '\bcard12=(on|off)\b') { $inf += "12 GB profile $($Matches[1])" }
+    elseif ($Run.Header -match '\bcard8=(on|off)\b') { $inf += "8 GB profile $($Matches[1])" }
+    if ($Run.VramBudgetMB -gt 0) { $inf += "budget $($Run.VramBudgetMB) MB" }
+    if ($Run.StreamBound) { $inf += "stream_bound=$($Run.StreamBound)" }
+    if ($Run.Bar1Note) { $inf += "card-mapped $($Run.Bar1Note)" }
+    if ($inf.Count -gt 0) { return (($inf -join '; ') + ' (inferred)') }
+    return ''
+}
+
+function Format-LatencyLine($Run) {
+    $parts = @()
+    $inferred = $false
+    if ($Run.InEffectLatency) {
+        $l = $Run.InEffectLatency
+        if ($l['reflex']) {
+            $rf = "Reflex $($l['reflex'])"
+            if ($l['reflex_fps_limit'] -and $l['reflex_fps_limit'] -ne 'off') { $rf += " (cap $($l['reflex_fps_limit']) fps)" }
+            $parts += $rf
+        }
+    } elseif ($null -ne $Run.ReflexActive) {
+        $inferred = $true
+        $rStr = if ($Run.ReflexActive) { if ($Run.ReflexBoost) { 'on+boost' } else { 'on' } }
+            else { "off$(if ($Run.ReflexCode) { " ($($Run.ReflexCode))" })" }
+        $parts += "Reflex $rStr"
+    }
+    $al2 = if ($Run.AntiLag2Status) { $Run.AntiLag2Status } else { $Run.AntiLag2 }
+    if ($al2) {
+        $parts += "Anti-Lag 2: $al2"
+    }
+    if ($parts.Count -eq 0) { return '' }
+    $txt = $parts -join '; '
+    if ($inferred -and -not $al2) { return "$txt (inferred)" }
+    if ($inferred) { return "$txt (Reflex inferred)" }
+    return $txt
+}
+
+function Format-InputLine($Run) {
+    if ($Run.InEffectInput) {
+        $i = $Run.InEffectInput
+        $parts = @()
+        if ($i['pads']) { $parts += "pads $($i['pads'])" }
+        if ($i['kbm']) { $parts += "KBM $($i['kbm'])" }
+        if ($i['adaptive_triggers']) { $parts += "adaptive triggers $($i['adaptive_triggers'])" }
+        if ($parts.Count -gt 0) { return ($parts -join '; ') }
+    }
+    if ($Run.PromptControls) { return "controls $($Run.PromptControls) (inferred)" }
+    return ''
+}
+
+function Format-ShadersLine($Run) {
+    if ($Run.InEffectShaders -or $Run.InEffectShadersReady) {
+        $s = $Run.InEffectShaders
+        $sr = $Run.InEffectShadersReady
+        $coldRaw = if ($sr -and $sr['cold']) { $sr['cold'] } elseif ($s -and $s['cold']) { $s['cold'] } else { '' }
+        $startTxt = if ($coldRaw -in @('yes', 'true')) { 'cold start' } elseif ($coldRaw -in @('no', 'false')) { 'warm start' } else { '' }
+        $parts = @()
+        if ($startTxt) { $parts += $startTxt }
+        $key = if ($s -and $s['key']) { $s['key'] } else { $Run.ShaderKey }
+        if ($key) { $parts += "key $key" }
+        if ($sr -and ($sr.Contains('cached') -or $sr.Contains('made'))) {
+            $c = if ($sr['cached']) { $sr['cached'] } else { '0' }
+            $m = if ($sr['made']) { $sr['made'] } else { '0' }
+            $sk = if ($sr['skipped'] -and $sr['skipped'] -ne '0') { ", $($sr['skipped']) skipped" } else { '' }
+            $parts += "pipelines $c from cache, $m made$sk"
+        } elseif ($Run.HasPipeCounts) {
+            $parts += "pipelines $($Run.PipesLib) from cache, $($Run.PipesMade) made"
+        } elseif ($s -and $s['blobs_at_start'] -and $s['blobs_at_start'] -ne 'unknown') {
+            $parts += "$($s['blobs_at_start']) blobs at start"
+        }
+        if ($parts.Count -gt 0) { return ($parts -join '; ') }
+    }
+    $inf = @()
+    if ($Run.HasPipeCounts) {
+        if ($Run.PipesLib -eq 0 -and $Run.PipesMade -gt 0) { $inf += 'cold start' }
+        elseif ($Run.PipesLib -gt 0) { $inf += 'warm start' }
+    }
+    if ($Run.ShaderKey) { $inf += "key $($Run.ShaderKey)" }
+    if ($Run.HasPipeCounts) { $inf += "pipelines $($Run.PipesLib) from cache, $($Run.PipesMade) made" }
+    elseif ($Run.HasShaderCounts) { $inf += "$($Run.ShadersWarm) warm / $($Run.ShadersCold) cold shaders" }
+    if ($inf.Count -gt 0) { return (($inf -join '; ') + ' (inferred)') }
+    return ''
+}
+
+function Format-ModsLine($Run) {
+    if ($Run.InEffectMods) {
+        $m = $Run.InEffectMods
+        $parts = @()
+        if ($m['no_mods']) { $parts += "XIAOHU_NO_MODS=$($m['no_mods'])" }
+        if ($m['loaded']) { $parts += "loaded $($m['loaded'])" }
+        if ($Run.ModsFailed -and $Run.ModsFailed.Count -gt 0) {
+            $fItems = @($Run.ModsFailed | ForEach-Object { "$($_.File) error $($_.Code)" })
+            $parts += "$($Run.ModsFailed.Count) failed ($($fItems -join ', '))"
+        }
+        if ($m['mfg_unlocker']) { $parts += "mfg=$($m['mfg_unlocker'])" }
+        if ($m['winmm_proxy']) { $parts += "winmm=$($m['winmm_proxy'])" }
+        if ($parts.Count -gt 0) { return ($parts -join '; ') }
+    }
+    if ($Run.ModsOff -or $Run.Header -match '\bXIAOHU_NO_MODS=1\b') {
+        return 'off (XIAOHU_NO_MODS=1)'
+    }
+    if (($Run.ModsLoaded -and $Run.ModsLoaded.Count -gt 0) -or ($Run.ModsFailed -and $Run.ModsFailed.Count -gt 0)) {
+        $mp = @()
+        if ($Run.ModsLoaded.Count -gt 0) {
+            $mp += "$($Run.ModsLoaded.Count) loaded ($($Run.ModsLoaded -join ', '))"
+        } else {
+            $mp += '0 loaded'
+        }
+        if ($Run.ModsFailed.Count -gt 0) {
+            $fItems = @($Run.ModsFailed | ForEach-Object { "$($_.File) error $($_.Code)" })
+            $mp += "$($Run.ModsFailed.Count) failed ($($fItems -join ', '))"
+        }
+        return ($mp -join '; ')
+    }
+    if ($Run.LoadedModNames.Count -gt 0) {
+        return "loaded $($Run.LoadedModNames.Count) ($($Run.LoadedModNames -join ', ')) (inferred)"
+    }
+    return 'none'
+}
+
+function Format-RunSwitchesLine($Run) {
+    $parts = @()
+    if ($Run.InEffectSwitches -and $Run.InEffectSwitches -ne 'none') {
+        $parts += $Run.InEffectSwitches
+    }
+    if ($Run.InEffectUnknownSettings.Count -gt 0) {
+        $parts += "unknown settings.ini keys: $($Run.InEffectUnknownSettings -join ', ')"
+    } elseif ($Run.InferredUnknownSettings.Count -gt 0) {
+        $parts += "unknown settings.ini keys: $($Run.InferredUnknownSettings -join ', ') (inferred)"
+    }
+    if ($parts.Count -gt 0) { return ($parts -join '; ') }
+    return ''
+}
+
+function Format-ChangedLine($Run) {
+    if (-not $Run.ChangedSettings -or $Run.ChangedSettings.Count -eq 0) { return '' }
+    $items = @()
+    $maxShow = 4
+    $count = $Run.ChangedSettings.Count
+    for ($idx = 0; $idx -lt [math]::Min($count, $maxShow); $idx++) {
+        $c = $Run.ChangedSettings[$idx]
+        $tStr = Format-ElapsedShort ([int]$c.Secs)
+        $chg = "$tStr $($c.Key) $($c.Was)->$($c.Now)"
+        if ($c.When -eq 'next_restart') { $chg += ' (restart)' }
+        elseif ($c.Source) { $chg += " ($($c.Source))" }
+        $items += $chg
+    }
+    if ($count -gt $maxShow) { $items += "+$($count - $maxShow) more" }
+    return ($items -join '; ')
+}
+
+function Format-TitleLine($Run) {
+    if ($Run.InEffectTitle) {
+        $t = $Run.InEffectTitle
+        $parts = @()
+        if ($t['build'] -and $t['build'] -ne 'unknown') { $parts += "build $($t['build'])" }
+        if ($t['hash'] -and $t['hash'] -ne 'unknown') { $parts += "image $($t['hash'])" }
+        if ($t['title_id'] -and $t['title_id'] -ne 'unknown') { $parts += "id $($t['title_id'])" }
+        if ($parts.Count -gt 0) { return ($parts -join ', ') }
+    }
+    if ($Run.InferredTitleHash) { return "image $($Run.InferredTitleHash) (inferred)" }
+    return ''
+}
+
+function Format-FolderLine($FolderFlags, $ProgFree, $CacheFree) {
+    $parts = @()
+    if ($FolderFlags) {
+        $flagged = @()
+        if ($FolderFlags.ProgramFiles) { $flagged += 'Program Files' }
+        if ($FolderFlags.OneDrive) { $flagged += 'OneDrive' }
+        if ($FolderFlags.Desktop) { $flagged += 'Desktop' }
+        if ($FolderFlags.Network) { $flagged += 'network' }
+        if ($flagged.Count -gt 0) { $parts += "protected/synced yes ($($flagged -join ', '))" }
+        else { $parts += 'protected/synced no' }
+    }
+    if ($ProgFree -and $CacheFree) {
+        if ($ProgFree.Drive -eq $CacheFree.Drive) {
+            $parts += "free $($ProgFree.Drive) $($ProgFree.FreeGB.ToString('0.#', $inv)) GB (program & cache)"
+        } else {
+            $parts += "free $($ProgFree.Drive) $($ProgFree.FreeGB.ToString('0.#', $inv)) GB (program), $($CacheFree.Drive) $($CacheFree.FreeGB.ToString('0.#', $inv)) GB (cache)"
+        }
+    } elseif ($ProgFree) {
+        $parts += "free $($ProgFree.Drive) $($ProgFree.FreeGB.ToString('0.#', $inv)) GB (program)"
+    } elseif ($CacheFree) {
+        $parts += "free $($CacheFree.Drive) $($CacheFree.FreeGB.ToString('0.#', $inv)) GB (cache)"
+    }
+    return ($parts -join '; ')
+}
+
+function Get-VerdictHints($Run, $FolderFlags, [string[]]$Overlays, $ProgFree, $CacheFree) {
+    $hints = New-Object System.Collections.Generic.List[string]
+    if ($Run) {
+        $unk = if ($Run.InEffectUnknownSettings.Count -gt 0) { @($Run.InEffectUnknownSettings) } elseif ($Run.InferredUnknownSettings.Count -gt 0) { @($Run.InferredUnknownSettings) } else { @() }
+        if ($unk.Count -gt 0) {
+            $hints.Add("a settings line was ignored (unknown key $($unk -join ', '))")
+        }
+        $rtAskedButOff = $false
+        $rtOff = $false
+        $rtWhy = ''
+        if ($Run.InEffectRt) {
+            $asked = "$($Run.InEffectRt['asked'])"
+            $inEff = "$($Run.InEffectRt['in_effect'])"
+            $rtWhy = "$($Run.InEffectRt['why_not'])"
+            if ($asked -match '^yes\b' -and $inEff -eq 'no') { $rtAskedButOff = $true }
+            elseif ($inEff -eq 'no') { $rtOff = $true }
+        } else {
+            if ($Run.RtInit -match 'lacks DXR|init failed') { $rtAskedButOff = $true; $rtWhy = $Run.RtInit }
+            elseif ($Run.BvhOffLine -or $Run.RtReplaceHwRt -eq $false -or $Run.DoNotTranslateCount -ge 3) { $rtOff = $true }
+        }
+        if ($rtAskedButOff) {
+            $whyTxt = if ($rtWhy) { " ($rtWhy)" } else { '' }
+            $hints.Add("ray tracing was asked for but is not in effect$whyTxt")
+        } elseif ($Run.RtDefaultOn -and ([math]::Max($Run.Oom, $Run.RtRefusedWarn) -gt 0)) {
+            $hints.Add('ray tracing was on by default on this card and pipelines were refused: turn it off in the F1 menu')
+        } elseif ($rtOff) {
+            $hints.Add('ray tracing is off: white speckles and flat indoor light are expected; turn it on in F1 and restart')
+        }
+        if ($Run.PresentInvisible -gt 0 -or $Run.UnfocusedFrames -gt 0) {
+            $hints.Add('the game window was not in front: generated frames stop')
+        }
+        $coldStart = ($Run.InEffectShadersReady -and $Run.InEffectShadersReady['cold'] -in @('yes', 'true')) -or
+            ($Run.InEffectShaders -and $Run.InEffectShaders['cold'] -in @('yes', 'true')) -or
+            ($Run.HasPipeCounts -and $Run.PipesLib -eq 0 -and $Run.PipesMade -gt 20)
+        if ($coldStart) {
+            $hints.Add('first start after an update: pipelines were still being made')
+        }
+        if ($Run.LowFpsCapWarning) {
+            $hints.Add("very low frame-rate cap in force ($($Run.LowFpsCapWarning))")
+        }
+        if ($Run.AudioStalled) {
+            $hints.Add('Windows default audio device stalled: pick active speakers or headphones')
+        }
+        if ($Run.Budget -ge 5 -and ($Run.FgSilentDrops -gt 0 -or $Run.Oom -gt 0)) {
+            $hints.Add("card memory passed its budget ($($Run.Budget) s): lower resolution or frame generation")
+        }
+    }
+    if ($FolderFlags -and ($FolderFlags.ProgramFiles -or $FolderFlags.OneDrive -or $FolderFlags.Desktop -or $FolderFlags.Network)) {
+        $fl = @()
+        if ($FolderFlags.ProgramFiles) { $fl += 'Program Files' }
+        if ($FolderFlags.OneDrive) { $fl += 'OneDrive' }
+        if ($FolderFlags.Desktop) { $fl += 'Desktop' }
+        if ($FolderFlags.Network) { $fl += 'network' }
+        $hints.Add("program is in a protected or synced folder ($($fl -join ', ')): move it to a plain folder")
+    }
+    if ($CacheFree -and $CacheFree.FreeGB -lt 12.0) {
+        $hints.Add("low free space on $($CacheFree.Drive) ($($CacheFree.FreeGB.ToString('0.#', $inv)) GB free): shader cache can fail")
+    } elseif ($ProgFree -and $ProgFree.FreeGB -lt 12.0) {
+        $hints.Add("low free space on $($ProgFree.Drive) ($($ProgFree.FreeGB.ToString('0.#', $inv)) GB free): saves or logs can fail")
+    }
+    if ($Overlays -and $Overlays.Count -gt 0) {
+        $hints.Add("overlay or capture program running ($($Overlays -join ', ')): test with it closed if unstable")
+    }
+    if ($hints.Count -eq 0) { return '' }
+    return (($hints | Select-Object -First 3) -join '; ')
+}
+
 # ---- The report ----------------------------------------------------------------------------------------------
 
 function Format-Bar1Tail([string]$Bar1Note, [bool]$CvvRefused, [string]$Windows) {
@@ -1848,15 +2655,21 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
     catch { }
     $checks = $false
     try { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); $checks = [bool](Get-Command Get-LaunchReadings -ErrorAction SilentlyContinue) } catch { }
+    $winEnv = Get-WindowsGameEnv
+    $powerEmitted = $false
     if ($checks) {
         try {
             $r = Get-LaunchReadings $Game ''
             if ($r.RamMB -gt 0) { & $say "Memory:    RAM $(& $gb $r.RamMB) GB; RAM and page files together (commit limit) about $(& $gb $r.CommitMB) GB" }
             $pages = @($r.PageDrives | ForEach-Object { "$($_.TrimEnd('\')) ($(& $gb $r.FreeMB[$_]) GB free)" })
             & $say "Page file: $(if ($pages.Count) { 'on ' + ($pages -join ', ') } else { 'none' })"
-            $power = if ($r.OnBattery) { 'on battery now' } else { 'plugged in now' }
-            if ($r.PowerSaver) { $power += ', Windows saves power (power saver or best power efficiency)' }
+            $power = if ($r.OnBattery) { 'on battery' } else { 'plugged in' }
+            if ($r.PowerSaver) { $power += ', power saver' }
+            if ($winEnv.PowerPlan) { $power += ", plan $($winEnv.PowerPlan)" }
+            if ($winEnv.GameMode) { $power += "; Game Mode $($winEnv.GameMode)" }
+            if ($winEnv.DefenderCfa) { $power += "; Controlled Folder Access $($winEnv.DefenderCfa)" }
             & $say "Power:     $power"
+            $powerEmitted = $true
             $h = Get-HagsState
             if ($h) { & $say "GPU scheduling (hardware-accelerated): $(@{ on = 'on'; default = 'default (on in Windows 11)'; off = 'off' }[$h])" }
         }
@@ -1887,6 +2700,14 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         }
         catch { }
     }
+    if (-not $powerEmitted) {
+        $pParts = @()
+        if ($winEnv.PowerPlan) { $pParts += "plan $($winEnv.PowerPlan)" }
+        if ($winEnv.GameMode) { $pParts += "Game Mode $($winEnv.GameMode)" }
+        if ($winEnv.DefenderCfa) { $pParts += "Controlled Folder Access $($winEnv.DefenderCfa)" }
+        if ($pParts.Count -gt 0) { & $say "Power:     $($pParts -join '; ')" }
+    }
+    $cardName = ''
     try {
         # Resolve (Name, DedicatedMB, DriverVersion) atomically from the same adapter so hybrid AMD iGPU + NVIDIA
         # dGPU laptops never report the iGPU name/driver with the dGPU's VRAM.
@@ -1910,12 +2731,27 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
             if (-not $card) { $card = $vc | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Arc' } | Select-Object -First 1 }
             if ($card) { $name = $card.Name; $cardDrv = "$($card.DriverVersion)" }
         }
+        $cardName = $name
         if ($mb -le 0 -and $run -and $run.StartupVramMB -gt 0) { $mb = $run.StartupVramMB }
-        $drv = @()
-        if ($run -and $run.Driver) { $drv += "driver $($run.Driver)" }
-        elseif ($run -and $run.StartupDriver) { $drv += "driver $($run.StartupDriver)" }
-        if ($cardDrv -and (-not $run -or $cardDrv -ne $run.StartupDriver)) { $drv += "($cardDrv)" }
-        if ($name) { & $say "Card:      $name$(if ($mb -gt 0) { ", $mb MB of its own memory" })$(if ($run -and $run.StartupDxgiBudgetMB -gt 0) { ", DXGI budget $($run.StartupDxgiBudgetMB) MB" })$(if ($drv) { ', ' + ($drv -join ' ') })" }
+        $regCard = Get-CardRegistryInfo $name
+        $dispInfo = Get-DisplayInfo $name
+        $wddmVer = if ($cardDrv) { $cardDrv } elseif ($run -and $run.StartupDriver) { $run.StartupDriver } elseif ($regCard.DriverVersion) { $regCard.DriverVersion } else { '' }
+        $vendorVer = if ($wddmVer) { Format-VendorDriverVersion $name $wddmVer $regCard.RadeonVersion } else { '' }
+        $drvDate = if ($regCard.DriverDate) { $regCard.DriverDate } elseif ($dispInfo.DriverDate) { $dispInfo.DriverDate } else { '' }
+        $drvStr = ''
+        if ($vendorVer -and $wddmVer -and $vendorVer -ne $wddmVer) {
+            $drvStr = "driver $vendorVer ($wddmVer$(if ($drvDate) { ", $drvDate" }))"
+        } elseif ($run -and $run.Driver) {
+            $meta = @()
+            if ($wddmVer) { $meta += $wddmVer }
+            if ($drvDate) { $meta += $drvDate }
+            $drvStr = "driver $($run.Driver)$(if ($meta.Count) { ' (' + ($meta -join ', ') + ')' })"
+        } elseif ($wddmVer) {
+            $drvStr = "driver $wddmVer$(if ($drvDate) { " ($drvDate)" })"
+        } elseif ($drvDate) {
+            $drvStr = "driver date $drvDate"
+        }
+        if ($name) { & $say "Card:      $name$(if ($mb -gt 0) { ", $mb MB of its own memory" })$(if ($run -and $run.StartupDxgiBudgetMB -gt 0) { ", DXGI budget $($run.StartupDxgiBudgetMB) MB" })$(if ($drvStr) { ", $drvStr" })" }
         if ($checks -and (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue)) {
             $advBuild = if ($winBuild -gt 0) { $winBuild } else { Get-WindowsBuildNumber }
             $advCard = if ($OverrideCardName) { $OverrideCardName } else { $name }
@@ -1936,8 +2772,30 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
                 if ($adv -and $adv.ReportLine) { & $say $adv.ReportLine }
             }
         }
+        $dParts = @()
+        if ($dispInfo.Width -gt 0 -and $dispInfo.Height -gt 0) {
+            $dParts += "$($dispInfo.Width)x$($dispInfo.Height)$(if ($dispInfo.RefreshHz -gt 0) { " @ $($dispInfo.RefreshHz) Hz" })"
+        }
+        if ($dispInfo.ScalingPct -gt 0) { $dParts += "scaling $($dispInfo.ScalingPct)%" }
+        if ($dispInfo.Vrr) { $dParts += "VRR $($dispInfo.Vrr)" }
+        if ($dispInfo.Hdr) { $dParts += "Windows HDR $($dispInfo.Hdr)" }
+        if ($dParts.Count -gt 0) { & $say "Display:   $($dParts -join ', ')" }
     }
     catch { }
+    $folderFlags = $null; $progFree = $null; $cacheFree = $null; $overlays = @()
+    try {
+        $oneDrives = @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial) | Where-Object { $_ }
+        $folderFlags = Test-ProtectedOrSyncedFolder $repo $oneDrives
+        $progFree = Get-DriveFreeGB $repo
+        $cacheHint = if ($env:XIAOHU_CACHE_DIR) { $env:XIAOHU_CACHE_DIR } elseif ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { '' }
+        $cacheFree = Get-DriveFreeGB $cacheHint
+        $folderLine = Format-FolderLine $folderFlags $progFree $cacheFree
+        if ($folderLine) { & $say "Folder:    $folderLine" }
+    } catch { }
+    try {
+        $overlays = @(Get-MatchingOverlays @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName }))
+        if ($overlays.Count -gt 0) { & $say "Overlays:  $($overlays -join ', ')" }
+    } catch { }
     try {
         $ver = Get-ForkVersion
         $build = if ($run -and $run.Header -match 'build=(\S+)') { $Matches[1] } elseif ($run -and $run.BuildProfile) { $run.BuildProfile } else { 'release' }
@@ -1973,16 +2831,50 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
     }
     catch { }
     try {
-        $mode = Get-ModeText $run.Header
-        if (-not $mode -and $run.StartupConsole) {
-            $con = if ($run.StartupConsole -eq 'series-s') { 'Series S' } else { 'Series X' }
-            $dlssTxt = if ($run.StartupDlssAvail) { "DLSS $($run.StartupDlssMode)" } else { 'no DLSS' }
-            $fgTxt = if ($run.StartupFgSummary -and $run.StartupFgSummary -ne 'off') { "frame gen $($run.StartupFgSummary)" } else { 'no frame gen' }
-            $mode = "$con, $dlssTxt, $fgTxt"
-        }
+        $mode = Format-RunModeLine $run
         if ($mode) { & $say "Mode:      $mode" }
         if ($run.Card12Profile) { & $say "Launcher:  12 GB profile: $($run.Card12Profile)" }
         elseif ($run.Header -match '\bcard12=on\b') { & $say 'Launcher:  12 GB profile: on' }
+    } catch { }
+    try {
+        $pic = Format-PictureLine $run
+        if ($pic) { & $say "Picture:   $pic" }
+    } catch { }
+    try {
+        $rtLine = Format-RayTracingLine $run
+        if ($rtLine) { & $say "Ray tracing: $rtLine" }
+    } catch { }
+    try {
+        $profLine = Format-ProfileLine $run
+        if ($profLine) { & $say "Profile:   $profLine" }
+    } catch { }
+    try {
+        $latLine = Format-LatencyLine $run
+        if ($latLine) { & $say "Latency:   $latLine" }
+    } catch { }
+    try {
+        $inpLine = Format-InputLine $run
+        if ($inpLine) { & $say "Input:     $inpLine" }
+    } catch { }
+    try {
+        $shLine = Format-ShadersLine $run
+        if ($shLine) { & $say "Shaders:   $shLine" }
+    } catch { }
+    try {
+        $modLine = Format-ModsLine $run
+        if ($modLine) { & $say "Mods:      $modLine" }
+    } catch { }
+    try {
+        $swLine = Format-RunSwitchesLine $run
+        if ($swLine) { & $say "Switches:  $swLine" }
+    } catch { }
+    try {
+        $chgLine = Format-ChangedLine $run
+        if ($chgLine) { & $say "Changed:   $chgLine" }
+    } catch { }
+    try {
+        $titleLine = Format-TitleLine $run
+        if ($titleLine) { & $say "Title:     $titleLine" }
     } catch { }
     try {
         $settingsLine = Get-SettingsSummary $run
@@ -1999,25 +2891,6 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
     } catch { }
     try {
         if ($run.EffectiveSwitches) { & $say "Config:    $($run.EffectiveSwitches)" }
-    } catch { }
-    try {
-        if ($run.ModsOff) {
-            & $say 'Mods:      off (XIAOHU_NO_MODS=1)'
-        } elseif ($run.ModsLoaded.Count -gt 0 -or $run.ModsFailed.Count -gt 0) {
-            $mp = @()
-            if ($run.ModsLoaded.Count -gt 0) {
-                $mp += "$($run.ModsLoaded.Count) loaded ($($run.ModsLoaded -join ', '))"
-            } else {
-                $mp += '0 loaded'
-            }
-            if ($run.ModsFailed.Count -gt 0) {
-                $fItems = @($run.ModsFailed | ForEach-Object { "$($_.File) error $($_.Code)" })
-                $mp += "$($run.ModsFailed.Count) failed ($($fItems -join ', '))"
-            }
-            & $say "Mods:      $($mp -join '; ')"
-        } else {
-            & $say 'Mods:      none'
-        }
     } catch { }
     if ($run.World) {
         $after = 0.0
@@ -2301,6 +3174,10 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         $crash = Get-RunCrash $from $to $next.CreationTime
         foreach ($line in (Get-FailureLines $run $crash $build $prod $from $to)) { & $say $line }
     }
+    try {
+        $hintsLine = Get-VerdictHints $run $folderFlags $overlays $progFree $cacheFree
+        if ($hintsLine) { & $say "Verdict hints: $hintsLine" }
+    } catch { }
     return $out
 }
 
@@ -2348,8 +3225,55 @@ function Invoke-Report {
 
 # ---- Self-test: names and paths come out --------------------------------------------------------------------
 
+# Read-only last-write stamp snapshot of real settings/profile files (real USERPROFILE\AppData\Local\victory
+# plus the repo's real settings/report paths). Never creates, opens, or modifies any file.
+function Get-RealProfileWatchStamps([string]$RepoDir) {
+    $stamps = [ordered]@{}
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($rf in @('victory-settings.txt', 'launcher.ini', 'victory-report.txt')) {
+        if ($RepoDir) { $paths.Add((Join-Path $RepoDir $rf)) }
+    }
+    $realProfile = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'AppData\Local\victory' } else { '' }
+    if ($realProfile) {
+        foreach ($pf in @('victory-settings.txt', 'bindings.ini', 'controls.txt', 'controls.custom.bak.ini', 'menu-restarted.txt')) {
+            $paths.Add((Join-Path $realProfile $pf))
+        }
+        $dataDir = Join-Path $realProfile 'data'
+        if (Test-Path -LiteralPath $dataDir -PathType Container) {
+            foreach ($fi in @(Get-ChildItem -LiteralPath $dataDir -Recurse -Filter 'settings.ini' -File -ErrorAction SilentlyContinue)) {
+                $paths.Add($fi.FullName)
+            }
+        }
+    }
+    foreach ($p in ($paths | Select-Object -Unique)) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            $fi = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+            $stamps[$p] = if ($fi) { "$($fi.LastWriteTimeUtc.Ticks)/$($fi.Length)" } else { 'missing' }
+        } else {
+            $stamps[$p] = 'missing'
+        }
+    }
+    return $stamps
+}
+
+function Compare-RealProfileWatchStamps($Before, $After) {
+    $diffs = New-Object System.Collections.Generic.List[string]
+    $allKeys = @($Before.Keys) + @($After.Keys) | Select-Object -Unique
+    foreach ($k in $allKeys) {
+        $b = if ($Before.Contains($k)) { $Before[$k] } else { 'missing' }
+        $a = if ($After.Contains($k)) { $After[$k] } else { 'missing' }
+        if ($b -cne $a) {
+            $diffs.Add("$k (before=$b, after=$a)")
+        }
+    }
+    return , $diffs
+}
+
 function Invoke-SelfTest {
     $bad = 0
+    $script:NoSave = $true
+    $realStampsBefore = Get-RealProfileWatchStamps $repo
+    $tempRoot = if ($SelfTestTempRoot) { $SelfTestTempRoot } else { [IO.Path]::GetTempPath() }
     $user = if ($env:USERNAME) { $env:USERNAME } else { [Environment]::UserName }
     $pc = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [Environment]::MachineName }
     $fakeGame = 'E:\Some Games\My Copy (v1)'
@@ -2403,7 +3327,7 @@ function Invoke-SelfTest {
         if ($null -eq $o -or $leaks.Count) { $bad++; Write-Host "LEAK [$($leaks -join ', ')]: $o" } else { Write-Host "ok: $o" }
     }
     # The whole report on a made-up log whose lines hold the names and paths.
-    $dir = Join-Path ([IO.Path]::GetTempPath()) ("victory-report-test-" + [guid]::NewGuid().ToString('N'))
+    $dir = Join-Path $tempRoot ("victory-report-test-" + [guid]::NewGuid().ToString('N'))
     try {
         New-Item -ItemType Directory -Force $dir | Out-Null
         $logPath = Join-Path $dir 'victory-nvidia-test.log'
@@ -2886,6 +3810,7 @@ function Invoke-SelfTest {
             "$(& $st 4)  INFO xiaohu_gpu::reflex: boost=true Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says",
             "$(& $st 4)  INFO xiaohu_gpu::antilag2: Anti-Lag 2: not available (not an AMD card)",
             "$(& $st 5)  INFO xiaohu_gpu::host: width=2560 height=1440 format=24 tearing=true swap chain: presenting to a window",
+            "$(& $st 5)  INFO xiaohu_gpu::host: V-Sync: off (frames shown at once; tearing possible on a fixed-refresh screen)",
             "$(& $st 5) DEBUG xiaohu_gpu::host: video memory as the system counts it, right after the swap chain is made: the card's own: budget 11200 MB, in use 8200 MB, 0 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 16000 MB, in use 500 MB, 0 MB could still be reserved, 0 MB reserved",
             "$(& $st 10)  INFO xiaohu_gpu::host: 58.5 fps, 17.1 ms/frame (3.2 ms preparing: copies 1.1 ms 2.0 MB; 5.0 ms on the GPU; 0.4 ms copying back 0.2 MB), 3200 draws/frame; dropped per frame: 1 without a host pipeline (0 being made), 2 indirect executions",
             "$(& $st 10)  INFO xiaohu_gpu::host: times between presents over 290 frames: shortest 14.0 ms, median 17.1, 95th percentile 19.5, 99th 22.8, longest 41.2; change from one to the next: median 0.5 ms, 95th percentile 2.1, largest 9.4",
@@ -2904,6 +3829,7 @@ function Invoke-SelfTest {
         $v3All = $v3Rep -join "`n"
         $v3Need = @(
             'Xiaohu v3 run report',
+            'V-Sync=off',
             'median 58.5 rendered a second',
             'median 17.1 ms, p95 19.5, p99 22.8',
             'Slow:      longest 41 ms; frame-to-frame step p95 2.1 ms, max 9.4 ms',
@@ -3021,6 +3947,17 @@ function Invoke-SelfTest {
         ), (New-Object Text.UTF8Encoding($false)))
         $cvvRefRun = Read-RunLog $cvvRefLog
         if ($cvvRefRun.Bar1Note -ne 'off' -or -not $cvvRefRun.Bar1CvvRefused) { throw "BAR1 CVV refused log parse wrong: note=$($cvvRefRun.Bar1Note) refused=$($cvvRefRun.Bar1CvvRefused)" }
+        # V-Sync ON self-test case: Settings: line reports V-Sync=on from the start line.
+        $vsyncOnLog = Join-Path $dir 'xiaohu-v3-vsync-on.log'
+        [IO.File]::WriteAllLines($vsyncOnLog, @(
+            '# console=series-s build=release switches: XIAOHU_VSYNC=1',
+            "$(& $st 1)  INFO xiaohu_gpu::host: host device: D3D12 device made",
+            "$(& $st 5)  INFO xiaohu_gpu::host: width=1920 height=1080 format=24 tearing=false swap chain: presenting to a window",
+            "$(& $st 5)  INFO xiaohu_gpu::host: V-Sync: on (frames shown at the next refresh)"
+        ), (New-Object Text.UTF8Encoding($false)))
+        $script:Log = $vsyncOnLog; $script:GameDir = ''; $script:NoSave = $true
+        $vsyncOnRep = (@(Invoke-Report)) -join "`n"
+        if ($vsyncOnRep -notmatch '(?m)^Settings:.*V-Sync=on\b') { $bad++; Write-Host "MISSING in vsync-on report: Settings: ... V-Sync=on`n$vsyncOnRep" }
         # victory.exe WER record and untagged xiaohu-image-*.dll (standard in clean-Xiaohu) must not trigger foreign-build verdict.
         $xiaohuWer = Read-CrashRecord 'Windows Error Reporting' ($werXml.Replace('victory.exe','victory.exe'))
         if (-not $xiaohuWer -or $xiaohuWer.App -ne 'victory.exe' -or $xiaohuWer.Module -ne 'amdxc64.dll') { throw 'victory.exe WER record missed' }
@@ -3049,7 +3986,160 @@ function Invoke-SelfTest {
         } finally {
             $env:VICTORY_LOG_FILE = $savedVLogFile; $env:XIAOHU_LOG_FILE = $savedLLogFile; $env:VICTORY_HOME = $savedVHome; $env:XIAOHU_HOME = $savedLHome
         }
-        # 12 GB Series X profile reporting: both launcher header and direct victory.exe log surface a Launcher: line.
+        # ---- Part 3 self-tests: structured `in effect:` lines, legacy `(inferred)` fallbacks, Anti-Lag 2,
+        # post/v304 lines (12 GB profile, RTX 50 RT policy, mods, KBM preset), Windows helpers, and Verdict hints ----
+        $stCounts = @{ Pass = 0; Fail = 0 }
+        $assertEq = {
+            param([string]$Label, [string]$Got, [string]$Want)
+            if ($Got -ne $Want) { $stCounts.Fail++; Write-Host "FAIL [$Label]: got '$Got', want '$Want'" }
+            else { $stCounts.Pass++; Write-Host "ok: $Label" }
+        }
+        $assertHas = {
+            param([string]$Label, [string]$Haystack, [string]$Needle)
+            if (-not $Haystack -or $Haystack.IndexOf($Needle, [StringComparison]::Ordinal) -lt 0) {
+                $stCounts.Fail++; Write-Host "FAIL [$Label]: missing '$Needle' in '$Haystack'"
+            } else { $stCounts.Pass++; Write-Host "ok: $Label" }
+        }
+        # 1. Full structured `in effect:` log covering every new line, RT asked-but-not-in-effect, live changes,
+        # Anti-Lag 2 real log line, KBM suggested preset, unknown settings.ini keys, path masking, and zero privacy leaks.
+        $ieLog = Join-Path $dir 'xiaohu-v3-in-effect.log'
+        $ieRows = @(
+            "# xiaohu=v3.0 exe=victory.exe console=series-s build=release switches: XIAOHU_HW_RT=1 VICTORY_LAUNCHER_MODE=2",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: mode: console=Series S (launcher / CLI); launcher_mode=2 (launcher); output=1920x1080 (environment / launcher); render=960x540 (scale 0.50); upscaler=DLSS performance preset M (environment / launcher); fg=DLSS 2x (environment / launcher); fps_cap=off (default); sync_interval=0 (default); tearing=on; window=windowed; hdr=off",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: ray_tracing: asked=yes (F1 menu / settings.ini); in_effect=no; why_not=GPU lacks DXR 1.1; rt_shaders=0 active / 243 in folder",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: picture_switches: ambient=0.8 (environment / launcher); ambient_air=1.5 (environment / launcher); ambient_specular=0 (default); bvh_miss=1 (environment / launcher); nan_scrub=1 (environment / launcher)",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: memory: card_profile=12 GB (this card's default); ram_16gb=off (default); card_budget=10240 MB (default); stream_budget=default (default); card_mapped=pending",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: latency: reflex=boost (environment / launcher); reflex_fps_limit=120",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: input: pads=DualSense x1, Xbox x1; kbm=on (FoxHound, preset suggested) (F1 menu / settings.ini); adaptive_triggers=on (default)",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: shaders: key=0123456789abcdef; blobs_at_start=0; cold=yes",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: mods: no_mods=off (default); loaded=2 (camera.dll, fov.asi); mfg_unlocker=mfg.dll",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: switches: XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: unknown_settings: ray_traceing, bad_opt",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: title: build=1.0.23.45; hash=b99f876b74d4a77f; title_id=7952987A",
+            "$(& $st 1)  INFO xiaohu_gpu::host: in effect: card_mapped: path=GPU_UPLOAD",
+            "$(& $st 2)  INFO xiaohu_gpu::host: in effect: display: output=1920x1080; tearing=on; window=borderless; covers_monitor=yes; hdr=off",
+            "$(& $st 3)  INFO xiaohu_gpu::pipeline::make: in effect: shaders_ready: cached=0; made=42; skipped=3; cold=yes",
+            "$(& $st 4)  INFO xiaohu_gpu::antilag2: Anti-Lag 2: not available (NVIDIA adapter)",
+            "$(& $st 10)  INFO xiaohu_gpu::host: 55.0 fps, 18.2 ms/frame (3.0 ms preparing: copies 1.0 ms 1.0 MB; 5.0 ms on the GPU; 0.2 ms copying back 0.1 MB), 3200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions",
+            "$(& $st 12)  WARN xiaohu_gpu::host: The Present operation was invisible to the user (0x087a0001)",
+            "$(& $st 42)  INFO xiaohu_hle::settings: in effect: changed: key=upscaler; was=dlss; now=fsr; source=F1 menu; when=now",
+            "$(& $st 75)  INFO xiaohu_hle::settings: in effect: changed: key=ray_tracing; was=off; now=on; source=F1 menu; when=next_restart",
+            '# xiaohu exit code: 0'
+        )
+        [IO.File]::WriteAllLines($ieLog, $ieRows, (New-Object Text.UTF8Encoding($false)))
+        $ieRun = Read-RunLog $ieLog
+        & $assertEq 'in-effect Mode' (Format-RunModeLine $ieRun) 'Series S (launcher / CLI), launcher mode 2 (launcher); FG DLSS 2x (environment / launcher); cap off (default); sync 0 (default), tearing on; borderless (covers monitor: yes)'
+        & $assertEq 'in-effect Picture' (Format-PictureLine $ieRun) 'output 1920x1080 (environment / launcher); render 960x540 (scale 0.50); DLSS performance preset M (environment / launcher); HDR off'
+        & $assertHas 'in-effect Ray tracing (asked-not-active)' (Format-RayTracingLine $ieRun) 'asked yes (F1 menu / settings.ini), in effect no (GPU lacks DXR 1.1); shaders 0 active / 243 in folder; RT-off look: '
+        & $assertEq 'in-effect Profile' (Format-ProfileLine $ieRun) "card 12 GB (this card's default); 16 GB RAM off (default); budget 10240 MB (default); stream default (default); card-mapped GPU_UPLOAD"
+        & $assertEq 'in-effect Latency (+Anti-Lag 2 not available)' (Format-LatencyLine $ieRun) 'Reflex boost (environment / launcher) (cap 120 fps); Anti-Lag 2: not available (NVIDIA adapter)'
+        & $assertEq 'in-effect Input (+KBM preset)' (Format-InputLine $ieRun) 'pads DualSense x1, Xbox x1; KBM on (FoxHound, preset suggested) (F1 menu / settings.ini); adaptive triggers on (default)'
+        & $assertEq 'in-effect Shaders (cold)' (Format-ShadersLine $ieRun) 'cold start; key 0123456789abcdef; pipelines 0 from cache, 42 made, 3 skipped'
+        & $assertEq 'in-effect Mods' (Format-ModsLine $ieRun) 'XIAOHU_NO_MODS=off (default); loaded 2 (camera.dll, fov.asi); mfg=mfg.dll'
+        & $assertEq 'in-effect Switches' (Format-RunSwitchesLine $ieRun) 'XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>; unknown settings.ini keys: ray_traceing, bad_opt'
+        & $assertEq 'in-effect Changed' (Format-ChangedLine $ieRun) '+42s upscaler dlss->fsr (F1 menu); +1m15s ray_tracing off->on (restart)'
+        & $assertEq 'in-effect Title' (Format-TitleLine $ieRun) 'build 1.0.23.45, image b99f876b74d4a77f, id 7952987A'
+        $ieHints = Get-VerdictHints $ieRun @{ ProgramFiles = $false; OneDrive = $false; Desktop = $false; Network = $false } @('RTSS') @{ Drive = 'E:'; FreeGB = 200.0 } @{ Drive = 'C:'; FreeGB = 40.0 }
+        & $assertEq 'Verdict hints (max 3 cap & priority)' $ieHints 'a settings line was ignored (unknown key ray_traceing, bad_opt); ray tracing was asked for but is not in effect (GPU lacks DXR 1.1); the game window was not in front: generated frames stop'
+        # Full Invoke-Report on the new `in effect:` log + privacy check.
+        $script:Log = $ieLog; $script:GameDir = ''; $script:NoSave = $true
+        $ieRep = @(Invoke-Report)
+        $ieAll = $ieRep -join "`n"
+        foreach ($ieNeed in @(
+            'Mode:      Series S (launcher / CLI), launcher mode 2 (launcher)',
+            'Picture:   output 1920x1080 (environment / launcher); render 960x540 (scale 0.50); DLSS performance preset M (environment / launcher); HDR off',
+            'Ray tracing: asked yes (F1 menu / settings.ini), in effect no (GPU lacks DXR 1.1)',
+            'Profile:   card 12 GB',
+            'Latency:   Reflex boost (environment / launcher) (cap 120 fps); Anti-Lag 2: not available (NVIDIA adapter)',
+            'Input:     pads DualSense x1, Xbox x1; KBM on (FoxHound, preset suggested)',
+            'Shaders:   cold start; key 0123456789abcdef; pipelines 0 from cache, 42 made, 3 skipped',
+            'Mods:      XIAOHU_NO_MODS=off (default); loaded 2 (camera.dll, fov.asi)',
+            'Switches:  XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>; unknown settings.ini keys: ray_traceing, bad_opt',
+            'Changed:   +42s upscaler dlss->fsr (F1 menu); +1m15s ray_tracing off->on (restart)',
+            'Title:     build 1.0.23.45, image b99f876b74d4a77f, id 7952987A',
+            'Verdict hints: a settings line was ignored (unknown key ray_traceing, bad_opt)'
+        )) {
+            & $assertHas "report contains '$($ieNeed.Substring(0, [math]::Min(32, $ieNeed.Length)))'" $ieAll $ieNeed
+        }
+        foreach ($n in @($ctxNames + ($secret | Where-Object { $_ -ne 'Thing' }))) {
+            if ($ieAll.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $bad++; Write-Host "LEAK in in-effect report: $n" }
+        }
+        if ($ieRep.Count -gt 70) { $stCounts.Fail++; Write-Host "in-effect report exceeded 70 lines ($($ieRep.Count))" } else { $stCounts.Pass++ }
+
+        # 2. RT ON + warm start + Anti-Lag 2 ON and OFF variants (real xiaohu_gpu::antilag2 lines).
+        $rtOnLog = Join-Path $dir 'xiaohu-v3-rt-on.log'
+        $rtOnRows = @(
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: ray_tracing: asked=yes (this card's default (RTX 50)); in_effect=yes; rt_shaders=42 active / 243 in folder",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: shaders: key=abcdef0123456789; blobs_at_start=1500; cold=no",
+            "$(& $st 1)  INFO xiaohu_gpu::pipeline::make: in effect: shaders_ready: cached=1480; made=12; skipped=0; cold=no",
+            "$(& $st 1)  INFO xiaohu_gpu::antilag2: Anti-Lag 2: on"
+        )
+        [IO.File]::WriteAllLines($rtOnLog, $rtOnRows, (New-Object Text.UTF8Encoding($false)))
+        $rtOnRun = Read-RunLog $rtOnLog
+        & $assertEq 'Ray tracing (RTX 50 default on)' (Format-RayTracingLine $rtOnRun) "asked yes (this card's default (RTX 50)), in effect yes; shaders 42 active / 243 in folder"
+        & $assertEq 'Shaders (warm)' (Format-ShadersLine $rtOnRun) 'warm start; key abcdef0123456789; pipelines 1480 from cache, 12 made'
+        & $assertEq 'Anti-Lag 2 (on)' (Format-LatencyLine $rtOnRun) 'Anti-Lag 2: on'
+
+        $alOffLog = Join-Path $dir 'xiaohu-v3-al-off.log'
+        [IO.File]::WriteAllLines($alOffLog, @("$(& $st 1)  INFO xiaohu_gpu::antilag2: Anti-Lag 2: disabled for this run (driver returned error)"), (New-Object Text.UTF8Encoding($false)))
+        & $assertEq 'Anti-Lag 2 (disabled)' (Format-LatencyLine (Read-RunLog $alOffLog)) 'Anti-Lag 2: off (disabled: driver returned error)'
+
+        # 3. Old-format / post/v304 log (no `in effect:` lines) -> `(inferred)` fallbacks including 3x `does not translate` RT-off!
+        $oldLog = Join-Path $dir 'xiaohu-old-inferred.log'
+        $oldRows = @(
+            "# xiaohu=v3.0 exe=victory.exe console=series-s build=release switches: VICTORY_STREAM_BOUND=1",
+            "$(& $st 1)  INFO xiaohu_gpu::device: Xiaohu host device: created on high-performance adapter adapter=NVIDIA GeForce RTX 4070 vendor=0x10de device=0x2786 own_memory_mb=12282 vram_tier=`"12GB`" recommended_fg_cap=2 wave_lane_count_min=32 override_active=false",
+            "$(& $st 1)  INFO xiaohu_gpu::host: supported=true way=`"CVV`" cvv_mib=256 card memory the CPU maps",
+            "$(& $st 1)  INFO xiaohu_gpu::host: width=2560 height=1440 format=24 tearing=true swap chain: presenting to a window",
+            "$(& $st 1)  INFO xiaohu_gpu::host: HDR: Windows display is not in HDR mode; staying SDR",
+            "$(& $st 2)  INFO xiaohu_gpu::dlss: render=1280x720 output=2560x1440 perf_quality=Performance preset=M flags=0x1 DLSS: feature made",
+            "$(& $st 2)  INFO xiaohu_gpu::reflex: boost=true Reflex: low latency mode on",
+            "$(& $st 2)  INFO xiaohu_hle::modules::gameinput: prompts: auto picked button style controls=`"xbox`"",
+            "$(& $st 2)  INFO xiaohu_gpu::pipeline::make: made=25 loaded_with_blob=0 skipped_with_blob=0 created_without_blob=25 pipelines: every queued one is made",
+            "$(& $st 2)  INFO xiaohu::mods: mod loaded mod_name=camera_fix.dll",
+            "$(& $st 2)  WARN xiaohu_hle::settings: settings: settings.ini line 4: unknown key ``old_typo``, ignored",
+            "$(& $st 2)  INFO xiaohu_loader::pe: image mapped path=C:\Users\Alice\xiaohu-image-1122334455667788.dll",
+            "$(& $st 3)  WARN xiaohu_gpu::pipeline: shader: does not translate hash=0x1111",
+            "$(& $st 4)  WARN xiaohu_gpu::pipeline: shader: does not translate hash=0x2222",
+            "$(& $st 5)  WARN xiaohu_gpu::pipeline: shader: does not translate hash=0x3333"
+        )
+        [IO.File]::WriteAllLines($oldLog, $oldRows, (New-Object Text.UTF8Encoding($false)))
+        $oldRun = Read-RunLog $oldLog
+        & $assertEq 'legacy Picture (inferred)' (Format-PictureLine $oldRun) 'output 2560x1440; DLSS Performance preset M 1280x720->2560x1440; HDR off; tearing on (inferred)'
+        & $assertEq 'legacy Ray tracing (3x does not translate)' (Format-RayTracingLine $oldRun) 'in effect no (3x shader does not translate warnings) (inferred)'
+        & $assertEq 'legacy Profile (inferred)' (Format-ProfileLine $oldRun) 'card 12GB; stream_bound=1; card-mapped CVV (256 MiB) (inferred)'
+        & $assertEq 'legacy Latency (inferred)' (Format-LatencyLine $oldRun) 'Reflex on+boost (inferred)'
+        & $assertEq 'legacy Input (inferred)' (Format-InputLine $oldRun) 'controls xbox (inferred)'
+        & $assertEq 'legacy Shaders (inferred cold)' (Format-ShadersLine $oldRun) 'cold start; pipelines 0 from cache, 25 made (inferred)'
+        & $assertEq 'legacy Mods (v304 format)' (Format-ModsLine $oldRun) '1 loaded (camera_fix.dll)'
+        & $assertEq 'legacy Switches (inferred unknown key)' (Format-RunSwitchesLine $oldRun) 'unknown settings.ini keys: old_typo (inferred)'
+        & $assertEq 'legacy Title (inferred hash)' (Format-TitleLine $oldRun) 'image 1122334455667788 (inferred)'
+        $oldHints = Get-VerdictHints $oldRun $null @() $null $null
+        & $assertEq 'legacy Verdict hints (RT off + cold + unknown)' $oldHints 'a settings line was ignored (unknown key old_typo); ray tracing is off: white speckles and flat indoor light are expected; turn it on in F1 and restart; first start after an update: pipelines were still being made'
+
+        # 4. Pure Windows helper tests (driver numbering, driver date, protected/synced folder, overlay allow-list, low-space hint).
+        & $assertEq 'NVIDIA driver numbering 32.0.16.2147' (Format-VendorDriverVersion 'NVIDIA GeForce RTX 4070' '32.0.16.2147' '') '621.47'
+        & $assertEq 'NVIDIA driver numbering 31.0.15.5123' (Format-VendorDriverVersion 'NVIDIA GeForce RTX 3080' '31.0.15.5123' '') '551.23'
+        & $assertEq 'Intel driver numbering 32.0.101.6078' (Format-VendorDriverVersion 'Intel(R) Arc(TM) B580 Graphics' '32.0.101.6078' '') '101.6078'
+        & $assertEq 'AMD driver numbering Adrenalin' (Format-VendorDriverVersion 'AMD Radeon RX 9070 XT' '32.0.21045.29003' '24.10.24') 'Adrenalin 24.10.24'
+        & $assertEq 'DriverDate MM-dd-yyyy' (Format-DriverDate '11-28-2026') '2026-11-28'
+        & $assertEq 'DriverDate WMI' (Format-DriverDate '20261128000000.000000-000') '2026-11-28'
+        $fPlain = Test-ProtectedOrSyncedFolder 'E:\Games\Xiaohu' @()
+        & $assertEq 'Folder plain + same drive' (Format-FolderLine $fPlain @{ Drive = 'E:'; FreeGB = 200.5 } @{ Drive = 'E:'; FreeGB = 200.5 }) 'protected/synced no; free E: 200.5 GB (program & cache)'
+        $fProt = Test-ProtectedOrSyncedFolder 'C:\Program Files\Xiaohu' @()
+        & $assertEq 'Folder Program Files' (Format-FolderLine $fProt @{ Drive = 'C:'; FreeGB = 8.4 } @{ Drive = 'E:'; FreeGB = 100.0 }) 'protected/synced yes (Program Files); free C: 8.4 GB (program), E: 100 GB (cache)'
+        $fSync = Test-ProtectedOrSyncedFolder 'C:\Users\Alice\OneDrive - Contoso\Desktop\Xiaohu' @()
+        & $assertEq 'Folder OneDrive + Desktop (no path leak)' (Format-FolderLine $fSync $null $null) 'protected/synced yes (OneDrive, Desktop)'
+        $fNet = Test-ProtectedOrSyncedFolder '\\nas\share\Xiaohu' @()
+        & $assertEq 'Folder network share' (Format-FolderLine $fNet $null $null) 'protected/synced yes (network)'
+        $ovHit = (Get-MatchingOverlays @('explorer', 'my_private_app', 'RTSS', 'MSIAfterburner', 'Discord', 'NVIDIA Overlay', 'alice_tool')) -join ', '
+        & $assertEq 'Overlays allow-list filters unknown names' $ovHit 'RTSS, MSI Afterburner, Discord, NVIDIA Overlay'
+        $envHints = Get-VerdictHints $null $fProt @('RTSS') @{ Drive = 'C:'; FreeGB = 8.4 } @{ Drive = 'E:'; FreeGB = 100.0 }
+        & $assertEq 'Verdict hints (folder + low space + overlay)' $envHints 'program is in a protected or synced folder (Program Files): move it to a plain folder; low free space on C: (8.4 GB free): saves or logs can fail; overlay or capture program running (RTSS): test with it closed if unstable'
+        $bad += $stCounts.Fail
+        $script:NewSelfTestPassed = $stCounts.Pass
+
+        # 12 GB Series X profile reporting: both launcher header and direct victory.exe log surface Launcher: and Profile: lines.
         $c12Log = Join-Path $dir 'xiaohu-v3-card12.log'
         [IO.File]::WriteAllLines($c12Log, @(
             '# xiaohu=v3.0 exe=victory.exe console=series-x build=release preload=False card_mb=12010 card8=off card12=on switches: VICTORY_DLSS=1 VICTORY_FRAMEGEN=1',
@@ -3059,6 +4149,9 @@ function Invoke-SelfTest {
         $c12Lines = @(Get-ReportLines $c12Log '')
         if (-not ($c12Lines | Where-Object { $_ -eq 'Launcher:  12 GB profile: on (budget 10400 MB, Series X)' })) {
             throw ("12 GB profile Launcher: line missing from report: " + ($c12Lines -join ' | '))
+        }
+        if (-not ($c12Lines | Where-Object { $_ -like 'Profile:*12 GB profile: on (budget 10400 MB, Series X)*' })) {
+            throw ("12 GB profile Profile: line missing from report: " + ($c12Lines -join ' | '))
         }
         Write-Host 'ok: Launcher:  12 GB profile: on (budget 10400 MB, Series X)'
 
@@ -3103,7 +4196,7 @@ function Invoke-SelfTest {
     catch { $bad++; Write-Host "self-test failed: $($_.Exception.Message)" }
     finally { try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
     # The version in a copy from the zip (no clone, no docs folder): RELEASE\MANIFEST.txt, HOW-TO-RUN.md, FORK.md, plus victory.exe SHA-256 fallback.
-    $zip = Join-Path ([IO.Path]::GetTempPath()) ("victory-report-zip-" + [guid]::NewGuid().ToString('N'))
+    $zip = Join-Path $tempRoot ("victory-report-zip-" + [guid]::NewGuid().ToString('N'))
     try {
         foreach ($k in 'how', 'how3', 'fork', 'manifest', 'none') { New-Item -ItemType Directory -Force (Join-Path $zip $k) | Out-Null }
         [IO.File]::WriteAllLines((Join-Path $zip 'how\HOW-TO-RUN.md'), @('# How to run it', '', 'This folder is **Some Name, stable v1.7** (1 Dec 2026), for testing.'))
@@ -3150,7 +4243,7 @@ function Invoke-SelfTest {
     finally { try { Remove-Item -LiteralPath $zip -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
 
     # RTX 50 default hardware ray tracing + refused pipelines report test & launcher Join-Settings check.
-    $rtTmp = Join-Path ([IO.Path]::GetTempPath()) ("victory-report-rt50-" + [guid]::NewGuid().ToString('N'))
+    $rtTmp = Join-Path $tempRoot ("victory-report-rt50-" + [guid]::NewGuid().ToString('N'))
     try {
         New-Item -ItemType Directory -Force $rtTmp | Out-Null
         $rtLog = Join-Path $rtTmp 'xiaohu-v3-rt50.log'
@@ -3194,8 +4287,36 @@ function Invoke-SelfTest {
     catch { $bad++; Write-Host "RT default self-test failed: $($_.Exception.Message)" }
     finally { try { Remove-Item -LiteralPath $rtTmp -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
 
+    # Guard: no user-visible string in scripts\*.ps1 or root *.cmd may carry a hard-coded v3.<digit> version.
+    try {
+        $lcPath = Join-Path $PSScriptRoot 'launch-checks.ps1'
+        if (Test-Path -LiteralPath $lcPath -PathType Leaf) {
+            . $lcPath
+            $verHits = @(Find-HardcodedScriptVersions $repo)
+            if ($verHits.Count -gt 0) {
+                $bad++
+                Write-Host "hard-coded v3.<digit> version strings found in scripts ($($verHits.Count)):"
+                foreach ($h in $verHits) { Write-Host "  $h" }
+            } else {
+                Write-Host 'ok: no hard-coded v3.<digit> strings in scripts or root .cmd files'
+            }
+        } else {
+            Write-Host 'note: launch-checks.ps1 absent in this tree; skipped hard-coded version guard'
+        }
+    }
+    catch { $bad++; Write-Host "hard-coded version guard failed: $($_.Exception.Message)" }
+
+    $realStampsAfter = Get-RealProfileWatchStamps $repo
+    $stampDiffs = Compare-RealProfileWatchStamps $realStampsBefore $realStampsAfter
+    if ($stampDiffs.Count -gt 0) {
+        $bad++
+        Write-Host ("FAIL: real profile/settings files modified during self-test: " + ($stampDiffs -join '; '))
+    } else {
+        Write-Host 'ok: real profile and repo settings files untouched during self-test'
+    }
+
     if ($bad) { Write-Host "self-test: $bad FAILED"; exit 1 }
-    Write-Host 'self-test: ok'
+    Write-Host "self-test: ok ($($cases.Count) privacy + $($script:NewSelfTestPassed) report-more + existing suite passed)"
     exit 0
 }
 

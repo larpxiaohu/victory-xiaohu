@@ -1,9 +1,108 @@
-# Xiaohu v3.0 pre-flight checks for play-foxhound.ps1, launcher-gui.ps1, and PLAY_FRAMEGEN.cmd check (dot-sourced):
+# Xiaohu pre-flight checks for play-foxhound.ps1, launcher-gui.ps1, and PLAY_FRAMEGEN.cmd check (dot-sourced):
 # one line for each thing that is wrong, nothing when all is well; they never stop the start. The readings are quick
 # (the registry and .NET, no WMI query; the card's memory below asks WMI once for the cards present) and never
 # throw: a reading that fails is 0 or empty, and its check is left out. ASCII only.
 
-# Locates the built Xiaohu v3.0 engine binary, preferring victory.exe if renamed and falling back to victory.exe.
+# Reads the repository root VERSION file (single source of truth, e.g. '3.1.1').
+# Returns '' when VERSION is missing or empty.
+function Get-XiaohuVersion([string]$Repo) {
+    if (-not $Repo) { return '' }
+    $vf = Join-Path $Repo 'VERSION'
+    if (-not (Test-Path -LiteralPath $vf -PathType Leaf)) { return '' }
+    try {
+        foreach ($line in [IO.File]::ReadAllLines($vf)) {
+            $t = "$line".Trim()
+            if ($t) { return $t }
+        }
+    } catch { }
+    return ''
+}
+
+# Returns 'Xiaohu v<VERSION>' when VERSION is present, else 'Xiaohu'.
+function Get-XiaohuBrand([string]$Repo) {
+    $v = Get-XiaohuVersion $Repo
+    if ($v) { return "Xiaohu v$v" }
+    return 'Xiaohu'
+}
+
+# Formats the launcher's top-bar version badge:
+# - Inside a git checkout (.git present): "<brand> (<git describe>)" (or "<brand>" if describe equals v<ver>).
+# - In a release folder (no .git, RELEASE\MANIFEST.txt present): "<brand> (<release date from manifest line 1>)".
+# - Otherwise: "<brand>".
+function Get-XiaohuBadgeText([string]$Repo, [string]$GitDescribeOverride = '') {
+    $ver = Get-XiaohuVersion $Repo
+    $brand = if ($ver) { "Xiaohu v$ver" } else { 'Xiaohu' }
+    $hasGit = $Repo -and (Test-Path -LiteralPath (Join-Path $Repo '.git'))
+    if ($hasGit -or $GitDescribeOverride) {
+        $gitDesc = $GitDescribeOverride.Trim()
+        if (-not $gitDesc -and $hasGit) {
+            try {
+                if (Get-Command git -ErrorAction SilentlyContinue) {
+                    $v = & git -C $Repo describe --tags --always 2>$null
+                    if ($LASTEXITCODE -eq 0 -and "$v".Trim()) { $gitDesc = "$v".Trim() }
+                }
+            } catch { }
+        }
+        if ($gitDesc) {
+            if ($ver -and ($gitDesc -ieq "v$ver" -or $gitDesc -ieq $ver)) { return $brand }
+            return "$brand ($gitDesc)"
+        }
+        return $brand
+    }
+    if ($Repo) {
+        $manifest = Join-Path $Repo 'RELEASE\MANIFEST.txt'
+        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+            try {
+                $first = [string](Get-Content -LiteralPath $manifest -TotalCount 1 -Encoding UTF8)
+                if ($first -match '\(([^()]+)\)') {
+                    $date = $Matches[1].Trim()
+                    if ($date) { return "$brand ($date)" }
+                }
+            } catch { }
+        }
+    }
+    return $brand
+}
+
+# Scans scripts\*.ps1 and root *.cmd for hard-coded v3.<digit> version strings in non-comment lines.
+# Returns an array of "relative/path:line: text" hits (empty = clean).
+# Allowed exceptions (listed explicitly by name):
+#   - scripts\report.ps1 (inside Invoke-SelfTest): historical v3.0 log & manifest parser test fixtures.
+function Find-HardcodedScriptVersions([string]$Repo) {
+    $hits = New-Object System.Collections.Generic.List[string]
+    if (-not $Repo -or -not (Test-Path -LiteralPath $Repo -PathType Container)) { return @() }
+    $re = [regex]'(?i)\bv3\.\d'
+    $files = New-Object System.Collections.Generic.List[IO.FileInfo]
+    foreach ($f in @(Get-ChildItem -LiteralPath $Repo -Filter '*.cmd' -File -ErrorAction SilentlyContinue)) { $files.Add($f) }
+    $scriptsDir = Join-Path $Repo 'scripts'
+    if (Test-Path -LiteralPath $scriptsDir -PathType Container) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $scriptsDir -Filter '*.ps1' -File -ErrorAction SilentlyContinue)) { $files.Add($f) }
+    }
+    foreach ($f in ($files | Sort-Object FullName)) {
+        $rel = $f.FullName.Substring($Repo.Length).TrimStart('\', '/')
+        $isCmd = $f.Extension -ieq '.cmd'
+        $isReportPs1 = $rel -ieq 'scripts\report.ps1'
+        $inReportSelfTest = $false
+        $lines = [IO.File]::ReadAllLines($f.FullName)
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $line = $lines[$i]
+            $trimmed = $line.Trim()
+            if ($isReportPs1 -and $trimmed -match '^function\s+Invoke-SelfTest\b') { $inReportSelfTest = $true }
+            if ($isCmd) {
+                if ($trimmed -match '(?i)^(rem\b|::)') { continue }
+            } else {
+                if ($trimmed.StartsWith('#')) { continue }
+                if ($isReportPs1 -and $inReportSelfTest) { continue }
+            }
+            if ($re.IsMatch($line)) {
+                $hits.Add(("{0}:{1}: {2}" -f $rel, ($i + 1), $trimmed))
+            }
+        }
+    }
+    return @($hits)
+}
+
+# Locates the built Xiaohu engine binary, preferring victory.exe if renamed and falling back to victory.exe.
 function Resolve-XiaohuExe([string]$Repo, [string]$Build = 'release') {
     if (-not $Repo) { return '' }
     $candidates = @(
@@ -662,7 +761,7 @@ function Read-PreloadedShaderKeys([string]$PreloadedFile) {
     return @($keys)
 }
 
-# Deterministic 64-hex shader key fallback for Xiaohu v3.0 binaries (victory.exe) when `shader-key`
+# Deterministic 64-hex shader key fallback for Xiaohu v3 binaries (victory.exe) when `shader-key`
 # subcommand is not compiled in: hashes the engine binary identity and relevant victory-settings.txt lines.
 function Get-FallbackShaderKey([string]$ExePath, [string]$SettingsFile) {
     $fi = Get-Item -LiteralPath $ExePath -ErrorAction Stop
@@ -680,7 +779,7 @@ function Get-FallbackShaderKey([string]$ExePath, [string]$SettingsFile) {
     } finally { $sha.Dispose() }
 }
 
-# Queries `<engine> shader-key` (no game launch) if supported, else computes a deterministic Xiaohu v3.0 key.
+# Queries `<engine> shader-key` (no game launch) if supported, else computes a deterministic Xiaohu v3 key.
 # Never throws; returns @{ Ok; Hash; Short; LegacyHits; V3Blobs; V3Listed; DriverStamp; DriverChanged; PrebuildScope; ListedTotal; WarmCount; CommonTarget; CacheFreeMB; DriverCacheFreeMB; Error }.
 function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo = '', [string]$CacheDir = '', [switch]$ProbeCache) {
     $out = @{
@@ -796,10 +895,11 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
 
 # Compares a 64-hex shader key against <CacheDir>\pipelines\preloaded-keys.txt.
 # States: UpToDate | Changed | NotPreloaded | Unknown. Pure and self-testable.
-function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyHits = 0, [string]$Reason = '', [int]$V3Blobs = 0) {
+function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyHits = 0, [string]$Reason = '', [int]$V3Blobs = 0, [string]$Brand = 'Xiaohu') {
     $preloadedFile = if ($CacheDir) { Join-Path $CacheDir 'pipelines\preloaded-keys.txt' } else { '' }
     if (-not $Hash -or $Hash -notmatch '^[0-9a-fA-F]{64}$') {
-        $detail = if ($Reason) { $Reason } else { 'Build Xiaohu v3.0 (victory.exe) first to check shader cache status.' }
+        $label = if ($Brand) { $Brand } else { 'Xiaohu' }
+        $detail = if ($Reason) { $Reason } else { "Build $label (victory.exe) first to check shader cache status." }
         return @{
             State = 'Unknown'; Hash = ''; Short = ''; PreloadedFile = $preloadedFile; PreloadedCount = 0
             LegacyWarm = $false; Summary = 'Shaders: status unavailable'; Detail = $detail; CheckLine = ''
@@ -831,7 +931,7 @@ function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyH
     $legacyWarm = ($LegacyHits -gt 0) -or ($V3Blobs -gt 0)
     if ($legacyWarm) {
         $warmDetail = if ($V3Blobs -gt 0) {
-            "Found $V3Blobs cached v3.0 pipelines on disk. Click Preload Shaders once to verify & stamp, or Play."
+            "Found $V3Blobs cached v3 pipelines on disk. Click Preload Shaders once to verify & stamp, or Play."
         } else {
             'Existing shader cache entries match this build (from before preloaded-keys.txt). Click Preload Shaders once to record it, or Play.'
         }
@@ -870,7 +970,7 @@ function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [strin
     $exePath = if ($VictoryExe) { $VictoryExe } elseif ($Repo) { Resolve-XiaohuExe $Repo 'release' } else { '' }
     $needProbe = [bool]$cacheDir
     $k = Get-ShaderKey -VictoryExe $exePath -SettingsFile $SettingsFile -Repo $Repo -CacheDir $cacheDir -ProbeCache:$needProbe
-    $st = Get-ShaderPreloadStatus -Hash $k.Hash -CacheDir $cacheDir -LegacyHits $k.LegacyHits -Reason $k.Error -V3Blobs $k.V3Blobs
+    $st = Get-ShaderPreloadStatus -Hash $k.Hash -CacheDir $cacheDir -LegacyHits $k.LegacyHits -Reason $k.Error -V3Blobs $k.V3Blobs -Brand (Get-XiaohuBrand $Repo)
     $st.CacheDir = $cacheDir
     $st.Error = $k.Error
     $st.V3Listed = $k.V3Listed
@@ -1273,6 +1373,40 @@ function ConvertFrom-PreloadProgressLine([string]$Line) {
         return @{
             Kind = 'cancelled'; ElapsedSec = [double]$Matches[1]
             Cached = [int]$Matches[2]; Compiled = [int]$Matches[3]
+        }
+    }
+    return $null
+}
+
+# One bar for the whole shader build. Step 1 (translating shaders) fills the first part, step 2 (building
+# pipelines) the rest; with no step 1 (every shader already translated) step 2 has the whole bar. The percent
+# in the text is the bar's own value, so the two always agree, and the bar never moves back.
+#   $Parsed: a 'translate' or 'compile' line from ConvertFrom-PreloadProgressLine
+#   $TranslateSeen: a 'translate' line came earlier in this build
+#   $Shown: the bar's value now (0..100)
+function Get-PrebuildBarState([hashtable]$Parsed, [bool]$TranslateSeen, [double]$Shown) {
+    $share = 40.0   # step 1's part of the bar: a full rebuild here took 2.5 min translating and 3.5 min building
+    $p = [Math]::Min(100.0, [Math]::Max(0.0, [double]$Parsed.Percent))
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $done = ([int]$Parsed.Done).ToString('N0', $inv); $total = ([int]$Parsed.Total).ToString('N0', $inv)
+    if ($Parsed.Kind -eq 'translate') {
+        $v = [Math]::Max($Shown, $p * $share / 100.0)
+        return @{
+            Value = $v
+            Count = ('{0}% (step 1 of 2)' -f $v.ToString('N1', $inv))
+            Detail = "Step 1 of 2: translating shaders, $done / $total ($([int]$Parsed.ElapsedSec)s elapsed)."
+        }
+    }
+    if ($Parsed.Kind -eq 'compile') {
+        $v = if ($TranslateSeen) { $share + $p * (100.0 - $share) / 100.0 } else { $p }
+        $v = [Math]::Max($Shown, $v)
+        $step = if ($TranslateSeen) { ' (step 2 of 2)' } else { '' }
+        $lead = if ($TranslateSeen) { 'Step 2 of 2: building pipelines' } else { 'Building pipelines' }
+        return @{
+            Value = $v
+            Count = ('{0}%{1}' -f $v.ToString('N1', $inv), $step)
+            Detail = ("{0}, {1} / {2} | already built: {3} | built now: {4} | {5}s elapsed" -f $lead, $done, $total,
+                ([int]$Parsed.Cached).ToString('N0', $inv), ([int]$Parsed.Compiled).ToString('N0', $inv), [int]$Parsed.ElapsedSec)
         }
     }
     return $null

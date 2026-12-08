@@ -1,4 +1,4 @@
-# Xiaohu v3.0: 1-click NVIDIA 2 GB Shader Heap fix (driver setting 0x001ABC0F).
+# Xiaohu: 1-click NVIDIA 2 GB Shader Heap fix (driver setting 0x001ABC0F).
 # Prevents 0x887A0005 (-2005270523) Device Lost crashes caused by NVIDIA's default 512 MiB shader heap.
 # Self-elevates via UAC when not running as Administrator, applies `victory.exe nv-profile --mb <MB>`,
 # and confirms the updated profile with `victory.exe nv-profile`. Windows PowerShell 5.1 compatible. ASCII only.
@@ -55,10 +55,12 @@ if (-not $victory) {
     }
 }
 
+$xiaohuBrand = if (Get-Command Get-XiaohuBrand -ErrorAction SilentlyContinue) { Get-XiaohuBrand $repo } else { 'Xiaohu' }
+
 if (-not $victory -or -not (Test-Path -LiteralPath $victory -PathType Leaf)) {
     Write-Host 'ERROR: victory.exe was not found.' -ForegroundColor Red
     Write-Host "Looked in: $(Join-Path $repo 'target\release\victory.exe') and $(Join-Path $repo 'bin\victory.exe')."
-    Write-Host 'Build Xiaohu v3.0 first (run PLAY_FRAMEGEN.cmd once), or extract the full release zip before running this fix.'
+    Write-Host "Build $xiaohuBrand first (run PLAY_FRAMEGEN.cmd once), or extract the full release zip before running this fix."
     Wait-ExitPause
     exit 1
 }
@@ -91,7 +93,7 @@ if (-not (Test-IsAdministrator)) {
 }
 
 Write-Host '============================================================'
-Write-Host "  Xiaohu v3.0 - NVIDIA Shader Heap Fix ($MB MiB)"
+Write-Host "  $xiaohuBrand - NVIDIA Shader Heap Fix ($MB MiB)"
 Write-Host '============================================================'
 Write-Host "Engine: $victory"
 Write-Host ''

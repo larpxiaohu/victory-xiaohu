@@ -1,6 +1,6 @@
 [package]
 name = "victory"
-description = "Xiaohu v3.0 command-line front end: play, inspect, census, convert, run."
+description = "Xiaohu command-line front end: play, inspect, census, convert, run."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,6 +24,9 @@ walkdir.workspace = true
 xiaohu-tracy.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+xiaohu-core = { workspace = true, features = ["test-support"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

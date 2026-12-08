@@ -337,6 +337,33 @@ fn pace_made_enabled() -> bool {
     })
 }
 
+/// Whether the even-pacing anti-oscillation guard is active (`VICTORY_FG_EVEN_PACE=0` /
+/// `XIAOHU_FG_EVEN_PACE=0` disables; default ON).
+///
+/// Prevents the period-2 alternating short/long frame limit cycle under GPU-bound
+/// frame generation by:
+/// 1. Routing `swap_chain.Present()` through the `pacer` thread with a 2-slot
+///    `Pictures` pool so a VRR/G-SYNC driver wait inside `Present()` never stalls
+///    the title's submit thread into a short/long cycle.
+/// 2. Applying `PaceAnchor` shifts only when `Shown::Generated(0)` completes on
+///    the GPU within half a sub-frame slot (`slot / 2`); when the GPU queue is
+///    saturated, `shift` stays zero so `Shown::Kept` lands mid-frame on the
+///    graphics queue instead of colliding with the next title present.
+/// 3. Bounding the pacer queue to at most one prior batch plus the newest batch
+///    so `record_catch_up()` and back-to-back double `Present()` pairs do not
+///    occur in steady state while latency stays bounded.
+fn even_pace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pace_made(env_var("VICTORY_FG_EVEN_PACE", "XIAOHU_FG_EVEN_PACE").as_deref());
+        tracing::info!(
+            on,
+            "frame generation: even pacing guard (VICTORY_FG_EVEN_PACE=0 / XIAOHU_FG_EVEN_PACE=0 disables)"
+        );
+        on
+    })
+}
+
 /// Optional DLSS-G motion-vector scale/sign multiplier (`VICTORY_DLSSG_MV=x,y`).
 fn dlssg_mv_multiplier() -> [f32; 2] {
     static MULT: OnceLock<[f32; 2]> = OnceLock::new();
@@ -1545,7 +1572,19 @@ enum Shown {
 #[derive(Clone, Copy)]
 struct PaceAnchor {
     fence_value: u64,
+    batch_id: u64,
     base: Instant,
+    interval: Duration,
+    each: u32,
+}
+
+/// One picture queued for [`pacer`] to copy into the swap chain and present.
+struct QueuedPicture {
+    at: Instant,
+    shown: Shown,
+    pictures: Arc<Pictures>,
+    batch_id: u64,
+    batch_base: Instant,
     interval: Duration,
     each: u32,
 }
@@ -1553,21 +1592,55 @@ struct PaceAnchor {
 /// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
 ///
 /// `present()` queues `Shown::Kept` at `interval * each / (each + 1)` after the
-/// title's present, and `pacer()` adds the anchor shift to every waiting entry.
-/// Capping the shift at `interval / (each + 1)` minus a small margin keeps
-/// `Kept` strictly ahead of the next title present across 2x..=6x.
-fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+/// title's present. With `even_pace` on, the fence probe window is half a
+/// sub-frame slot (`slot / 2`, i.e. `interval / 4` at 2x): if `Shown::Generated(0)`
+/// finishes on the GPU inside that window, the remaining deadlines shift by the
+/// actual completion latency; if the GPU is saturated and the fence does not
+/// finish within `slot / 2`, [`smart_anchor_shift`] returns zero so `Shown::Kept`
+/// stays mid-frame instead of saturating at `interval - 1 ms`.
+fn anchor_wait_cap_with(interval: Duration, each: u32, even_pace: bool) -> Duration {
     let slot = interval / (each.max(1) + 1);
-    let margin = Duration::from_millis(1).min(slot / 4);
-    slot.saturating_sub(margin)
+    if even_pace {
+        slot / 2
+    } else {
+        let margin = Duration::from_millis(1).min(slot / 4);
+        slot.saturating_sub(margin)
+    }
 }
 
 /// Computes the bounded pacing shift from CPU queue time (`base`) to GPU fence
-/// completion (`made_at`), capped at [`anchor_wait_cap`]`(interval, each)`.
-fn anchor_shift(base: Instant, made_at: Instant, interval: Duration, each: u32) -> Duration {
+/// completion (`made_at`), capped at [`anchor_wait_cap_with`].
+fn anchor_shift_with(base: Instant, made_at: Instant, interval: Duration, each: u32, even_pace: bool) -> Duration {
     made_at
         .saturating_duration_since(base)
-        .min(anchor_wait_cap(interval, each))
+        .min(anchor_wait_cap_with(interval, each, even_pace))
+}
+
+/// Computes the deadline shift to apply after the anchor fence probe finishes.
+///
+/// In legacy mode (`even_pace == false`), always applies the capped elapsed time
+/// even when the fence timed out. In even-pace mode (`even_pace == true`), only
+/// shifts when `Gen(0)` actually completed within `slot / 2` (light/CPU-bound
+/// GPU); when the GPU queue is saturated (`!fence_done` or `elapsed >= cap`),
+/// returns zero so `Shown::Kept` lands halfway through the next frame's GPU work
+/// instead of piling up behind the entire next frame.
+fn smart_anchor_shift(
+    fence_done: bool,
+    base: Instant,
+    now: Instant,
+    interval: Duration,
+    each: u32,
+    even_pace: bool,
+) -> Duration {
+    if !even_pace {
+        return anchor_shift_with(base, now, interval, each, false);
+    }
+    if !fence_done {
+        return Duration::ZERO;
+    }
+    let elapsed = now.saturating_duration_since(base);
+    let cap = anchor_wait_cap_with(interval, each, true);
+    if elapsed < cap { elapsed } else { Duration::ZERO }
 }
 
 /// Whole-millisecond timeout for the event-driven pacer anchor wait, capped at
@@ -1582,13 +1655,15 @@ fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
     }
 }
 
-/// Shifts all queued deadlines in `waiting` forward by `shift`.
-fn shift_waiting(waiting: &mut VecDeque<(Instant, Shown)>, shift: Duration) {
+/// Shifts queued deadlines belonging to `batch_id` forward by `shift`.
+fn shift_waiting_batch(waiting: &mut VecDeque<QueuedPicture>, batch_id: u64, shift: Duration) {
     if shift.is_zero() {
         return;
     }
-    for (at, _) in waiting.iter_mut() {
-        *at += shift;
+    for item in waiting.iter_mut() {
+        if item.batch_id == batch_id {
+            item.at += shift;
+        }
     }
 }
 
@@ -1596,23 +1671,32 @@ fn shift_waiting(waiting: &mut VecDeque<(Instant, Shown)>, shift: Duration) {
 /// multiple due items, skips superseded intermediate `Shown::Generated(_)`
 /// frames while NEVER skipping `Shown::Kept` (the title's own real frame).
 /// Returns `(chosen, skipped_generated_count)`.
-fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> (Option<Shown>, u64) {
+fn take_due_with<T>(
+    waiting: &mut VecDeque<T>,
+    now: Instant,
+    meta: impl Fn(&T) -> (Instant, Shown),
+) -> (Option<T>, u64) {
     let mut skipped = 0u64;
-    let mut chosen = None;
-    while let Some(&(at, shown)) = waiting.front() {
+    let mut chosen: Option<(T, Shown)> = None;
+    while let Some(front) = waiting.front() {
+        let (at, shown) = meta(front);
         if at > now {
             break;
         }
-        waiting.pop_front();
-        if matches!(chosen, Some(Shown::Generated(_))) {
+        let item = waiting.pop_front().expect("checked front");
+        if matches!(chosen, Some((_, Shown::Generated(_)))) {
             skipped += 1;
         }
-        chosen = Some(shown);
+        chosen = Some((item, shown));
         if shown == Shown::Kept {
             break;
         }
     }
-    (chosen, skipped)
+    (chosen.map(|(item, _)| item), skipped)
+}
+
+fn take_due(waiting: &mut VecDeque<QueuedPicture>, now: Instant) -> (Option<QueuedPicture>, u64) {
+    take_due_with(waiting, now, |q| (q.at, q.shown))
 }
 
 /// Hitch-clamped EWMA filter for the title's frame interval: once warmed up,
@@ -1662,14 +1746,18 @@ struct Presenting {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
-    pictures: Option<Arc<Pictures>>,
+    /// Reusable per-frame picture buffers (1 slot in legacy mode, up to 2 slots
+    /// when `even_pace_enabled()` routes `Present()` through [`pacer`]).
+    pictures_pool: Vec<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    /// The pictures still to show of the title's last frame, with their times.
-    waiting: VecDeque<(Instant, Shown)>,
+    /// The pictures still to show of the title's frames, with their times.
+    waiting: VecDeque<QueuedPicture>,
+    /// Monotonic batch id assigned to each frame queued into `waiting`.
+    next_batch_id: u64,
     /// Optional GPU fence anchor pending for the current batch in `waiting`.
     anchor: Option<PaceAnchor>,
     /// The title's last present, and the median-filtered time between its presents.
@@ -1763,11 +1851,12 @@ impl Presenting {
             fence,
             sent: 0,
             lists: Vec::new(),
-            pictures: None,
+            pictures_pool: Vec::new(),
             feature: None,
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
+            next_batch_id: 1,
             anchor: None,
             last: None,
             interval: Duration::from_micros(33_333),
@@ -1875,12 +1964,11 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
-    /// Records copying one of our pictures into the swap chain's current back
-    /// buffer (with planes and overlay over it) and returns a handle to the
-    /// swap chain so [`present_swap_chain`] can run outside [`PRESENTING`].
+    /// Records copying `shown` from `pictures` into the swap chain's current
+    /// back buffer (with planes and overlay over it) and returns a handle to
+    /// the swap chain so [`present_swap_chain`] can run outside [`PRESENTING`].
     /// Caller MUST hold [`SWAP_PRESENT`] until `Present()` finishes.
-    fn record_show(&mut self, host: &Host, shown: Shown) -> Option<IDXGISwapChain3> {
-        let pictures = self.pictures.clone()?;
+    fn record_show_from(&mut self, host: &Host, pictures: &Arc<Pictures>, shown: Shown) -> Option<IDXGISwapChain3> {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1931,6 +2019,9 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
+        if ran {
+            self.retire(Box::new(pictures.clone()));
+        }
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
@@ -1944,7 +2035,7 @@ impl Presenting {
         self.anchor = None;
         let mut has_kept = false;
         let mut dropped = 0u64;
-        self.waiting.retain(|(_, shown)| match shown {
+        self.waiting.retain(|item| match item.shown {
             Shown::Generated(_) => {
                 DROPPED.fetch_add(1, Relaxed);
                 dropped += 1;
@@ -1965,23 +2056,65 @@ impl Presenting {
         has_kept
     }
 
+    /// In `even_pace` mode, bounds the pacer queue before enqueuing a new title
+    /// frame: keeps at most one prior batch in `waiting` (so one of the 2
+    /// `Pictures` pool slots is always free and latency stays <= 1 title frame).
+    /// Drops any `Generated` frames from batches older than the newest queued
+    /// batch, and returns `true` only if `waiting` still holds >= 2 distinct
+    /// `Pictures` batches (extreme OS stall) so the caller can drain once.
+    fn trim_old_batches_needs_drain(&mut self) -> bool {
+        let Some(newest_batch) = self.waiting.back().map(|w| w.batch_id) else {
+            return false;
+        };
+        let mut dropped = 0u64;
+        self.waiting.retain(|item| {
+            if item.batch_id < newest_batch && matches!(item.shown, Shown::Generated(_)) {
+                DROPPED.fetch_add(1, Relaxed);
+                dropped += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if dropped > 0 {
+            crate::frame::fg_telemetry::record_dropped_gen(
+                crate::frame::current(),
+                dropped,
+                "trim_old_batches",
+            );
+        }
+        let distinct_batches = self
+            .waiting
+            .iter()
+            .fold((0usize, None), |(cnt, last), item| {
+                if last == Some(item.batch_id) {
+                    (cnt, last)
+                } else {
+                    (cnt + 1, Some(item.batch_id))
+                }
+            })
+            .0;
+        distinct_batches >= 2
+    }
+
     /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is recorded for immediate
-    /// presentation outside [`PRESENTING`]. Caller MUST hold [`SWAP_PRESENT`].
+    /// pictures are let go and the latest title picture is recorded for
+    /// immediate presentation outside [`PRESENTING`]. Caller MUST hold
+    /// [`SWAP_PRESENT`].
     fn record_catch_up(&mut self, host: &Host) -> Option<IDXGISwapChain3> {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
-        let mut to_present = None;
+        let mut latest_kept: Option<Arc<Pictures>> = None;
         let mut dropped = 0u64;
-        for (_, shown) in waiting {
-            match shown {
+        for item in waiting {
+            match item.shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                     dropped += 1;
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    to_present = self.record_show(host, Shown::Kept);
+                    latest_kept = Some(item.pictures);
                 }
             }
         }
@@ -1992,7 +2125,7 @@ impl Presenting {
                 "catch_up",
             );
         }
-        to_present
+        latest_kept.and_then(|pics| self.record_show_from(host, &pics, Shown::Kept))
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -2005,14 +2138,51 @@ impl Presenting {
         }
     }
 
+    fn is_pictures_in_waiting(&self, pic: &Arc<Pictures>) -> bool {
+        self.waiting.iter().any(|w| Arc::ptr_eq(&w.pictures, pic))
+    }
+
+    fn has_free_pictures(
+        &self,
+        key: (u32, u32, i32),
+        count: usize,
+        over_for: &[(u64, u32, i32)],
+    ) -> bool {
+        self.pictures_pool.iter().any(|p| {
+            p.made_for == key
+                && p.generated.len() == count
+                && p.over_for == over_for
+                && !self.is_pictures_in_waiting(p)
+        })
+    }
+
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(
+        &mut self,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+        even_pace: bool,
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        // Retire any cached slots whose dimensions/format/overlay layout no longer match.
+        let mut kept_pool = Vec::with_capacity(self.pictures_pool.len());
+        let mut stale = Vec::new();
+        for pic in self.pictures_pool.drain(..) {
+            if pic.made_for == key && pic.generated.len() == count && pic.over_for == over_for {
+                kept_pool.push(pic);
+            } else {
+                stale.push(pic);
+            }
+        }
+        self.pictures_pool = kept_pool;
+        for old in stale {
+            self.retire(Box::new(old));
+        }
+        if let Some(p) = self.pictures_pool.iter().find(|p| !self.is_pictures_in_waiting(p)) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -2040,9 +2210,13 @@ impl Presenting {
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
-            self.retire(Box::new(old));
+        let max_slots = if even_pace { 2 } else { 1 };
+        while self.pictures_pool.len() >= max_slots {
+            if let Some(old) = self.pictures_pool.pop() {
+                self.retire(Box::new(old));
+            }
         }
+        self.pictures_pool.push(made.clone());
         Some(made)
     }
 }
@@ -2516,17 +2690,40 @@ fn switch_on(
     wanted
 }
 
-/// Steps aside for the current frame, drops `PRESENTING`, and waits on
+/// Steps aside for the current frame, drops `PRESENTING`, drains any pending
+/// `Shown::Kept` under `SWAP_PRESENT` -> `PRESENTING`, and waits on
 /// `SWAP_PRESENT` so any in-flight `pacer` `swap_chain.Present()` completes
 /// before the caller presents the title's own frame.
-fn step_aside(mut presenting: MutexGuard<'static, Option<Presenting>>, counter: &AtomicU64) -> bool {
+fn step_aside(
+    mut presenting: MutexGuard<'static, Option<Presenting>>,
+    host: &Host,
+    swap_chain: &IDXGISwapChain3,
+    counter: &AtomicU64,
+) -> bool {
+    let mut need_drain = false;
     if let Some(p) = presenting.as_mut() {
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        need_drain = !p.waiting.is_empty();
     }
     drop(presenting);
     let _swap = held(&SWAP_PRESENT);
+    if need_drain {
+        let late_swap = {
+            let mut g = held(&PRESENTING);
+            g.as_mut().and_then(|p| {
+                if p.swap_chain != *swap_chain {
+                    p.swap_chain = swap_chain.clone();
+                }
+                p.record_catch_up(host)
+            })
+        };
+        if let Some(sc) = late_swap {
+            present_swap_chain(&sc, false);
+        }
+        notify_pacer();
+    }
     false
 }
 
@@ -2584,9 +2781,21 @@ pub(crate) fn present(
         let _swap = held(&SWAP_PRESENT);
         return false;
     }
-    // Drain any stale generated pictures; only acquire `SWAP_PRESENT` here in
-    // the rare late-frame case where `Shown::Kept` was not yet shown by `pacer`.
-    let need_late_kept = presenting.as_mut().is_some_and(Presenting::drop_pending_generated);
+    let even_pace = even_pace_enabled();
+    let need_late_kept = if even_pace {
+        // In even-pace mode, allow up to 1 prior batch to finish on `pacer`
+        // without touching `SWAP_PRESENT`; only drain if `pacer` fell >= 2 full
+        // title frames behind (e.g. an OS drag/stall).
+        presenting
+            .as_mut()
+            .is_some_and(Presenting::trim_old_batches_needs_drain)
+    } else {
+        // Legacy mode: drain any stale generated pictures and catch up `Kept`
+        // before overwriting the single `Pictures` buffer.
+        presenting
+            .as_mut()
+            .is_some_and(Presenting::drop_pending_generated)
+    };
     if need_late_kept {
         drop(presenting);
         let _swap = held(&SWAP_PRESENT);
@@ -2627,9 +2836,11 @@ pub(crate) fn present(
     }
     let inputs = held(&SUBMITTED).take();
     if plain {
-        return step_aside(presenting, &STEPPED_ASIDE);
+        return step_aside(presenting, host, swap_chain, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return step_aside(presenting, &NO_INPUTS) };
+    let Some(inputs) = inputs else {
+        return step_aside(presenting, host, swap_chain, &NO_INPUTS);
+    };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2642,7 +2853,7 @@ pub(crate) fn present(
                  are presented as they are (said once; counted)"
             );
         }
-        return step_aside(presenting, &NO_CAMERA);
+        return step_aside(presenting, host, swap_chain, &NO_CAMERA);
     };
     {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2674,7 +2885,7 @@ pub(crate) fn present(
         },
     };
     if p.refused == Some(wanted) {
-        return step_aside(presenting, failed);
+        return step_aside(presenting, host, swap_chain, failed);
     }
     // Opt-in / <8.5 GiB FG VRAM headroom guard (`VICTORY_FG_VRAM_HEADROOM_MB` > 0):
     // checks DXGI local VRAM before allocating new FG textures / features, and
@@ -2683,10 +2894,7 @@ pub(crate) fn present(
     if headroom_bytes > 0 {
         let needs_feature = p.feature.as_ref().is_none_or(|f| f.made_for != wanted);
         let over_key: Vec<_> = over.iter().map(|plane| describe(&plane.0.texture).1).collect();
-        let needs_pictures = p
-            .pictures
-            .as_ref()
-            .is_none_or(|pic| pic.made_for != picture || pic.generated.len() != each as usize || pic.over_for != over_key);
+        let needs_pictures = !p.has_free_pictures(picture, each as usize, &over_key);
         let sample_now = needs_feature || needs_pictures || p.vram_paused || p.vram_sample_tick == 0;
         p.vram_sample_tick = (p.vram_sample_tick + 1) % VRAM_SAMPLE_INTERVAL;
         if sample_now && let Some([budget, usage, _, _]) = host.video_memory() {
@@ -2712,7 +2920,7 @@ pub(crate) fn present(
                         tracing::warn!("{msg} (said {times} times so far)");
                     }
                 }
-                return step_aside(presenting, &VRAM_GUARDED);
+                return step_aside(presenting, host, swap_chain, &VRAM_GUARDED);
             } else if p.vram_paused {
                 p.vram_paused = false;
                 p.vram_low_streak = 0;
@@ -2724,13 +2932,13 @@ pub(crate) fn present(
             }
         }
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let Some(pictures) = p.pictures_for(size, format, each as usize, over, even_pace) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
             || None,
         );
-        return step_aside(presenting, failed);
+        return step_aside(presenting, host, swap_chain, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
@@ -2738,7 +2946,7 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
-    let swap_chain = p.swap_chain.as_raw();
+    let swap_chain_raw = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
@@ -2826,7 +3034,7 @@ pub(crate) fn present(
                     Of::Fsr(context) => {
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
-                            swap_chain,
+                            swap_chain: swap_chain_raw,
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: &pictures.kept,
@@ -2900,7 +3108,7 @@ pub(crate) fn present(
             format_args!("a list of ours did not run"),
             || None,
         );
-        return step_aside(presenting, failed);
+        return step_aside(presenting, host, swap_chain, failed);
     }
     let eval_ok = feature.is_some() && failure.is_none();
     if !eval_ok {
@@ -2938,28 +3146,105 @@ pub(crate) fn present(
         RESETS.fetch_add(u64::from(reset), Relaxed);
         GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     }
+    // The warning about generated frames larger than the window looks at every generated frame,
+    // in both pacing modes (the even-pace branch below returns early).
+    if eval_ok {
+        crate::host::frames_generated();
+    }
     let interval = p.interval;
+    if even_pace {
+        // Route all swap-chain presents through `pacer` so a VRR/G-SYNC driver
+        // wait inside `swap_chain.Present()` never stalls the title's submit
+        // thread into a short/long period-2 limit cycle.
+        let base = Instant::now();
+        let batch_id = p.next_batch_id;
+        p.next_batch_id = p.next_batch_id.wrapping_add(1).max(1);
+        let step = interval / (each + 1);
+        if eval_ok {
+            p.waiting.push_back(QueuedPicture {
+                at: base,
+                shown: Shown::Generated(0),
+                pictures: pictures.clone(),
+                batch_id,
+                batch_base: base,
+                interval,
+                each,
+            });
+            for k in 1..each {
+                p.waiting.push_back(QueuedPicture {
+                    at: base + step * k,
+                    shown: Shown::Generated(k as usize),
+                    pictures: pictures.clone(),
+                    batch_id,
+                    batch_base: base,
+                    interval,
+                    each,
+                });
+            }
+            p.waiting.push_back(QueuedPicture {
+                at: base + step * each,
+                shown: Shown::Kept,
+                pictures,
+                batch_id,
+                batch_base: base,
+                interval,
+                each,
+            });
+        } else {
+            p.waiting.push_back(QueuedPicture {
+                at: base,
+                shown: Shown::Kept,
+                pictures,
+                batch_id,
+                batch_base: base,
+                interval,
+                each,
+            });
+        }
+        drop(presenting);
+        notify_pacer();
+        return true;
+    }
     drop(presenting);
-    // Record the immediate back-buffer copy under `SWAP_PRESENT` -> `PRESENTING`,
-    // enqueue the remaining paced frames, drop `PRESENTING`, then call `Present()`
-    // holding only `SWAP_PRESENT` so `pacer` and `present` never block each other
-    // on `PRESENTING` across DWM `Present()`.
+    // Legacy mode (`XIAOHU_FG_EVEN_PACE=0`): record the immediate back-buffer
+    // copy under `SWAP_PRESENT` -> `PRESENTING`, enqueue the remaining paced
+    // frames, drop `PRESENTING`, then call `Present()` holding only
+    // `SWAP_PRESENT`.
     let _swap = held(&SWAP_PRESENT);
     let to_present = {
         let mut presenting = held(&PRESENTING);
         presenting.as_mut().and_then(|p| {
             let first = if eval_ok { Shown::Generated(0) } else { Shown::Kept };
-            let sc = p.record_show(host, first);
+            let sc = p.record_show_from(host, &pictures, first);
             if eval_ok {
                 let base = Instant::now();
+                let batch_id = p.next_batch_id;
+                p.next_batch_id = p.next_batch_id.wrapping_add(1).max(1);
                 let step = interval / (each + 1);
                 for k in 1..each {
-                    p.waiting.push_back((base + step * k, Shown::Generated(k as usize)));
+                    p.waiting.push_back(QueuedPicture {
+                        at: base + step * k,
+                        shown: Shown::Generated(k as usize),
+                        pictures: pictures.clone(),
+                        batch_id,
+                        batch_base: base,
+                        interval,
+                        each,
+                    });
                 }
-                p.waiting.push_back((base + step * each, Shown::Kept));
+                p.waiting.push_back(QueuedPicture {
+                    at: base + step * each,
+                    shown: Shown::Kept,
+                    pictures: pictures.clone(),
+                    batch_id,
+                    batch_base: base,
+                    interval,
+                    each,
+                });
                 p.anchor = if sc.is_some() && pace_made_enabled() {
                     Some(PaceAnchor {
                         fence_value: p.sent,
+                        batch_id,
                         base,
                         interval,
                         each,
@@ -2992,7 +3277,7 @@ pub(crate) fn before_resize() {
     let dropped_gen = p
         .waiting
         .iter()
-        .filter(|(_, shown)| matches!(shown, Shown::Generated(_)))
+        .filter(|item| matches!(item.shown, Shown::Generated(_)))
         .count() as u64;
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -3090,6 +3375,7 @@ fn pacer() {
     let timer = HighResTimer::new();
     let fence_ev = FenceEvent::new();
     let ev = wake_event();
+    let even_pace = even_pace_enabled();
     loop {
         let action = {
             let mut presenting = held(&PRESENTING);
@@ -3100,15 +3386,28 @@ fn pacer() {
                 if let Some(p) = presenting.as_mut()
                     && let Some(anchor) = p.anchor
                 {
-                    if p.waiting.is_empty() {
+                    let batch_at_front = p
+                        .waiting
+                        .front()
+                        .is_some_and(|w| w.batch_id == anchor.batch_id);
+                    if !batch_at_front {
                         p.anchor = None;
                     } else {
+                        let now = Instant::now();
+                        let cap_deadline =
+                            anchor.base + anchor_wait_cap_with(anchor.interval, anchor.each, even_pace);
                         // SAFETY: our live D3D12 fence.
                         let done = unsafe { p.fence.GetCompletedValue() } >= anchor.fence_value;
-                        if done {
-                            let shift =
-                                anchor_shift(anchor.base, Instant::now(), anchor.interval, anchor.each);
-                            shift_waiting(&mut p.waiting, shift);
+                        if done || now >= cap_deadline {
+                            let shift = smart_anchor_shift(
+                                done,
+                                anchor.base,
+                                now,
+                                anchor.interval,
+                                anchor.each,
+                                even_pace,
+                            );
+                            shift_waiting_batch(&mut p.waiting, anchor.batch_id, shift);
                             p.anchor = None;
                         } else if !fence_ev.0.is_null() && !ev.is_null() {
                             // Clear wake event under `PRESENTING` before waiting on the
@@ -3122,7 +3421,7 @@ fn pacer() {
                         }
                     }
                 }
-                let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+                let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|w| w.at));
                 match due {
                     None => {
                         presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
@@ -3150,10 +3449,11 @@ fn pacer() {
 
         match action {
             Action::Anchor(fence, anchor) => {
-                // Wait up to `anchor_wait_cap(interval, each)` (from `anchor.base`)
-                // for the first generated frame to finish on the GPU, waking
-                // immediately if a new frame or resize signals `ev`.
-                let cap_deadline = anchor.base + anchor_wait_cap(anchor.interval, anchor.each);
+                // Wait up to `anchor_wait_cap_with(interval, each, even_pace)` (from
+                // `anchor.base`) for the first generated frame to finish on the GPU,
+                // waking immediately if a new frame or resize signals `ev`.
+                let cap_deadline =
+                    anchor.base + anchor_wait_cap_with(anchor.interval, anchor.each, even_pace);
                 let remaining = cap_deadline.saturating_duration_since(Instant::now());
                 let mut woken_by_ev = false;
                 if !remaining.is_zero() {
@@ -3220,13 +3520,21 @@ fn pacer() {
                     }
                 }
                 if !woken_by_ev {
-                    let shift =
-                        anchor_shift(anchor.base, Instant::now(), anchor.interval, anchor.each);
+                    // SAFETY: our live fence.
+                    let fence_done = unsafe { fence.GetCompletedValue() } >= anchor.fence_value;
+                    let shift = smart_anchor_shift(
+                        fence_done,
+                        anchor.base,
+                        Instant::now(),
+                        anchor.interval,
+                        anchor.each,
+                        even_pace,
+                    );
                     let mut presenting = held(&PRESENTING);
                     if let Some(p) = presenting.as_mut()
                         && p.anchor.is_some_and(|a| a.fence_value == anchor.fence_value)
                     {
-                        shift_waiting(&mut p.waiting, shift);
+                        shift_waiting_batch(&mut p.waiting, anchor.batch_id, shift);
                         p.anchor = None;
                     }
                 }
@@ -3275,10 +3583,24 @@ fn pacer() {
                     DROPPED.fetch_add(skipped, Relaxed);
                     skipped_gen = skipped;
                 }
-                if let Some(shown) = chosen {
+                if let Some(item) = chosen {
                     let _zone = xiaohu_tracy::zone!("frame generation: show a waiting picture");
-                    p.record_show(host, shown)
-                        .map(|sc| (sc, matches!(shown, Shown::Generated(_))))
+                    let sc = p.record_show_from(host, &item.pictures, item.shown);
+                    if even_pace
+                        && item.shown == Shown::Generated(0)
+                        && sc.is_some()
+                        && pace_made_enabled()
+                        && p.waiting.front().is_some_and(|w| w.batch_id == item.batch_id)
+                    {
+                        p.anchor = Some(PaceAnchor {
+                            fence_value: p.sent,
+                            batch_id: item.batch_id,
+                            base: item.batch_base,
+                            interval: item.interval,
+                            each: item.each,
+                        });
+                    }
+                    sc.map(|sc| (sc, matches!(item.shown, Shown::Generated(_))))
                 } else {
                     None
                 }
@@ -3599,47 +3921,83 @@ mod tests {
 
     #[test]
     fn pace_anchor_cap_keeps_kept_before_next_present_and_avoids_sub_ms_overshoot() {
-        // Dynamic anchor cap `interval / (each + 1) - margin` keeps `Shown::Kept`
-        // strictly ahead of the next title present across 2x..=6x and 6..60+ FPS.
-        for interval in [
-            Duration::from_millis(4),
-            Duration::from_micros(16_667),
-            Duration::from_micros(33_333),
-            Duration::from_micros(66_667),
-            Duration::from_millis(160),
-        ] {
-            for each in 1..=MOST_GENERATED {
-                let step = interval / (each + 1);
-                let cap = anchor_wait_cap(interval, each);
-                let kept_at = step * each + cap;
-                assert!(
-                    kept_at < interval,
-                    "each={each} interval={interval:?}: kept_at={kept_at:?} must stay < interval"
-                );
-                assert!(cap > Duration::ZERO, "each={each} interval={interval:?}: cap must be positive");
+        // Dynamic anchor cap keeps `Shown::Kept` strictly ahead of the next
+        // title present across 2x..=6x and 6..60+ FPS in both legacy and
+        // even-pace modes.
+        for even_pace in [false, true] {
+            for interval in [
+                Duration::from_millis(4),
+                Duration::from_micros(16_667),
+                Duration::from_micros(33_333),
+                Duration::from_micros(66_667),
+                Duration::from_millis(160),
+            ] {
+                for each in 1..=MOST_GENERATED {
+                    let step = interval / (each + 1);
+                    let cap = anchor_wait_cap_with(interval, each, even_pace);
+                    let kept_at = step * each + cap;
+                    assert!(
+                        kept_at < interval,
+                        "even_pace={even_pace} each={each} interval={interval:?}: kept_at={kept_at:?} must stay < interval"
+                    );
+                    assert!(
+                        cap > Duration::ZERO,
+                        "even_pace={even_pace} each={each} interval={interval:?}: cap must be positive"
+                    );
+                }
             }
         }
-        // Concrete cap checks across 2x, 4x, and 6x.
-        assert_eq!(anchor_wait_cap(Duration::from_millis(66), 1), Duration::from_millis(32));
-        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
-        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
-        assert_eq!(anchor_wait_cap(Duration::from_millis(60), 5), Duration::from_millis(9));
+        // Concrete cap checks across 2x, 4x, and 6x (legacy vs even-pace).
+        assert_eq!(anchor_wait_cap_with(Duration::from_millis(66), 1, false), Duration::from_millis(32));
+        assert_eq!(anchor_wait_cap_with(Duration::from_millis(34), 1, false), Duration::from_millis(16));
+        assert_eq!(anchor_wait_cap_with(Duration::from_millis(64), 3, false), Duration::from_millis(15));
+        assert_eq!(anchor_wait_cap_with(Duration::from_millis(60), 5, false), Duration::from_millis(9));
 
-        // `anchor_shift` bounds GPU completion latency by `anchor_wait_cap(interval, each)`.
+        assert_eq!(anchor_wait_cap_with(Duration::from_millis(66), 1, true), Duration::from_micros(16_500));
+        assert_eq!(anchor_wait_cap_with(Duration::from_millis(34), 1, true), Duration::from_micros(8_500));
+        assert_eq!(anchor_wait_cap_with(Duration::from_millis(64), 3, true), Duration::from_millis(8));
+        assert_eq!(anchor_wait_cap_with(Duration::from_millis(60), 5, true), Duration::from_millis(5));
+
+        // Legacy `anchor_shift_with(..., false)` always bounds elapsed time by the legacy cap.
         let base = Instant::now();
-        let interval = Duration::from_millis(32); // 2x cap = 15 ms; 4x cap = 7 ms
-        assert_eq!(anchor_shift(base, base, interval, 1), Duration::ZERO);
+        let interval = Duration::from_millis(32); // 2x legacy cap = 15 ms, even_pace cap = 8 ms
+        assert_eq!(anchor_shift_with(base, base, interval, 1, false), Duration::ZERO);
         assert_eq!(
-            anchor_shift(base, base + Duration::from_millis(10), interval, 1),
+            anchor_shift_with(base, base + Duration::from_millis(10), interval, 1, false),
             Duration::from_millis(10)
         );
         assert_eq!(
-            anchor_shift(base, base + Duration::from_millis(25), interval, 1),
+            anchor_shift_with(base, base + Duration::from_millis(25), interval, 1, false),
             Duration::from_millis(15)
         );
         assert_eq!(
-            anchor_shift(base, base + Duration::from_millis(25), interval, 3),
+            anchor_shift_with(base, base + Duration::from_millis(25), interval, 3, false),
             Duration::from_millis(7)
+        );
+
+        // `smart_anchor_shift` in even-pace mode:
+        // - Fast GPU completion (< slot/2 = 8 ms): shifts by actual latency (smooths light/CPU-bound frames).
+        assert_eq!(
+            smart_anchor_shift(true, base, base + Duration::from_millis(3), interval, 1, true),
+            Duration::from_millis(3)
+        );
+        // - Saturated GPU (fence still running at cap deadline, or completed >= cap): zero shift so Kept stays mid-frame.
+        assert_eq!(
+            smart_anchor_shift(false, base, base + Duration::from_millis(8), interval, 1, true),
+            Duration::ZERO
+        );
+        assert_eq!(
+            smart_anchor_shift(true, base, base + Duration::from_millis(8), interval, 1, true),
+            Duration::ZERO
+        );
+        assert_eq!(
+            smart_anchor_shift(true, base, base + Duration::from_millis(25), interval, 1, true),
+            Duration::ZERO
+        );
+        // - Legacy mode (`even_pace == false`) preserves old saturation shift even when `!fence_done`.
+        assert_eq!(
+            smart_anchor_shift(false, base, base + Duration::from_millis(25), interval, 1, false),
+            Duration::from_millis(15)
         );
 
         // Sub-ms remainders (< 1 ms) must return `None` so we never force a >= 1 ms wait overshoot.
@@ -3649,14 +4007,6 @@ mod tests {
         assert_eq!(pacer_wait_ms(Duration::from_millis(1)), Some(1));
         assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
         assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
-
-        let mut waiting = VecDeque::from([
-            (base + Duration::from_millis(8), Shown::Generated(1)),
-            (base + Duration::from_millis(16), Shown::Kept),
-        ]);
-        shift_waiting(&mut waiting, Duration::from_millis(4));
-        assert_eq!(waiting[0], (base + Duration::from_millis(12), Shown::Generated(1)));
-        assert_eq!(waiting[1], (base + Duration::from_millis(20), Shown::Kept));
 
         assert!(parse_pace_made(None));
         assert!(parse_pace_made(Some("1")));
@@ -3669,17 +4019,21 @@ mod tests {
     fn take_due_skips_superseded_generated_frames_but_never_skips_kept() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
+        let due = |q: &mut VecDeque<(Instant, Shown)>, now: Instant| {
+            let (chosen, skipped) = take_due_with(q, now, |&(at, shown)| (at, shown));
+            (chosen.map(|(_, shown)| shown), skipped)
+        };
 
         // Nothing due yet.
         let mut q = VecDeque::from([
             (t0 + ms(10), Shown::Generated(1)),
             (t0 + ms(20), Shown::Kept),
         ]);
-        assert_eq!(take_due(&mut q, t0 + ms(5)), (None, 0));
+        assert_eq!(due(&mut q, t0 + ms(5)), (None, 0));
         assert_eq!(q.len(), 2);
 
         // Single generated frame due: returns it with 0 skipped.
-        assert_eq!(take_due(&mut q, t0 + ms(12)), (Some(Shown::Generated(1)), 0));
+        assert_eq!(due(&mut q, t0 + ms(12)), (Some(Shown::Generated(1)), 0));
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].1, Shown::Kept);
 
@@ -3689,7 +4043,7 @@ mod tests {
             (t0 + ms(15), Shown::Generated(2)),
             (t0 + ms(25), Shown::Kept),
         ]);
-        assert_eq!(take_due(&mut q2, t0 + ms(18)), (Some(Shown::Generated(2)), 1));
+        assert_eq!(due(&mut q2, t0 + ms(18)), (Some(Shown::Generated(2)), 1));
         assert_eq!(q2.len(), 1);
         assert_eq!(q2[0].1, Shown::Kept);
 
@@ -3699,7 +4053,7 @@ mod tests {
             (t0 + ms(15), Shown::Generated(2)),
             (t0 + ms(20), Shown::Kept),
         ]);
-        assert_eq!(take_due(&mut q3, t0 + ms(30)), (Some(Shown::Kept), 2));
+        assert_eq!(due(&mut q3, t0 + ms(30)), (Some(Shown::Kept), 2));
         assert!(q3.is_empty());
 
         // Kept followed by another due item: NEVER skips Kept!
@@ -3707,7 +4061,7 @@ mod tests {
             (t0 + ms(10), Shown::Kept),
             (t0 + ms(15), Shown::Generated(1)),
         ]);
-        assert_eq!(take_due(&mut q4, t0 + ms(20)), (Some(Shown::Kept), 0));
+        assert_eq!(due(&mut q4, t0 + ms(20)), (Some(Shown::Kept), 0));
         assert_eq!(q4.len(), 1);
         assert_eq!(q4[0].1, Shown::Generated(1));
     }

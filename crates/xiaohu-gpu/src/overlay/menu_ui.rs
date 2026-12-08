@@ -1,4 +1,4 @@
-//! Xiaohu v3.0 Modern Glass Settings Menu Renderer (`MenuView`).
+//! Xiaohu Modern Glass Settings Menu Renderer (`MenuView`).
 //!
 //! Renders the structured F1/F10 settings overlay into an alpha-blended RGBA
 //! [`Picture`] using proportional Windows GDI typography (`Segoe UI` with
@@ -63,6 +63,9 @@ pub enum RowControl {
         value: String,
         live: bool,
         amber_dot: bool,
+        /// Highlighted tag shown beside the saved value when a restart-only setting differs
+        /// from the value in effect in this run (e.g. `"(restart to apply)"`).
+        pending_tag: Option<String>,
     },
     /// Glowing emerald (ON) or recessed slate (OFF) toggle switch aligned to the control column.
     Toggle {
@@ -70,6 +73,9 @@ pub enum RowControl {
         state_label: String,
         live: bool,
         amber_dot: bool,
+        /// Highlighted tag shown beside the saved value when a restart-only setting differs
+        /// from the value in effect in this run (e.g. `"(restart to apply)"`).
+        pending_tag: Option<String>,
     },
     /// Wide amber-framed action button (`Enter Opens`, `Enter Applies`, `Press Again`, etc.).
     Action {
@@ -88,6 +94,8 @@ pub enum MenuRow {
     Item {
         icon: MenuIcon,
         label: String,
+        /// Steady marker indicating this option only takes effect after a restart.
+        restart_only: bool,
         selected: bool,
         control: RowControl,
     },
@@ -126,6 +134,8 @@ pub struct MenuView {
     pub footer_page: Option<(String, String)>,
     pub footer_apply: (String, String, String),
     pub footer_close: (String, String),
+    /// Optional one-line legend at the page foot (e.g. `"* takes effect after a restart"`).
+    pub restart_legend: Option<String>,
 }
 
 // Logical inner canvas matches the ~1.356 aspect ratio of the target design.
@@ -142,16 +152,18 @@ const TABBAR_Y1: f32 = 98.0;
 const STATUS_Y1_WITH_TABS: f32 = 124.0;
 const SUBBAR_Y1_NO_TABS: f32 = 92.0;
 const BODY_Y1: f32 = 700.0;
-const INFO_Y0: f32 = 708.0;
-const INFO_Y1: f32 = 768.0;
+const INFO_Y0: f32 = 706.0;
+const INFO_Y1: f32 = 764.0;
 const FOOTER_CY: f32 = 797.0;
+const FOOTER_CY_WITH_LEGEND: f32 = 784.0;
+const LEGEND_CY: f32 = 811.0;
 
 // Horizontal columns (relative to panel top-left).
 const SIDEBAR_W: f32 = 182.0;
 const ROW_CARD_X0_SIDEBAR: f32 = 198.0;
 const ROW_ICON_CX_SIDEBAR: f32 = 216.0;
 const ROW_LABEL_X_SIDEBAR: f32 = 234.0;
-const CTRL_X0_SIDEBAR: f32 = 752.0;
+const CTRL_X0_SIDEBAR: f32 = 716.0;
 const ROW_CARD_X0_FULL: f32 = 16.0;
 const ROW_ICON_CX_FULL: f32 = 34.0;
 const ROW_LABEL_X_FULL: f32 = 52.0;
@@ -550,6 +562,7 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
             MenuRow::Item {
                 icon,
                 label,
+                restart_only,
                 selected,
                 control,
             } => {
@@ -595,18 +608,50 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                 } else {
                     [222, 229, 240]
                 };
-                draw_text_centered_y(
-                    &mut c,
-                    px(row_label_x).round() as i32,
-                    rcy,
-                    label,
-                    label_font,
-                    if *selected { Weight::SemiBold } else { Weight::Regular },
-                    0,
-                    traditional_cjk,
-                    label_col,
-                    Some(px(ctrl_x0 - 14.0).round() as i32),
-                );
+                let label_x = px(row_label_x).round() as i32;
+                let label_max_x = px(ctrl_x0 - 14.0).round() as i32;
+                if *restart_only {
+                    let (star_w, _) = font::measure_proportional(" *", label_font, Weight::Bold, 0, traditional_cjk);
+                    let text_max = (label_max_x - star_w as i32).max(label_x + 8);
+                    let drawn_w = draw_text_centered_y(
+                        &mut c,
+                        label_x,
+                        rcy,
+                        label,
+                        label_font,
+                        if *selected { Weight::SemiBold } else { Weight::Regular },
+                        0,
+                        traditional_cjk,
+                        label_col,
+                        Some(text_max),
+                    );
+                    let star_col = if *selected { [255, 212, 92] } else { [244, 188, 66] };
+                    draw_text_centered_y(
+                        &mut c,
+                        label_x + drawn_w,
+                        rcy,
+                        " *",
+                        label_font,
+                        Weight::Bold,
+                        0,
+                        traditional_cjk,
+                        star_col,
+                        Some(label_max_x),
+                    );
+                } else {
+                    draw_text_centered_y(
+                        &mut c,
+                        label_x,
+                        rcy,
+                        label,
+                        label_font,
+                        if *selected { Weight::SemiBold } else { Weight::Regular },
+                        0,
+                        traditional_cjk,
+                        label_col,
+                        Some(label_max_x),
+                    );
+                }
 
                 // Right-hand control widget.
                 let cx0 = px(ctrl_x0);
@@ -619,6 +664,7 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                         value,
                         live,
                         amber_dot,
+                        pending_tag,
                     } => {
                         if *selected {
                             c.round_rect(
@@ -634,8 +680,23 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                             draw_chevron_left(&mut c, cx0 + sc(12.0), rcy, sc(4.2), s, [238, 186, 68, 255]);
                             draw_chevron_right(&mut c, cx1 - sc(12.0), rcy, sc(4.2), s, [238, 186, 68, 255]);
 
+                            let left_limit = cx0 + sc(24.0);
                             let mut right_limit = cx1 - sc(24.0);
-                            if *live {
+                            if let Some(tag) = pending_tag {
+                                let avail = (right_limit - left_limit).max(16.0);
+                                let (vw, _) = font::measure_proportional(value, val_font, Weight::SemiBold, 0, traditional_cjk);
+                                let tag_w = draw_pending_tag_right(
+                                    &mut c,
+                                    tag,
+                                    right_limit,
+                                    rcy,
+                                    avail,
+                                    vw as f32,
+                                    s,
+                                    traditional_cjk,
+                                );
+                                right_limit -= tag_w + sc(6.0);
+                            } else if *live {
                                 let (lw, _) = font::measure_proportional("(Live)", live_font, Weight::Regular, 0, traditional_cjk);
                                 let lx = (right_limit - lw as f32).round() as i32;
                                 draw_text_centered_y(
@@ -656,15 +717,16 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                                 right_limit -= sc(12.0);
                             }
 
-                            let left_limit = cx0 + sc(24.0);
                             let (vw, _) = font::measure_proportional(value, val_font, Weight::SemiBold, 0, traditional_cjk);
-                            let avail_w = (right_limit - left_limit).max(10.0);
-                            let center_x = ((cx0 + cx1) * 0.5 - vw as f32 * 0.5)
-                                .clamp(left_limit, (right_limit - vw as f32).max(left_limit));
-                            let _ = avail_w;
+                            let value_x = if pending_tag.is_some() {
+                                left_limit
+                            } else {
+                                ((cx0 + cx1) * 0.5 - vw as f32 * 0.5)
+                                    .clamp(left_limit, (right_limit - vw as f32).max(left_limit))
+                            };
                             draw_text_centered_y(
                                 &mut c,
-                                center_x.round() as i32,
+                                value_x.round() as i32,
                                 rcy,
                                 value,
                                 val_font,
@@ -687,8 +749,23 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                             );
                             draw_chevron_down(&mut c, cx1 - sc(12.0), rcy, sc(3.8), s, [204, 154, 58, 235]);
 
+                            let left_limit = cx0 + sc(12.0);
                             let mut right_limit = cx1 - sc(24.0);
-                            if *live {
+                            if let Some(tag) = pending_tag {
+                                let avail = (right_limit - left_limit).max(16.0);
+                                let (vw, _) = font::measure_proportional(value, val_font, Weight::Regular, 0, traditional_cjk);
+                                let tag_w = draw_pending_tag_right(
+                                    &mut c,
+                                    tag,
+                                    right_limit,
+                                    rcy,
+                                    avail,
+                                    vw as f32,
+                                    s,
+                                    traditional_cjk,
+                                );
+                                right_limit -= tag_w + sc(6.0);
+                            } else if *live {
                                 let (lw, _) = font::measure_proportional("(Live)", live_font, Weight::Regular, 0, traditional_cjk);
                                 let lx = (right_limit - lw as f32).round() as i32;
                                 draw_text_centered_y(
@@ -711,7 +788,7 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
 
                             draw_text_centered_y(
                                 &mut c,
-                                (cx0 + sc(12.0)).round() as i32,
+                                left_limit.round() as i32,
                                 rcy,
                                 value,
                                 val_font,
@@ -728,6 +805,7 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                         state_label,
                         live,
                         amber_dot,
+                        pending_tag,
                     } => {
                         draw_menu_toggle(&mut c, cx0, rcy, s, *on);
                         let mut tx = (cx0 + sc(44.0)).round() as i32;
@@ -745,7 +823,11 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                             st_col,
                             Some(cx1.round() as i32),
                         );
-                        if *live {
+                        if let Some(tag) = pending_tag {
+                            let tag_x0 = tx as f32 + sc(8.0);
+                            let avail = (cx1 - tag_x0).max(16.0);
+                            draw_pending_tag_left(&mut c, tag, tag_x0, rcy, avail, s, traditional_cjk);
+                        } else if *live {
                             tx += sc(6.0).round() as i32;
                             draw_text_centered_y(
                                 &mut c,
@@ -889,14 +971,306 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
         draw_text_centered_y(&mut c, info_x0, info_cy + sc(9.5), &info_lines[1], info_font, Weight::Regular, 0, traditional_cjk, info_col, info_clip);
     }
 
-    // 8. Bottom Keybind Footer Bar (`cy = 797`, centered horizontally).
-    draw_footer_bar(&mut c, view, ox, py(FOOTER_CY), PANEL_W * s, s, traditional_cjk);
+    // 8. Bottom Keybind Footer Bar + optional one-line restart legend at page foot.
+    if let Some(legend) = &view.restart_legend {
+        draw_footer_bar(&mut c, view, ox, py(FOOTER_CY_WITH_LEGEND), PANEL_W * s, s, traditional_cjk);
+        draw_restart_legend(&mut c, legend, ox, py(LEGEND_CY), PANEL_W * s, s, traditional_cjk);
+    } else {
+        draw_footer_bar(&mut c, view, ox, py(FOOTER_CY), PANEL_W * s, s, traditional_cjk);
+    }
 
     Picture {
         width,
         height,
         pixels,
         alpha_blend: true,
+    }
+}
+
+/// Computes font size and total pill width for a highlighted restart-pending tag.
+fn layout_pending_tag(tag: &str, max_w: f32, s: f32, traditional_cjk: bool) -> (u32, f32, f32) {
+    let pad_x = (6.0 * s).max(3.0);
+    let f_norm = (11.0 * s).round().max(8.0) as u32;
+    let (tw_norm, _) = font::measure_proportional(tag, f_norm, Weight::SemiBold, 0, traditional_cjk);
+    let w_norm = tw_norm as f32 + pad_x * 2.0;
+    if w_norm <= max_w {
+        return (f_norm, w_norm, pad_x);
+    }
+    let f_sm = (9.5 * s).round().max(8.0) as u32;
+    let pad_sm = (4.5 * s).max(2.5);
+    let (tw_sm, _) = font::measure_proportional(tag, f_sm, Weight::SemiBold, 0, traditional_cjk);
+    let w_sm = (tw_sm as f32 + pad_sm * 2.0).min(max_w);
+    (f_sm, w_sm, pad_sm)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pending_tag_pill(
+    c: &mut Canvas<'_>,
+    tag: &str,
+    x0: f32,
+    cy: f32,
+    w: f32,
+    font_px: u32,
+    pad_x: f32,
+    s: f32,
+    traditional_cjk: bool,
+) {
+    let half_h = (8.0 * s).max(5.5);
+    c.round_rect(
+        x0,
+        cy - half_h,
+        x0 + w,
+        cy + half_h,
+        (3.5 * s).max(2.0),
+        [62, 42, 14, 232],
+        (0.95 * s).max(1.0),
+        [236, 178, 58, 240],
+    );
+    let tx = (x0 + pad_x).round() as i32;
+    let max_tx = (x0 + w - pad_x + 1.0).round() as i32;
+    draw_text_centered_y(
+        c,
+        tx,
+        cy,
+        tag,
+        font_px,
+        Weight::SemiBold,
+        0,
+        traditional_cjk,
+        [255, 214, 102],
+        Some(max_tx),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pending_tag_right(
+    c: &mut Canvas<'_>,
+    tag: &str,
+    right_limit: f32,
+    cy: f32,
+    avail: f32,
+    value_w: f32,
+    s: f32,
+    traditional_cjk: bool,
+) -> f32 {
+    let gap = 6.0 * s;
+    let max_tag_w = (avail - value_w - gap).max(avail * 0.48).min(avail * 0.68).max(16.0);
+    let (font_px, pill_w, pad_x) = layout_pending_tag(tag, max_tag_w, s, traditional_cjk);
+    let x0 = (right_limit - pill_w).max(right_limit - avail);
+    draw_pending_tag_pill(c, tag, x0, cy, pill_w, font_px, pad_x, s, traditional_cjk);
+    pill_w
+}
+
+fn draw_pending_tag_left(
+    c: &mut Canvas<'_>,
+    tag: &str,
+    x0: f32,
+    cy: f32,
+    avail: f32,
+    s: f32,
+    traditional_cjk: bool,
+) {
+    let (font_px, pill_w, pad_x) = layout_pending_tag(tag, avail, s, traditional_cjk);
+    draw_pending_tag_pill(c, tag, x0, cy, pill_w, font_px, pad_x, s, traditional_cjk);
+}
+
+fn draw_restart_legend(
+    c: &mut Canvas<'_>,
+    legend: &str,
+    panel_x0: f32,
+    cy: f32,
+    panel_w: f32,
+    s: f32,
+    traditional_cjk: bool,
+) {
+    let f_leg = (11.5 * s).round().max(8.0) as u32;
+    let max_x = (panel_x0 + panel_w - 16.0 * s).round() as i32;
+    let min_x = (panel_x0 + 16.0 * s).round() as i32;
+    if let Some(rest) = legend.strip_prefix('*') {
+        let (sw, _) = font::measure_proportional("*", f_leg, Weight::Bold, 0, traditional_cjk);
+        let (rw, _) = font::measure_proportional(rest, f_leg, Weight::Regular, 0, traditional_cjk);
+        let total_w = (sw + rw) as f32;
+        let x0 = ((panel_x0 + (panel_w - total_w) * 0.5).round() as i32).max(min_x);
+        let adv = draw_text_centered_y(
+            c,
+            x0,
+            cy,
+            "*",
+            f_leg,
+            Weight::Bold,
+            0,
+            traditional_cjk,
+            [248, 194, 68],
+            Some(max_x),
+        );
+        draw_text_centered_y(
+            c,
+            x0 + adv,
+            cy,
+            rest,
+            f_leg,
+            Weight::Regular,
+            0,
+            traditional_cjk,
+            [176, 186, 206],
+            Some(max_x),
+        );
+    } else {
+        let (lw, _) = font::measure_proportional(legend, f_leg, Weight::Regular, 0, traditional_cjk);
+        let x0 = ((panel_x0 + (panel_w - lw as f32) * 0.5).round() as i32).max(min_x);
+        draw_text_centered_y(
+            c,
+            x0,
+            cy,
+            legend,
+            f_leg,
+            Weight::Regular,
+            0,
+            traditional_cjk,
+            [176, 186, 206],
+            Some(max_x),
+        );
+    }
+}
+
+/// Rasterises a short non-interactive on-screen notice banner in Xiaohu's
+/// obsidian + warm-amber pill style (same backdrop as the corner FPS pill,
+/// rendered via zero-cost `CopyTextureRegion`).
+pub(super) fn raster_notice(text: &str, back_w: u32, back_h: u32) -> Picture {
+    let s = menu_scale(back_w, back_h);
+    let traditional_cjk = xiaohu_core::i18n::language() == "zh-TW";
+    let font_px = (14.5 * s).round().max(10.0) as u32;
+    let bar_w = (4.0 * s).round().max(2.0);
+    let pad_left = bar_w + 12.0 * s;
+    let icon_r = 6.2 * s;
+    let icon_gap = 9.0 * s;
+    let pad_right = 16.0 * s;
+    let text_x0 = pad_left + icon_r * 2.0 + icon_gap;
+    let max_panel_w = ((back_w as f32) * 0.78).max(240.0).min(1100.0 * s);
+    let max_text_w = (max_panel_w - text_x0 - pad_right).max(80.0).floor() as u32;
+
+    let lines = wrap_proportional(text, max_text_w, font_px, Weight::Bold, traditional_cjk, 2);
+    fn split_colon(line: &str) -> Option<(&str, &str)> {
+        let (idx, sep_len) = line
+            .find(':')
+            .map(|i| (i, 1))
+            .or_else(|| line.find('：').map(|i| (i, '：'.len_utf8())))?;
+        Some((&line[..idx + sep_len], &line[idx + sep_len..]))
+    }
+    let widest_line = if lines.len() == 1 {
+        if let Some((prefix, rest)) = split_colon(&lines[0]) {
+            let (pw, _) = font::measure_proportional(prefix, font_px, Weight::Bold, 0, traditional_cjk);
+            let (rw, _) = font::measure_proportional(rest, font_px, Weight::SemiBold, 0, traditional_cjk);
+            pw + rw
+        } else {
+            font::measure_proportional(&lines[0], font_px, Weight::SemiBold, 0, traditional_cjk).0
+        }
+    } else {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let w = if i == 0 { Weight::Bold } else { Weight::SemiBold };
+                font::measure_proportional(l, font_px, w, 0, traditional_cjk).0
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let width = ((text_x0 + widest_line as f32 + pad_right + 2.0).ceil() as u32)
+        .clamp(120, back_w.max(120));
+    let line_h = (font_px as f32 * 1.38).ceil();
+    let pad_y = (10.0 * s).round().max(6.0);
+    let height = ((pad_y * 2.0 + line_h * lines.len().max(1) as f32).ceil() as u32)
+        .clamp(28, back_h.max(28));
+
+    let mut pixels = vec![[14u8, 18, 26, 255]; (width * height) as usize];
+    let mut c = Canvas {
+        pixels: &mut pixels,
+        width: width as i32,
+        height: height as i32,
+    };
+    c.draw_pill_backdrop(s);
+
+    let mid_y = height as f32 * 0.5;
+    draw_icon(&mut c, MenuIcon::Restart, pad_left + icon_r, mid_y, icon_r, s, [252, 198, 72, 255]);
+
+    let tx0 = text_x0.round() as i32;
+    let clip_x = (width as f32 - pad_right + 2.0).round() as i32;
+    if lines.len() == 1 {
+        let line = &lines[0];
+        if let Some((prefix, rest)) = split_colon(line) {
+            let adv = draw_text_centered_y(
+                &mut c,
+                tx0,
+                mid_y,
+                prefix,
+                font_px,
+                Weight::Bold,
+                0,
+                traditional_cjk,
+                [255, 204, 78],
+                Some(clip_x),
+            );
+            draw_text_centered_y(
+                &mut c,
+                tx0 + adv,
+                mid_y,
+                rest,
+                font_px,
+                Weight::SemiBold,
+                0,
+                traditional_cjk,
+                [244, 247, 252],
+                Some(clip_x),
+            );
+        } else {
+            draw_text_centered_y(
+                &mut c,
+                tx0,
+                mid_y,
+                line,
+                font_px,
+                Weight::SemiBold,
+                0,
+                traditional_cjk,
+                [255, 208, 92],
+                Some(clip_x),
+            );
+        }
+    } else if lines.len() >= 2 {
+        let y0 = mid_y - line_h * 0.5;
+        let y1 = mid_y + line_h * 0.5;
+        draw_text_centered_y(
+            &mut c,
+            tx0,
+            y0,
+            &lines[0],
+            font_px,
+            Weight::Bold,
+            0,
+            traditional_cjk,
+            [255, 204, 78],
+            Some(clip_x),
+        );
+        draw_text_centered_y(
+            &mut c,
+            tx0,
+            y1,
+            &lines[1],
+            font_px,
+            Weight::SemiBold,
+            0,
+            traditional_cjk,
+            [244, 247, 252],
+            Some(clip_x),
+        );
+    }
+
+    Picture {
+        width,
+        height,
+        pixels,
+        alpha_blend: false,
     }
 }
 
@@ -2402,6 +2776,17 @@ pub fn render_menu_rgba(view: &MenuView, back_w: u32, back_h: u32) -> (u32, u32,
     (pic.width, pic.height, bytes)
 }
 
+/// Public preview helper for tests: rasterises an on-screen notice banner for
+/// `(back_w, back_h)` and returns straight RGBA pixels `(width, height, rgba_bytes)`.
+pub fn render_notice_rgba(text: &str, back_w: u32, back_h: u32) -> (u32, u32, Vec<u8>) {
+    let pic = raster_notice(text, back_w, back_h);
+    let mut bytes = Vec::with_capacity(pic.pixels.len() * 4);
+    for p in pic.pixels {
+        bytes.extend_from_slice(&p);
+    }
+    (pic.width, pic.height, bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2458,35 +2843,52 @@ mod tests {
                 MenuRow::Item {
                     icon: MenuIcon::Eye,
                     label: "Upscaler mode".to_owned(),
+                    restart_only: false,
                     selected: true,
                     control: RowControl::Choice {
                         value: "Balanced".to_owned(),
                         live: true,
                         amber_dot: false,
+                        pending_tag: None,
                     },
                 },
                 MenuRow::Item {
                     icon: MenuIcon::Sun,
                     label: "Ray Tracing (HW DXR)".to_owned(),
+                    restart_only: true,
                     selected: false,
                     control: RowControl::Toggle {
                         on: true,
                         state_label: "On".to_owned(),
                         live: false,
-                        amber_dot: false,
+                        amber_dot: true,
+                        pending_tag: Some("(restart to apply)".to_owned()),
+                    },
+                },
+                MenuRow::Item {
+                    icon: MenuIcon::Monitor,
+                    label: "Resolution".to_owned(),
+                    restart_only: true,
+                    selected: false,
+                    control: RowControl::Choice {
+                        value: "2560x1440".to_owned(),
+                        live: false,
+                        amber_dot: true,
+                        pending_tag: Some("(restart to apply)".to_owned()),
                     },
                 },
             ],
             scroll_top: 0,
             visible_rows: 19,
             total_rows: 31,
-            info_text: "Changes auto-save to victory-settings.txt and settings.ini.".to_owned(),
-            info_amber: false,
+            info_text: "Now: Off. After a restart: On. Hardware-accelerated DXR ray tracing on supported GPUs.".to_owned(),
+            info_amber: true,
             footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
             footer_change: ("L/R".to_owned(), "CHANGE".to_owned()),
             footer_page: Some(("LB / RB".to_owned(), "PAGE".to_owned())),
             footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "APPLY".to_owned()),
             footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
+            restart_legend: Some("* takes effect after a restart".to_owned()),
         };
 
         for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
@@ -2498,6 +2900,45 @@ mod tests {
             let center = pic.pixels[(pic.height as usize / 2) * pic.width as usize + (pic.width as usize / 2)];
             assert!(center[3] > 200);
         }
+    }
+
+    #[test]
+    fn restart_pending_tag_legend_and_notice_fit_smallest_and_largest_scales() {
+        let prev_lang = xiaohu_core::i18n::language();
+        let langs: Vec<&'static str> = xiaohu_core::i18n::languages().map(|(tag, _)| tag).collect();
+
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let s = menu_scale(w, h);
+            let ctrl_avail = (CTRL_X1 - CTRL_X0_SIDEBAR - 48.0) * s;
+            for &tag in &langs {
+                xiaohu_core::i18n::set_language(Some(tag));
+                let trad = tag == "zh-TW";
+                let pending = xiaohu_core::i18n::lookup("menu.restart.tag").unwrap_or("(restart to apply)");
+                let legend = xiaohu_core::i18n::lookup("menu.restart.legend").unwrap_or("* takes effect after a restart");
+                let (_, pill_w, _) = layout_pending_tag(pending, ctrl_avail, s, trad);
+                assert!(
+                    pill_w <= ctrl_avail + 0.5,
+                    "locale {tag} at {w}x{h}: pending tag {pending:?} width {pill_w:.1} > {ctrl_avail:.1}"
+                );
+                let leg_font = (11.5 * s).round().max(8.0) as u32;
+                let (leg_w, _) = font::measure_proportional(legend, leg_font, Weight::Regular, 0, trad);
+                assert!(
+                    (leg_w as f32) <= (PANEL_W - 32.0) * s,
+                    "locale {tag} at {w}x{h}: legend {legend:?} overflows panel width"
+                );
+                let notice = xiaohu_core::i18n::format(
+                    "menu.restart.notice",
+                    &[&"Ray Tracing (HW DXR), Resolution"],
+                );
+                let pic = raster_notice(&notice, w, h);
+                assert!(!pic.alpha_blend);
+                assert!(pic.width <= w && pic.height <= h, "notice {}x{} overflows {}x{}", pic.width, pic.height, w, h);
+            }
+        }
+        // Also verify extreme scale clamps (0.45 and 3.0) never panic or overflow.
+        let tiny = raster_notice("Restart the game to apply: Ray Tracing (HW DXR)", 640, 360);
+        assert!(tiny.width <= 640 && tiny.height <= 360);
+        xiaohu_core::i18n::set_language(Some(prev_lang));
     }
 
     #[test]
