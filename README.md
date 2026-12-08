@@ -1,4 +1,4 @@
-# Xiaohu v3.1.1
+# Xiaohu v3.1.2
 
 **Xiaohu** is an open-source Xbox Series compatibility layer and launcher
 tuned for **NVIDIA RTX** and **AMD Radeon (RDNA 2/3/3.5/4)** GPUs on Windows.
@@ -14,7 +14,7 @@ affiliated with or endorsed by the game's developer or publisher.
 
 ---
 
-## Quick Start (Xiaohu v3.1.1)
+## Quick Start (Xiaohu v3.1.2)
 
 ### 1. Recommended: `Xiaohu-Launcher.cmd` (GUI Launcher)
 

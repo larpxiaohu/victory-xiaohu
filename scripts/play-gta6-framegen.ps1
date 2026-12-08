@@ -239,23 +239,53 @@ if ($driverAdvice -and $env:VICTORY_DRIVER_ADVICE_SHOWN -ne '1' -and (Get-Comman
 }
 
 # 2. Saves backup, verified file by file.
+# Where: XIAOHU_SAVE_BACKUPS (or VICTORY_SAVE_BACKUPS) when set; else a backup folder an earlier version already made (the root of D: or the
+# user's folder); else %LOCALAPPDATA%\victory\save-backups. A folder that cannot be written is passed over (a D:
+# drive whose root the user may not write, a disc drive, a full disk). When no backup can be made the game still
+# starts and says so: a backup that cannot be made must not keep anybody from playing. Only a backup that WAS made
+# and does not match its source stops the start.
 if (-not $NoBackup) {
     $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
     if (Test-Path $src) {
-        $root = if (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
-        $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
-        New-Item -ItemType Directory -Force $root | Out-Null
-        Copy-Item $src $dst -Recurse -Force
-        $files = @(Get-ChildItem $src -Recurse -File)
-        $bad = 0
-        foreach ($f in $files) {
-            $t = Join-Path $dst $f.FullName.Substring($src.Length)
-            try {
-                if (-not (Test-Path $t) -or (Get-FileHash $f.FullName).Hash -ne (Get-FileHash $t).Hash) { $bad++ }
-            } catch { $bad++ }
+        $roots = @()
+        foreach ($named in @($env:XIAOHU_SAVE_BACKUPS, $env:VICTORY_SAVE_BACKUPS)) { if ($named) { $roots += $named } }
+        foreach ($old in @('D:\victory-save-backups', (Join-Path $env:USERPROFILE 'victory-save-backups'))) {
+            if (Test-Path -LiteralPath $old -PathType Container) { $roots += $old }
         }
-        if ($bad) { Write-Host "Save backup check failed ($bad of $($files.Count) files). Not starting."; exit 1 }
-        Write-Host "Saves backed up and checked: $dst ($($files.Count) files)"
+        $roots += (Join-Path $env:LOCALAPPDATA 'victory\save-backups')
+        $root = ''
+        foreach ($c in $roots) {
+            try {
+                New-Item -ItemType Directory -Force -Path $c -ErrorAction Stop | Out-Null
+                $probe = Join-Path $c ('.write-test-' + $PID)
+                [IO.File]::WriteAllText($probe, 'x')
+                Remove-Item -LiteralPath $probe -Force -ErrorAction Stop
+                $root = $c
+                break
+            } catch { }
+        }
+        $copied = $false
+        $dst = ''
+        if ($root) {
+            $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
+            try { Copy-Item $src $dst -Recurse -Force -ErrorAction Stop; $copied = $true }
+            catch { Write-Host "Saves NOT backed up this time ($($_.Exception.Message)). Starting anyway." }
+        } else {
+            Write-Host 'Saves NOT backed up this time: no backup folder could be written. Starting anyway.'
+            Write-Host '  (To choose a folder: set XIAOHU_SAVE_BACKUPS=<folder> before starting.)'
+        }
+        if ($copied) {
+            $files = @(Get-ChildItem $src -Recurse -File)
+            $bad = 0
+            foreach ($f in $files) {
+                $t = Join-Path $dst $f.FullName.Substring($src.Length)
+                try {
+                    if (-not (Test-Path $t) -or (Get-FileHash $f.FullName).Hash -ne (Get-FileHash $t).Hash) { $bad++ }
+                } catch { $bad++ }
+            }
+            if ($bad) { Write-Host "Save backup check failed ($bad of $($files.Count) files). Not starting."; exit 1 }
+            Write-Host "Saves backed up and checked: $dst ($($files.Count) files)"
+        }
     }
 }
 
