@@ -390,6 +390,8 @@ function Read-RunLog([string]$Path) {
         # Hitches & CPU saturation
         WorldHitches = (New-Object Collections.Generic.List[object]); AllHitches = (New-Object Collections.Generic.List[object])
         MinIdleCores = $null; TotalCores = 0.0; MaxBgSteal = 0.0; LowIdleSecs = 0; CpuSecs = 0
+        # Console-instruction emulation (xiaohu_loader::console_insn)
+        CpuLacks = ''; InsnPeakRate = 0; InsnPeakLine = ''; InsnHighSecs = 0
         # FrameGen, Upscaler & Reflex
         UpscalerNote = ''; FgRequested = ''; FgChosen = ''; FgReason = ''; FgStatusLast = ''; FgFallback1x = (New-Object Collections.Generic.List[string])
         ReflexActive = $null; ReflexBoost = $false; PclActive = $null; ReflexCode = ''; FgDropsCount = 0; FgDropsTotal = 0; FgUntaggedTotal = 0
@@ -518,6 +520,21 @@ function Read-RunLog([string]$Path) {
         $level = $m.Groups[2].Value; $target = $m.Groups[3].Value; $msg = $m.Groups[4].Value
         $nt = $target -replace '^(?:xiaohu|xiaohu)(_gpu|_hle)?(?=$|::)', 'victory$1'
         if ($level -eq 'INFO') { $r.InfoLines++ } elseif ($level -eq 'WARN') { $r.WarnLines++ }
+        if ($target -eq 'xiaohu_loader::console_insn' -or $target -eq 'victory_loader::console_insn') {
+            if ($msg -match '^this processor lacks:\s*([a-z0-9, ]+)$') {
+                $r.CpuLacks = $Matches[1].Trim()
+                continue
+            }
+            if ($msg -match '^emulated instructions:\s*(\d+)\s+a second(?:\s*\(([a-z0-9, ]+)\))?$') {
+                $rate = [int]$Matches[1]
+                $r.InsnHighSecs++
+                if ($rate -gt $r.InsnPeakRate) {
+                    $r.InsnPeakRate = $rate
+                    $r.InsnPeakLine = if ($Matches[2]) { "emulated instructions: $rate a second ($($Matches[2].Trim()))" } else { "emulated instructions: $rate a second" }
+                }
+                continue
+            }
+        }
         if ($msg.IndexOf('textures picked by index: the card has no room for more') -ge 0) { $r.TextureNoRoom++ }
         if ($details) {
             if ($nt -eq 'victory_gpu::host') {
@@ -1710,6 +1727,14 @@ function Get-ReportLines([string]$LogPath, [string]$Game) {
         }
     } catch { }
     try {
+        if ($run.InsnPeakRate -gt 0) {
+            $lacksTail = if ($run.CpuLacks) { "; this processor lacks: $($run.CpuLacks)" } else { '' }
+            & $say "Emulated:  $($run.InsnPeakLine)$lacksTail"
+        } elseif ($run.CpuLacks) {
+            & $say "Emulated:  this processor lacks: $($run.CpuLacks)"
+        }
+    } catch { }
+    try {
         $fgParts = @()
         if ($run.UpscalerNote) { $fgParts += "upscaler=$($run.UpscalerNote)" }
         if ($run.FgChosen) {
@@ -2436,6 +2461,8 @@ function Invoke-SelfTest {
         $v3Rows = @(
             "# console=series-x build=release switches: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality XIAOHU_CARD_TIMES=1 VICTORY_MENU_ARGS=play '$fakeGame\game_scarlett_master.exe' --res '1440'",
             "$(& $st 1)  INFO xiaohu_gpu::host: host device: D3D12 device made",
+            "$(& $st 1)  INFO xiaohu_loader::console_insn: this processor lacks: clwb, clzero, monitorx, mwaitx, rdpru, sse4a",
+            "$(& $st 12)  INFO xiaohu_loader::console_insn: emulated instructions: 14200 a second (clwb 14000, clzero 200)",
             "$(& $st 1)  INFO xiaohu_gpu::host: supported=true way=`"GPU_UPLOAD`" card memory the CPU maps",
             "$(& $st 2)  INFO xiaohu_gpu::pipeline::blobs: folder=blobs-abcdef0123456789 build=1 interface_key=2 cache_uuid=3 pipeline blobs: this host's entries (vkd3d-proton's build, its shader interface key and the driver's cache UUID)",
             "$(& $st 2)  INFO xiaohu_gpu::pipeline::make: listed=1500 queued=1480 quad_mask_variants=12 without_a_stored_shader=0 ms=420 pipelines: those of the title's creations in earlier runs are queued",
@@ -2467,6 +2494,7 @@ function Invoke-SelfTest {
             'median 17.1 ms, p95 19.5, p99 22.8',
             'Slow:      longest 41 ms; frame-to-frame step p95 2.1 ms, max 9.4 ms',
             'FrameWait: card gfx 8.4 ms / cmp 1.3 ms; title Sleep 4.25 ms/frame (9 places, top +0x1234 Sleep(0) 2.500 ms); layer: exec 1.15 ms, present 0.85 ms, event sleep 3.40 ms, fence max 7.6 ms',
+            'Emulated:  emulated instructions: 14200 a second (clwb 14000, clzero 200); this processor lacks: clwb, clzero, monitorx, mwaitx, rdpru, sse4a',
             'upscaler=DLSS Quality preset K 1706x960->2560x1440',
             'MVFG 2x',
             'Reflex=on+boost',

@@ -17,7 +17,8 @@
 #![cfg(windows)]
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
 
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_CONTINUE_EXECUTION};
 use windows_sys::Win32::System::Memory::{
@@ -47,6 +48,401 @@ const DEC_FLAGS_MASK: u32 = 0x08D4;
 static EMULATED_COUNT: AtomicU64 = AtomicU64::new(0);
 static VIRTUAL_QUERY_COUNT: AtomicU64 = AtomicU64::new(0);
 static ZEROED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Console-instruction categories counted lock-free inside the VEH.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum InsnKind {
+    ClwbLoop = 0,
+    Clwb = 1,
+    ClzeroLoop = 2,
+    Clzero = 3,
+    Monitorx = 4,
+    Mwaitx = 5,
+    Rdpru = 6,
+    Rdpid = 7,
+    Sse4a = 8,
+}
+
+const INSN_KIND_COUNT: usize = 9;
+const TRACE_NAMES: [&str; INSN_KIND_COUNT] = [
+    "clwb_loop",
+    "clwb",
+    "clzero_loop",
+    "clzero",
+    "monitorx",
+    "mwaitx",
+    "rdpru",
+    "rdpid",
+    "sse4a",
+];
+
+static KIND_COUNTS: [AtomicU64; INSN_KIND_COUNT] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Lock-free open-addressed table of faulting RIPs (populated only when
+/// `XIAOHU_INSN_TRACE=1` so the VEH never allocates or blocks).
+const RVA_SLOTS: usize = 64;
+
+struct RvaSlot {
+    addr: AtomicUsize,
+    count: AtomicU64,
+}
+
+impl RvaSlot {
+    const fn empty() -> Self {
+        Self {
+            addr: AtomicUsize::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+}
+
+static RVA_TABLE: [RvaSlot; RVA_SLOTS] = [const { RvaSlot::empty() }; RVA_SLOTS];
+
+/// `XIAOHU_INSN_TRACE=1`: once a second, log per-instruction exception counts
+/// and the top 5 faulting title RVAs.
+fn insn_trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("XIAOHU_INSN_TRACE").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_INSN_TRACE").is_some_and(|v| v == "1")
+    })
+}
+
+/// Rate threshold (exceptions per second) above which the ordinary log always
+/// emits `"emulated instructions: N a second (...)"`.
+const HIGH_EMULATION_RATE: u64 = 1_000;
+
+fn record_rva(rip: usize) {
+    if rip == 0 {
+        return;
+    }
+    let start = ((rip >> 4) ^ (rip >> 12)) & (RVA_SLOTS - 1);
+    for step in 0..RVA_SLOTS {
+        let slot = &RVA_TABLE[(start + step) & (RVA_SLOTS - 1)];
+        let cur = slot.addr.load(Relaxed);
+        if cur == rip {
+            slot.count.fetch_add(1, Relaxed);
+            return;
+        }
+        if cur == 0 {
+            match slot.addr.compare_exchange(0, rip, AcqRel, Relaxed) {
+                Ok(_) => {
+                    slot.count.fetch_add(1, Relaxed);
+                    return;
+                }
+                Err(existing) if existing == rip => {
+                    slot.count.fetch_add(1, Relaxed);
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+pub(crate) fn record_emulated(kind: InsnKind, rip: usize) {
+    EMULATED_COUNT.fetch_add(1, Relaxed);
+    KIND_COUNTS[kind as usize].fetch_add(1, Relaxed);
+    if insn_trace_enabled() {
+        record_rva(rip);
+    }
+}
+
+/// Records an SSE4a (`extrq`/`insertq`) instruction emulated by `crash.rs`.
+pub(crate) fn record_sse4a(rip: usize) {
+    record_emulated(InsnKind::Sse4a, rip);
+}
+
+/// Console Zen 2 instruction features queried from CPUID on the host CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostCpuFeatures {
+    pub clwb: bool,
+    pub clflushopt: bool,
+    pub clzero: bool,
+    pub monitorx: bool,
+    pub rdpru: bool,
+    pub rdpid: bool,
+    pub sse4a: bool,
+}
+
+impl HostCpuFeatures {
+    /// Names of console instructions this host CPU lacks (comma-free tokens so
+    /// logs and `scripts\report.ps1` stay unambiguous).
+    pub fn missing_names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.clwb {
+            out.push("clwb");
+        }
+        if !self.clzero {
+            out.push("clzero");
+        }
+        if !self.monitorx {
+            out.push("monitorx");
+            out.push("mwaitx");
+        }
+        if !self.rdpru {
+            out.push("rdpru");
+        }
+        if !self.rdpid {
+            out.push("rdpid");
+        }
+        if !self.sse4a {
+            out.push("sse4a");
+        }
+        out
+    }
+}
+
+/// Queries the host processor's console-instruction feature bits once via CPUID.
+pub fn host_features() -> HostCpuFeatures {
+    static FEATURES: OnceLock<HostCpuFeatures> = OnceLock::new();
+    *FEATURES.get_or_init(query_host_features)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn query_host_features() -> HostCpuFeatures {
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    let mut f = HostCpuFeatures {
+        clwb: false,
+        clflushopt: false,
+        clzero: false,
+        monitorx: false,
+        rdpru: false,
+        rdpid: false,
+        sse4a: false,
+    };
+    let max_std = __cpuid(0).eax;
+    if max_std >= 7 {
+        let leaf7 = __cpuid_count(7, 0);
+        f.clflushopt = (leaf7.ebx & (1 << 23)) != 0;
+        f.clwb = (leaf7.ebx & (1 << 24)) != 0;
+        f.rdpid = (leaf7.ecx & (1 << 22)) != 0;
+    }
+    let max_ext = __cpuid(0x8000_0000).eax;
+    if max_ext >= 0x8000_0001 {
+        let ext1 = __cpuid(0x8000_0001);
+        f.sse4a = (ext1.ecx & (1 << 6)) != 0;
+        f.monitorx = (ext1.ecx & (1 << 29)) != 0;
+    }
+    if max_ext >= 0x8000_0008 {
+        let ext8 = __cpuid(0x8000_0008);
+        f.clzero = (ext8.ebx & (1 << 0)) != 0;
+        f.rdpru = (ext8.ebx & (1 << 4)) != 0;
+    }
+    f
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn query_host_features() -> HostCpuFeatures {
+    HostCpuFeatures {
+        clwb: false,
+        clflushopt: false,
+        clzero: false,
+        monitorx: false,
+        rdpru: false,
+        rdpid: false,
+        sse4a: false,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cpu_brand_string() -> String {
+    use std::arch::x86_64::__cpuid;
+    let max_ext = __cpuid(0x8000_0000).eax;
+    if max_ext < 0x8000_0004 {
+        return "unknown".to_owned();
+    }
+    let mut bytes = [0u8; 48];
+    for (idx, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+        let r = __cpuid(leaf);
+        let base = idx * 16;
+        bytes[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
+        bytes[base + 4..base + 8].copy_from_slice(&r.ebx.to_le_bytes());
+        bytes[base + 8..base + 12].copy_from_slice(&r.ecx.to_le_bytes());
+        bytes[base + 12..base + 16].copy_from_slice(&r.edx.to_le_bytes());
+    }
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_brand_string() -> String {
+    "unknown".to_owned()
+}
+
+/// Logs the host processor's console-instruction features once at startup so
+/// reports from slower CPUs name missing features immediately.
+pub(crate) fn log_startup_features() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let f = host_features();
+        let brand = cpu_brand_string();
+        tracing::info!(
+            target: "xiaohu_loader::console_insn",
+            "processor: {brand} (clwb={}, clflushopt={}, clzero={}, monitorx={}, rdpru={}, rdpid={}, sse4a={})",
+            f.clwb,
+            f.clflushopt,
+            f.clzero,
+            f.monitorx,
+            f.rdpru,
+            f.rdpid,
+            f.sse4a
+        );
+        let missing = f.missing_names();
+        if !missing.is_empty() {
+            tracing::info!(
+                target: "xiaohu_loader::console_insn",
+                "this processor lacks: {}",
+                missing.join(", ")
+            );
+        }
+    });
+}
+
+/// Formats the ordinary-log summary line emitted whenever emulated exceptions
+/// exceed `HIGH_EMULATION_RATE` per second.
+pub(crate) fn format_emulated_rate(total_per_sec: u64, per_sec: &[u64; INSN_KIND_COUNT]) -> String {
+    let mut grouped = [
+        ("clwb", per_sec[InsnKind::Clwb as usize] + per_sec[InsnKind::ClwbLoop as usize]),
+        ("clzero", per_sec[InsnKind::Clzero as usize] + per_sec[InsnKind::ClzeroLoop as usize]),
+        ("monitorx", per_sec[InsnKind::Monitorx as usize]),
+        ("mwaitx", per_sec[InsnKind::Mwaitx as usize]),
+        ("rdpru", per_sec[InsnKind::Rdpru as usize]),
+        ("rdpid", per_sec[InsnKind::Rdpid as usize]),
+        ("sse4a", per_sec[InsnKind::Sse4a as usize]),
+    ];
+    grouped.sort_by(|a, b| b.1.cmp(&a.1));
+    let parts: Vec<String> = grouped
+        .iter()
+        .filter(|&&(_, n)| n > 0)
+        .map(|&(name, n)| format!("{name} {n}"))
+        .collect();
+    if parts.is_empty() {
+        format!("emulated instructions: {total_per_sec} a second")
+    } else {
+        format!("emulated instructions: {total_per_sec} a second ({})", parts.join(", "))
+    }
+}
+
+/// Formats the once-a-second `XIAOHU_INSN_TRACE=1` line with per-kind counts
+/// and top 5 faulting title RVAs.
+fn format_trace_line(
+    total: u64,
+    elapsed_s: f64,
+    deltas: &[u64; INSN_KIND_COUNT],
+    top_rvas: &[(String, u64)],
+) -> String {
+    let mut kinds: Vec<(&str, u64)> = TRACE_NAMES
+        .iter()
+        .copied()
+        .zip(deltas.iter().copied())
+        .filter(|&(_, n)| n > 0)
+        .collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1));
+    let k_str: Vec<String> = kinds.into_iter().map(|(k, n)| format!("{k} {n}")).collect();
+    let r_str: Vec<String> = top_rvas
+        .iter()
+        .map(|(loc, n)| format!("{loc}={n}"))
+        .collect();
+    format!(
+        "insn trace: {total} in {elapsed_s:.2}s ({}); top RVAs: {}",
+        k_str.join(", "),
+        if r_str.is_empty() {
+            "none".to_owned()
+        } else {
+            r_str.join(", ")
+        }
+    )
+}
+
+/// Starts the low-overhead 1-second emulation monitor thread once. When zero
+/// exceptions occur it only reads 9 atomics per second.
+pub(crate) fn start_stats_thread() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("xiaohu-insn-stat".to_owned())
+            .spawn(|| {
+                let mut prev = [0u64; INSN_KIND_COUNT];
+                let mut prev_rvas = [0u64; RVA_SLOTS];
+                let mut last_tick = std::time::Instant::now();
+                let mut last_high_log: Option<std::time::Instant> = None;
+                let trace = insn_trace_enabled();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let now = std::time::Instant::now();
+                    let elapsed_s = now.duration_since(last_tick).as_secs_f64().max(0.001);
+                    last_tick = now;
+
+                    let mut deltas = [0u64; INSN_KIND_COUNT];
+                    let mut total = 0u64;
+                    for i in 0..INSN_KIND_COUNT {
+                        let cur = KIND_COUNTS[i].load(Relaxed);
+                        let d = cur.saturating_sub(prev[i]);
+                        prev[i] = cur;
+                        deltas[i] = d;
+                        total += d;
+                    }
+                    if total == 0 {
+                        continue;
+                    }
+                    let rate = (total as f64 / elapsed_s).round() as u64;
+                    if trace {
+                        let mut rva_hits: Vec<(usize, u64)> = Vec::new();
+                        for i in 0..RVA_SLOTS {
+                            let addr = RVA_TABLE[i].addr.load(Relaxed);
+                            if addr == 0 {
+                                continue;
+                            }
+                            let cur = RVA_TABLE[i].count.load(Relaxed);
+                            let d = cur.saturating_sub(prev_rvas[i]);
+                            prev_rvas[i] = cur;
+                            if d > 0 {
+                                rva_hits.push((addr, d));
+                            }
+                        }
+                        rva_hits.sort_by(|a, b| b.1.cmp(&a.1));
+                        rva_hits.truncate(5);
+                        let top: Vec<(String, u64)> = rva_hits
+                            .into_iter()
+                            .map(|(a, n)| (crate::crash::locate(a), n))
+                            .collect();
+                        tracing::info!(
+                            target: "xiaohu_loader::console_insn",
+                            "{}",
+                            format_trace_line(total, elapsed_s, &deltas, &top)
+                        );
+                    }
+                    if rate >= HIGH_EMULATION_RATE
+                        && last_high_log
+                            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(5))
+                    {
+                        let mut per_sec = [0u64; INSN_KIND_COUNT];
+                        for i in 0..INSN_KIND_COUNT {
+                            per_sec[i] = (deltas[i] as f64 / elapsed_s).round() as u64;
+                        }
+                        tracing::info!(
+                            target: "xiaohu_loader::console_insn",
+                            "{}",
+                            format_emulated_rate(rate, &per_sec)
+                        );
+                        last_high_log = Some(now);
+                    }
+                }
+            });
+    });
+}
 
 /// Total console-only instructions/loops emulated since startup.
 #[allow(dead_code)]
@@ -441,8 +837,9 @@ fn try_step_clzero_loop(ctx: &mut CONTEXT, lp: ClzeroLoop) -> bool {
                 ctx.EFlags = (ctx.EFlags & !mask) | (flags & mask);
             }
         }
+        let rip = ctx.Rip as usize;
         ctx.Rip += lp.len as u64;
-        EMULATED_COUNT.fetch_add(1, Relaxed);
+        record_emulated(InsnKind::ClzeroLoop, rip);
         ZEROED_BYTES.fetch_add(bytes as u64, Relaxed);
         return true;
     }
@@ -462,8 +859,309 @@ fn try_step_clzero_loop(ctx: &mut CONTEXT, lp: ClzeroLoop) -> bool {
     if let ClzeroLoopKind::Counted { count_reg, .. } = lp.kind {
         *gpr_mut(ctx, count_reg) -= chunk;
     }
-    EMULATED_COUNT.fetch_add(1, Relaxed);
+    record_emulated(InsnKind::ClzeroLoop, ctx.Rip as usize);
     ZEROED_BYTES.fetch_add(bytes as u64, Relaxed);
+    true
+}
+
+/// Decoded `clwb m8` instruction (`66 [REX] 0F AE /6`, memory operand).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClwbInsn {
+    /// Total instruction length in bytes (`4..=15`).
+    pub len: usize,
+    /// Byte offset of the `0F AE` (or test stand-in) two-byte opcode.
+    pub opcode_offset: usize,
+    /// ModRM byte.
+    pub modrm: u8,
+    /// REX prefix byte (`0` when absent).
+    pub rex: u8,
+    /// True if a `0x67` address-size override prefix was present.
+    pub has_67: bool,
+    /// True if a segment-override prefix was present.
+    pub has_seg: bool,
+    /// Optional SIB byte (present when `(modrm & 7) == 4`).
+    pub sib: Option<u8>,
+}
+
+/// Test switch (`XIAOHU_TEST_NO_CLWB`, off by default, never set by the
+/// launcher) for reproducing and verifying missing-CLWB behavior on hosts
+/// whose CPU supports `CLWB`:
+/// - `1` / `loop`: replace each `clwb` in-memory with a same-length `#UD`
+///   stand-in (`66 [REX] 0F 0B <modrm>...`) and handle it through the fixed
+///   batched-loop VEH path.
+/// - `single`: same `#UD` stand-in, but skip loop batching to reproduce the
+///   released single-instruction handler order.
+/// - `patch`: force ahead-of-time NOP patching even when CPUID reports `CLWB=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestNoClwbMode {
+    Off,
+    BatchedLoop,
+    ReleasedSingle,
+    AheadOfTimePatch,
+}
+
+impl TestNoClwbMode {
+    pub(crate) fn uses_standin(self) -> bool {
+        matches!(self, Self::BatchedLoop | Self::ReleasedSingle)
+    }
+
+    pub(crate) fn from_str(val: &str) -> Self {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "1" | "loop" | "true" | "on" => Self::BatchedLoop,
+            "single" | "released" | "legacy" => Self::ReleasedSingle,
+            "patch" | "nop" => Self::AheadOfTimePatch,
+            _ => Self::Off,
+        }
+    }
+}
+
+pub(crate) fn test_no_clwb_mode() -> TestNoClwbMode {
+    static MODE: OnceLock<TestNoClwbMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("XIAOHU_TEST_NO_CLWB")
+            .ok()
+            .map_or(TestNoClwbMode::Off, |v| TestNoClwbMode::from_str(&v))
+    })
+}
+
+/// Decodes a `clwb m8` instruction at `code[0]`, returning its length and
+/// fields or `None` for any other encoding (including `clflushopt` `/7` or
+/// register-operand ModRM `mod == 3`).
+pub(crate) fn decode_clwb(code: &[u8]) -> Option<ClwbInsn> {
+    decode_clwb_with_standin(code, false)
+}
+
+/// Same as [`decode_clwb`], optionally also recognizing the test-only
+/// `66 [REX] 0F 0B /6` (`UD2`) stand-in substituted by `XIAOHU_TEST_NO_CLWB`.
+pub(crate) fn decode_clwb_with_standin(code: &[u8], allow_standin: bool) -> Option<ClwbInsn> {
+    let limit = code.len().min(15);
+    let mut i = 0usize;
+    let mut has_66 = false;
+    let mut has_67 = false;
+    let mut has_seg = false;
+    let mut rex = 0u8;
+    while i < limit {
+        match code[i] {
+            0x66 => {
+                has_66 = true;
+                i += 1;
+            }
+            0x67 => {
+                has_67 = true;
+                i += 1;
+            }
+            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => {
+                has_seg = true;
+                i += 1;
+            }
+            0xF2 | 0xF3 => return None,
+            b @ 0x40..=0x4F => {
+                rex = b;
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let op_matches = i + 3 <= limit
+        && code[i] == 0x0F
+        && (code[i + 1] == 0xAE || (allow_standin && code[i + 1] == 0x0B));
+    if !has_66 || !op_matches {
+        return None;
+    }
+    let modrm = code[i + 2];
+    let mod_bits = modrm >> 6;
+    let reg = (modrm >> 3) & 7;
+    if mod_bits == 3 || reg != 6 {
+        return None;
+    }
+    let rm = modrm & 7;
+    let mut len = i + 3;
+    let sib = if rm == 4 {
+        let s = *code.get(len)?;
+        len += 1;
+        Some(s)
+    } else {
+        None
+    };
+    len += match mod_bits {
+        0 if rm == 5 => 4,
+        0 if sib.is_some_and(|s| (s & 7) == 5) => 4,
+        1 => 1,
+        2 => 4,
+        _ => 0,
+    };
+    if len > limit {
+        return None;
+    }
+    Some(ClwbInsn {
+        len,
+        opcode_offset: i,
+        modrm,
+        rex,
+        has_67,
+        has_seg,
+        sib,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClwbLoop {
+    base: u8,
+    limit: u8,
+    kind: CmpKind,
+    /// True when the compare is `cmp limit, base` instead of `cmp base, limit`.
+    reversed_cmp: bool,
+    /// Total byte length from `clwb` through the end of the backward `jcc`.
+    len: usize,
+}
+
+/// Attempts to decode a tight `clwb` write-back loop starting at `code[0]`:
+///
+/// ```text
+/// top: clwb [base]
+///      add  base, 0x40
+///      cmp  base, limit   ; or `cmp limit, base` (`0x39` / `0x3B`)
+///      jcc  top           ; `jb`/`jbe`/`jne` (or `ja`/`jae`/`jne` when reversed)
+/// ```
+fn match_clwb_loop(code: &[u8], insn: ClwbInsn) -> Option<ClwbLoop> {
+    if insn.has_67 || insn.has_seg {
+        return None;
+    }
+    let expected_opcode_off = if insn.rex == 0 { 1 } else { 2 };
+    if insn.opcode_offset != expected_opcode_off {
+        return None;
+    }
+    let mod_bits = insn.modrm >> 6;
+    let rm = insn.modrm & 7;
+    let base = match (mod_bits, rm) {
+        // Simple `[base]` for rax..rdi (except rsp/rbp) and r8..r15 (except r12/r13).
+        (0, r) if r != 4 && r != 5 => r | ((insn.rex & 1) << 3),
+        // `[r12]` with SIB `0x24` (no index, scale 1); never match `[rsp]`.
+        (0, 4) if insn.sib == Some(0x24) && (insn.rex & 1) == 1 => 12,
+        // `[rbp + 0]` or `[r13 + 0]`.
+        (1, 5) if code.get(insn.opcode_offset + 3) == Some(&0) => 5 | ((insn.rex & 1) << 3),
+        _ => return None,
+    };
+
+    // Must be immediately followed by `add base, 0x40` (`48|49 83 C0|base 40`).
+    let after_add = insn.len + 4;
+    let expected_add = [0x48 | (base >> 3), 0x83, 0xC0 | (base & 7), 0x40];
+    if code.get(insn.len..after_add)? != expected_add {
+        return None;
+    }
+
+    // `cmp base, limit` or `cmp limit, base` (`REX.W 39|3B /r`) + `jcc rel8`.
+    let &[cmp_rex, cmp_op, cmp_modrm, jcc, rel8] = code.get(after_add..after_add + 5)? else {
+        return None;
+    };
+    if (cmp_rex & 0xFA) != 0x48 || !matches!(cmp_op, 0x39 | 0x3B) || (cmp_modrm >> 6) != 3 {
+        return None;
+    }
+    let loop_len = after_add + 5;
+    if i32::from(rel8 as i8) != -(loop_len as i32) {
+        return None;
+    }
+    let reg_field = ((cmp_modrm >> 3) & 7) | (((cmp_rex >> 2) & 1) << 3);
+    let rm_field = (cmp_modrm & 7) | ((cmp_rex & 1) << 3);
+    // `0x39` computes `r/m - reg`; `0x3B` computes `reg - r/m`.
+    let (lhs, rhs) = if cmp_op == 0x39 {
+        (rm_field, reg_field)
+    } else {
+        (reg_field, rm_field)
+    };
+    if lhs == base && rhs != base {
+        let kind = match jcc {
+            0x72 => CmpKind::Below,
+            0x76 => CmpKind::BelowOrEqual,
+            0x75 => CmpKind::NotEqual,
+            _ => return None,
+        };
+        Some(ClwbLoop {
+            base,
+            limit: rhs,
+            kind,
+            reversed_cmp: false,
+            len: loop_len,
+        })
+    } else if rhs == base && lhs != base {
+        let kind = match jcc {
+            0x77 => CmpKind::Below,
+            0x73 => CmpKind::BelowOrEqual,
+            0x75 => CmpKind::NotEqual,
+            _ => return None,
+        };
+        Some(ClwbLoop {
+            base,
+            limit: lhs,
+            kind,
+            reversed_cmp: true,
+            len: loop_len,
+        })
+    } else {
+        None
+    }
+}
+
+/// Steps a whole `clwb` write-back loop in one exception using checked
+/// arithmetic. Returns `false` (falling back to single-instruction `clwb`) if
+/// the loop pointer would wrap `u64` or a `jne` loop does not hit `limit`
+/// cleanly.
+fn try_step_clwb_loop(ctx: &mut CONTEXT, lp: ClwbLoop) -> bool {
+    let cur = *gpr_mut(ctx, lp.base);
+    let end = *gpr_mut(ctx, lp.limit);
+    let final_base = match lp.kind {
+        CmpKind::BelowOrEqual => {
+            if cur <= end {
+                let iters = (end - cur) / 64 + 1;
+                let Some(delta) = iters.checked_mul(64) else {
+                    return false;
+                };
+                let Some(next) = cur.checked_add(delta) else {
+                    return false;
+                };
+                next
+            } else {
+                let Some(next) = cur.checked_add(64) else {
+                    return false;
+                };
+                next
+            }
+        }
+        CmpKind::Below => {
+            if cur < end {
+                let iters = (end - cur).div_ceil(64);
+                let Some(delta) = iters.checked_mul(64) else {
+                    return false;
+                };
+                let Some(next) = cur.checked_add(delta) else {
+                    return false;
+                };
+                next
+            } else {
+                let Some(next) = cur.checked_add(64) else {
+                    return false;
+                };
+                next
+            }
+        }
+        CmpKind::NotEqual => {
+            if cur >= end || !(end - cur).is_multiple_of(64) {
+                return false;
+            }
+            end
+        }
+    };
+    *gpr_mut(ctx, lp.base) = final_base;
+    let flags = if lp.reversed_cmp {
+        sub_flags(end, final_base)
+    } else {
+        sub_flags(final_base, end)
+    };
+    ctx.EFlags = (ctx.EFlags & !STATUS_FLAGS_MASK) | flags;
+    let rip = ctx.Rip as usize;
+    ctx.Rip += lp.len as u64;
+    record_emulated(InsnKind::ClwbLoop, rip);
     true
 }
 
@@ -475,6 +1173,21 @@ fn try_step_clzero_loop(ctx: &mut CONTEXT, lp: ClzeroLoop) -> bool {
 /// # Safety
 /// `ctx` must point to a valid faulting thread context whose `Rip` is readable.
 pub unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+    let mode = test_no_clwb_mode();
+    // SAFETY: forwarded from caller.
+    unsafe { emulate_with_options(ctx, mode.uses_standin(), mode == TestNoClwbMode::ReleasedSingle) }
+}
+
+/// Inner implementation of [`emulate`], parameterized for deterministic unit
+/// tests without mutating process-wide environment variables.
+///
+/// # Safety
+/// Same as [`emulate`].
+pub(crate) unsafe fn emulate_with_options(
+    ctx: &mut CONTEXT,
+    allow_clwb_standin: bool,
+    force_single_clwb: bool,
+) -> i32 {
     let rip = ctx.Rip as usize;
     if rip < 0x10000 {
         return 0;
@@ -543,21 +1256,21 @@ pub unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 // SAFETY: verified writable committed 64-byte aligned line.
                 unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
                 ctx.Rip += insn_len as u64;
-                EMULATED_COUNT.fetch_add(1, Relaxed);
+                record_emulated(InsnKind::Clzero, rip);
                 ZEROED_BYTES.fetch_add(64, Relaxed);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // MONITORX: benign wait-setup hint on non-AMD hosts.
             0xFA => {
                 ctx.Rip += insn_len as u64;
-                EMULATED_COUNT.fetch_add(1, Relaxed);
+                record_emulated(InsnKind::Monitorx, rip);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // MWAITX: wait hint; issue a lightweight CPU pause before resuming.
             0xFB => {
                 std::hint::spin_loop();
                 ctx.Rip += insn_len as u64;
-                EMULATED_COUNT.fetch_add(1, Relaxed);
+                record_emulated(InsnKind::Mwaitx, rip);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             // RDPRU: read processor register (APERF/MPERF); return 0 in EDX:EAX.
@@ -565,7 +1278,7 @@ pub unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 ctx.Rax = 0;
                 ctx.Rdx = 0;
                 ctx.Rip += insn_len as u64;
-                EMULATED_COUNT.fetch_add(1, Relaxed);
+                record_emulated(InsnKind::Rdpru, rip);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             _ => {}
@@ -573,37 +1286,19 @@ pub unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     }
 
     // CLWB (`66 [REX] 0F AE /6`, memory operand): cache-line write-back hint;
-    // safe no-op on coherent x86 hosts lacking the instruction.
-    if has_66 && !has_f3 && i + 3 <= avail && code[i] == 0x0F && code[i + 1] == 0xAE {
-        let modrm = code[i + 2];
-        let reg = (modrm >> 3) & 7;
-        let mod_bits = (modrm >> 6) & 3;
-        if reg == 6 && mod_bits != 3 {
-            let rm = modrm & 7;
-            let mut len = i + 3;
-            let has_sib = rm == 4;
-            if has_sib {
-                if len >= avail {
-                    return 0;
-                }
-                let sib = code[len];
-                len += 1;
-                if mod_bits == 0 && (sib & 7) == 5 {
-                    len += 4;
-                }
-            }
-            len += match mod_bits {
-                0 if rm == 5 => 4,
-                1 => 1,
-                2 => 4,
-                _ => 0,
-            };
-            if len <= avail {
-                ctx.Rip += len as u64;
-                EMULATED_COUNT.fetch_add(1, Relaxed);
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
+    // safe no-op on coherent x86 hosts lacking the instruction. Step a whole
+    // write-back loop in one exception before falling back to a single
+    // instruction (unless `force_single_clwb` is requested by the test switch).
+    if let Some(insn) = decode_clwb_with_standin(&code[..avail], allow_clwb_standin) {
+        if !force_single_clwb
+            && let Some(lp) = match_clwb_loop(&code[..avail], insn)
+            && try_step_clwb_loop(ctx, lp)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
+        ctx.Rip += insn.len as u64;
+        record_emulated(InsnKind::Clwb, rip);
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
 
     // RDPID r64 (`F3 [REX] 0F C7 /7`, ModRM mod=11, reg=7).
@@ -615,7 +1310,7 @@ pub unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             let cpu = unsafe { GetCurrentProcessorNumber() };
             *gpr_mut(ctx, dst) = u64::from(cpu);
             ctx.Rip += (i + 3) as u64;
-            EMULATED_COUNT.fetch_add(1, Relaxed);
+            record_emulated(InsnKind::Rdpid, rip);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
@@ -833,5 +1528,251 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn clwb_title_loops_step_whole_range_in_one_exception() {
+        // Exact bytes from `tex_bink_writeback_frame_planes` (RVAs 0x532f1b0,
+        // 0x532f1f0, 0x532f230, 0x532f280, 0x532f2ba):
+        //   clwb [rax]; add rax, 0x40; cmp rax, rcx; jbe -13
+        let video_loop: [u8; 13] = [
+            0x66, 0x0F, 0xAE, 0x30, // clwb [rax]
+            0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
+            0x48, 0x39, 0xC8, // cmp rax, rcx
+            0x76, 0xF3, // jbe -13
+        ];
+        // Multi-line range: start=0x10000, limit=0x10000 + 64*100 - 1 -> 100 iterations.
+        let mut ctx = blank_ctx(video_loop.as_ptr() as usize);
+        ctx.Rax = 0x10000;
+        ctx.Rcx = 0x10000 + 64 * 100 - 1;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, video_loop.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rax, 0x10000 + 64 * 100);
+        assert_eq!(ctx.EFlags & STATUS_FLAGS_MASK, sub_flags(ctx.Rax, ctx.Rcx));
+
+        // Exact inclusive boundary: start == limit -> 1 iteration, ends at start + 64.
+        let mut ctx = blank_ctx(video_loop.as_ptr() as usize);
+        ctx.Rax = 0x20000;
+        ctx.Rcx = 0x20000;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, video_loop.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rax, 0x20040);
+        assert_eq!(ctx.EFlags & STATUS_FLAGS_MASK, sub_flags(0x20040, 0x20000));
+
+        // Already past limit (`cur > end`): 1 iteration, ends at cur + 64.
+        let mut ctx = blank_ctx(video_loop.as_ptr() as usize);
+        ctx.Rax = 0x20080;
+        ctx.Rcx = 0x20000;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, video_loop.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rax, 0x200C0);
+        assert_eq!(ctx.EFlags & STATUS_FLAGS_MASK, sub_flags(0x200C0, 0x20000));
+
+        // Exact bytes from gameplay worker loop (RVA 0x4e4b680):
+        //   clwb [rcx]; add rcx, 0x40; cmp rcx, rax; jbe -13
+        let gameplay_loop: [u8; 13] = [
+            0x66, 0x0F, 0xAE, 0x31, // clwb [rcx]
+            0x48, 0x83, 0xC1, 0x40, // add rcx, 0x40
+            0x48, 0x39, 0xC1, // cmp rcx, rax
+            0x76, 0xF3, // jbe -13
+        ];
+        let mut ctx = blank_ctx(gameplay_loop.as_ptr() as usize);
+        ctx.Rcx = 0x40000;
+        ctx.Rax = 0x40000 + 64 * 256; // exact multiple -> 257 iterations (jbe)
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, gameplay_loop.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rcx, 0x40000 + 64 * 257);
+        assert_eq!(ctx.EFlags & STATUS_FLAGS_MASK, sub_flags(ctx.Rcx, ctx.Rax));
+
+        // Exact bytes from RVA 0x4ecc84a (REX.B `r9` base, `rax` limit):
+        //   clwb [r9]; add r9, 0x40; cmp r9, rax; jbe -14
+        let r9_loop: [u8; 14] = [
+            0x66, 0x41, 0x0F, 0xAE, 0x31, // clwb [r9]
+            0x49, 0x83, 0xC1, 0x40, // add r9, 0x40
+            0x49, 0x39, 0xC1, // cmp r9, rax
+            0x76, 0xF2, // jbe -14
+        ];
+        let mut ctx = blank_ctx(r9_loop.as_ptr() as usize);
+        ctx.R9 = 0x80000;
+        ctx.Rax = 0x80000 + 64 * 12 - 1;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, r9_loop.as_ptr() as u64 + 14);
+        assert_eq!(ctx.R9, 0x80000 + 64 * 12);
+        assert_eq!(ctx.EFlags & STATUS_FLAGS_MASK, sub_flags(ctx.R9, ctx.Rax));
+
+        // Exact bytes from RVA 0x50f75f5 (REX `r8` base, `r9` limit):
+        //   clwb [r8]; add r8, 0x40; cmp r8, r9; jbe -14
+        let r8_r9_loop: [u8; 14] = [
+            0x66, 0x41, 0x0F, 0xAE, 0x30, // clwb [r8]
+            0x49, 0x83, 0xC0, 0x40, // add r8, 0x40
+            0x4D, 0x39, 0xC8, // cmp r8, r9
+            0x76, 0xF2, // jbe -14
+        ];
+        let mut ctx = blank_ctx(r8_r9_loop.as_ptr() as usize);
+        ctx.R8 = 0x90000;
+        ctx.R9 = 0x90000 + 64 * 5 - 1;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, r8_r9_loop.as_ptr() as u64 + 14);
+        assert_eq!(ctx.R8, 0x90000 + 64 * 5);
+        assert_eq!(ctx.EFlags & STATUS_FLAGS_MASK, sub_flags(ctx.R8, ctx.R9));
+    }
+
+    #[test]
+    fn clwb_loop_handles_reversed_cmp_jb_jne_and_rejects_overflow_and_near_misses() {
+        // Reversed `cmp rcx, rax; jae -13` (`0x39` with r/m=rcx, reg=rax).
+        let rev_jae: [u8; 13] = [
+            0x66, 0x0F, 0xAE, 0x30, // clwb [rax]
+            0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
+            0x48, 0x39, 0xC1, // cmp rcx, rax
+            0x73, 0xF3, // jae -13
+        ];
+        let mut ctx = blank_ctx(rev_jae.as_ptr() as usize);
+        ctx.Rax = 0x1000;
+        ctx.Rcx = 0x10BF;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, rev_jae.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rax, 0x10C0);
+        assert_eq!(ctx.EFlags & STATUS_FLAGS_MASK, sub_flags(ctx.Rcx, ctx.Rax));
+
+        // `0x3B` encoding: `cmp rax, rcx; jb -13`.
+        let jb_3b: [u8; 13] = [
+            0x66, 0x0F, 0xAE, 0x30, // clwb [rax]
+            0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
+            0x48, 0x3B, 0xC1, // cmp rax, rcx (`reg=rax`, `rm=rcx`)
+            0x72, 0xF3, // jb -13
+        ];
+        let mut ctx = blank_ctx(jb_3b.as_ptr() as usize);
+        ctx.Rax = 0x1000;
+        ctx.Rcx = 0x1100;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, jb_3b.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rax, 0x1100);
+
+        // `jne` with aligned distance succeeds.
+        let jne_loop: [u8; 13] = [
+            0x66, 0x0F, 0xAE, 0x30, // clwb [rax]
+            0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
+            0x48, 0x39, 0xC8, // cmp rax, rcx
+            0x75, 0xF3, // jne -13
+        ];
+        let mut ctx = blank_ctx(jne_loop.as_ptr() as usize);
+        ctx.Rax = 0x1000;
+        ctx.Rcx = 0x1200;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, jne_loop.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rax, 0x1200);
+
+        // `jne` with misaligned distance MUST refuse and fall back to 4-byte single clwb.
+        let mut ctx = blank_ctx(jne_loop.as_ptr() as usize);
+        ctx.Rax = 0x1000;
+        ctx.Rcx = 0x1201;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, jne_loop.as_ptr() as u64 + 4);
+        assert_eq!(ctx.Rax, 0x1000);
+
+        // Overflow near u64::MAX MUST refuse and fall back to 4-byte single clwb.
+        let video_loop: [u8; 13] = [
+            0x66, 0x0F, 0xAE, 0x30,
+            0x48, 0x83, 0xC0, 0x40,
+            0x48, 0x39, 0xC8,
+            0x76, 0xF3,
+        ];
+        let mut ctx = blank_ctx(video_loop.as_ptr() as usize);
+        ctx.Rax = u64::MAX - 31;
+        ctx.Rcx = u64::MAX;
+        assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.Rip, video_loop.as_ptr() as u64 + 4);
+        assert_eq!(ctx.Rax, u64::MAX - 31);
+
+        // Near misses that MUST fall back to single-instruction clwb (Rip += clwb_len, regs/flags untouched):
+        let near_misses: &[(&str, &[u8], u64)] = &[
+            (
+                "wrong stride (0x20)",
+                &[0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0, 0x20, 0x48, 0x39, 0xC8, 0x76, 0xF3],
+                4,
+            ),
+            (
+                "wrong jump offset (-12)",
+                &[0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC8, 0x76, 0xF4],
+                4,
+            ),
+            (
+                "wrong condition (ja on cmp rax, rcx)",
+                &[0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC8, 0x77, 0xF3],
+                4,
+            ),
+            (
+                "wrong add register (add rcx)",
+                &[0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC1, 0x40, 0x48, 0x39, 0xC8, 0x76, 0xF3],
+                4,
+            ),
+            (
+                "wrong cmp register (cmp rdx, rcx)",
+                &[0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xCA, 0x76, 0xF3],
+                4,
+            ),
+            (
+                "self-compare (cmp rax, rax)",
+                &[0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC0, 0x76, 0xF3],
+                4,
+            ),
+            (
+                "non-zero displacement clwb [rax+0x40]",
+                &[0x66, 0x0F, 0xAE, 0x70, 0x40, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC8, 0x76, 0xF2],
+                5,
+            ),
+            (
+                "address-size override 0x67",
+                &[0x67, 0x66, 0x0F, 0xAE, 0x30, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC8, 0x76, 0xF2],
+                5,
+            ),
+        ];
+        for &(name, bytes, single_len) in near_misses {
+            let mut ctx = blank_ctx(bytes.as_ptr() as usize);
+            ctx.Rax = 0x1000;
+            ctx.Rcx = 0x5000;
+            ctx.EFlags = 0x246;
+            assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION, "{name}");
+            assert_eq!(ctx.Rip, bytes.as_ptr() as u64 + single_len, "{name}");
+            assert_eq!(ctx.Rax, 0x1000, "{name}");
+            assert_eq!(ctx.EFlags, 0x246, "{name}");
+        }
+    }
+
+    #[test]
+    fn telemetry_formatting_and_cpu_missing_features() {
+        let rocket_lake = HostCpuFeatures {
+            clwb: false,
+            clflushopt: true,
+            clzero: false,
+            monitorx: false,
+            rdpru: false,
+            rdpid: true,
+            sse4a: false,
+        };
+        assert_eq!(
+            rocket_lake.missing_names(),
+            vec!["clwb", "clzero", "monitorx", "mwaitx", "rdpru", "sse4a"]
+        );
+
+        let mut per_sec = [0u64; INSN_KIND_COUNT];
+        per_sec[InsnKind::Clwb as usize] = 280_000;
+        per_sec[InsnKind::ClwbLoop as usize] = 50;
+        per_sec[InsnKind::Clzero as usize] = 1_200;
+        per_sec[InsnKind::Mwaitx as usize] = 400;
+        assert_eq!(
+            format_emulated_rate(281_650, &per_sec),
+            "emulated instructions: 281650 a second (clwb 280050, clzero 1200, mwaitx 400)"
+        );
+
+        let top = vec![
+            ("xiaohu-image-b99f876b74d4a77f.dll+0x532f1b0".to_owned(), 200_000),
+            ("xiaohu-image-b99f876b74d4a77f.dll+0x4e4b680".to_owned(), 80_000),
+        ];
+        let line = format_trace_line(281_650, 1.0, &per_sec, &top);
+        assert!(line.contains("clwb 280000"));
+        assert!(line.contains("clwb_loop 50"));
+        assert!(line.contains("+0x532f1b0=200000"));
+        assert!(line.contains("+0x4e4b680=80000"));
     }
 }

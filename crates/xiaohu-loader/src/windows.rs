@@ -84,6 +84,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    // SAFETY: just mapped, and no title thread is executing this image yet.
+    unsafe { crate::clwb_patch::patch_loaded_image(loaded.base(), &loaded.info) };
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),

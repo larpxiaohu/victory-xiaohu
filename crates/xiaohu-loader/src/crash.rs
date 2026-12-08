@@ -145,6 +145,8 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
+    crate::console_insn::log_startup_features();
+    crate::console_insn::start_stats_thread();
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
 }
@@ -208,7 +210,9 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
+                let rip = context.Rip as usize;
                 context.Rip += len as u64;
+                crate::console_insn::record_sse4a(rip);
                 return true;
             }
         }
