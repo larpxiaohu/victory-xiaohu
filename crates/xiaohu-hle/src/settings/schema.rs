@@ -266,12 +266,12 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             "2 levels down" => push_unique_str(&mut aliases, "2"),
             _ => {}
         },
-        "first_person" | "nvapi_cvv" | "antilag2" | "vsync" => match choice_text {
+        "first_person" | "nvapi_cvv" | "antilag2" | "vsync" | "mfg_unlocker" => match choice_text {
             "off" => {
                 for a in ["0", "false", "no"] {
                     push_unique_str(&mut aliases, a);
                 }
-                if def.key == "vsync" {
+                if matches!(def.key, "vsync" | "mfg_unlocker") {
                     push_unique_str(&mut aliases, "");
                     push_unique_str(&mut aliases, "default");
                 }
@@ -348,7 +348,7 @@ fn build_opt_spec(
         None => "Default".to_owned(),
     };
 
-    let is_toggle_opt = matches!(def.key, "antilag2" | "vsync");
+    let is_toggle_opt = matches!(def.key, "antilag2" | "vsync" | "mfg_unlocker");
     let mut values = Vec::with_capacity(def.choices.len() + usize::from(!is_toggle_opt));
     if !is_toggle_opt {
         values.push(ValueSpec {
@@ -1016,6 +1016,28 @@ mod tests {
         assert!(weather.values.iter().any(|v| v.id == "game"));
         assert!(weather.values.iter().any(|v| v.id == "story"));
         assert!(weather.values.iter().any(|v| v.id == "varied"));
+
+        // MFG unlocker must export right next to frame_generation in the framegen section,
+        // as a default-off, restart-only toggle writing XIAOHU_MFG_UNLOCKER and reading both aliases.
+        let fg_idx = schema
+            .settings
+            .iter()
+            .position(|s| s.id == "frame_generation" && s.page == "xiaohu")
+            .expect("frame_generation in xiaohu page schema");
+        let mfg = &schema.settings[fg_idx + 1];
+        assert_eq!(mfg.id, "mfg_unlocker");
+        assert_eq!(mfg.page, "xiaohu");
+        assert_eq!(mfg.section.as_deref(), Some("framegen"));
+        assert_eq!(mfg.kind, "toggle");
+        assert_eq!(mfg.default_id, "off");
+        assert!(mfg.restart_needed);
+        assert_eq!(mfg.key, "XIAOHU_MFG_UNLOCKER");
+        assert_eq!(mfg.read_keys, vec!["XIAOHU_MFG_UNLOCKER", "VICTORY_MFG_UNLOCKER"]);
+        assert_eq!(mfg.values.len(), 2);
+        assert_eq!(mfg.values[0].id, "off");
+        assert_eq!(mfg.values[0].value, "0");
+        assert_eq!(mfg.values[1].id, "on");
+        assert_eq!(mfg.values[1].value, "1");
     }
 
     #[test]

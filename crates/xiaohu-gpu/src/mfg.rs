@@ -63,6 +63,8 @@ const GATE_DISP32_MIN: i32 = 0x10;
 const GATE_DISP32_MAX: i32 = 0x400;
 
 static ARCH: AtomicU8 = AtomicU8::new(ARCH_UNSET);
+/// Startup `mfg_unlocker` setting from `settings.ini` / F1 menu: `0` unset, `1` off, `2` on.
+static ASKED: AtomicU8 = AtomicU8::new(0);
 static EXTERNAL_LOADED: AtomicBool = AtomicBool::new(false);
 static GATE_PATCHED: AtomicBool = AtomicBool::new(false);
 static GATE_MISSING: AtomicBool = AtomicBool::new(false);
@@ -70,16 +72,75 @@ static GATE_REJECTED: AtomicBool = AtomicBool::new(false);
 static GATE_MAX_GENERATED: AtomicU32 = AtomicU32::new(5);
 
 pub(crate) fn parse_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
-/// Whether `XIAOHU_MFG_UNLOCKER` or `VICTORY_MFG_UNLOCKER` is enabled (`1`, `true`, or `on`).
+/// Records the `mfg_unlocker` choice loaded from `settings.ini` / F1 menu at startup.
+pub fn ask(on: Option<bool>) {
+    let raw = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    ASKED.store(raw, Ordering::Release);
+}
+
+/// Returns the `mfg_unlocker` choice recorded by [`ask`].
+pub fn asked() -> Option<bool> {
+    match ASKED.load(Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Resolves whether the MFG unlocker is enabled with precedence:
+/// `XIAOHU_MFG_UNLOCKER` > `VICTORY_MFG_UNLOCKER` > F1 menu / `settings.ini` > default (`false`).
+pub(crate) fn resolve_enabled(
+    xiaohu_env: Option<&str>,
+    victory_env: Option<&str>,
+    settings_on: Option<bool>,
+) -> bool {
+    if let Some(v) = xiaohu_env.filter(|s| !s.trim().is_empty()) {
+        return parse_enabled(Some(v));
+    }
+    if let Some(v) = victory_env.filter(|s| !s.trim().is_empty()) {
+        return parse_enabled(Some(v));
+    }
+    settings_on.unwrap_or(false)
+}
+
+/// Whether the MFG unlocker is enabled via `XIAOHU_MFG_UNLOCKER`, `VICTORY_MFG_UNLOCKER`,
+/// or the F1 menu / `settings.ini` setting (`1`, `true`, `on`, or `yes`).
 pub fn enabled() -> bool {
-    parse_enabled(
-        std::env::var("XIAOHU_MFG_UNLOCKER")
-            .ok()
-            .or_else(|| std::env::var("VICTORY_MFG_UNLOCKER").ok())
-            .as_deref(),
+    resolve_enabled(
+        std::env::var("XIAOHU_MFG_UNLOCKER").ok().as_deref(),
+        std::env::var("VICTORY_MFG_UNLOCKER").ok().as_deref(),
+        asked(),
+    )
+}
+
+pub(crate) fn pending_ada_unlock_with(
+    arch: Arch,
+    enabled: bool,
+    external: bool,
+    gate_patched: bool,
+    gate_missing: bool,
+    gate_rejected: bool,
+) -> bool {
+    enabled && !external && arch == Arch::Ada && !gate_patched && !gate_missing && !gate_rejected
+}
+
+/// True on Ada (RTX 40) when the built-in unlocker is enabled, no external DLL is loaded,
+/// and `nvngx_dlssg` has not yet been patched or rejected/missing (lazy load pending).
+pub fn pending_ada_unlock() -> bool {
+    pending_ada_unlock_with(
+        arch(),
+        enabled(),
+        external_loaded(),
+        GATE_PATCHED.load(Ordering::Acquire),
+        GATE_MISSING.load(Ordering::Acquire),
+        GATE_REJECTED.load(Ordering::Acquire),
     )
 }
 
@@ -869,6 +930,11 @@ pub fn status_note() -> Option<String> {
     )
 }
 
+/// Status text for the F1 settings menu row; empty while disabled.
+pub fn status() -> String {
+    status_note().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,9 +1212,30 @@ mod tests {
         assert!(parse_enabled(Some("1")));
         assert!(parse_enabled(Some(" true ")));
         assert!(parse_enabled(Some("ON")));
+        assert!(parse_enabled(Some("yes")));
         assert!(!parse_enabled(Some("0")));
         assert!(!parse_enabled(Some("false")));
         assert!(!parse_enabled(None));
+
+        // Precedence: XIAOHU_MFG_UNLOCKER > VICTORY_MFG_UNLOCKER > settings_on > default (false).
+        assert!(!resolve_enabled(None, None, None));
+        assert!(resolve_enabled(None, None, Some(true)));
+        assert!(!resolve_enabled(None, None, Some(false)));
+        assert!(resolve_enabled(None, Some("1"), Some(false)));
+        assert!(!resolve_enabled(None, Some("0"), Some(true)));
+        assert!(resolve_enabled(Some("1"), Some("0"), Some(false)));
+        assert!(!resolve_enabled(Some("0"), Some("1"), Some(true)));
+        assert!(resolve_enabled(Some(""), Some("1"), Some(false)));
+        assert!(resolve_enabled(Some("  "), Some(""), Some(true)));
+
+        // Pending Ada unlock is true only on Ada when enabled and neither patched nor failed.
+        assert!(pending_ada_unlock_with(Arch::Ada, true, false, false, false, false));
+        assert!(!pending_ada_unlock_with(Arch::Ada, false, false, false, false, false));
+        assert!(!pending_ada_unlock_with(Arch::Ada, true, true, false, false, false));
+        assert!(!pending_ada_unlock_with(Arch::Ada, true, false, true, false, false));
+        assert!(!pending_ada_unlock_with(Arch::Ada, true, false, false, true, false));
+        assert!(!pending_ada_unlock_with(Arch::Ada, true, false, false, false, true));
+        assert!(!pending_ada_unlock_with(Arch::Blackwell, true, false, false, false, false));
 
         assert_eq!(status_note_with(Arch::Blackwell, false, false, false, false, false, 5), None);
         assert_eq!(

@@ -127,7 +127,7 @@ pub(super) enum Action {
 /// Canonical layout of Page 0 (curated Xiaohu F1 menu), shared by both the
 /// in-game F1 overlay and the `victory.exe settings-schema` JSON exporter so
 /// the two can never drift apart.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page0Item {
     Section(&'static str),
     Opt(&'static str),
@@ -148,6 +148,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Action(Action::PerformancePreset),
     Page0Item::Section("menu.section.framegen"),
     Page0Item::Opt("frame_generation"),
+    Page0Item::Opt("mfg_unlocker"),
     Page0Item::Opt("frame_generator"),
     Page0Item::Opt("reflex"),
     Page0Item::Opt("antilag2"),
@@ -1120,6 +1121,8 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "XIAOHU_PERF_OVERLAY",
     "XIAOHU_HW_RT",
     "VICTORY_HW_RT",
+    "XIAOHU_MFG_UNLOCKER",
+    "VICTORY_MFG_UNLOCKER",
 ];
 
 fn restart_powershell_command(play: &str, args: &str, preload: bool) -> String {
@@ -1918,6 +1921,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
         "exposure" => MenuIcon::Spark,
         "texture_detail" => MenuIcon::Layers,
         "frame_generation" => MenuIcon::Layers,
+        "mfg_unlocker" => MenuIcon::Bolt,
         "frame_generator" => MenuIcon::StarGear,
         "reflex" => MenuIcon::Wave,
         "antilag2" => MenuIcon::Wave,
@@ -1931,6 +1935,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
             Target::OutputSize { .. } => MenuIcon::Monitor,
             Target::Upscaler | Target::UpscalerScale => MenuIcon::Eye,
             Target::FrameGeneration | Target::FrameGenerator => MenuIcon::Layers,
+            Target::MfgUnlocker => MenuIcon::Bolt,
             Target::Reflex | Target::AntiLag2 => MenuIcon::Wave,
             Target::Language => MenuIcon::Globe,
             _ => MenuIcon::KeyList,
@@ -4334,5 +4339,66 @@ mod swallow_tests {
         assert_eq!(fg_needs_upscaler_note("frame_generation", Some("off"), true, false), None);
         assert_eq!(fg_needs_upscaler_note("frame_generation", Some("2x"), false, true), None);
         assert_eq!(fg_needs_upscaler_note("resolution", Some("1920x1080"), true, true), None);
+    }
+
+    #[test]
+    fn mfg_unlocker_sits_next_to_frame_generation_and_triggers_pending_restart() {
+        let fg_pos = PAGE0_LAYOUT
+            .iter()
+            .position(|item| *item == Page0Item::Opt("frame_generation"))
+            .expect("frame_generation in PAGE0_LAYOUT");
+        assert_eq!(
+            PAGE0_LAYOUT.get(fg_pos + 1),
+            Some(&Page0Item::Opt("mfg_unlocker")),
+            "mfg_unlocker must sit right after frame_generation in Frame Gen / Performance"
+        );
+        assert!(RESTART_CLEAR_ENV.contains(&"XIAOHU_MFG_UNLOCKER"));
+        assert!(RESTART_CLEAR_ENV.contains(&"VICTORY_MFG_UNLOCKER"));
+
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: file::File::parse(""),
+            opts: xiaohu_game::settings::SETTINGS
+                .iter()
+                .map(|def| crate::settings::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    running_env: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            extras: crate::settings::EXTRAS
+                .iter()
+                .map(|def| crate::settings::ExtraOpt {
+                    def,
+                    wanted: def.default_idx,
+                    running: def.default_idx,
+                    env_fixed: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            unknown_keys: Vec::new(),
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        };
+        let idx = find_opt(&s, "mfg_unlocker").expect("mfg_unlocker opt");
+        assert!(s.opts[idx].is_toggle());
+        assert!(!s.opts[idx].toggle_on());
+        assert!(s.opts[idx].is_restart_only(true));
+        assert!(pending_restarts(&s).is_empty());
+
+        // Switching wanted to on (index 1) marks a pending restart change while running stays off.
+        s.opts[idx].wanted = Some(1);
+        let pending = pending_restarts(&s);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].key, "mfg_unlocker");
+        assert_eq!(pending[0].in_effect_canonical, "off");
+        assert_eq!(pending[0].saved_canonical, "on");
     }
 }

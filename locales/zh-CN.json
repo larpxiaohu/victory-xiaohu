@@ -184,6 +184,8 @@
     "setting.map_msaa.label": "地图抗锯齿",
     "setting.texture_upgrades_a_frame.about": "流式加载器每帧最多执行的纹理细节升级次数。",
     "setting.texture_upgrades_a_frame.label": "每帧纹理升级数",
+    "setting.mfg_unlocker.about": "在内存中修补 NVIDIA 帧生成文件以在 RTX 40 上解锁 3x/4x。仅适用于 RTX 40；RTX 50 无需开启；8 GB 显卡保持 2x。重启后生效。",
+    "setting.mfg_unlocker.label": "在 RTX 40 上解锁 3x/4x 帧生成（测试版）",
     "setting.mirror_quality.about": "镜面反射品质。",
     "setting.mirror_quality.label": "镜面反射品质",
     "setting.mnk_mode.about": "键鼠输入后端：关、开、FoxHound（原始鼠标 + F2 调参）或 Mapper（F4 配置）。",

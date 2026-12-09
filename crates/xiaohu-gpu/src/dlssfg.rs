@@ -492,13 +492,49 @@ fn can(generator: Generator) -> bool {
     can_most(generator).is_some()
 }
 
+/// Whether `VICTORY_FG_NO_8GB_CAP=1` / `XIAOHU_FG_NO_8GB_CAP=1` disables the
+/// automatic 8 GB VRAM 2x safety cap.
+fn no_8gb_cap_override() -> bool {
+    env_var("VICTORY_FG_NO_8GB_CAP", "XIAOHU_FG_NO_8GB_CAP")
+        .is_some_and(|v| v.trim() == "1")
+}
+
+/// Applies the built-in MFG unlocker policy and the 8 GB VRAM 2x safety cap
+/// dynamically so lazily loaded `nvngx_dlssg.dll` unlocks 3x-6x on >=8.5 GiB
+/// Ada cards while 8 GB cards always stay at 2x unless explicitly overridden.
+fn effective_dlss_generated(raw: u32) -> (u32, bool) {
+    let vram_mb = crate::host::host().and_then(dedicated_vram_mb);
+    let no_8gb_cap = no_8gb_cap_override();
+    let mfg_max = crate::mfg::effective_max_generated(raw);
+    cap_dlssg_count(mfg_max, vram_mb, no_8gb_cap)
+}
+
+/// When Ada MFG unlocking is requested and `nvngx_dlssg` has not yet been
+/// lazily loaded/checked (`pending_ada_unlock`), keeps `Generator::Dlss`
+/// eligible for >2x in `auto` mode (unless the 8 GB VRAM cap keeps the card at
+/// 2x) so `make_ngx()` runs and patches the gate instead of auto-switching to
+/// MVFG first.
+fn dlss_choice_most(
+    dlss_most: Option<u32>,
+    pending_ada_unlock: bool,
+    capped_8gb_at_4x: bool,
+) -> Option<u32> {
+    match dlss_most {
+        Some(m) if m <= 1 && pending_ada_unlock && !capped_8gb_at_4x => Some(3),
+        other => other,
+    }
+}
+
 /// The most frames `generator` can generate right now, or `None` if unavailable / given up.
 fn can_most(generator: Generator) -> Option<u32> {
     if GAVE_UP[generator.index()].get().is_some() {
         return None;
     }
     match OFFERED[generator.index()].get() {
-        Some(Ok(most)) => Some(*most),
+        Some(Ok(most)) => Some(match generator {
+            Generator::Dlss => effective_dlss_generated(*most).0,
+            _ => *most,
+        }),
         _ => None,
     }
 }
@@ -511,7 +547,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     }
     let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))?;
     Ok(match generator {
-        Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
+        Generator::Dlss => effective_dlss_generated(raw).0,
         _ => raw,
     })
 }
@@ -565,7 +601,13 @@ fn choose_generator(
 fn chosen() -> Generator {
     let asked_gen = ASKED_GENERATOR.load(Relaxed);
     let asked_count = asked();
-    let dlss_most = can_most(Generator::Dlss);
+    let vram_mb = crate::host::host().and_then(dedicated_vram_mb);
+    let capped_8gb_at_4x = cap_dlssg_count(3, vram_mb, no_8gb_cap_override()).1;
+    let dlss_most = dlss_choice_most(
+        can_most(Generator::Dlss),
+        crate::mfg::pending_ada_unlock(),
+        capped_8gb_at_4x,
+    );
     let fsr_most = can_most(Generator::Fsr);
     let mvfg_most = can_most(Generator::Mvfg);
     let (generator, upgraded) =
@@ -898,11 +940,14 @@ fn available_dlss() -> Result<u32, String> {
         tracing::info!("{note}");
     }
     let raw_most = most.unwrap_or(1);
+    crate::mfg::try_unlock_loaded_providers();
     let vram_mb = crate::host::host().and_then(dedicated_vram_mb);
-    let no_8gb_cap = env_var("VICTORY_FG_NO_8GB_CAP", "XIAOHU_FG_NO_8GB_CAP").is_some_and(|v| v.trim() == "1");
-    let (effective, capped) = cap_dlssg_count(raw_most, vram_mb, no_8gb_cap);
+    let no_8gb_cap = no_8gb_cap_override();
+    let unlocked_most = crate::mfg::effective_max_generated(raw_most);
+    let (effective, capped) = cap_dlssg_count(unlocked_most, vram_mb, no_8gb_cap);
     tracing::info!(
         raw_multi_frame_count_max = ?most,
+        unlocked_max_generated = unlocked_most,
         effective_max_generated = effective,
         effective_max_x = effective + 1,
         vram_mb = vram_mb.unwrap_or(0),
@@ -914,21 +959,21 @@ fn available_dlss() -> Result<u32, String> {
         let mb = vram_mb.unwrap_or(0);
         let note = format!(
             "8 GB VRAM 2x safety cap active: {mb} MiB < 8.5 GiB, capped from {}x to 2x",
-            raw_most.clamp(1, MOST_GENERATED) + 1
+            unlocked_most.clamp(1, MOST_GENERATED) + 1
         );
         tracing::info!(
             vram_mb = mb,
-            hardware_max_x = raw_most.clamp(1, MOST_GENERATED) + 1,
+            hardware_max_x = unlocked_most.clamp(1, MOST_GENERATED) + 1,
             headroom_mb = fg_vram_headroom_bytes(Generator::Dlss) >> 20,
             "DLSS frame generation: {note} (set VICTORY_FG_NO_8GB_CAP=1 to override)"
         );
         let _ = CAPPED_8GB_NOTE.set(note);
     }
-    crate::mfg::try_unlock_loaded_providers();
-    // Store NGX's native max (after 8 GB cap); `effective_offered` applies MFG unlocker policy
-    // dynamically so lazily loaded `nvngx_dlssg.dll` (patched in `make_ngx`) unlocks
-    // 3x–6x without being frozen at 2x by `OFFERED`'s `OnceLock`.
-    Ok(effective)
+    // Store NGX's raw native max; `effective_dlss_generated` applies both MFG unlocker
+    // policy and the 8 GB VRAM 2x safety cap dynamically so lazily loaded
+    // `nvngx_dlssg.dll` (patched in `make_ngx`) unlocks 3x-6x on >=8.5 GiB Ada cards
+    // while 8 GB cards always stay at 2x unless explicitly overridden.
+    Ok(raw_most.clamp(1, MOST_GENERATED))
 }
 
 /// Where NGX looks for the model `nvngx_dlssg.dll`, as a message says it:
@@ -4283,6 +4328,36 @@ mod tests {
 
         // Nothing available: falls back to DLSS so offered() reports all unavailable backends.
         assert_eq!(choose_generator(0, 3, None, None, None), (Generator::Dlss, false));
+    }
+
+    #[test]
+    fn rtx40_mfg_unlocker_offers_3x_4x_on_12gb_and_keeps_8gb_at_2x() {
+        use crate::mfg::{Arch, effective_max_generated_with};
+        use super::{cap_dlssg_count, dlss_choice_most};
+
+        // RTX 40 12 GB with unlocker ON & Ada gate patched (310.1 4x -> 3, 310.7 6x -> 5):
+        // offers 3x/4x+ and auto-generator stays on DLSS rather than switching to MVFG.
+        let ada_4x = effective_max_generated_with(1, Arch::Ada, true, false, true, false, false, 3);
+        let (eff_12gb_4x, cap_12gb_4x) = cap_dlssg_count(ada_4x, Some(12288), false);
+        assert_eq!((eff_12gb_4x, cap_12gb_4x), (3, false));
+        assert_eq!(choose_generator(0, 2, Some(eff_12gb_4x), Some(1), Some(3)), (Generator::Dlss, false));
+        assert_eq!(choose_generator(0, 3, Some(eff_12gb_4x), Some(1), Some(3)), (Generator::Dlss, false));
+
+        // RTX 40 12 GB with unlocker ON before lazy nvngx_dlssg load (pending_ada_unlock = true):
+        // dlss_choice_most keeps DLSS selected in auto mode so make_ngx() loads and patches it.
+        let pending_12gb = dlss_choice_most(Some(1), true, cap_dlssg_count(3, Some(12288), false).1);
+        assert_eq!(pending_12gb, Some(3));
+        assert_eq!(choose_generator(0, 3, pending_12gb, Some(1), Some(3)), (Generator::Dlss, false));
+
+        // RTX 40 8 GB (8192 MiB) with unlocker ON & gate patched: stays capped at 2x (1 generated).
+        let (eff_8gb, cap_8gb) = cap_dlssg_count(ada_4x, Some(8192), false);
+        assert_eq!((eff_8gb, cap_8gb), (1, true));
+        let pending_8gb = dlss_choice_most(Some(1), true, cap_dlssg_count(3, Some(8192), false).1);
+        assert_eq!(pending_8gb, Some(1));
+
+        // RTX 40 12 GB with unlocker OFF: stays at 2x (1 generated).
+        let ada_off = effective_max_generated_with(1, Arch::Ada, false, false, false, false, false, 3);
+        assert_eq!(cap_dlssg_count(ada_off, Some(12288), false), (1, false));
     }
 }
 

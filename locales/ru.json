@@ -183,6 +183,8 @@
     "setting.map_msaa.label": "Сглаживание карты",
     "setting.texture_upgrades_a_frame.about": "Максимум подгрузок деталей текстур за один кадр.",
     "setting.texture_upgrades_a_frame.label": "Апгрейдов текстур/кадр",
+    "setting.mfg_unlocker.about": "Патчит в памяти файл генерации кадров NVIDIA, чтобы разблокировать 3x/4x на RTX 40. Только RTX 40; RTX 50 это не нужно; карты 8 ГБ остаются на 2x. Вступает в силу после перезапуска.",
+    "setting.mfg_unlocker.label": "Разблокировать генерацию кадров 3x/4x на RTX 40 (бета)",
     "setting.mirror_quality.about": "Качество отражений в зеркалах.",
     "setting.mirror_quality.label": "Качество зеркал",
     "setting.mnk_mode.about": "Mouse and keyboard input backend: off, on, FoxHound (raw mouse + F2 controls), or Mapper (F4 profiles).",

@@ -183,6 +183,8 @@
     "setting.map_msaa.label": "地圖反鋸齒",
     "setting.texture_upgrades_a_frame.about": "串流載入器每幀最多執行的紋理細節升級次數。",
     "setting.texture_upgrades_a_frame.label": "每幀紋理升級數",
+    "setting.mfg_unlocker.about": "在記憶體中修補 NVIDIA 影格生成檔案以在 RTX 40 上解鎖 3x/4x。僅適用於 RTX 40；RTX 50 無需開啟；8 GB 顯示卡維持 2x。重新啟動後生效。",
+    "setting.mfg_unlocker.label": "在 RTX 40 上解鎖 3x/4x 影格生成（測試版）",
     "setting.mirror_quality.about": "鏡面反射品質。",
     "setting.mirror_quality.label": "鏡面反射品質",
     "setting.mnk_mode.about": "鍵鼠輸入後端：關、開、FoxHound（原始滑鼠 + F2 調整）或 Mapper（F4 設定檔）。",

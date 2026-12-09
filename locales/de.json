@@ -184,6 +184,8 @@
     "setting.map_msaa.label": "Karten-MSAA",
     "setting.texture_upgrades_a_frame.about": "Maximale Textur-Detailstufen-Upgrades pro Frame durch den Streamer.",
     "setting.texture_upgrades_a_frame.label": "Textur-Upgrades/Frame",
+    "setting.mfg_unlocker.about": "Patcht NVIDIAs Frame-Generation-Datei im Speicher, um 3x/4x auf RTX 40 freizuschalten. Nur RTX 40; RTX 50 braucht es nicht; 8-GB-Karten bleiben bei 2x. Wirkt nach einem Neustart.",
+    "setting.mfg_unlocker.label": "3x/4x Frame Generation auf RTX 40 freischalten (Beta)",
     "setting.mirror_quality.about": "Qualität von Spiegelreflexionen.",
     "setting.mirror_quality.label": "Spiegelqualität",
     "setting.mnk_mode.about": "Maus- und Tastatur-Modus: aus, ein, FoxHound (F2-Steuerung) oder Mapper (F4-Profile).",

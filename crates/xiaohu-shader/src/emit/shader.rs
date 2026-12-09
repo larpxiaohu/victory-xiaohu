@@ -35,16 +35,28 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride when
+/// [`super::table_atomics`] is off (NVIDIA, AMD, Wine).
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride when
+/// [`super::table_atomics`] is on (Intel under Windows), leaving bit 29 free
+/// for [`VIEW_ATOMIC_INT`] (D3D12 structured buffer strides are at most 2048).
+pub const VIEW_STRIDE_BITS_ATOMIC: u32 = (1 << 29) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
 /// channels' low 16 bits, not halves converted to and from floats (the
 /// face network keeps its tensors in `R16G16B16A16_UINT` and `R16_UINT`
-/// views). After VIctory 4243a96a (by cool_fox 9a6c829d6).
+/// views).
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// With [`super::table_atomics`] (Intel under Windows): a single-channel 32-bit
+/// integer typed buffer view (`R32_UINT` or `R32_SINT` only, format 42 or 43).
+/// Excludes multi-channel 4-byte integer formats (`R16G16_{UINT,SINT}`,
+/// `R8G8B8A8_{UINT,SINT}`, `R10G10B10A2_UINT`), which also carry
+/// [`VIEW_INTEGER`] and stride 4 but are illegal targets for D3D12
+/// `RWTypedBuffer<U32>/<I32>` atomics.
+pub const VIEW_ATOMIC_INT: u32 = 1 << 29;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw

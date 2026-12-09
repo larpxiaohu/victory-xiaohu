@@ -180,6 +180,8 @@
     "setting.map_msaa.label": "MSAA mapy",
     "setting.texture_upgrades_a_frame.about": "Maksymalna liczba ulepszeń szczegółowości tekstur wykonywanych przez streaming w jednej klatce.",
     "setting.texture_upgrades_a_frame.label": "Ulepszenia tekstur na klatkę",
+    "setting.mfg_unlocker.about": "Łata w pamięci plik generowania klatek NVIDIA, aby odblokować 3x/4x na RTX 40. Tylko RTX 40; RTX 50 tego nie potrzebuje; karty 8 GB pozostają przy 2x. Działa po ponownym uruchomieniu.",
+    "setting.mfg_unlocker.label": "Odblokuj generowanie klatek 3x/4x na RTX 40 (beta)",
     "setting.mirror_quality.about": "Jakość odbić w lustrach.",
     "setting.mirror_quality.label": "Jakość luster",
     "setting.mnk_mode.about": "Tryb myszy i klawiatury: wył., wł., FoxHound (F2) lub Mapper (F4).",

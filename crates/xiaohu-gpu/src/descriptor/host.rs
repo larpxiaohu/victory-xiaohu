@@ -251,10 +251,12 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Bytes per element of a buffer view and its integer-format kind flags
-/// (`xiaohu_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`) computed in a single
-/// [`view_elements`] parse; `None` if `view` is not a buffer view.
-fn view_stride_and_kind(view: &View) -> Option<(u32, u32)> {
-    use xiaohu_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+/// (`xiaohu_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`, and when `mark_atomic_int`
+/// is true, `VIEW_ATOMIC_INT` exclusively on single-channel 32-bit `R32_UINT` (42)
+/// and `R32_SINT` (43)) computed in a single [`view_elements`] parse; `None` if
+/// `view` is not a buffer view.
+fn view_stride_and_kind_with_atomic_flag(view: &View, mark_atomic_int: bool) -> Option<(u32, u32)> {
+    use xiaohu_shader::emit::{VIEW_ATOMIC_INT, VIEW_INTEGER, VIEW_SIGNED};
     let (stride, raw, format) = view_elements(view)?;
     let bytes = if stride > 0 {
         stride
@@ -264,15 +266,28 @@ fn view_stride_and_kind(view: &View) -> Option<(u32, u32)> {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     };
     let kind = if stride == 0 && !raw {
-        match format {
+        let base = match format {
             3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
             4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
             _ => 0,
-        }
+        };
+        let atomic = if mark_atomic_int && matches!(format, 42 | 43) {
+            VIEW_ATOMIC_INT
+        } else {
+            0
+        };
+        base | atomic
     } else {
         0
     };
     Some((bytes, kind))
+}
+
+/// Bytes per element of a buffer view and its integer-format kind flags
+/// (`xiaohu_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`, and under [`table_atomics`]
+/// `VIEW_ATOMIC_INT` for `R32_UINT` / `R32_SINT`); `None` if `view` is not a buffer view.
+fn view_stride_and_kind(view: &View) -> Option<(u32, u32)> {
+    view_stride_and_kind_with_atomic_flag(view, table_atomics())
 }
 
 #[cfg(test)]
@@ -286,26 +301,30 @@ fn view_kind(view: &View) -> u32 {
 }
 
 /// The `SLOT_STRIDES` dword for `view`: its element stride OR'ed with
-/// `VIEW_INTEGER` / `VIEW_SIGNED` when it is a typed integer buffer view
-/// (0 for non-buffer views).
+/// `VIEW_INTEGER` / `VIEW_SIGNED` (and under [`table_atomics`], `VIEW_ATOMIC_INT`
+/// for `R32_UINT`/`R32_SINT`) when it is a typed integer buffer view (0 for non-buffer views).
 pub(super) fn view_stride_word(view: &View) -> u32 {
     view_stride_and_kind(view).map_or(0, |(stride, kind)| stride | kind)
 }
 
-/// With [`table_atomics`]: `SLOT_SHIFTS == 0` for any 4-byte typed integer buffer view
-/// (`VIEW_INTEGER | 4`), whose element index for `buffer_atomic_*` is `off >> 2`
-/// relative to the start of the typed view. Elsewhere `shift` as it is.
-pub(super) fn shift_for_stride(shift: u32, stride_word: u32) -> u32 {
-    use xiaohu_shader::emit::{VIEW_INTEGER, VIEW_STRIDE_BITS};
-    if !table_atomics() {
+fn shift_for_stride_inner(shift: u32, stride_word: u32, enabled: bool) -> u32 {
+    use xiaohu_shader::emit::VIEW_ATOMIC_INT;
+    if !enabled {
         return shift;
     }
-    if (stride_word & (VIEW_INTEGER | VIEW_STRIDE_BITS)) == (VIEW_INTEGER | 4) {
-        debug_assert_eq!(shift, 0, "typed 4-byte integer buffer view must have SLOT_SHIFTS == 0");
+    if stride_word & VIEW_ATOMIC_INT != 0 {
+        debug_assert_eq!(shift, 0, "typed R32_UINT/R32_SINT buffer view must have SLOT_SHIFTS == 0");
         0
     } else {
         shift
     }
+}
+
+/// With [`table_atomics`]: `SLOT_SHIFTS == 0` for any single-channel 32-bit integer
+/// typed buffer view (`VIEW_ATOMIC_INT`), whose element index for `buffer_atomic_*`
+/// is `off >> 2` relative to the start of the typed view. Elsewhere `shift` as it is.
+pub(super) fn shift_for_stride(shift: u32, stride_word: u32) -> u32 {
+    shift_for_stride_inner(shift, stride_word, table_atomics())
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -2075,6 +2094,7 @@ impl HostHeap {
         }
         crate::shows::wrote(self.cpu(index), Some(texture), "as a 2D texture UAV");
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep_shown(index, texture);
     }
 
@@ -6622,6 +6642,57 @@ mod tests {
         let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
         assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
         assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
+    }
+
+    /// Under `table_atomics` (Intel under Windows), `VIEW_ATOMIC_INT` marks ONLY
+    /// single-channel 32-bit `R32_UINT` (42) and `R32_SINT` (43) typed buffer views,
+    /// excluding multi-channel 4-byte integer formats (`R10G10B10A2_UINT`,
+    /// `R8G8B8A8_{UINT,SINT}`, `R16G16_{UINT,SINT}`) that also have `VIEW_INTEGER | 4`.
+    #[test]
+    fn atomic_int_flag_marks_only_r32_uint_and_r32_sint() {
+        use xiaohu_shader::emit::{
+            VIEW_ATOMIC_INT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDE_BITS_ATOMIC,
+        };
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+
+        // Single-channel 32-bit integer formats: marked with VIEW_ATOMIC_INT when enabled.
+        let (s42, k42) = view_stride_and_kind_with_atomic_flag(&uav(42, 0, 0), true).unwrap();
+        assert_eq!(s42, 4);
+        assert_eq!(k42, VIEW_INTEGER | VIEW_ATOMIC_INT);
+        assert_eq!((s42 | k42) & VIEW_STRIDE_BITS_ATOMIC, 4);
+
+        let (s43, k43) = view_stride_and_kind_with_atomic_flag(&uav(43, 0, 0), true).unwrap();
+        assert_eq!(s43, 4);
+        assert_eq!(k43, VIEW_INTEGER | VIEW_SIGNED | VIEW_ATOMIC_INT);
+        assert_eq!((s43 | k43) & VIEW_STRIDE_BITS_ATOMIC, 4);
+
+        // Multi-channel 4-byte integer formats: stride 4 + VIEW_INTEGER, NO VIEW_ATOMIC_INT.
+        for (fmt, name) in [
+            (25, "R10G10B10A2_UINT"),
+            (30, "R8G8B8A8_UINT"),
+            (32, "R8G8B8A8_SINT"),
+            (36, "R16G16_UINT"),
+            (38, "R16G16_SINT"),
+        ] {
+            let (s, k) = view_stride_and_kind_with_atomic_flag(&uav(fmt, 0, 0), true).unwrap();
+            assert_eq!(s, 4, "{name} stride");
+            assert_ne!(k & VIEW_INTEGER, 0, "{name} still keeps VIEW_INTEGER for d16");
+            assert_eq!(k & VIEW_ATOMIC_INT, 0, "{name} must NOT set VIEW_ATOMIC_INT");
+            assert_eq!(shift_for_stride_inner(8, s | k, true), 8, "{name} shift preserved");
+        }
+
+        // Disabled (NVIDIA/AMD/Wine): VIEW_ATOMIC_INT is never set so SLOT_STRIDES words are untouched.
+        for fmt in [42, 43] {
+            let (s, k) = view_stride_and_kind_with_atomic_flag(&uav(fmt, 0, 0), false).unwrap();
+            assert_eq!(k & VIEW_ATOMIC_INT, 0);
+            assert_eq!((s | k) & VIEW_STRIDE_BITS, 4);
+            assert_eq!(shift_for_stride_inner(8, s | k, false), 8);
+        }
+
+        // With table_atomics enabled, R32_UINT / R32_SINT have shift 0.
+        assert_eq!(shift_for_stride_inner(0, s42 | k42, true), 0);
+        assert_eq!(shift_for_stride_inner(0, s43 | k43, true), 0);
+        assert_eq!(VIEW_STRIDE_BITS_ATOMIC & (VIEW_INTEGER | VIEW_SIGNED | VIEW_ATOMIC_INT), 0);
     }
 
     #[test]

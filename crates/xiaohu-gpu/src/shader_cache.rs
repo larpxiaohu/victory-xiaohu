@@ -261,6 +261,11 @@ fn build() -> &'static [u8; 32] {
             hash.update(b"INTEL_FORMS=");
             hash.update(&[intel_forms, 0]);
         }
+        if let Some(scope) = xiaohu_shader::emit::table_atomics_scope_key() {
+            hash.update(b"TABLE_ATOMICS_SCOPE=");
+            hash.update(scope.as_bytes());
+            hash.update(&[0]);
+        }
         const NORMALIZED_SWITCHES: &[&str] = &[
             "XIAOHU_HW_RT",
             "XIAOHU_HW_RT_LIFT",

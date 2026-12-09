@@ -180,6 +180,8 @@
     "setting.map_msaa.label": "Multiamostragem do mapa",
     "setting.texture_upgrades_a_frame.about": "O sistema de streaming faz no máximo esta quantidade de atualizações de detalhe de textura por quadro.",
     "setting.texture_upgrades_a_frame.label": "Atualiz. de textura/quadro",
+    "setting.mfg_unlocker.about": "Aplica patch na memória ao arquivo de geração de quadros da NVIDIA para desbloquear 3x/4x na RTX 40. Somente RTX 40; RTX 50 não precisa; placas de 8 GB ficam em 2x. Entra em vigor após reiniciar.",
+    "setting.mfg_unlocker.label": "Desbloquear geração de quadros 3x/4x na RTX 40 (beta)",
     "setting.mirror_quality.about": "Qualidade dos reflexos de espelhos.",
     "setting.mirror_quality.label": "Qualidade de espelhos",
     "setting.mnk_mode.about": "Modo de mouse e teclado: desativado, ativado, FoxHound (F2) ou Mapper (F4).",

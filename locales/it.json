@@ -175,6 +175,8 @@
     "setting.local_shadow_quality.label": "Qualità delle ombre locali",
     "setting.map_msaa.about": "Multisampling della mappa.",
     "setting.map_msaa.label": "Multisampling della mappa",
+    "setting.mfg_unlocker.about": "Applica una patch in memoria al file di frame generation NVIDIA per sbloccare 3x/4x su RTX 40. Solo RTX 40; RTX 50 non ne ha bisogno; le schede da 8 GB restano a 2x. Ha effetto dopo il riavvio.",
+    "setting.mfg_unlocker.label": "Sblocca frame generation 3x/4x su RTX 40 (beta)",
     "setting.mirror_quality.about": "Qualità dei riflessi degli specchi.",
     "setting.mirror_quality.label": "Qualità degli specchi",
     "setting.mnk_mode.about": "Mouse and keyboard input backend: off, on, FoxHound (raw mouse + F2 controls), or Mapper (F4 profiles).",

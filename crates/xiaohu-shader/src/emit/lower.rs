@@ -2952,11 +2952,137 @@ pub fn lds_wave_fence_on() -> bool {
     intel_forms() & INTEL_LDS_WAVE_FENCE != 0
 }
 
+/// Sorted 64-bit hashes of the auto-exposure and histogram compute shaders that
+/// require typed `RWTypedBuffer<U32>` atomics through descriptor-table views on
+/// Intel Xe2 (`214cae4f6e1ef745` drops bins 64..255 via raw atomics, blowing out
+/// auto-exposure). Used by `XIAOHU_TABLE_ATOMICS=exposure`.
+pub const EXPOSURE_TABLE_ATOMICS_HASHES: &[u64] = &[
+    0x214c_ae4f_6e1e_f745, // CS_208f4a8f_Wrapped (depth-weighted auto-exposure histogram sum)
+    0x9db6_8c45_6da0_163f, // CS_ComputeHistogram
+    0xbf7d_40e7_0aec_fd3f, // CS_208f4a8f_Wrapped (companion auto-exposure histogram sum)
+    0xd1cd_aec0_1e13_4e40, // CS_ComputeVectorscope
+    0xe4a6_014f_583d_79c2, // CS_ComputeWaveform
+];
+
+/// Selection for `XIAOHU_TABLE_ATOMICS` / `VICTORY_TABLE_ATOMICS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableAtomicsScope {
+    /// Follow host: `All` on Intel under Windows, `Off` elsewhere.
+    ByHost,
+    /// Disabled on every host (`0` / `off` / `none` / `false`).
+    Off,
+    /// Enabled for every shader (`1` / `on` / `all` / `true`).
+    All,
+    /// Scoped to [`EXPOSURE_TABLE_ATOMICS_HASHES`] (`exposure` / `histograms`).
+    Exposure,
+    /// Sorted, deduplicated list of 64-bit shader hashes.
+    Named(Vec<u64>),
+}
+
+impl TableAtomicsScope {
+    /// Whether the host must keep full `SLOT_STRIDES` and `VIEW_ATOMIC_INT`
+    /// active (`INTEL_TABLE_ATOMICS` bit set).
+    pub fn is_active(&self, intel: bool, wine: bool) -> bool {
+        match self {
+            TableAtomicsScope::ByHost => intel && !wine,
+            TableAtomicsScope::Off => false,
+            TableAtomicsScope::All | TableAtomicsScope::Exposure => true,
+            TableAtomicsScope::Named(list) => !list.is_empty(),
+        }
+    }
+
+    /// Whether a shader with 64-bit `hash` emits typed table-atomic branches.
+    pub fn takes(&self, intel: bool, wine: bool, hash: u64) -> bool {
+        match self {
+            TableAtomicsScope::ByHost => intel && !wine,
+            TableAtomicsScope::Off => false,
+            TableAtomicsScope::All => true,
+            TableAtomicsScope::Exposure => EXPOSURE_TABLE_ATOMICS_HASHES.binary_search(&hash).is_ok(),
+            TableAtomicsScope::Named(list) => list.binary_search(&hash).is_ok(),
+        }
+    }
+
+    /// Canonical cache key suffix when a per-shader scope is active (`None` for
+    /// `ByHost` / `Off` / `All`, which are already distinguished by `INTEL_FORMS`).
+    pub fn cache_key(&self) -> Option<String> {
+        match self {
+            TableAtomicsScope::ByHost | TableAtomicsScope::Off | TableAtomicsScope::All => None,
+            TableAtomicsScope::Exposure => Some("exposure".to_string()),
+            TableAtomicsScope::Named(list) if !list.is_empty() => Some(
+                list.iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            TableAtomicsScope::Named(_) => None,
+        }
+    }
+}
+
+/// Parses `XIAOHU_TABLE_ATOMICS` / `VICTORY_TABLE_ATOMICS`:
+/// `0`/`off`/`none`/`false` -> `Off`, `1`/`on`/`all`/`true` -> `All`,
+/// `exposure`/`histograms` -> `Exposure`, comma-separated 16-hex-digit hashes ->
+/// `Named`, unset/empty/unrecognized -> `ByHost`.
+pub fn parse_table_atomics_scope(value: Option<&str>) -> TableAtomicsScope {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return TableAtomicsScope::ByHost;
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "off" | "none" | "false" => return TableAtomicsScope::Off,
+        "1" | "on" | "all" | "true" => return TableAtomicsScope::All,
+        "exposure" | "histograms" => return TableAtomicsScope::Exposure,
+        _ => {}
+    }
+    let mut hashes = Vec::new();
+    for part in lower.split([',', ';', ' ', '\t']) {
+        let token = part.trim().trim_start_matches("0x");
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(h) = u64::from_str_radix(token, 16) {
+            hashes.push(h);
+        }
+    }
+    if hashes.is_empty() {
+        TableAtomicsScope::ByHost
+    } else {
+        hashes.sort_unstable();
+        hashes.dedup();
+        TableAtomicsScope::Named(hashes)
+    }
+}
+
+/// Active [`TableAtomicsScope`] from `XIAOHU_TABLE_ATOMICS` / `VICTORY_TABLE_ATOMICS`.
+pub fn table_atomics_scope() -> &'static TableAtomicsScope {
+    static SCOPE: std::sync::OnceLock<TableAtomicsScope> = std::sync::OnceLock::new();
+    SCOPE.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_TABLE_ATOMICS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("VICTORY_TABLE_ATOMICS").ok());
+        parse_table_atomics_scope(raw.as_deref())
+    })
+}
+
+/// Cache-key suffix for non-default per-shader `XIAOHU_TABLE_ATOMICS` scopes
+/// (`None` on NVIDIA/AMD/Wine and for default `0`/`1`/`all`).
+pub fn table_atomics_scope_key() -> Option<String> {
+    #[cfg(test)]
+    if let Some(scope) = TEST_TABLE_ATOMICS_SCOPE.with(|s| s.borrow().clone()) {
+        return scope.cache_key();
+    }
+    table_atomics_scope().cache_key()
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`intel_forms`] as given, whatever the host and the
     /// environment say.
     pub(super) static TEST_INTEL_FORMS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`TableAtomicsScope`] override for per-shader scoping tests.
+    pub(super) static TEST_TABLE_ATOMICS_SCOPE: std::cell::RefCell<Option<TableAtomicsScope>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The Intel forms that are on (`INTEL_*` bits): 0 on any host that is not an Intel card
@@ -2966,26 +3092,37 @@ thread_local! {
 /// is made, before any translation).
 pub fn intel_forms() -> u8 {
     #[cfg(test)]
-    if let Some(forms) = TEST_INTEL_FORMS.get() {
-        return forms;
+    {
+        if let Some(scope) = TEST_TABLE_ATOMICS_SCOPE.with(|s| s.borrow().clone()) {
+            let mut forms = TEST_INTEL_FORMS.get().unwrap_or(0) & !INTEL_TABLE_ATOMICS;
+            if scope.is_active(super::host_is_intel(), super::host_on_wine()) {
+                forms |= INTEL_TABLE_ATOMICS;
+            }
+            return forms;
+        }
+        if let Some(forms) = TEST_INTEL_FORMS.get() {
+            return forms;
+        }
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 3]> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<[Option<bool>; 2]> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| {
         [
             intel_form_asked("XIAOHU_COMMITTED_GUARD", "VICTORY_COMMITTED_GUARD"),
-            intel_form_asked("XIAOHU_TABLE_ATOMICS", "VICTORY_TABLE_ATOMICS"),
             intel_form_asked("XIAOHU_LDS_WAVE_FENCE", "VICTORY_LDS_WAVE_FENCE"),
         ]
     });
     let (intel, wine) = (super::host_is_intel(), super::host_on_wine());
     let mut forms = 0;
-    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE]
+    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE]
         .into_iter()
         .zip(asked)
     {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
+    }
+    if table_atomics_scope().is_active(intel, wine) {
+        forms |= INTEL_TABLE_ATOMICS;
     }
     forms
 }
@@ -3000,11 +3137,26 @@ pub(super) fn committed_guard() -> bool {
 
 /// `XIAOHU_TABLE_ATOMICS` ([`INTEL_TABLE_ATOMICS`]): a `buffer_atomic_*` through a view bound
 /// through a descriptor table is a typed atomic where the host's table of strides marks the
-/// slot's view as one of a 32-bit integer format, as it already is everywhere for a view the
-/// program picks from the heap. The host (`xiaohu-gpu` `descriptor/host.rs`) keeps the table's
-/// words for every slot a table's view can be in while this is on.
+/// slot's view as a single-channel 32-bit integer format (`R32_UINT` / `R32_SINT`,
+/// [`super::shader::VIEW_ATOMIC_INT`]). The host (`xiaohu-gpu` `descriptor/host.rs`) keeps the
+/// table's words for every slot a table's view can be in while this is on.
 pub fn table_atomics() -> bool {
     intel_forms() & INTEL_TABLE_ATOMICS != 0
+}
+
+/// Whether the shader currently being lowered emits typed table-atomic branches
+/// (honors `XIAOHU_TABLE_ATOMICS=exposure` and hash-list scopes).
+fn table_atomics_for_current() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(scope) = TEST_TABLE_ATOMICS_SCOPE.with(|s| s.borrow().clone()) {
+            return scope.takes(super::host_is_intel(), super::host_on_wine(), super::by_hash::current_hash());
+        }
+        if let Some(forms) = TEST_INTEL_FORMS.get() {
+            return forms & INTEL_TABLE_ATOMICS != 0;
+        }
+    }
+    table_atomics_scope().takes(super::host_is_intel(), super::host_on_wine(), super::by_hash::current_hash())
 }
 
 thread_local! {
@@ -12350,7 +12502,12 @@ impl<'a> Lower<'a> {
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
         let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
-            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+            let mask = if table_atomics() {
+                super::shader::VIEW_STRIDE_BITS_ATOMIC
+            } else {
+                super::shader::VIEW_STRIDE_BITS
+            };
+            let bits = self.s.m.i32(mask);
             self.s.m.bin(self.cur, Bin::And, word, bits)
         }))
     }
@@ -16799,7 +16956,7 @@ impl<'a> Lower<'a> {
             // through the raw access), by the word of the host's table at the
             // slot the handle is made from, the host keeping `SLOT_SHIFTS` 0
             // for such a view.
-            let typed_view = if !table_atomics() {
+            let typed_view = if !table_atomics_for_current() {
                 match (heap_stride, self.integer_view(src)?) {
                     (Some(stride), Some((int, signed))) => {
                         let four = self.s.m.i32(4);
@@ -16815,17 +16972,15 @@ impl<'a> Lower<'a> {
                 Some(word) => {
                     let c = self.cur;
                     let zero = self.s.m.i32(0);
-                    let four = self.s.m.i32(4);
-                    let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
-                    let stride = self.s.m.bin(c, Bin::And, word, bits);
-                    let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
-                    let int_bit = self.s.m.i32(super::shader::VIEW_INTEGER);
-                    let int_masked = self.s.m.bin(c, Bin::And, word, int_bit);
-                    let int = self.s.m.cmp(c, pred::NE, int_masked, zero);
+                    // Only single-channel 32-bit integer typed views (`R32_UINT` /
+                    // `R32_SINT`) set `VIEW_ATOMIC_INT`; multi-channel 4-byte integer
+                    // formats (`R16G16_*`, `R8G8B8A8_*`, `R10G10B10A2_UINT`) stay raw.
+                    let atomic_bit = self.s.m.i32(super::shader::VIEW_ATOMIC_INT);
+                    let atomic_masked = self.s.m.bin(c, Bin::And, word, atomic_bit);
+                    let typed = self.s.m.cmp(c, pred::NE, atomic_masked, zero);
                     let signed_bit = self.s.m.i32(super::shader::VIEW_SIGNED);
                     let signed_masked = self.s.m.bin(c, Bin::And, word, signed_bit);
                     let signed = self.s.m.cmp(c, pred::NE, signed_masked, zero);
-                    let typed = self.s.m.bin(c, Bin::And, int, by_four);
                     let two = self.s.m.i32(2);
                     Some((typed, signed, self.s.m.bin(c, Bin::LShr, off, two)))
                 }
@@ -20240,8 +20395,9 @@ mod int_image_load_tests {
 #[cfg(test)]
 mod intel_form_tests {
     use super::{
-        INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS,
-        committed_guard, intel_form_for, lds_wave_fence_on, table_atomics,
+        EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE,
+        INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS, TableAtomicsScope, committed_guard, intel_form_for,
+        lds_wave_fence_on, parse_table_atomics_scope, table_atomics,
     };
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
@@ -20277,6 +20433,42 @@ mod intel_form_tests {
         assert!(!table_atomics());
         assert!(lds_wave_fence_on());
         TEST_INTEL_FORMS.set(was);
+    }
+
+    #[test]
+    fn table_atomics_scope_parses_and_filters_hashes() {
+        assert!(
+            EXPOSURE_TABLE_ATOMICS_HASHES.windows(2).all(|w| w[0] < w[1]),
+            "EXPOSURE_TABLE_ATOMICS_HASHES must stay strictly sorted for binary_search"
+        );
+        assert_eq!(parse_table_atomics_scope(None), TableAtomicsScope::ByHost);
+        assert_eq!(parse_table_atomics_scope(Some("")), TableAtomicsScope::ByHost);
+        assert_eq!(parse_table_atomics_scope(Some("0")), TableAtomicsScope::Off);
+        assert_eq!(parse_table_atomics_scope(Some("off")), TableAtomicsScope::Off);
+        assert_eq!(parse_table_atomics_scope(Some("1")), TableAtomicsScope::All);
+        assert_eq!(parse_table_atomics_scope(Some("all")), TableAtomicsScope::All);
+        assert_eq!(parse_table_atomics_scope(Some("exposure")), TableAtomicsScope::Exposure);
+        assert_eq!(parse_table_atomics_scope(Some("HISTOGRAMS")), TableAtomicsScope::Exposure);
+        assert_eq!(
+            parse_table_atomics_scope(Some("0xbf7d40e70aecfd3f, 214cae4f6e1ef745, 214cae4f6e1ef745")),
+            TableAtomicsScope::Named(vec![0x214c_ae4f_6e1e_f745, 0xbf7d_40e7_0aec_fd3f])
+        );
+
+        let exp = TableAtomicsScope::Exposure;
+        assert!(exp.is_active(true, false));
+        assert!(exp.is_active(false, false));
+        assert!(exp.takes(true, false, 0x214c_ae4f_6e1e_f745));
+        assert!(exp.takes(true, false, 0xbf7d_40e7_0aec_fd3f));
+        assert!(!exp.takes(true, false, 0x7188_3e40_620a_567a));
+        assert!(!exp.takes(true, false, 0x5ad3_a82b_1c3c_c63a));
+        assert_eq!(exp.cache_key().as_deref(), Some("exposure"));
+
+        assert_eq!(TableAtomicsScope::ByHost.cache_key(), None);
+        assert_eq!(TableAtomicsScope::Off.cache_key(), None);
+        assert_eq!(TableAtomicsScope::All.cache_key(), None);
+        assert!(!TableAtomicsScope::ByHost.is_active(false, false));
+        assert!(!TableAtomicsScope::ByHost.is_active(true, true));
+        assert!(TableAtomicsScope::ByHost.is_active(true, false));
     }
 }
 

@@ -537,6 +537,7 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
         "upscaler_sharpening" => "VICTORY_NIS_SHARPEN".to_owned(),
         "resolution" => "VICTORY_RESOLUTION".to_owned(),
         "frame_generation" => "VICTORY_MENU_FRAMEGEN".to_owned(),
+        "mfg_unlocker" => "XIAOHU_MFG_UNLOCKER".to_owned(),
         "frame_generator" => "VICTORY_MENU_FG_TYPE".to_owned(),
         "frame_rate" => "VICTORY_MENU_FPS".to_owned(),
         "reflex" => "VICTORY_REFLEX".to_owned(),
@@ -629,6 +630,14 @@ pub(super) fn victory_writes_for_opt(key: &str, pick_text: Option<&str>) -> Vec<
             };
             vec![("VICTORY_MENU_FRAMEGEN".to_owned(), v.to_owned())]
         }
+        "mfg_unlocker" => {
+            let v = match pick_text {
+                Some("on") => "1",
+                Some("off") => "0",
+                _ => "",
+            };
+            vec![("XIAOHU_MFG_UNLOCKER".to_owned(), v.to_owned())]
+        }
         "frame_generator" => {
             let v = pick_text.unwrap_or("auto");
             vec![("VICTORY_MENU_FG_TYPE".to_owned(), v.to_owned())]
@@ -691,6 +700,7 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
         .collect();
     let aliases: &[&str] = match key {
         "frame_generation" => &["XIAOHU_FRAME_GENERATION", "VICTORY_FRAME_GENERATION"],
+        "mfg_unlocker" => &["VICTORY_MFG_UNLOCKER"],
         "frame_generator" => &["XIAOHU_FRAME_GENERATOR", "VICTORY_FRAME_GENERATOR"],
         "upscaler" => &["XIAOHU_UPSCALER"],
         "upscaler_mode" => &["XIAOHU_UPSCALER_SCALE", "VICTORY_UPSCALER_SCALE"],
@@ -718,6 +728,7 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_SHARPENING" => Some("VICTORY_NIS_SHARPEN"),
         "XIAOHU_EXPOSURE" => Some("VICTORY_EXPOSURE"),
         "XIAOHU_FRAME_GENERATION" => Some("VICTORY_FRAME_GENERATION"),
+        "XIAOHU_MFG_UNLOCKER" => Some("VICTORY_MFG_UNLOCKER"),
         "XIAOHU_FRAME_GENERATOR" => Some("VICTORY_FRAME_GENERATOR"),
         "XIAOHU_REFLEX" => Some("VICTORY_REFLEX"),
         "XIAOHU_ANTILAG2" => Some("VICTORY_ANTILAG2"),
@@ -1246,11 +1257,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             xiaohu_game::weather::WeatherMode::Story => 1.0,
             xiaohu_game::weather::WeatherMode::Varied => 2.0,
         }),
-        Target::NvapiCvv | Target::AntiLag2 => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
-            _ => None,
-        },
+        Target::NvapiCvv | Target::AntiLag2 | Target::MfgUnlocker => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(0.0),
+                "1" | "on" | "true" | "yes" => Some(1.0),
+                _ => None,
+            }
+        }
         Target::Vsync => {
             let parsed = xiaohu_gpu::dxgi::parse_bool_flag(&text);
             match used_var {
@@ -1303,6 +1316,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGeneration => {
             xiaohu_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
+        Target::MfgUnlocker => xiaohu_gpu::mfg::ask(value.map(|v| v >= 0.5)),
         Target::Upscaler => xiaohu_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => xiaohu_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => xiaohu_gpu::sharpen::ask(value.unwrap_or(0.0)),
@@ -1370,6 +1384,7 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => xiaohu_gpu::reflex::status(),
         Target::AntiLag2 => xiaohu_gpu::antilag2::status(),
         Target::FrameGeneration => xiaohu_gpu::dlssfg::status(),
+        Target::MfgUnlocker => xiaohu_gpu::mfg::status(),
         Target::Upscaler | Target::UpscalerScale => xiaohu_gpu::dlss::status(),
         Target::Sharpening => xiaohu_gpu::sharpen::status(),
         Target::Exposure => xiaohu_gpu::planes::exposure_status(),
@@ -2140,6 +2155,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::MfgUnlocker
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -2174,6 +2190,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::MfgUnlocker
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -3863,5 +3880,42 @@ mod tests {
 
         let default_ini = file::default_text();
         assert!(default_ini.contains("vsync = default"), "{default_ini}");
+    }
+
+    #[test]
+    fn mfg_unlocker_setting_parses_defaults_and_writes_victory_txt() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == "mfg_unlocker")
+            .expect("mfg_unlocker setting");
+        assert_eq!(def.label, "Unlock 3x/4x frame generation on RTX 40 (beta)");
+        assert_eq!(def.target, Target::MfgUnlocker);
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert!(matches!(def.when, super::When::Start(_)));
+        assert_eq!(def.env, Some("XIAOHU_MFG_UNLOCKER"));
+        assert_eq!(super::victory_env_alias("XIAOHU_MFG_UNLOCKER"), Some("VICTORY_MFG_UNLOCKER"));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "off"), Some(Some(0)));
+        assert_eq!(parse(def, "on"), Some(Some(1)));
+        assert_eq!(parse(def, "0"), Some(Some(0)));
+        assert_eq!(parse(def, "1"), Some(Some(1)));
+        assert_eq!(parse(def, "bogus"), None);
+
+        assert_eq!(super::victory_key_for_opt("mfg_unlocker"), "XIAOHU_MFG_UNLOCKER");
+        assert_eq!(
+            super::victory_writes_for_opt("mfg_unlocker", None),
+            vec![("XIAOHU_MFG_UNLOCKER".to_owned(), String::new())]
+        );
+        assert_eq!(
+            super::victory_writes_for_opt("mfg_unlocker", Some("off")),
+            vec![("XIAOHU_MFG_UNLOCKER".to_owned(), "0".to_owned())]
+        );
+        assert_eq!(
+            super::victory_writes_for_opt("mfg_unlocker", Some("on")),
+            vec![("XIAOHU_MFG_UNLOCKER".to_owned(), "1".to_owned())]
+        );
+
+        let default_ini = file::default_text();
+        assert!(default_ini.contains("mfg_unlocker = default"), "{default_ini}");
     }
 }

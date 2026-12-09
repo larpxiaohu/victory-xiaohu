@@ -181,6 +181,8 @@
     "setting.map_msaa.label": "Harita MSAA",
     "setting.texture_upgrades_a_frame.about": "Akış yöneticisinin kare başına yapabileceği en fazla doku yükseltmesi.",
     "setting.texture_upgrades_a_frame.label": "Kare başı doku yüks.",
+    "setting.mfg_unlocker.about": "RTX 40 kartlarda 3x/4x kare üretimini açmak için NVIDIA kare üretimi dosyasını bellekte yamalar. Yalnızca RTX 40; RTX 50 için gerekmez; 8 GB kartlar 2x'te kalır. Yeniden başlatma sonrası etkin olur.",
+    "setting.mfg_unlocker.label": "RTX 40'ta 3x/4x kare üretimini aç (beta)",
     "setting.mirror_quality.about": "Ayna yansıma kalitesi.",
     "setting.mirror_quality.label": "Ayna kalitesi",
     "setting.mnk_mode.about": "Fare ve klavye giriş modu: kapalı, açık, FoxHound (F2) veya Mapper (F4).",

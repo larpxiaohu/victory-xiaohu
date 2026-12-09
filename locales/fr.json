@@ -184,6 +184,8 @@
     "setting.map_msaa.label": "MSAA carte",
     "setting.texture_upgrades_a_frame.about": "Nombre maximal de hausses de niveau de texture par image.",
     "setting.texture_upgrades_a_frame.label": "Hausses texture/image",
+    "setting.mfg_unlocker.about": "Modifie en mémoire le fichier de génération d'images NVIDIA pour débloquer 3x/4x sur RTX 40. RTX 40 uniquement ; RTX 50 n'en a pas besoin ; les cartes 8 Go restent à 2x. Prend effet après un redémarrage.",
+    "setting.mfg_unlocker.label": "Débloquer la génération d'images 3x/4x sur RTX 40 (bêta)",
     "setting.mirror_quality.about": "Qualité des reflets dans les miroirs.",
     "setting.mirror_quality.label": "Qualité miroirs",
     "setting.mnk_mode.about": "Mode clavier/souris : désactivé, activé, FoxHound (F2) ou Mapper (F4).",

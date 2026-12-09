@@ -180,6 +180,8 @@
     "setting.map_msaa.label": "Multisampling del mapa",
     "setting.texture_upgrades_a_frame.about": "Mejoras de detalle de textura que el streaming hace como mucho en un frame.",
     "setting.texture_upgrades_a_frame.label": "Mejoras de textura por frame",
+    "setting.mfg_unlocker.about": "Parchea en memoria el archivo de generación de fotogramas de NVIDIA para desbloquear 3x/4x en RTX 40. Solo RTX 40; RTX 50 no lo necesita; las tarjetas de 8 GB se quedan en 2x. Surte efecto tras reiniciar.",
+    "setting.mfg_unlocker.label": "Desbloquear generación de fotogramas 3x/4x en RTX 40 (beta)",
     "setting.mirror_quality.about": "Calidad de los reflejos en los espejos.",
     "setting.mirror_quality.label": "Calidad de los espejos",
     "setting.mnk_mode.about": "Modo de ratón y teclado: desactivado, activado, FoxHound (F2) o Mapper (F4).",

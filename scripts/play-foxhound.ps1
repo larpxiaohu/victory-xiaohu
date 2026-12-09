@@ -1244,8 +1244,9 @@ if ($mnkMode -eq '1') {
 if ($effectiveFgType -in 'dlss', 'fsr' -and -not ($More -and $More.ContainsKey('VICTORY_VFG_X'))) {
     $settings.Remove('VICTORY_VFG_X')
 }
-# MFG Unlocker (F1 > MFG UNLOCKER, opt-in): fetch if missing and pass VICTORY_MFG_UNLOCKER_DLL to `victory run`.
-if ($settings.VICTORY_MFG_UNLOCKER -eq '1' -and $settings.VICTORY_DLSS -eq '1' -and -not $settings.VICTORY_MFG_UNLOCKER_DLL) {
+# MFG Unlocker external DLL (opt-in, RTX 20/30 only): RTX 40/50 use the built-in unlocker without downloading an external DLL.
+$isAdaOrBlackwell = $gpuName -match '(?i)RTX\s*[45]0\d\d|\bAda\b|\bBlackwell\b|\bL40'
+if ($settings.VICTORY_MFG_UNLOCKER -eq '1' -and $settings.VICTORY_DLSS -eq '1' -and -not $settings.VICTORY_MFG_UNLOCKER_DLL -and -not $isAdaOrBlackwell) {
     $mfgHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
     $mfgDir = Join-Path $mfgHome 'mfg-unlocker'
     $mfgDll = Join-Path $mfgDir 'MFGUnlocker.dll'
@@ -1548,7 +1549,7 @@ $cbExplicit = if ($settings['XIAOHU_CARD_BUDGET']) { $settings['XIAOHU_CARD_BUDG
 # Distinguish heavy DLSS-G (RTX 40/50 or MFG Unlocker) from lightweight FSR 3 frame generation
 # so 6 GB / 8 GB cards running FSR 3 are not over-clamped by DLSS-G's -512 MB deduction.
 $isHeavyDlssG = $fgOn -and ($settings.VICTORY_FRAMEGEN -eq '1') -and ($effectiveFgType -notin 'fsr', 'fsr4', 'mvfg', 'vfg') -and (
-    ($effectiveFgType -eq 'dlss') -or ($settings.VICTORY_MFG_UNLOCKER -eq '1') -or (-not ($checks -and (Test-NeedsFsrFiles $gpuName $effectiveFgType)))
+    ($effectiveFgType -eq 'dlss') -or ($settings.VICTORY_MFG_UNLOCKER -eq '1') -or ($settings.XIAOHU_MFG_UNLOCKER -eq '1') -or (-not ($checks -and (Test-NeedsFsrFiles $gpuName $effectiveFgType)))
 )
 $isFsrFg = $fgOn -and -not $isHeavyDlssG -and ($effectiveFgType -notin 'mvfg', 'vfg')
 if ($cbExplicit -and [int]::TryParse("$cbExplicit".Trim(), [ref]$cbParsed) -and $cbParsed -gt 0) {

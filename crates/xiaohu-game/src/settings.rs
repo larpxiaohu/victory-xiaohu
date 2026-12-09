@@ -47,6 +47,9 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`xiaohu_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
+    /// Built-in RTX 40 (Ada) multi-frame generation unlocker (`xiaohu_gpu::mfg`):
+    /// 0 off (default), 1 on.
+    MfgUnlocker,
     /// What generates them (`xiaohu_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
     /// The levels below the title's choice every streamed texture is asked
@@ -88,6 +91,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
+            Target::MfgUnlocker => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
@@ -110,6 +114,7 @@ impl Target {
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGeneration
+            | Target::MfgUnlocker
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -408,6 +413,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("XIAOHU_FRAME_GENERATION"),
+    },
+    Setting {
+        key: "mfg_unlocker",
+        page: Page::Picture,
+        label: "Unlock 3x/4x frame generation on RTX 40 (beta)",
+        about: "Patches NVIDIA's frame-generation file in memory to unlock 3x/4x on RTX 40. RTX 40 only; RTX 50 does not need it; 8 GB cards stay at 2x. Takes effect after a restart.",
+        target: Target::MfgUnlocker,
+        choices: SWITCH,
+        when: When::Start("NVIDIA's frame-generation library is checked and patched once at start"),
+        env: Some("XIAOHU_MFG_UNLOCKER"),
     },
     Setting {
         key: "frame_generator",

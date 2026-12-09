@@ -535,9 +535,14 @@ pub fn resolve_settings_updates(
         || has_non_empty(process_env, "VICTORY_TEARING")
         || has_non_empty(process_env, "XIAOHU_NO_TEARING")
         || has_non_empty(process_env, "VICTORY_NO_TEARING");
+    let explicit_mfg_env = has_non_empty(process_env, "XIAOHU_MFG_UNLOCKER")
+        || has_non_empty(process_env, "VICTORY_MFG_UNLOCKER");
     let mut updates: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in &file_map {
         if explicit_tearing_env && (k == "XIAOHU_VSYNC" || k == "VICTORY_VSYNC") {
+            continue;
+        }
+        if explicit_mfg_env && (k == "XIAOHU_MFG_UNLOCKER" || k == "VICTORY_MFG_UNLOCKER") {
             continue;
         }
         if !has_non_empty(process_env, k) {
@@ -647,6 +652,12 @@ pub fn resolve_settings_updates(
     for &(src, dst) in DIRECT_ALIASES {
         if explicit_tearing_env
             && dst == "XIAOHU_VSYNC"
+            && !has_non_empty(process_env, src)
+        {
+            continue;
+        }
+        if explicit_mfg_env
+            && dst == "XIAOHU_MFG_UNLOCKER"
             && !has_non_empty(process_env, src)
         {
             continue;
@@ -1510,6 +1521,28 @@ mod pipeline_dir_tests {
         env_both.insert("VICTORY_VSYNC".to_owned(), "0".to_owned());
         let u3 = resolve_settings_updates(&env_both, &[]);
         assert_eq!(u3.get("XIAOHU_VSYNC").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn mfg_unlocker_env_wins_over_saved_file_across_both_aliases() {
+        let env_empty: BTreeMap<String, String> = BTreeMap::new();
+        let from_file_victory = vec![("VICTORY_MFG_UNLOCKER".to_owned(), "1".to_owned())];
+        let u = resolve_settings_updates(&env_empty, &from_file_victory);
+        assert_eq!(u.get("XIAOHU_MFG_UNLOCKER").map(String::as_str), Some("1"));
+
+        // Explicit shell VICTORY_MFG_UNLOCKER=1 must not be overridden by saved XIAOHU_MFG_UNLOCKER=0.
+        let mut env_vic = BTreeMap::new();
+        env_vic.insert("VICTORY_MFG_UNLOCKER".to_owned(), "1".to_owned());
+        let file_off = vec![("XIAOHU_MFG_UNLOCKER".to_owned(), "0".to_owned())];
+        let u2 = resolve_settings_updates(&env_vic, &file_off);
+        assert_eq!(u2.get("XIAOHU_MFG_UNLOCKER"), None);
+
+        // Explicit shell XIAOHU_MFG_UNLOCKER=0 must not be overridden by saved VICTORY_MFG_UNLOCKER=1.
+        let mut env_xh = BTreeMap::new();
+        env_xh.insert("XIAOHU_MFG_UNLOCKER".to_owned(), "0".to_owned());
+        let u3 = resolve_settings_updates(&env_xh, &from_file_victory);
+        assert_eq!(u3.get("XIAOHU_MFG_UNLOCKER"), None);
+        assert_eq!(u3.get("VICTORY_MFG_UNLOCKER"), None);
     }
 
     #[test]

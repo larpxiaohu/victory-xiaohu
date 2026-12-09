@@ -1848,6 +1848,47 @@ mod gpu {
         }
     }
 
+    /// With `TableAtomicsScope::Exposure` (or a `Named` hash list), typed table atomics are
+    /// emitted only for shaders whose hash is in scope; all other shaders stay on the raw path.
+    #[test]
+    fn table_atomics_scope_limits_typed_branch_to_matching_hashes() {
+        use super::super::by_hash;
+        use super::super::lower::{TEST_TABLE_ATOMICS_SCOPE, TableAtomicsScope};
+
+        let prev = TEST_TABLE_ATOMICS_SCOPE.with(|s| s.replace(Some(TableAtomicsScope::Exposure)));
+        let exposure_ops = {
+            let _h = by_hash::enter_hash(0x214c_ae4f_6e1e_f745);
+            atomic_ops(0x32, false)
+        };
+        let other_ops = {
+            let _h = by_hash::enter_hash(0x7188_3e40_620a_567a);
+            atomic_ops(0x32, false)
+        };
+
+        TEST_TABLE_ATOMICS_SCOPE.with(|s| {
+            s.replace(Some(TableAtomicsScope::Named(vec![0x7188_3e40_620a_567a])))
+        });
+        let named_hit = {
+            let _h = by_hash::enter_hash(0x7188_3e40_620a_567a);
+            atomic_ops(0x32, false)
+        };
+        let named_miss = {
+            let _h = by_hash::enter_hash(0x214c_ae4f_6e1e_f745);
+            atomic_ops(0x32, false)
+        };
+        TEST_TABLE_ATOMICS_SCOPE.with(|s| s.replace(prev));
+
+        assert_eq!(exposure_ops.iter().filter(|o| *o == "atomicBinOp.i32").count(), 3, "{exposure_ops:?}");
+        assert!(exposure_ops.iter().any(|o| o == "handle 0x100a 0x105"), "{exposure_ops:?}");
+        assert!(exposure_ops.iter().any(|o| o == "handle 0x100a 0x104"), "{exposure_ops:?}");
+
+        assert_eq!(other_ops.iter().filter(|o| *o == "atomicBinOp.i32").count(), 1, "{other_ops:?}");
+        assert!(!other_ops.iter().any(|o| o.starts_with("handle 0x100a")), "{other_ops:?}");
+
+        assert_eq!(named_hit.iter().filter(|o| *o == "atomicBinOp.i32").count(), 3, "{named_hit:?}");
+        assert_eq!(named_miss.iter().filter(|o| *o == "atomicBinOp.i32").count(), 1, "{named_miss:?}");
+    }
+
     #[test]
     fn scoped_reachability_witness() {
         let plain: Vec<u32> = Vec::new();
