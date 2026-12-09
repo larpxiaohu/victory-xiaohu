@@ -1649,8 +1649,34 @@ float4 ps(V v) : SV_Target {
         }
     }
 
+    /// Resolves the overlay placement rectangle `(x, y, w, h)` inside a
+    /// backbuffer of size `(width, height)`: when cover mode centres a smaller
+    /// picture inside a monitor-sized backbuffer, overlays and the F1 menu stay
+    /// inside that centred picture rectangle rather than spilling into the
+    /// surrounding black bars.
+    pub(super) fn overlay_bounds(
+        width: u32,
+        height: u32,
+        picture_vp: Option<D3D12_VIEWPORT>,
+    ) -> (u32, u32, u32, u32) {
+        let Some(vp) = picture_vp else {
+            return (0, 0, width, height);
+        };
+        if vp.Width <= 0.0 || vp.Height <= 0.0 || width == 0 || height == 0 {
+            return (0, 0, width, height);
+        }
+        let bx = (vp.TopLeftX.round().max(0.0) as u32).min(width);
+        let by = (vp.TopLeftY.round().max(0.0) as u32).min(height);
+        let bw = (vp.Width.round().max(0.0) as u32).min(width.saturating_sub(bx));
+        let bh = (vp.Height.round().max(0.0) as u32).min(height.saturating_sub(by));
+        if bw == 0 || bh == 0 {
+            return (0, 0, width, height);
+        }
+        (bx, by, bw, bh)
+    }
+
     struct Drawn {
-        output: (u32, u32, i32, (u32, u32)),
+        output: (u32, u32, i32, (u32, u32), (u32, u32, u32, u32)),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
         uploaded_number: u64,
@@ -1732,7 +1758,9 @@ float4 ps(V v) : SV_Target {
     ) -> Option<(Vec<ID3D12Resource>, (u32, u32, u32, u32))> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
-        let output = (width, height, format.0, sq);
+        let bounds = overlay_bounds(width, height, crate::planes::picture_viewport([width, height]));
+        let (bx, by, bw, bh) = bounds;
+        let output = (width, height, format.0, sq, bounds);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
@@ -1750,9 +1778,9 @@ float4 ps(V v) : SV_Target {
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |content: &Content| {
             let (picture, inset) = match (place, content) {
-                (Place::Middle, Content::Menu(view)) => (menu_ui::raster_menu(view, width, height), 0),
+                (Place::Middle, Content::Menu(view)) => (menu_ui::raster_menu(view, bw, bh), 0),
                 (Place::Middle, Content::Grid(panel)) => {
-                    let s = scale(panel, width, height);
+                    let s = scale(panel, bw, bh);
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
@@ -1761,14 +1789,14 @@ float4 ps(V v) : SV_Target {
                     let look = Look::corner(corner_scale(height), is_pill);
                     let (w, h) = size(panel, &look);
                     let inset_logical = if is_pill { 12 } else { CORNER_INSET };
-                    (look.px(w + 2 * inset_logical) <= width && look.px(h + 2 * inset_logical) <= height)
+                    (look.px(w + 2 * inset_logical) <= bw && look.px(h + 2 * inset_logical) <= bh)
                         .then_some(())?;
                     (raster(panel, look), look.px(inset_logical))
                 }
                 (Place::Notice, Content::Notice(text)) => {
-                    let pic = menu_ui::raster_notice(text, width, height);
-                    let inset = (14.0 * menu_ui::menu_scale(width, height)).round().max(8.0) as u32;
-                    (pic.width + 2 * inset <= width && pic.height + 2 * inset <= height).then_some(())?;
+                    let pic = menu_ui::raster_notice(text, bw, bh);
+                    let inset = (14.0 * menu_ui::menu_scale(bw, bh)).round().max(8.0) as u32;
+                    (pic.width + 2 * inset <= bw && pic.height + 2 * inset <= bh).then_some(())?;
                     (pic, inset)
                 }
                 _ => return None,
@@ -1818,23 +1846,23 @@ float4 ps(V v) : SV_Target {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
+        if f.Width + inset > bw || f.Height + inset > bh {
             return None;
         }
         let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Middle => (bx + (bw - f.Width) / 2, by + (bh - f.Height) / 2),
+            Place::Corner => (bx + inset, by + inset),
+            Place::Top => (bx + (bw - f.Width) / 2, by + inset),
             Place::Notice => {
-                let x = (width - f.Width) / 2;
+                let x = bx + (bw - f.Width) / 2;
                 let gap = inset.max(8);
-                let mut y = inset;
+                let mut y = by + inset;
                 for &(ox, oy, ow, oh) in occupied {
                     if ox < x + f.Width + gap && ox + ow + gap > x {
                         y = y.max(oy + oh + gap);
                     }
                 }
-                let y = y.min(height.saturating_sub(f.Height + inset));
+                let y = y.min(by + bh.saturating_sub(f.Height + inset));
                 (x, y)
             }
         };
@@ -1867,5 +1895,19 @@ float4 ps(V v) : SV_Target {
         // SAFETY: open list; back buffer is COPY_DEST and holds the footprint at (x, y).
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some((vec![buffer.clone()], rect))
+    }
+}
+
+#[cfg(test)]
+mod overlay_bounds_tests {
+    use super::copy::overlay_bounds;
+
+    #[test]
+    fn overlay_bounds_uses_centred_picture_rect_when_cover_active() {
+        assert_eq!(overlay_bounds(2560, 1440, None), (0, 0, 2560, 1440));
+        let vp = crate::planes::centred_viewport_for([3440, 1440], [2560, 1440]);
+        assert_eq!(overlay_bounds(3440, 1440, vp), (440, 0, 2560, 1440));
+        let vp2 = crate::planes::centred_viewport_for([3440, 1440], [1920, 1080]);
+        assert_eq!(overlay_bounds(3440, 1440, vp2), (760, 180, 1920, 1080));
     }
 }

@@ -3644,7 +3644,22 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
 }
 
-/// Pins the OS cursor to a 1x1 clip at the client centre while captured.
+/// Centre pixel of the active picture rectangle inside a `(w, h)` client area.
+fn picture_center_in_client(w: i32, h: i32, pic: [f32; 4]) -> (i32, i32) {
+    if w <= 0 || h <= 0 {
+        return (0, 0);
+    }
+    let (nx, ny) = if pic[2] > 0.0 && pic[3] > 0.0 {
+        (pic[0] + pic[2] * 0.5, pic[1] + pic[3] * 0.5)
+    } else {
+        (0.5, 0.5)
+    };
+    let cx = (nx * w as f32).round() as i32;
+    let cy = (ny * h as f32).round() as i32;
+    (cx.clamp(0, w - 1), cy.clamp(0, h - 1))
+}
+
+/// Pins the OS cursor to a 1x1 clip at the active picture's centre while captured.
 /// Full-client `ClipCursor` lets the pointer ride window edges and can stall
 /// relative Raw Input deltas; a 1x1 centre-lock matches relative-mouse FPS games.
 #[cfg(windows)]
@@ -3663,7 +3678,9 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) -> b
         {
             return false;
         }
-        let center = (origin.x + area.right / 2, origin.y + area.bottom / 2);
+        let pic = xiaohu_gpu::present_picture_rect_norm();
+        let (dx, dy) = picture_center_in_client(area.right, area.bottom, pic);
+        let center = (origin.x + dx, origin.y + dy);
         let clip = RECT {
             left: center.0,
             top: center.1,
@@ -7770,6 +7787,18 @@ mod tests {
         assert_eq!(scale_menu_stick(1.0, -1.0, 0.5, true), (0.5, -0.5));
         assert_eq!(scale_menu_stick(1.0, -1.0, 0.5, false), (1.0, -1.0));
         assert_eq!(scale_menu_stick(1.0, -1.0, 1.0, true), (1.0, -1.0));
+    }
+
+    #[test]
+    fn picture_center_in_client_tracks_picture_rectangle() {
+        assert_eq!(picture_center_in_client(1920, 1080, [0.0, 0.0, 1.0, 1.0]), (960, 540));
+        // Centred 2560x1440 inside 3440x1440 monitor.
+        let cover_uw = [440.0 / 3440.0, 0.0, 2560.0 / 3440.0, 1.0];
+        assert_eq!(picture_center_in_client(3440, 1440, cover_uw), (1720, 720));
+        // Asymmetric rect verifies picture centre (not full client centre) is used.
+        assert_eq!(picture_center_in_client(1000, 1000, [0.1, 0.2, 0.4, 0.6]), (300, 500));
+        // Zero/invalid client size never panics.
+        assert_eq!(picture_center_in_client(0, 0, [0.0, 0.0, 1.0, 1.0]), (0, 0));
     }
 
 }

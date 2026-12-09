@@ -533,6 +533,18 @@ pub(crate) enum Maker {
     Slot = 2,
 }
 
+/// Initializes `cell` at most once (caching `None` failures permanently) and
+/// returns `(value, created_now)` where `created_now` is true only for the
+/// single caller that initialized `Some(value)`.
+fn make_once<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> (Option<&T>, bool) {
+    let mut ran_init = false;
+    let slot = cell.get_or_init(|| {
+        ran_init = true;
+        init()
+    });
+    (slot.as_ref(), ran_init && slot.is_some())
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -575,6 +587,12 @@ impl Hosted {
         self.rest
     }
 
+    /// True for loaded-handle textures (`Hosted::for_loaded`), whose resting
+    /// state includes `COPY_SOURCE` beside shader-read.
+    pub(crate) fn is_loaded_rest(&self) -> bool {
+        (self.rest.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) != 0
+    }
+
     /// The host's description of it.
     pub(crate) fn desc(&self) -> &D3D12_RESOURCE_DESC {
         &self.desc
@@ -601,43 +619,47 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+        self.texture_making(by).0
+    }
+
+    /// Like [`Self::texture`], also returning whether this call won the
+    /// one-time `OnceLock` initialization and created the host texture.
+    pub(crate) fn texture_making(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
+        let (slot, created) = make_once(&self.made, || {
+            let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
+            let host = crate::host::host()?;
+            let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                NOT_MADE.fetch_add(1, Relaxed);
+                return None;
+            };
+            // SAFETY: plain queries on a live resource and device.
+            let (made, bytes) = unsafe {
+                let made = texture.GetDesc();
+                (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+            };
+            // What the footprints go by ([`footprints`]).
+            let d = &self.desc;
+            let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+                != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+                || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+            if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+                tracing::error!(
+                    ?made,
+                    described = ?d,
+                    "texture events: a host texture was made with another description than the one its levels' \
+                     footprints were worked out from (said once; counted)"
+                );
+            }
+            ALIVE[0].fetch_add(1, Relaxed);
+            ALIVE[1].fetch_add(bytes, Relaxed);
+            let sized = &ALIVE_BY[size_class(bytes)];
+            sized[0].fetch_add(1, Relaxed);
+            sized[1].fetch_add(bytes, Relaxed);
+            MADE[self.kind].fetch_add(1, Relaxed);
+            MADE_BY[by as usize].fetch_add(1, Relaxed);
+            Some((texture, bytes))
+        });
+        (slot.map(|(texture, _)| texture), created)
     }
 
     /// The texture if it was made.
@@ -5855,5 +5877,66 @@ mod tests {
         assert_eq!(classify_standin_reason(h_new, true), FL_NS_OTHER);
         assert_eq!(classify_standin_reason(0x1000_0000, false), FL_NS_NO_ENTRY);
         assert_eq!(classify_standin_reason(0x1000_0000, true), FL_NS_OTHER);
+    }
+
+    #[test]
+    fn make_once_initializes_strictly_once_and_caches_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cell: OnceLock<Option<u32>> = OnceLock::new();
+        let calls = AtomicUsize::new(0);
+        let first = make_once(&cell, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(42)
+        });
+        assert_eq!(first, (Some(&42), true));
+        let second = make_once(&cell, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(99)
+        });
+        assert_eq!(second, (Some(&42), false));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Failure (`None`) is also cached and never retried.
+        let fail_cell: OnceLock<Option<u32>> = OnceLock::new();
+        let fail_calls = AtomicUsize::new(0);
+        assert_eq!(
+            make_once(&fail_cell, || {
+                fail_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            }),
+            (None, false)
+        );
+        assert_eq!(
+            make_once(&fail_cell, || {
+                fail_calls.fetch_add(1, Ordering::Relaxed);
+                Some(7)
+            }),
+            (None, false)
+        );
+        assert_eq!(fail_calls.load(Ordering::Relaxed), 1);
+
+        // Concurrent threads racing see exactly one `created == true` and identical value.
+        let shared = Arc::new(OnceLock::<Option<u32>>::new());
+        let init_count = Arc::new(AtomicUsize::new(0));
+        let winners = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let shared = shared.clone();
+                let init_count = init_count.clone();
+                let winners = winners.clone();
+                s.spawn(move || {
+                    let (v, created) = make_once(&shared, || {
+                        init_count.fetch_add(1, Ordering::Relaxed);
+                        Some(123)
+                    });
+                    assert_eq!(v, Some(&123));
+                    if created {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(init_count.load(Ordering::Relaxed), 1);
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
     }
 }

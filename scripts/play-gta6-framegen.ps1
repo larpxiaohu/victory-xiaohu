@@ -231,6 +231,16 @@ if ($Check) {
         "XIAOHU_UPSCALER_SCALE=$($scaleInfo.Value) ($upscalerKind$(if (-not $noDlss -or $amdFsr4) { "; VICTORY_DLSS_MODE=$($opts.Dlss)" }))"
     }
     Write-Host "scale:   $($scaleInfo.Label) -> $scaleEnvNote"
+    $coverStatus = if ($checks -and (Get-Command Format-FlipCoverStatus -ErrorAction SilentlyContinue)) {
+        Format-FlipCoverStatus ([string]$env:XIAOHU_FLIP_COVER)
+    } elseif ($env:XIAOHU_FLIP_COVER -and "$($env:XIAOHU_FLIP_COVER)".Trim().ToLowerInvariant() -in @('0', 'off', 'false', 'no')) {
+        "off (XIAOHU_FLIP_COVER=$($env:XIAOHU_FLIP_COVER.Trim()); regular window)"
+    } elseif ($env:XIAOHU_FLIP_COVER -and "$($env:XIAOHU_FLIP_COVER)".Trim()) {
+        "on (XIAOHU_FLIP_COVER=$($env:XIAOHU_FLIP_COVER.Trim()))"
+    } else {
+        'auto (fill screen for frame generation when smaller than monitor; recommended)'
+    }
+    Write-Host "cover:   $coverStatus"
     Write-Host "DLSS:    $(if ($noDlss) { 'unavailable on this card' } elseif ($hasDlss) { 'present' } else { 'not yet (downloaded at first start)' })"
     if ($amdFsr4) {
         $fsrState = if (Test-PcFsrFiles (Get-FsrDir $repo -IncludeUpscaler)) { 'present' } else { 'downloaded on first start (~85 MB)' }
@@ -359,6 +369,15 @@ elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_T
 if (-not $Ram16 -and ($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
+if ($env:XIAOHU_FLIP_COVER -and "$($env:XIAOHU_FLIP_COVER)".Trim()) {
+    $fcRaw = "$($env:XIAOHU_FLIP_COVER)".Trim()
+    $fcOn = if ($checks -and (Get-Command Resolve-FlipCoverChoice -ErrorAction SilentlyContinue)) {
+        Resolve-FlipCoverChoice $fcRaw
+    } else {
+        -not ($fcRaw.ToLowerInvariant() -in @('0', 'off', 'false', 'no'))
+    }
+    if (-not $fcOn) { $more.XIAOHU_FLIP_COVER = '0' }
+}
 if ($FaceMeshFix) {
     Write-Host "Face mesh relocation ($FACE_MESH_RELOCATION_HASH) and atmospheric scatter ($HEAT_HAZE_HASH) are enabled by default."
 }

@@ -77,6 +77,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod latency;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
@@ -145,6 +146,10 @@ pub mod wcdemand;
 mod writers;
 
 pub use ambient::{PictureSwitch, picture_switches};
+pub use perf_flags::{
+    CpuFastMode, CpuFastReport, CpuFastSwitch, CpuSwitchSource, cpu_fast_report,
+    format_cpu_fast_in_effect, format_cpu_fast_start_line, log_cpu_fast_switches,
+};
 pub use host::{
     WindowMessageHandler, alt_enter, card_mapped_path, dispatch_presenter_message, dxgi_budget_mb,
     is_borderless, on_alt_enter, on_every_report, on_failure, on_frame_thread,
@@ -152,6 +157,7 @@ pub use host::{
     raytracing_tier_text, set_borderless, set_startup_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
+pub use planes::present_picture_rect_norm;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`xiaohu-hle` xmem): `f`, a call

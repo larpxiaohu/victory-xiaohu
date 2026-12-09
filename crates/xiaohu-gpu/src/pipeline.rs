@@ -1087,7 +1087,10 @@ pub(crate) mod host;
 mod make;
 pub(crate) mod samplers;
 
-pub(crate) use make::{amd_leave_out_summary, host_memory_status, pipelines_serialized};
+pub(crate) use make::{
+    amd_leave_out_summary, host_memory_status, mesh_warm_summary_line, note_first_mesh_bind,
+    note_first_mesh_draw, pipelines_serialized,
+};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1150,6 +1153,8 @@ pub(crate) fn prepare_host() {
 /// (`created::save`).
 pub fn save_pipeline_cache() {
     host::log_oom_refused_summary();
+    make::mesh_warm_summary_line(true);
+    crate::mips::tex_ahead_summary_line(true);
     blobs::end();
     blobs::save_created();
 }

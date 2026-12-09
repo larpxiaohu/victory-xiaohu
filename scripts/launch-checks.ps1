@@ -143,6 +143,26 @@ function Get-DlssDir([string]$Repo, [string]$Named = '') {
     return $local
 }
 
+# Resolves the "Fill the screen for frame generation (recommended)" choice (default: on/$true).
+# Returns $false only for explicit off values ('0', 'off', 'false', 'no'); empty/unknown defaults to $true.
+function Resolve-FlipCoverChoice([string]$Raw) {
+    $t = "$Raw".Trim().ToLowerInvariant()
+    if ($t -in @('0', 'off', 'false', 'no')) { return $false }
+    return $true
+}
+
+# Human-readable status line for `play-gta6-framegen.ps1 -Check` describing the effective XIAOHU_FLIP_COVER choice.
+function Format-FlipCoverStatus([string]$EnvVal) {
+    $raw = "$EnvVal".Trim()
+    if (-not $raw) {
+        return 'auto (fill screen for frame generation when smaller than monitor; recommended)'
+    }
+    if (-not (Resolve-FlipCoverChoice $raw)) {
+        return "off (XIAOHU_FLIP_COVER=$raw; regular window)"
+    }
+    return "on (XIAOHU_FLIP_COVER=$raw)"
+}
+
 # Below this much of the card's own memory (MB) the 8 GB profile is on (play-foxhound.ps1's $card8). The same limit
 # is CARD8_BELOW_MB in apps\victory\src\play.rs (a test there reads this file).
 $card8BelowMB = 10000

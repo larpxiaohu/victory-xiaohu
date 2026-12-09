@@ -816,9 +816,22 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Telemetry: true for mesh pipelines made by a background worker during play
+    /// until their first real `SetPipelineState` on a recording thread.
+    pub(crate) first_mesh_bind_pending: std::sync::atomic::AtomicBool,
+    /// Telemetry: true for mesh pipelines made by a background worker during play
+    /// until their first real mesh dispatch (`DispatchMesh` / indirect mesh) on a
+    /// recording thread.
+    pub(crate) first_mesh_draw_pending: std::sync::atomic::AtomicBool,
 }
 
 impl HostPipeline {
+    pub(crate) fn mark_first_mesh_pending(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.first_mesh_bind_pending.store(true, Relaxed);
+        self.first_mesh_draw_pending.store(true, Relaxed);
+    }
+
     pub(crate) fn state_str(&self) -> &str {
         let Some(info) = self.state_info else {
             return "";
@@ -1364,6 +1377,8 @@ impl HostPipeline {
                     sample_mask: u32::MAX,
                     quad_stage: false,
                     card_name: std::sync::OnceLock::new(),
+                    first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
+                    first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                 }),
                 true,
             );
@@ -1445,6 +1460,8 @@ impl HostPipeline {
                     sample_mask: g.sample_mask,
                     quad_stage: quad_stage.is_some(),
                     card_name: std::sync::OnceLock::new(),
+                    first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
+                    first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                 }),
                 true,
             );
@@ -1602,6 +1619,8 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                first_mesh_bind_pending: std::sync::atomic::AtomicBool::new(false),
+                first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                 state_info: Some(StateSummary {
                     depth: g.depth,
                     rasterizer: g.rasterizer,

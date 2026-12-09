@@ -3688,6 +3688,7 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 impl State {
     fn bind_root_if_changed(&mut self, compute: bool, root: usize, set: impl FnOnce()) {
         if self.host_roots[usize::from(compute)] != root {
+            self.dirty = true;
             set();
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
@@ -4745,17 +4746,22 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        self.prepare_for_mesh(list, indexed, mesh).is_some()
+    }
+
+    /// As [`State::prepare_for`], returning `Some(track_first_mesh_draw)` when
+    /// ready so the caller can time the first real mesh dispatch of a
+    /// worker-made in-play mesh pipeline without a second lookup.
+    fn prepare_for_mesh(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<bool> {
         let p = {
             let _pick = xiaohu_tracy::zone_fine!("draw: pipeline pick");
             if crate::pipeline::is_skipped(self.pipeline as This) {
-                return false;
+                return None;
             }
-            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-                return false;
-            };
+            let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
             if p.compute || p.mesh != mesh {
                 once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-                return false;
+                return None;
             }
             if p.rects && self.topology != RECTANGLES {
                 // Its geometry stage would turn each triangle into a rectangle.
@@ -4764,10 +4770,10 @@ impl State {
             self.quad_pipeline(p)
         };
         if !self.bind(list, p, false) {
-            return false;
+            return None;
         }
         if !self.input_buffers(list, p.slots, indexed) {
-            return false;
+            return None;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -4777,7 +4783,10 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
-        true
+        let first_mesh = mesh
+            && p.first_mesh_draw_pending.load(Ordering::Relaxed)
+            && p.first_mesh_draw_pending.swap(false, Ordering::Relaxed);
+        Some(first_mesh)
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -5147,8 +5156,18 @@ impl State {
                 bindstat::add(bindstat::B::PsoSent, 1);
                 {
                     let _z = xiaohu_tracy::zone_fine!("bind: host SetPipelineState");
-                    // SAFETY: an open list and a live pipeline.
-                    unsafe { l.SetPipelineState(&p.pso) };
+                    let first_mesh_bind = p.mesh
+                        && p.first_mesh_bind_pending.load(Ordering::Relaxed)
+                        && p.first_mesh_bind_pending.swap(false, Ordering::Relaxed);
+                    if first_mesh_bind {
+                        let t0 = std::time::Instant::now();
+                        // SAFETY: an open list and a live pipeline.
+                        unsafe { l.SetPipelineState(&p.pso) };
+                        crate::pipeline::note_first_mesh_bind(t0.elapsed().as_nanos() as u64);
+                    } else {
+                        // SAFETY: an open list and a live pipeline.
+                        unsafe { l.SetPipelineState(&p.pso) };
+                    }
                 }
                 self.host_pipeline = pso_raw;
                 if setup_mode.active() {
@@ -8344,8 +8363,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
+        let ran = match self.prepare_for_mesh(list, false, true) {
+            Some(first_mesh_draw) => match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -8363,9 +8382,17 @@ impl State {
                             "mesh dispatch: group count exceeds D3D12 65,535 limit, clamping"
                         );
                     }
-                    // SAFETY: an open list with everything set; D3D12 caps mesh
-                    // thread groups per dimension at 65,535.
-                    unsafe { l6.DispatchMesh(x.min(crate::indirect::PART), 1, 1) };
+                    if first_mesh_draw {
+                        let t0 = std::time::Instant::now();
+                        // SAFETY: an open list with everything set; D3D12 caps mesh
+                        // thread groups per dimension at 65,535.
+                        unsafe { l6.DispatchMesh(x.min(crate::indirect::PART), 1, 1) };
+                        crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
+                    } else {
+                        // SAFETY: an open list with everything set; D3D12 caps mesh
+                        // thread groups per dimension at 65,535.
+                        unsafe { l6.DispatchMesh(x.min(crate::indirect::PART), 1, 1) };
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -8376,7 +8403,9 @@ impl State {
                     true
                 }
                 Err(_) => false,
-            };
+            },
+            None => false,
+        };
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -10687,12 +10716,22 @@ impl State {
     /// `host_pipeline` lookups and avoids the 32-slot zero-init loop in
     /// `input_buffers` when `p.slots == 0 && !indexed`.
     fn prepare_indirect(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> bool {
+        self.prepare_indirect_mesh(list, p, indexed, false).is_some()
+    }
+
+    fn prepare_indirect_mesh(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        indexed: bool,
+        mesh: bool,
+    ) -> Option<bool> {
         if p.rects && self.topology != RECTANGLES {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
-            return false;
+            return None;
         }
         if p.slots == 0 && !indexed {
             let vertex_key = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current(), 0u32);
@@ -10701,7 +10740,7 @@ impl State {
                 self.input_vertex = Some(vertex_key);
             }
         } else if !self.input_buffers(list, p.slots, indexed) {
-            return false;
+            return None;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -10711,7 +10750,10 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
-        true
+        let first_mesh = mesh
+            && p.first_mesh_draw_pending.load(Ordering::Relaxed)
+            && p.first_mesh_draw_pending.swap(false, Ordering::Relaxed);
+        Some(first_mesh)
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -10917,11 +10959,14 @@ impl State {
                 self.host_roots[1] = 0;
                 self.sent.begin(true);
             }
-            let ran = match kind {
-                DRAW | INDEXED => self.prepare_indirect(list, p, kind == INDEXED),
-                MESH => self.prepare_indirect(list, p, false),
-                DISPATCH => self.bind(list, p, true),
-                _ => false,
+            let (ran, first_mesh_draw) = match kind {
+                DRAW | INDEXED => (self.prepare_indirect(list, p, kind == INDEXED), false),
+                MESH => match self.prepare_indirect_mesh(list, p, false, true) {
+                    Some(first) => (true, first),
+                    None => (false, false),
+                },
+                DISPATCH => (self.bind(list, p, true), false),
+                _ => (false, false),
             };
             if !ran {
                 why("prepare failed");
@@ -10957,6 +11002,7 @@ impl State {
             });
             // SAFETY: an open list with everything set; the scratch buffer and
             // host copies are kept alive by the list, and the signature is cached.
+            let first_mesh_t0 = first_mesh_draw.then(std::time::Instant::now);
             unsafe {
                 if let Some(((param, dword), signature)) = &parts {
                     for part in 0..crate::indirect::SPLIT {
@@ -10977,6 +11023,9 @@ impl State {
                     )
                 }
             };
+            if let Some(t0) = first_mesh_t0 {
+                crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -11174,13 +11223,16 @@ impl State {
             }
             (bounded, at)
         };
-        let ran = {
+        let (ran, first_mesh_draw) = {
             let _z = xiaohu_tracy::zone_fine!("exec_ind: prepare_bind");
             match kind {
-                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-                MESH => self.prepare_for(list, false, true),
-                DISPATCH => self.bind(list, p, true),
-                _ => false,
+                DRAW | INDEXED => (self.prepare(list, kind == INDEXED), false),
+                MESH => match self.prepare_for_mesh(list, false, true) {
+                    Some(first) => (true, first),
+                    None => (false, false),
+                },
+                DISPATCH => (self.bind(list, p, true), false),
+                _ => (false, false),
             }
         };
         if !ran {
@@ -11218,6 +11270,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         {
             let _z = xiaohu_tracy::zone_fine!("exec_ind: d3d12_call");
+            let first_mesh_t0 = first_mesh_draw.then(std::time::Instant::now);
             unsafe {
                 if let Some(((param, dword), signature)) = &parts {
                     for part in 0..crate::indirect::SPLIT {
@@ -11238,6 +11291,9 @@ impl State {
                     )
                 }
             };
+            if let Some(t0) = first_mesh_t0 {
+                crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -13127,9 +13183,16 @@ mod tests {
         assert!(picks.watch_index.is_some());
         check(&mut picks, vec![(0x5100, 0x5200)]);
 
-        // Removing the wide low-address interval invalidates and updates queries.
+        // Removing the wide low-address interval updates queries (incrementally
+        // keeping `watch_index` when `XIAOHU_HEAP_PASS_INC_WATCH` is active, or
+        // invalidating it when off).
         picks.update(0, None);
-        assert!(picks.watch_index.is_none());
+        if matches!(crate::perf_flags::opt_heap_pass_inc_watch(), crate::perf_flags::OptMode::Off) {
+            assert!(picks.watch_index.is_none());
+        } else {
+            assert!(picks.watch_index.is_some());
+            assert_eq!(picks.watch_removed, 1);
+        }
         check(&mut picks, vec![(0x5200, 0x5300), (0x9a000, 0x9b500)]);
     }
 

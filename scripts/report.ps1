@@ -968,7 +968,7 @@ function Read-RunLog([string]$Path) {
         InEffectRt = $null; InEffectPictureSwitches = $null; InEffectMemory = $null; InEffectCardMapped = ''
         InEffectLatency = $null; AntiLag2 = ''
         InEffectInput = $null; InEffectShaders = $null; InEffectShadersReady = $null
-        InEffectMods = $null; InEffectSwitches = ''; InEffectUnknownSettings = (New-Object System.Collections.Generic.List[string])
+        InEffectMods = $null; InEffectCpuFast = ''; InEffectSwitches = ''; InEffectUnknownSettings = (New-Object System.Collections.Generic.List[string])
         InEffectTitle = $null; ChangedSettings = (New-Object System.Collections.Generic.List[object])
         # Legacy inference fields (for logs from older builds without `in effect:`)
         DoNotTranslateCount = 0; RtReplaceTotal = 0; RtReplaceHwRt = $null; BvhOffLine = $false
@@ -1134,6 +1134,7 @@ function Read-RunLog([string]$Path) {
             if ($body -match '^shaders:\s*(.+)$') { $r.InEffectShaders = Parse-InEffectMap $Matches[1]; continue }
             if ($body -match '^shaders_ready:\s*(.+)$') { $r.InEffectShadersReady = Parse-InEffectMap $Matches[1]; continue }
             if ($body -match '^mods:\s*(.+)$') { $r.InEffectMods = Parse-InEffectMap $Matches[1]; continue }
+            if ($body -match '^cpu[_ ]fast:\s*(.+)$') { $r.InEffectCpuFast = $Matches[1].Trim(); continue }
             if ($body -match '^switches:\s*(.+)$') { $r.InEffectSwitches = $Matches[1].Trim(); continue }
             if ($body -match '^unknown_settings:\s*(.+)$') {
                 foreach ($uk in ($Matches[1] -split ',\s*')) {
@@ -2478,10 +2479,12 @@ function Format-RunModeLine($Run) {
         }
         $win = if ($d -and $d['window']) { $d['window'] } else { $m['window'] }
         $cov = if ($d -and $d['covers_monitor']) { $d['covers_monitor'] } else { '' }
+        $cover = if ($d -and $d['cover']) { $d['cover'] } else { '' }
         if ($win) {
             if ($cov -and $cov -ne 'unknown') { $parts += "$win (covers monitor: $cov)" }
             else { $parts += $win }
         }
+        if ($cover) { $parts += "cover $cover" }
         if ($parts.Count -gt 0) { return ($parts -join '; ') }
     }
     $mode = Get-ModeText $Run.Header
@@ -2737,6 +2740,11 @@ function Format-ModsLine($Run) {
         return "loaded $($Run.LoadedModNames.Count) ($($Run.LoadedModNames -join ', ')) (inferred)"
     }
     return 'none'
+}
+
+function Format-CpuFastLine($Run) {
+    if ($Run.InEffectCpuFast) { return $Run.InEffectCpuFast }
+    return ''
 }
 
 function Format-RunSwitchesLine($Run) {
@@ -3138,6 +3146,10 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
     try {
         $modLine = Format-ModsLine $run
         if ($modLine) { & $say "Mods:      $modLine" }
+    } catch { }
+    try {
+        $cfLine = Format-CpuFastLine $run
+        if ($cfLine) { & $say "CPU fast:  $cfLine" }
     } catch { }
     try {
         $swLine = Format-RunSwitchesLine $run
@@ -4292,6 +4304,7 @@ function Invoke-SelfTest {
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: input: pads=DualSense x1, Xbox x1; kbm=on (FoxHound, preset suggested) (F1 menu / settings.ini); adaptive_triggers=on (default)",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: shaders: key=0123456789abcdef; blobs_at_start=0; cold=yes",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: mods: no_mods=off (default); loaded=2 (camera.dll, fov.asi); mfg_unlocker=mfg.dll",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: cpu fast: on (default)",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: switches: XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: unknown_settings: ray_traceing, bad_opt",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: title: build=1.0.23.45; hash=b99f876b74d4a77f; title_id=7952987A",
@@ -4308,6 +4321,9 @@ function Invoke-SelfTest {
         [IO.File]::WriteAllLines($ieLog, $ieRows, (New-Object Text.UTF8Encoding($false)))
         $ieRun = Read-RunLog $ieLog
         & $assertEq 'in-effect Mode' (Format-RunModeLine $ieRun) 'Series S (launcher / CLI), launcher mode 2 (launcher); FG DLSS 2x (environment / launcher); cap off (default); sync 0 (default), tearing on; borderless (covers monitor: yes)'
+        $ieRun.InEffectDisplay['cover'] = 'on (default: frame generation, window smaller than the monitor)'
+        & $assertEq 'in-effect Mode (+cover)' (Format-RunModeLine $ieRun) 'Series S (launcher / CLI), launcher mode 2 (launcher); FG DLSS 2x (environment / launcher); cap off (default); sync 0 (default), tearing on; borderless (covers monitor: yes); cover on (default: frame generation, window smaller than the monitor)'
+        $ieRun.InEffectDisplay.Remove('cover')
         & $assertEq 'in-effect Picture' (Format-PictureLine $ieRun) 'output 1920x1080 (environment / launcher); render 960x540 (scale 0.50); DLSS performance preset M (environment / launcher); HDR off'
         & $assertHas 'in-effect Ray tracing (asked-not-active)' (Format-RayTracingLine $ieRun) 'asked yes (F1 menu / settings.ini), in effect no (GPU lacks DXR 1.1); shaders 0 active / 243 in folder; RT-off look: '
         & $assertEq 'in-effect Profile' (Format-ProfileLine $ieRun) "card 12 GB (this card's default); 16 GB RAM off (default); budget 10240 MB (default); stream default (default); card-mapped GPU_UPLOAD"
@@ -4315,6 +4331,7 @@ function Invoke-SelfTest {
         & $assertEq 'in-effect Input (+KBM preset)' (Format-InputLine $ieRun) 'pads DualSense x1, Xbox x1; KBM on (FoxHound, preset suggested) (F1 menu / settings.ini); adaptive triggers on (default)'
         & $assertEq 'in-effect Shaders (cold)' (Format-ShadersLine $ieRun) 'cold start; key 0123456789abcdef; pipelines 0 from cache, 42 made, 3 skipped'
         & $assertEq 'in-effect Mods' (Format-ModsLine $ieRun) 'XIAOHU_NO_MODS=off (default); loaded 2 (camera.dll, fov.asi); mfg=mfg.dll'
+        & $assertEq 'in-effect CPU fast' (Format-CpuFastLine $ieRun) 'on (default)'
         & $assertEq 'in-effect Switches' (Format-RunSwitchesLine $ieRun) 'XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>; unknown settings.ini keys: ray_traceing, bad_opt'
         & $assertEq 'in-effect Changed' (Format-ChangedLine $ieRun) '+42s upscaler dlss->fsr (F1 menu); +1m15s ray_tracing off->on (restart)'
         & $assertEq 'in-effect Title' (Format-TitleLine $ieRun) 'build 1.0.23.45, image b99f876b74d4a77f, id 7952987A'
@@ -4333,6 +4350,7 @@ function Invoke-SelfTest {
             'Input:     pads DualSense x1, Xbox x1; KBM on (FoxHound, preset suggested)',
             'Shaders:   cold start; key 0123456789abcdef; pipelines 0 from cache, 42 made, 3 skipped',
             'Mods:      XIAOHU_NO_MODS=off (default); loaded 2 (camera.dll, fov.asi)',
+            'CPU fast:  on (default)',
             'Switches:  XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>; unknown settings.ini keys: ray_traceing, bad_opt',
             'Changed:   +42s upscaler dlss->fsr (F1 menu); +1m15s ray_tracing off->on (restart)',
             'Title:     build 1.0.23.45, image b99f876b74d4a77f, id 7952987A',

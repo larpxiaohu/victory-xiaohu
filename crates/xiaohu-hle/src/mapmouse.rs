@@ -778,6 +778,18 @@ impl Ui {
     }
 }
 
+fn map_client_to_picture_norm(x: i32, y: i32, w: i32, h: i32, pic: [f32; 4]) -> Option<[f32; 2]> {
+    if w <= 0 || h <= 0 || pic[2] <= 0.0 || pic[3] <= 0.0 {
+        return None;
+    }
+    let cx = x as f32 / w as f32;
+    let cy = y as f32 / h as f32;
+    Some([
+        ((cx - pic[0]) / pic[2]).clamp(0.0, 1.0),
+        ((cy - pic[1]) / pic[3]).clamp(0.0, 1.0),
+    ])
+}
+
 fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
     let mut rect = RECT::default();
     // SAFETY: a plain query on a live window.
@@ -785,7 +797,7 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
+    map_client_to_picture_norm(x, y, w, h, xiaohu_gpu::present_picture_rect_norm())
 }
 
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
@@ -1121,5 +1133,32 @@ mod tests {
         assert!((d[0] + 10.0).abs() < 1e-4 && d[1].abs() < 1e-4);
         let d = map_drag_world_delta(10, 0, 90.0, 1.0, 1.0, false);
         assert!(d[0].abs() < 1e-3 && (d[1] - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn client_to_picture_norm_uses_centred_picture_rect() {
+        // Default full-window picture: identical to x/w, y/h.
+        let full = [0.0, 0.0, 1.0, 1.0];
+        let p = map_client_to_picture_norm(960, 540, 1920, 1080, full).unwrap();
+        assert!((p[0] - 0.5).abs() < 1e-5 && (p[1] - 0.5).abs() < 1e-5);
+
+        // 2560x1440 picture centred in 3440x1440 cover window (440 px bars left/right).
+        let cover_uw = [440.0 / 3440.0, 0.0, 2560.0 / 3440.0, 1.0];
+        let left_edge = map_client_to_picture_norm(440, 720, 3440, 1440, cover_uw).unwrap();
+        assert!(left_edge[0].abs() < 1e-5 && (left_edge[1] - 0.5).abs() < 1e-5);
+        let mid = map_client_to_picture_norm(1720, 720, 3440, 1440, cover_uw).unwrap();
+        assert!((mid[0] - 0.5).abs() < 1e-5 && (mid[1] - 0.5).abs() < 1e-5);
+        let right_edge = map_client_to_picture_norm(3000, 720, 3440, 1440, cover_uw).unwrap();
+        assert!((right_edge[0] - 1.0).abs() < 1e-5 && (right_edge[1] - 0.5).abs() < 1e-5);
+        // Pointer in the black bar clamps cleanly to the picture edge.
+        let in_bar = map_client_to_picture_norm(100, 720, 3440, 1440, cover_uw).unwrap();
+        assert_eq!(in_bar[0], 0.0);
+
+        // 1920x1080 picture centred in 3440x1440 (760 px left/right, 180 px top/bottom).
+        let cover_box = [760.0 / 3440.0, 180.0 / 1440.0, 1920.0 / 3440.0, 1080.0 / 1440.0];
+        let tl = map_client_to_picture_norm(760, 180, 3440, 1440, cover_box).unwrap();
+        assert!(tl[0].abs() < 1e-5 && tl[1].abs() < 1e-5);
+        let br = map_client_to_picture_norm(2680, 1260, 3440, 1440, cover_box).unwrap();
+        assert!((br[0] - 1.0).abs() < 1e-5 && (br[1] - 1.0).abs() < 1e-5);
     }
 }

@@ -376,6 +376,36 @@ pub(crate) fn present_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     picture_viewport(buf).or_else(|| aspect_viewport(buf))
 }
 
+/// Converts an optional sub-buffer viewport inside `buf` into normalized
+/// `[x, y, w, h]` coordinates in `[0.0, 1.0]` (full `[0.0, 0.0, 1.0, 1.0]` when
+/// `vp` is `None` or invalid).
+pub(crate) fn viewport_rect_norm(buf: [u32; 2], vp: Option<D3D12_VIEWPORT>) -> [f32; 4] {
+    let Some(vp) = vp else {
+        return [0.0, 0.0, 1.0, 1.0];
+    };
+    if buf[0] == 0 || buf[1] == 0 || vp.Width <= 0.0 || vp.Height <= 0.0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let bw = buf[0] as f32;
+    let bh = buf[1] as f32;
+    [
+        (vp.TopLeftX / bw).clamp(0.0, 1.0),
+        (vp.TopLeftY / bh).clamp(0.0, 1.0),
+        (vp.Width / bw).clamp(0.0, 1.0),
+        (vp.Height / bh).clamp(0.0, 1.0),
+    ]
+}
+
+/// Active picture rectangle inside the presentation window in normalized
+/// `[x, y, w, h]` (`0.0..=1.0`) coordinates. Returns `[0.0, 0.0, 1.0, 1.0]`
+/// when the picture fills the whole window.
+pub fn present_picture_rect_norm() -> [f32; 4] {
+    let Some(buf) = crate::host::output_size() else {
+        return [0.0, 0.0, 1.0, 1.0];
+    };
+    viewport_rect_norm(buf, present_viewport(buf))
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -500,5 +530,23 @@ mod tests {
         assert!(centred_viewport_for([2560, 1440], [2560, 1440]).is_none());
         assert!(centred_viewport_for([2560, 1440], [3840, 2160]).is_none());
         assert!(centred_viewport_for([0, 1440], [2560, 1440]).is_none());
+    }
+
+    #[test]
+    fn viewport_rect_norm_maps_cover_and_full_window() {
+        assert_eq!(viewport_rect_norm([2560, 1440], None), [0.0, 0.0, 1.0, 1.0]);
+        let vp = centred_viewport_for([3440, 1440], [2560, 1440]).unwrap();
+        let n = viewport_rect_norm([3440, 1440], Some(vp));
+        assert!((n[0] - 440.0 / 3440.0).abs() < 1e-6);
+        assert!((n[1] - 0.0).abs() < 1e-6);
+        assert!((n[2] - 2560.0 / 3440.0).abs() < 1e-6);
+        assert!((n[3] - 1.0).abs() < 1e-6);
+
+        let exact = centred_viewport_for([3440, 1440], [1920, 1080]).unwrap();
+        let n2 = viewport_rect_norm([3440, 1440], Some(exact));
+        assert!((n2[0] - 760.0 / 3440.0).abs() < 1e-6);
+        assert!((n2[1] - 180.0 / 1440.0).abs() < 1e-6);
+        assert!((n2[2] - 1920.0 / 3440.0).abs() < 1e-6);
+        assert!((n2[3] - 1080.0 / 1440.0).abs() < 1e-6);
     }
 }

@@ -27,6 +27,7 @@ param(
     [string]$PreviewSize = '1200x800',
     [ValidateSet('Play', 'Saves', 'Mods', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
     [ValidateSet('', 'medium', 'high')][string]$PreviewRenderScale = '',
+    [ValidateSet('', 'on', 'off')][string]$PreviewFlipCover = '',
     # Off-screen snapshot mode: renders all tabs and Settings pages to PNGs in this folder without showing a window
     # and without writing to any settings file.
     [string]$Snapshot = '',
@@ -316,6 +317,27 @@ function Set-SavedRenderScale([string]$Dir, [string]$Choice) {
     return $h
 }
 
+$FlipCoverIniKey = 'flip_cover'
+function Resolve-FlipCover([string]$Raw) {
+    if (Get-Command Resolve-FlipCoverChoice -ErrorAction SilentlyContinue) {
+        return $(if (Resolve-FlipCoverChoice $Raw) { 'on' } else { 'off' })
+    }
+    $t = "$Raw".Trim().ToLowerInvariant()
+    if ($t -in @('0', 'off', 'false', 'no')) { return 'off' }
+    return 'on'
+}
+function Get-SavedFlipCover([string]$Dir) {
+    $ini = Read-LauncherIni $Dir
+    return (Resolve-FlipCover ([string]$ini[$FlipCoverIniKey]))
+}
+function Set-SavedFlipCover([string]$Dir, [string]$Choice) {
+    $val = Resolve-FlipCover $Choice
+    $h = Read-LauncherIni $Dir
+    $h[$FlipCoverIniKey] = $val
+    Write-LauncherIni $Dir $h
+    return $h
+}
+
 # ---- Modes and starting the game --------------------------------------------------------------------------------
 
 # The modes of PLAY_FRAMEGEN.cmd (scripts\play-gta6-framegen.ps1 sets what each means) and PLAY_16GB.cmd.
@@ -331,15 +353,18 @@ $Modes = @(
 )
 $ModeIds = @($Modes | ForEach-Object { $_.Id })
 
-# What PLAY (or Check setup / Preload Shaders) runs: the .cmd, its cmd.exe arguments, and the render scale env value.
-function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [string]$RenderScale = 'medium') {
+# What PLAY (or Check setup / Preload Shaders) runs: the .cmd, its cmd.exe arguments, and the render scale / flip cover env values.
+function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [string]$RenderScale = 'medium', [string]$FlipCover = 'on') {
     $file = if ($Mode -eq '16' -and -not $Preload) { 'PLAY_16GB.cmd' } else { 'PLAY_FRAMEGEN.cmd' }
     $path = Join-Path $repo $file
     $arg = if ($Preload) { if ($Mode -eq '16') { 'preload' } else { "preload $Mode" } } elseif ($Check) { 'check' } elseif ($Mode -eq '16') { '' } else { $Mode }
     $inner = if ($arg) { "`"$path`" $arg" } else { "`"$path`"" }
     $rs = Resolve-RenderScale $RenderScale
     $rsVal = Get-RenderScaleValue $rs
-    return @{ File = $file; Path = $path; Arguments = "/c `"$inner`""; RenderScale = $rs; ScaleValue = $rsVal; Env = @{ GTA6_RENDER_SCALE = $rsVal } }
+    $fc = Resolve-FlipCover $FlipCover
+    $envMap = @{ GTA6_RENDER_SCALE = $rsVal }
+    if ($fc -eq 'off') { $envMap['XIAOHU_FLIP_COVER'] = '0' }
+    return @{ File = $file; Path = $path; Arguments = "/c `"$inner`""; RenderScale = $rs; ScaleValue = $rsVal; FlipCover = $fc; Env = $envMap }
 }
 
 # PowerShell for the report: pwsh where there is one, as REPORT.cmd chooses (`where pwsh`).
@@ -1688,6 +1713,25 @@ function Invoke-SelfTestHeadless {
         & $check ((Get-SavedRenderScale $rsIniDir) -eq 'medium' -and $rsIniMed['render_scale'] -eq 'medium' -and $rsIniMed['mode'] -eq '1') 'render_scale=medium saves and reads back from launcher.ini while preserving mode'
         Write-LauncherIni $rsIniDir @{ mode = '2'; render_scale = 'ultra' }
         & $check ((Get-SavedRenderScale $rsIniDir) -eq 'medium') 'unknown saved render_scale value in launcher.ini falls back to medium'
+
+        $c3FcOn = Get-PlayCommand '3' -FlipCover 'on'
+        $c3FcOff = Get-PlayCommand '3' -FlipCover 'off'
+        $c16FcOff = Get-PlayCommand '16' -FlipCover 'off'
+        & $check ($c3.FlipCover -eq 'on' -and (-not $c3.Env.ContainsKey('XIAOHU_FLIP_COVER')) -and $c3FcOn.FlipCover -eq 'on' -and (-not $c3FcOn.Env.ContainsKey('XIAOHU_FLIP_COVER'))) 'Get-PlayCommand defaults flip cover to on (leaves XIAOHU_FLIP_COVER unset)'
+        & $check ($c3FcOff.FlipCover -eq 'off' -and $c3FcOff.Env['XIAOHU_FLIP_COVER'] -eq '0' -and $c16FcOff.Env['XIAOHU_FLIP_COVER'] -eq '0') 'Get-PlayCommand passes XIAOHU_FLIP_COVER=0 when flip cover is unticked'
+        $fcIniDir = Join-Path $tmp 'flip-cover-ini'
+        New-Item -ItemType Directory -Force $fcIniDir | Out-Null
+        & $check ((Get-SavedFlipCover $fcIniDir) -eq 'on') 'flip_cover defaults to on when launcher.ini is absent'
+        Write-LauncherIni $fcIniDir @{ mode = '3'; render_scale = 'high' }
+        & $check ((Get-SavedFlipCover $fcIniDir) -eq 'on') 'flip_cover defaults to on when key is missing from launcher.ini'
+        $null = Set-SavedFlipCover $fcIniDir 'off'
+        $fcIniOff = Read-LauncherIni $fcIniDir
+        & $check ((Get-SavedFlipCover $fcIniDir) -eq 'off' -and $fcIniOff['flip_cover'] -eq 'off' -and $fcIniOff['mode'] -eq '3' -and $fcIniOff['render_scale'] -eq 'high') 'flip_cover=off saves and reads back while preserving mode and render_scale'
+        $null = Set-SavedFlipCover $fcIniDir 'on'
+        & $check ((Get-SavedFlipCover $fcIniDir) -eq 'on') 'flip_cover=on saves and reads back from launcher.ini'
+        Write-LauncherIni $fcIniDir @{ mode = '3'; flip_cover = 'maybe' }
+        & $check ((Get-SavedFlipCover $fcIniDir) -eq 'on') 'unknown saved flip_cover value in launcher.ini falls back to on'
+        & $check ((Resolve-FlipCoverChoice '') -and (Resolve-FlipCoverChoice '1') -and (-not (Resolve-FlipCoverChoice '0')) -and (-not (Resolve-FlipCoverChoice 'off'))) 'launch-checks Resolve-FlipCoverChoice defaults true and maps 0/off to false'
         $paste = ConvertFrom-PastedLines "VICTORY_A=1`r`nXIAOHU_HDR=1`r`n# comment`r`nBAD_LINE"
         & $check ($paste.Good.Count -eq 2 -and $paste.Bad.Count -eq 1 -and $paste.Skipped -eq 1) 'ConvertFrom-PastedLines parses VICTORY_* and XIAOHU_* lines and skips comments'
         $backup = Reset-SettingsFile $sp
@@ -2279,6 +2323,7 @@ if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.Apartme
     if ($Preview) {
         $again += @('-Preview', $Preview, '-PreviewSize', $PreviewSize, '-PreviewPage', $PreviewPage)
         if ($PreviewRenderScale) { $again += @('-PreviewRenderScale', $PreviewRenderScale) }
+        if ($PreviewFlipCover) { $again += @('-PreviewFlipCover', $PreviewFlipCover) }
     }
     if ($Snapshot) {
         $again += @('-Snapshot', $Snapshot, '-SnapshotScale', $SnapshotScale, '-SnapshotWidth', $SnapshotWidth, '-SnapshotHeight', $SnapshotHeight)
@@ -3271,6 +3316,10 @@ $Xaml = @'
                         </StackPanel>
                       </RadioButton>
                     </UniformGrid>
+                    <CheckBox x:Name="FlipCoverChk" Style="{StaticResource DarkCheck}" IsChecked="True" Margin="0,10,0,0"
+                              Content="Fill the screen for frame generation (recommended)"
+                              AutomationProperties.Name="Fill the screen for frame generation (recommended)"
+                              ToolTip="Covers the monitor around the centred game picture when frame generation is on so Windows does not drop generated frames. Untick to keep a regular window (XIAOHU_FLIP_COVER=0)."/>
                   </StackPanel>
                 </Border>
                 <UniformGrid x:Name="ModeGrid" Columns="2" Margin="0,0,-12,0" KeyboardNavigation.DirectionalNavigation="Contained">
@@ -4211,6 +4260,7 @@ function Update-Layout([double]$Width = 0) {
 
 $script:Mode = '3'
 $script:RenderScale = 'medium'
+$script:FlipCover = 'on'
 $script:CompactPlayBar = $false
 $script:ModeFromUser = $false
 $script:Recommended = ''
@@ -4259,6 +4309,22 @@ function Save-Mode {
 
 function Save-RenderScale {
     try { $null = Set-SavedRenderScale $script:SettingsDir $script:RenderScale } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
+}
+
+function Select-FlipCover([string]$Choice) {
+    $val = Resolve-FlipCover $Choice
+    $script:FlipCover = $val
+    $want = ($val -eq 'on')
+    if ($ui.FlipCoverChk -and ([bool]$ui.FlipCoverChk.IsChecked -ne $want)) {
+        $script:Selecting = $true
+        $ui.FlipCoverChk.IsChecked = $want
+        $script:Selecting = $false
+    }
+    Update-ModeVisuals
+}
+
+function Save-FlipCover {
+    try { $null = Set-SavedFlipCover $script:SettingsDir $script:FlipCover } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
 }
 
 # ---- This PC ----------------------------------------------------------------------------------------------------
@@ -5143,20 +5209,23 @@ function Show-PrebuildChoiceDialog($Decision, $StatusObj) {
 }
 
 function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
-    $c = Get-PlayCommand $script:Mode -RenderScale $script:RenderScale
+    $c = Get-PlayCommand $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     if (@(Get-GameProcesses).Count) { Set-Status 'The game is already running. Close it first.'; return }
     Save-Mode
     Save-RenderScale
+    Save-FlipCover
     $prevHandled = $env:VICTORY_PREBUILD_HANDLED
     $prevMode = $env:VICTORY_PREBUILD_MODE
     $prevAdviceShown = $env:VICTORY_DRIVER_ADVICE_SHOWN
     $prevRenderScale = $env:GTA6_RENDER_SCALE
+    $prevFlipCover = $env:XIAOHU_FLIP_COVER
     try {
         if ($PrebuildHandled) { $env:VICTORY_PREBUILD_HANDLED = '1' } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($PrebuildMode) { $env:VICTORY_PREBUILD_MODE = $PrebuildMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         $env:VICTORY_DRIVER_ADVICE_SHOWN = '1'
         $env:GTA6_RENDER_SCALE = $c.ScaleValue
+        if ($c.Env.ContainsKey('XIAOHU_FLIP_COVER')) { $env:XIAOHU_FLIP_COVER = $c.Env['XIAOHU_FLIP_COVER'] }
         $script:GameCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
     } catch {
         Set-Status "Could not start $($c.File): $($_.Exception.Message)"
@@ -5166,6 +5235,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
         if ($null -ne $prevMode) { $env:VICTORY_PREBUILD_MODE = $prevMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         if ($null -ne $prevAdviceShown) { $env:VICTORY_DRIVER_ADVICE_SHOWN = $prevAdviceShown } else { Remove-Item Env:VICTORY_DRIVER_ADVICE_SHOWN -ErrorAction SilentlyContinue }
         if ($null -ne $prevRenderScale) { $env:GTA6_RENDER_SCALE = $prevRenderScale } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
+        if ($null -ne $prevFlipCover) { $env:XIAOHU_FLIP_COVER = $prevFlipCover } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
     }
     $script:GameSeen = $false; $script:IdleSince = $null
     Set-LaunchButtonsEnabled $false
@@ -5383,11 +5453,12 @@ $PbTimer.Add_Tick({
 function Start-Game {
     if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Wait for shader preload to finish before starting the game.'; return }
     if ($script:PbProc -and -not $script:PbProc.HasExited) { Set-Status 'Shader build is already running.'; return }
-    $c = Get-PlayCommand $script:Mode -RenderScale $script:RenderScale
+    $c = Get-PlayCommand $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     if (@(Get-GameProcesses).Count) { Set-Status 'The game is already running. Close it first.'; return }
     Save-Mode
     Save-RenderScale
+    Save-FlipCover
 
     if (Get-Command Resolve-PrebuildDecision -ErrorAction SilentlyContinue) {
         $st = $script:ShaderStatus
@@ -5483,6 +5554,12 @@ foreach ($rsBtn in @($ui.ScaleMedium, $ui.ScaleHigh)) {
             Save-RenderScale
         })
 }
+$ui.FlipCoverChk.Add_Click({
+        if ($script:Selecting) { return }
+        $choice = if ($ui.FlipCoverChk.IsChecked) { 'on' } else { 'off' }
+        Select-FlipCover $choice
+        Save-FlipCover
+    })
 $ui.RecUse.Add_Click({ if ($script:Recommended) { Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
 $ui.PlayBtn.Add_Click({ Start-Game })
 $ui.DriverPlayAnywayBtn.Add_Click({ Start-Game })
@@ -5550,15 +5627,18 @@ $ui.PbProgCancelBtn.Add_Click({
         }
     })
 $ui.CheckBtn.Add_Click({
-        $c = Get-PlayCommand $script:Mode -Check -RenderScale $script:RenderScale
+        $c = Get-PlayCommand $script:Mode -Check -RenderScale $script:RenderScale -FlipCover $script:FlipCover
         if (Test-Path -LiteralPath $c.Path) {
             $prevRenderScale = $env:GTA6_RENDER_SCALE
+            $prevFlipCover = $env:XIAOHU_FLIP_COVER
             try {
                 $env:GTA6_RENDER_SCALE = $c.ScaleValue
+                if ($c.Env.ContainsKey('XIAOHU_FLIP_COVER')) { $env:XIAOHU_FLIP_COVER = $c.Env['XIAOHU_FLIP_COVER'] }
                 Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo | Out-Null
                 Set-Status "Started $($c.File) check in a console window."
             } finally {
                 if ($null -ne $prevRenderScale) { $env:GTA6_RENDER_SCALE = $prevRenderScale } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
+                if ($null -ne $prevFlipCover) { $env:XIAOHU_FLIP_COVER = $prevFlipCover } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
             }
         }
         else { Set-Status "$($c.File) is not in this folder." }
@@ -5817,6 +5897,7 @@ function Initialize-Window {
     $script:ModeSaved = $ModeIds -contains $ini['mode']
     Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } else { '3' })
     Select-RenderScale ([string]$ini[$RenderScaleIniKey])
+    Select-FlipCover ([string]$ini[$FlipCoverIniKey])
     Sync-PrebuildPrefCombo
     Update-SettingsUi
     Update-SavesUi
@@ -5841,7 +5922,7 @@ function Invoke-SelfTest {
     $realStampsBefore = Get-RealSettingsWatchStamps $repo
     & $check ($null -ne $window) 'window built from the XAML'
     $need = @('RootBorder', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSaves', 'NavMods', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
-        'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh',
+        'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh', 'FlipCoverChk',
         'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
@@ -5870,11 +5951,13 @@ function Invoke-SelfTest {
         # What PLAY and Preload Shaders run.
         $c3 = Get-PlayCommand '3'; $c16 = Get-PlayCommand '16'; $cc = Get-PlayCommand '7' -Check
         $c3High = Get-PlayCommand '3' -RenderScale 'high'
+        $c3FcOff = Get-PlayCommand '3' -FlipCover 'off'
         $cp3 = Get-PlayCommand '3' -Preload; $cp16 = Get-PlayCommand '16' -Preload
         & $check ($c3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" 3`"") "mode 3 runs: cmd $($c3.Arguments)"
         & $check ($c16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_16GB.cmd')`"`"") "16 GB runs: cmd $($c16.Arguments)"
         & $check ($cc.Arguments -like '*PLAY_FRAMEGEN.cmd" check"') 'Check setup runs PLAY_FRAMEGEN.cmd check'
         & $check ($c3.ScaleValue -eq '0.5' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.5' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.5 for Medium and 0.75 for High'
+        & $check ((-not $c3.Env.ContainsKey('XIAOHU_FLIP_COVER')) -and $c3FcOff.Env['XIAOHU_FLIP_COVER'] -eq '0') 'Get-PlayCommand leaves XIAOHU_FLIP_COVER unset when ticked and passes 0 when unticked'
         & $check ($cp3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload 3`"") "Preload Shaders (mode 3) runs: cmd $($cp3.Arguments)"
         & $check ($cp16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload`"") "Preload Shaders (16 GB) runs: cmd $($cp16.Arguments)"
 
@@ -6041,6 +6124,13 @@ function Invoke-SelfTest {
         & $check ($script:RenderScale -eq 'high' -and $ui.ScaleHigh.IsChecked -and $ui.PlaySummary.Text -like '*Render scale: High (0.75)*') 'UI selects High render scale and updates PLAY summary'
         Select-RenderScale 'medium'
         & $check ($script:RenderScale -eq 'medium' -and $ui.ScaleMedium.IsChecked -and $ui.PlaySummary.Text -like '*Render scale: Medium (0.5)*') 'UI selects Medium render scale and updates PLAY summary'
+        & $check ((Get-SavedFlipCover $tmp) -eq 'on') 'launcher.ini defaults flip_cover to on when absent'
+        $null = Set-SavedFlipCover $tmp 'off'
+        & $check ((Get-SavedFlipCover $tmp) -eq 'off' -and (Read-LauncherIni $tmp)['mode'] -eq '7') 'launcher.ini saves flip_cover=off while keeping mode=7'
+        Select-FlipCover 'off'
+        & $check ($script:FlipCover -eq 'off' -and (-not $ui.FlipCoverChk.IsChecked)) 'UI unticks FlipCoverChk'
+        Select-FlipCover 'on'
+        & $check ($script:FlipCover -eq 'on' -and $ui.FlipCoverChk.IsChecked) 'UI ticks FlipCoverChk'
         Write-LauncherIni $tmp @{ mode = '7' }
         $fake = Join-Path $tmp 'Fake Game [Repack]'; New-Item -ItemType Directory -Force $fake | Out-Null
         & $check (-not (Test-GameDir $fake)) 'an empty folder is not a game folder'
@@ -6095,6 +6185,9 @@ function Invoke-SelfTest {
             if ($PreviewRenderScale) {
                 Select-Mode '3'
                 Select-RenderScale $PreviewRenderScale
+            }
+            if ($PreviewFlipCover) {
+                Select-FlipCover $PreviewFlipCover
             }
             Update-Layout ($w - 210 - 2)
             $root.Measure((New-Object Windows.Size($w, $h)))

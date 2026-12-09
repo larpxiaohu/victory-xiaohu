@@ -551,7 +551,8 @@ pub fn create_host_device() -> windows::core::Result<(
     windows::Win32::Graphics::Direct3D12::ID3D12Device,
     Option<dxgi::SelectedAdapterInfo>,
 )> {
-    crate::perf_flags::log_indirect_switches();
+    crate::perf_flags::log_cpu_fast_switches();
+    crate::perf_flags::log_warm_switches();
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
     use windows::Win32::Graphics::Dxgi::{

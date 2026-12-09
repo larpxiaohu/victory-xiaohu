@@ -736,6 +736,28 @@ impl Pending {
         }
         let keep_now = compute || keep_quad || keep_all_graphics || warm_prev.is_some() || world;
         if made.is_none() || !self.release_if_unasked(keep_now) {
+            if let Some(ref host_pso) = made {
+                let on_worker = is_pipeline_worker();
+                let holding = holding_input();
+                let offline = preload_env_enabled();
+                if host_pso.mesh && !holding && !offline {
+                    if on_worker {
+                        WORKER_IN_PLAY_MESH.fetch_add(1, Ordering::Relaxed);
+                        host_pso.mark_first_mesh_pending();
+                        if should_warm_mesh(
+                            crate::perf_flags::mesh_warm(),
+                            host_pso.mesh,
+                            on_worker,
+                            holding,
+                            offline,
+                        ) {
+                            warm_mesh(host_pso);
+                        }
+                    } else {
+                        TITLE_IN_PLAY_MESH.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
@@ -4229,6 +4251,7 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("xiaohu-pipelines-urgent-{i}"))
                 .spawn(move || {
+                    IS_PIPELINE_WORKER.with(|c| c.set(true));
                     if urgent_prio != 0 {
                         set_current_thread_priority(urgent_prio);
                     }
@@ -4274,6 +4297,7 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("xiaohu-pipelines-{i}"))
                 .spawn(move || {
+                    IS_PIPELINE_WORKER.with(|c| c.set(true));
                     xiaohu_core::threads::hint_background();
                     if explicit.is_none() {
                         register_worker(i);
@@ -4517,6 +4541,155 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a worker should record a dummy mesh dispatch before publishing a
+/// mesh pipeline (`XIAOHU_MESH_WARM` / `VICTORY_MESH_WARM`, default OFF):
+/// only for actual mesh pipelines made on a background pipeline worker during
+/// play (never during the menu preload hold or offline preload).
+fn should_warm_mesh(
+    switch_on: bool,
+    is_mesh: bool,
+    on_worker: bool,
+    holding: bool,
+    offline_preload: bool,
+) -> bool {
+    switch_on && is_mesh && on_worker && !holding && !offline_preload
+}
+
+/// Worker-local reusable direct command list (and CommandList6 interface)
+/// used by [`warm_mesh`]; allocators are reused per worker thread via
+/// `crate::allocators::open`.
+struct MeshWarmList {
+    list: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    list6: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6,
+}
+
+thread_local! {
+    /// True on background pipeline worker threads (`xiaohu-pipelines-*` and
+    /// `xiaohu-pipelines-urgent-*`); false on title threads and preload helpers.
+    static IS_PIPELINE_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Per-worker closed direct command list reused across mesh warm-ups.
+    static MESH_WARM_LIST: std::cell::RefCell<Option<MeshWarmList>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn is_pipeline_worker() -> bool {
+    IS_PIPELINE_WORKER.try_with(std::cell::Cell::get).unwrap_or(false)
+}
+
+static MESH_WARM_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
+static MESH_WARM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static FIRST_MESH_BIND_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
+static FIRST_MESH_DRAW_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
+static WORKER_IN_PLAY_MESH: AtomicU64 = AtomicU64::new(0);
+static TITLE_IN_PLAY_MESH: AtomicU64 = AtomicU64::new(0);
+
+/// Records the first real `SetPipelineState` duration on a recording thread
+/// for a worker-made in-play mesh pipeline.
+pub(crate) fn note_first_mesh_bind(ns: u64) {
+    FIRST_MESH_BIND_STATS.record_ns(ns);
+}
+
+/// Records the first real mesh dispatch duration (`DispatchMesh` or indirect
+/// mesh `ExecuteIndirect`) on a recording thread for a worker-made in-play
+/// mesh pipeline.
+pub(crate) fn note_first_mesh_draw(ns: u64) {
+    FIRST_MESH_DRAW_STATS.record_ns(ns);
+}
+
+/// Records one dummy `DispatchMesh(1, 1, 1)` for `host_pso` on this worker's
+/// reusable command list and allocator, closes the list, and never executes it.
+/// Any failure skips the warm-up without failing the pipeline.
+fn warm_mesh(host_pso: &HostPipeline) {
+    use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6;
+    use windows::core::Interface;
+
+    let _zone = xiaohu_tracy::zone!("pipeline: mesh warm-up");
+    let Some(host) = crate::host::host() else {
+        MESH_WARM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let began = Instant::now();
+    let ok = MESH_WARM_LIST
+        .try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                let Ok(list) = crate::allocators::closed_list(crate::allocators::DIRECT, &host.device)
+                else {
+                    return false;
+                };
+                let Ok(list6) = list.cast::<ID3D12GraphicsCommandList6>() else {
+                    return false;
+                };
+                *slot = Some(MeshWarmList { list, list6 });
+            }
+            let warm = slot.as_ref().expect("populated above");
+            let Ok(lease) = crate::allocators::open(crate::allocators::DIRECT, &warm.list) else {
+                // Reset failed: discard the cached list so the next warm-up creates a fresh one.
+                *slot = None;
+                return false;
+            };
+            // SAFETY: `warm.list` is open via `allocators::open`; `host_pso.root`
+            // and `host_pso.pso` stay alive through `Close()`. The list is never
+            // submitted to any queue.
+            let closed = unsafe {
+                warm.list.SetGraphicsRootSignature(&host_pso.root);
+                warm.list.SetPipelineState(&host_pso.pso);
+                warm.list6.DispatchMesh(1, 1, 1);
+                warm.list.Close()
+            };
+            lease.closed();
+            drop(lease);
+            if closed.is_err() {
+                *slot = None;
+                return false;
+            }
+            true
+        })
+        .unwrap_or(false);
+    if ok {
+        MESH_WARM_STATS.record_ns(began.elapsed().as_nanos() as u64);
+    } else {
+        MESH_WARM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Logs one summary line for `XIAOHU_MESH_WARM` warm-ups and first real mesh
+/// draws on recording threads. Cheap to call on the 5-second periodic tick
+/// (skipped unless enabled or in-play mesh pipelines have been observed).
+pub(crate) fn mesh_warm_summary_line(at_exit: bool) {
+    let on = crate::perf_flags::mesh_warm();
+    let worker_mesh = WORKER_IN_PLAY_MESH.load(Ordering::Relaxed);
+    let title_mesh = TITLE_IN_PLAY_MESH.load(Ordering::Relaxed);
+    let skipped = MESH_WARM_SKIPPED.load(Ordering::Relaxed);
+    if !at_exit && !on && worker_mesh == 0 && title_mesh == 0 && skipped == 0 {
+        return;
+    }
+    let warm = MESH_WARM_STATS.snapshot();
+    let bind = FIRST_MESH_BIND_STATS.snapshot();
+    let draw = FIRST_MESH_DRAW_STATS.snapshot();
+    let tag = if at_exit { "exit" } else { "periodic" };
+    tracing::info!(
+        when = tag,
+        enabled = on,
+        worker_in_play_mesh = worker_mesh,
+        title_in_play_mesh = title_mesh,
+        warmed = warm.count,
+        warm_skipped = skipped,
+        warm_mean_us = format_args!("{:.1}", warm.mean_us),
+        warm_p99_us = format_args!("{:.1}", warm.p99_us),
+        warm_max_us = format_args!("{:.1}", warm.max_us),
+        first_bind_n = bind.count,
+        first_bind_mean_us = format_args!("{:.1}", bind.mean_us),
+        first_bind_p99_us = format_args!("{:.1}", bind.p99_us),
+        first_bind_max_us = format_args!("{:.1}", bind.max_us),
+        first_draw_n = draw.count,
+        first_draw_mean_us = format_args!("{:.1}", draw.mean_us),
+        first_draw_p99_us = format_args!("{:.1}", draw.p99_us),
+        first_draw_max_us = format_args!("{:.1}", draw.max_us),
+        "mesh warm-up summary (XIAOHU_MESH_WARM)"
+    );
+}
 
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
@@ -6506,5 +6679,16 @@ quad short
         assert_eq!(g.len(), 3);
         assert_eq!(q.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn should_warm_mesh_requires_switch_mesh_worker_and_in_play() {
+        use super::should_warm_mesh;
+        assert!(should_warm_mesh(true, true, true, false, false));
+        assert!(!should_warm_mesh(false, true, true, false, false));
+        assert!(!should_warm_mesh(true, false, true, false, false));
+        assert!(!should_warm_mesh(true, true, false, false, false));
+        assert!(!should_warm_mesh(true, true, true, true, false));
+        assert!(!should_warm_mesh(true, true, true, false, true));
     }
 }

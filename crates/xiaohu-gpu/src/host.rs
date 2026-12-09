@@ -1687,8 +1687,8 @@ unsafe impl Send for SendResources {}
 
 /// Retires a release-only COM resource (`ID3D12Resource`) according to
 /// `XIAOHU_RETIRE_COM_BATCH`:
-/// - `Off` (default): routes to `retire` (original synchronous `RETIRED`).
-/// - `On`: routes to `retire_release_counted(0, 1, SendResource(object))`
+/// - `Off`: routes to `retire` (original synchronous `RETIRED`).
+/// - `On` (default): routes to `retire_release_counted(0, 1, SendResource(object))`
 ///   (bounded `xiaohu-reaper`, capped at `REAPER_COM_CAP` handles with inline
 ///   release fallback in `bury`).
 /// - `Verify`: runs the OLD `retire` path wrapped in a fence-eligibility check
@@ -1705,9 +1705,9 @@ pub(crate) fn retire_com_one(object: ID3D12Resource) {
 }
 
 /// Retires a batch of release-only COM resources (`Vec<ID3D12Resource>`) under a
-/// single lock acquisition when `XIAOHU_RETIRE_COM_BATCH=1`:
-/// - `Off` (default): original per-element `retire(old)` loop.
-/// - `On`: retires the entire `Vec` as one `ReleaseEntry` in `RETIRED_RELEASE`,
+/// single lock acquisition when `XIAOHU_RETIRE_COM_BATCH` is on (default):
+/// - `Off`: original per-element `retire(old)` loop.
+/// - `On` (default): retires the entire `Vec` as one `ReleaseEntry` in `RETIRED_RELEASE`,
 ///   charged `objects.len()` handles against `REAPER_COM_CAP` with inline
 ///   release fallback in `bury`.
 /// - `Verify`: runs the OLD per-element `retire` path with fence-eligibility
@@ -9021,6 +9021,7 @@ impl Host {
         if ops.is_empty() {
             return;
         }
+        let drain_began = std::time::Instant::now();
         let _zone = xiaohu_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -9032,7 +9033,11 @@ impl Host {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            let (texture, created) = hosted.texture_making(crate::texevents::Maker::Drain);
+            if created {
+                crate::mips::note_submit_made(hosted.is_loaded_rest());
+            }
+            let texture = texture?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
@@ -9156,6 +9161,7 @@ impl Host {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
         }
+        crate::mips::note_drain_time(drain_began.elapsed().as_nanos() as u64);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -15167,17 +15173,37 @@ static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// When `XIAOHU_FLIP_COVER` expands the swap chain to the full monitor, the
-/// centred picture's own size (`w << 32 | h`), or `0` when the picture fills
-/// the whole swap chain (default).
+/// Active swap-chain dimensions (`[width, height]`), or `None` before the swap
+/// chain is created.
+pub(crate) fn output_size() -> Option<[u32; 2]> {
+    let packed = OUTPUT_SIZE.load(Ordering::Relaxed);
+    if packed == 0 {
+        return None;
+    }
+    let w = (packed >> 32) as u32;
+    let h = packed as u32;
+    (w > 0 && h > 0).then_some([w, h])
+}
+
+/// When cover mode expands the swap chain to the full monitor, the centred
+/// picture's own size (`w << 32 | h`), or `0` when the picture fills the whole
+/// swap chain.
 static PICTURE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Physical monitor size (`w << 32 | h`) captured when entering borderless
 /// mode, or `0` when windowed.
 static BORDERLESS_MONITOR_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Active centred picture size when `XIAOHU_FLIP_COVER` expands the swap chain
-/// beyond the picture, or `None` on the default path.
+/// Cached physical monitor size (`w << 32 | h`) for [`monitor_pixels`],
+/// invalidated on window moves, display changes, and DPI changes.
+static MONITOR_PIXELS_CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn invalidate_monitor_pixels() {
+    MONITOR_PIXELS_CACHE.store(0, Ordering::Relaxed);
+}
+
+/// Active centred picture size when cover mode expands the swap chain beyond
+/// the picture, or `None` when the picture fills the whole swap chain.
 pub(crate) fn picture_size() -> Option<[u32; 2]> {
     let packed = PICTURE_SIZE.load(Ordering::Relaxed);
     if packed == 0 {
@@ -15188,8 +15214,9 @@ pub(crate) fn picture_size() -> Option<[u32; 2]> {
     (w > 0 && h > 0).then_some([w, h])
 }
 
-/// Opt-in monitor-covering borderless pillarbox mode (`XIAOHU_FLIP_COVER` /
-/// `VICTORY_FLIP_COVER`, default off).
+/// Monitor-covering borderless pillarbox mode (`XIAOHU_FLIP_COVER` /
+/// `VICTORY_FLIP_COVER`, automatic default when frame generation is on in
+/// default windowed mode and the output picture is smaller than its monitor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FlipCoverMode {
     Off,
@@ -15213,20 +15240,109 @@ impl FlipCoverMode {
     }
 }
 
-fn parse_flip_cover(raw: Option<&str>) -> FlipCoverMode {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return FlipCoverMode::Off;
-    };
-    match s.to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => FlipCoverMode::On,
-        "none" | "scaling_none" => FlipCoverMode::ScalingNone,
-        _ => FlipCoverMode::Off,
+/// Explicit state of `XIAOHU_FLIP_COVER` / `VICTORY_FLIP_COVER`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlipCoverEnv {
+    Unset,
+    ExplicitOff,
+    ExplicitOn,
+    ExplicitScalingNone,
+}
+
+/// Explicit state of `XIAOHU_FLIP_WINDOWED` / `VICTORY_FLIP_WINDOWED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlipWindowedEnv {
+    Unset,
+    ExplicitOff,
+    ExplicitOn,
+    ExplicitNoTear,
+}
+
+/// Window mode requested at startup before automatic cover is considered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupWindowMode {
+    /// Default windowed mode (no explicit window mode or geometry switch).
+    DefaultWindowed,
+    /// Player explicitly set `XIAOHU_DISPLAY_MODE=windowed`.
+    ExplicitWindowed,
+    /// Player asked for borderless fullscreen (`XIAOHU_DISPLAY_MODE=borderless` or F1/settings).
+    Borderless,
+    /// Player asked for fullscreen/exclusive (`XIAOHU_DISPLAY_MODE=fullscreen|exclusive`).
+    Fullscreen,
+    /// Player asked for an explicit window position or size by switch.
+    ExplicitGeometry,
+}
+
+/// Why cover mode is on or off for this run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverReason {
+    DefaultFrameGenSmallerThanMonitor,
+    ExplicitCoverOn,
+    ExplicitCoverScalingNone,
+    ExplicitCoverOff,
+    ExplicitWindowedDisplayMode,
+    ExplicitFlipWindowed,
+    FrameGenOff,
+    WindowModeNotDefault(StartupWindowMode),
+    MonitorUnknown,
+    MonitorSmallerThanOutput,
+    OutputAlreadyCoversMonitor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoverDecision {
+    mode: FlipCoverMode,
+    reason: CoverReason,
+}
+
+impl CoverDecision {
+    const fn describe(self) -> &'static str {
+        match self.reason {
+            CoverReason::DefaultFrameGenSmallerThanMonitor => {
+                "on (default: frame generation, window smaller than the monitor)"
+            }
+            CoverReason::ExplicitCoverOn => "on (XIAOHU_FLIP_COVER=1)",
+            CoverReason::ExplicitCoverScalingNone => "on (XIAOHU_FLIP_COVER=none)",
+            CoverReason::ExplicitCoverOff => "off (XIAOHU_FLIP_COVER=0)",
+            CoverReason::ExplicitWindowedDisplayMode => "off (XIAOHU_DISPLAY_MODE=windowed)",
+            CoverReason::ExplicitFlipWindowed => "off (XIAOHU_FLIP_WINDOWED set)",
+            CoverReason::FrameGenOff => "off (frame generation off)",
+            CoverReason::WindowModeNotDefault(StartupWindowMode::Borderless) => {
+                "off (window mode: borderless)"
+            }
+            CoverReason::WindowModeNotDefault(StartupWindowMode::Fullscreen) => {
+                "off (window mode: fullscreen)"
+            }
+            CoverReason::WindowModeNotDefault(StartupWindowMode::ExplicitWindowed) => {
+                "off (XIAOHU_DISPLAY_MODE=windowed)"
+            }
+            CoverReason::WindowModeNotDefault(StartupWindowMode::ExplicitGeometry) => {
+                "off (explicit window geometry)"
+            }
+            CoverReason::WindowModeNotDefault(StartupWindowMode::DefaultWindowed) => {
+                "off (window mode)"
+            }
+            CoverReason::MonitorUnknown => "off (monitor size unknown)",
+            CoverReason::MonitorSmallerThanOutput => "off (monitor smaller than output)",
+            CoverReason::OutputAlreadyCoversMonitor => "off (output already covers monitor)",
+        }
     }
 }
 
-fn flip_cover_mode() -> FlipCoverMode {
-    static MODE: OnceLock<FlipCoverMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+fn parse_flip_cover_env(raw: Option<&str>) -> FlipCoverEnv {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return FlipCoverEnv::Unset;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => FlipCoverEnv::ExplicitOn,
+        "none" | "scaling_none" => FlipCoverEnv::ExplicitScalingNone,
+        _ => FlipCoverEnv::ExplicitOff,
+    }
+}
+
+fn flip_cover_env() -> FlipCoverEnv {
+    static ENV: OnceLock<FlipCoverEnv> = OnceLock::new();
+    *ENV.get_or_init(|| {
         let raw = std::env::var("XIAOHU_FLIP_COVER")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -15235,12 +15351,7 @@ fn flip_cover_mode() -> FlipCoverMode {
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             });
-        let mode = parse_flip_cover(raw.as_deref());
-        tracing::info!(
-            mode = mode.as_str(),
-            "flip: monitor-covering borderless pillarbox (XIAOHU_FLIP_COVER=1|none; default off)"
-        );
-        mode
+        parse_flip_cover_env(raw.as_deref())
     })
 }
 
@@ -15270,20 +15381,20 @@ impl FlipWindowedMode {
     }
 }
 
-fn parse_flip_windowed(raw: Option<&str>) -> FlipWindowedMode {
+fn parse_flip_windowed_env(raw: Option<&str>) -> FlipWindowedEnv {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return FlipWindowedMode::Off;
+        return FlipWindowedEnv::Unset;
     };
     match s.to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => FlipWindowedMode::On,
-        "mpo" | "notear" | "no_tear" | "no-tear" => FlipWindowedMode::NoTear,
-        _ => FlipWindowedMode::Off,
+        "1" | "on" | "true" | "yes" => FlipWindowedEnv::ExplicitOn,
+        "mpo" | "notear" | "no_tear" | "no-tear" => FlipWindowedEnv::ExplicitNoTear,
+        _ => FlipWindowedEnv::ExplicitOff,
     }
 }
 
-fn flip_windowed_mode() -> FlipWindowedMode {
-    static MODE: OnceLock<FlipWindowedMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+fn flip_windowed_env() -> FlipWindowedEnv {
+    static ENV: OnceLock<FlipWindowedEnv> = OnceLock::new();
+    *ENV.get_or_init(|| {
         let raw = std::env::var("XIAOHU_FLIP_WINDOWED")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -15292,7 +15403,18 @@ fn flip_windowed_mode() -> FlipWindowedMode {
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             });
-        let mode = parse_flip_windowed(raw.as_deref());
+        parse_flip_windowed_env(raw.as_deref())
+    })
+}
+
+fn flip_windowed_mode() -> FlipWindowedMode {
+    static MODE: OnceLock<FlipWindowedMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match flip_windowed_env() {
+            FlipWindowedEnv::ExplicitOn => FlipWindowedMode::On,
+            FlipWindowedEnv::ExplicitNoTear => FlipWindowedMode::NoTear,
+            FlipWindowedEnv::Unset | FlipWindowedEnv::ExplicitOff => FlipWindowedMode::Off,
+        };
         tracing::info!(
             mode = mode.as_str(),
             "flip: windowed swap-chain promotion (XIAOHU_FLIP_WINDOWED=1|mpo; default off)"
@@ -15301,11 +15423,189 @@ fn flip_windowed_mode() -> FlipWindowedMode {
     })
 }
 
+fn parse_startup_window_mode(
+    display_mode_env: Option<&str>,
+    startup_borderless: bool,
+    explicit_geometry: bool,
+) -> StartupWindowMode {
+    if let Some(raw) = display_mode_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return match raw.to_ascii_lowercase().as_str() {
+            "windowed" | "window" => StartupWindowMode::ExplicitWindowed,
+            "borderless" | "borderless-fullscreen" | "borderless_fullscreen" => {
+                StartupWindowMode::Borderless
+            }
+            "fullscreen" | "exclusive" => StartupWindowMode::Fullscreen,
+            _ => StartupWindowMode::ExplicitWindowed,
+        };
+    }
+    if startup_borderless {
+        return StartupWindowMode::Borderless;
+    }
+    if explicit_geometry {
+        return StartupWindowMode::ExplicitGeometry;
+    }
+    StartupWindowMode::DefaultWindowed
+}
+
+fn startup_window_mode() -> StartupWindowMode {
+    let dm = std::env::var("XIAOHU_DISPLAY_MODE")
+        .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+        .ok();
+    let explicit_geom = [
+        "XIAOHU_WINDOW_POS",
+        "VICTORY_WINDOW_POS",
+        "XIAOHU_WINDOW_SIZE",
+        "VICTORY_WINDOW_SIZE",
+        "XIAOHU_WINDOW_RECT",
+        "VICTORY_WINDOW_RECT",
+    ]
+    .into_iter()
+    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    parse_startup_window_mode(
+        dm.as_deref(),
+        STARTUP_BORDERLESS.load(Ordering::Relaxed),
+        explicit_geom,
+    )
+}
+
+/// Pure cover-mode decision function:
+/// - Explicit `XIAOHU_FLIP_COVER` (`0`/`off` or `1`/`none`) wins (`0` keeps the
+///   old window, `1`/`none` forces cover unless `XIAOHU_DISPLAY_MODE=windowed`).
+/// - Any explicit `XIAOHU_FLIP_WINDOWED` disables automatic cover.
+/// - Otherwise cover turns on automatically if and only if frame generation is
+///   on at start, the window is in default windowed mode, the monitor size is
+///   known and at least as large as the output on both axes, and the output
+///   does not already cover the monitor.
+fn decide_flip_cover(
+    frame_gen_on: bool,
+    window_mode: StartupWindowMode,
+    output: (u32, u32),
+    monitor: Option<(u32, u32)>,
+    cover_env: FlipCoverEnv,
+    windowed_env: FlipWindowedEnv,
+) -> CoverDecision {
+    match cover_env {
+        FlipCoverEnv::ExplicitOff => {
+            return CoverDecision {
+                mode: FlipCoverMode::Off,
+                reason: CoverReason::ExplicitCoverOff,
+            };
+        }
+        FlipCoverEnv::ExplicitOn => {
+            if window_mode == StartupWindowMode::ExplicitWindowed {
+                return CoverDecision {
+                    mode: FlipCoverMode::Off,
+                    reason: CoverReason::ExplicitWindowedDisplayMode,
+                };
+            }
+            return CoverDecision {
+                mode: FlipCoverMode::On,
+                reason: CoverReason::ExplicitCoverOn,
+            };
+        }
+        FlipCoverEnv::ExplicitScalingNone => {
+            if window_mode == StartupWindowMode::ExplicitWindowed {
+                return CoverDecision {
+                    mode: FlipCoverMode::Off,
+                    reason: CoverReason::ExplicitWindowedDisplayMode,
+                };
+            }
+            return CoverDecision {
+                mode: FlipCoverMode::ScalingNone,
+                reason: CoverReason::ExplicitCoverScalingNone,
+            };
+        }
+        FlipCoverEnv::Unset => {}
+    }
+    if windowed_env != FlipWindowedEnv::Unset {
+        return CoverDecision {
+            mode: FlipCoverMode::Off,
+            reason: CoverReason::ExplicitFlipWindowed,
+        };
+    }
+    if !frame_gen_on {
+        return CoverDecision {
+            mode: FlipCoverMode::Off,
+            reason: CoverReason::FrameGenOff,
+        };
+    }
+    if window_mode != StartupWindowMode::DefaultWindowed {
+        return CoverDecision {
+            mode: FlipCoverMode::Off,
+            reason: CoverReason::WindowModeNotDefault(window_mode),
+        };
+    }
+    let Some((mw, mh)) = monitor.filter(|&(w, h)| w > 0 && h > 0) else {
+        return CoverDecision {
+            mode: FlipCoverMode::Off,
+            reason: CoverReason::MonitorUnknown,
+        };
+    };
+    if output.0 == 0 || output.1 == 0 {
+        return CoverDecision {
+            mode: FlipCoverMode::Off,
+            reason: CoverReason::MonitorUnknown,
+        };
+    }
+    if output.0 > mw || output.1 > mh {
+        return CoverDecision {
+            mode: FlipCoverMode::Off,
+            reason: CoverReason::MonitorSmallerThanOutput,
+        };
+    }
+    if output.0 >= mw && output.1 >= mh {
+        return CoverDecision {
+            mode: FlipCoverMode::Off,
+            reason: CoverReason::OutputAlreadyCoversMonitor,
+        };
+    }
+    CoverDecision {
+        mode: FlipCoverMode::On,
+        reason: CoverReason::DefaultFrameGenSmallerThanMonitor,
+    }
+}
+
+static FLIP_COVER_DECISION: OnceLock<CoverDecision> = OnceLock::new();
+
+fn resolve_flip_cover_decision(pic: (u32, u32), monitor: Option<(u32, u32)>) -> CoverDecision {
+    *FLIP_COVER_DECISION.get_or_init(|| {
+        let decision = decide_flip_cover(
+            crate::dlssfg::on_at_start(),
+            startup_window_mode(),
+            pic,
+            monitor,
+            flip_cover_env(),
+            flip_windowed_env(),
+        );
+        tracing::info!(
+            output = %format!("{}x{}", pic.0, pic.1),
+            monitor = %monitor.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}")),
+            "cover: {}",
+            decision.describe()
+        );
+        decision
+    })
+}
+
+fn resolved_flip_cover_decision() -> CoverDecision {
+    FLIP_COVER_DECISION.get().copied().unwrap_or(CoverDecision {
+        mode: FlipCoverMode::Off,
+        reason: CoverReason::FrameGenOff,
+    })
+}
+
+fn resolved_flip_cover_mode() -> FlipCoverMode {
+    resolved_flip_cover_decision().mode
+}
+
 fn explicit_windowed_display_mode() -> bool {
     std::env::var("XIAOHU_DISPLAY_MODE")
         .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
         .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("windowed"))
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("windowed") || t.eq_ignore_ascii_case("window")
+        })
 }
 
 /// Swap-chain size for `XIAOHU_FLIP_COVER`: expands to `monitor` when active
@@ -15563,24 +15863,36 @@ mod oversized_generation_tests {
     #[test]
     fn flip_switches_parse_and_default_off() {
         use super::{
-            DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-            FlipCoverMode, FlipWindowedMode, flip_cover_swap_size, flip_swap_chain_params,
-            flip_windowed_swap_size, parse_flip_cover, parse_flip_windowed,
+            CoverReason, DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_SCALING_NONE,
+            DXGI_SCALING_STRETCH, FlipCoverEnv, FlipCoverMode, FlipWindowedEnv, FlipWindowedMode,
+            StartupWindowMode, decide_flip_cover, flip_cover_swap_size, flip_swap_chain_params,
+            flip_windowed_swap_size, parse_flip_cover_env, parse_flip_windowed_env,
+            parse_startup_window_mode,
         };
-        assert_eq!(parse_flip_cover(None), FlipCoverMode::Off);
-        assert_eq!(parse_flip_cover(Some("")), FlipCoverMode::Off);
-        assert_eq!(parse_flip_cover(Some("0")), FlipCoverMode::Off);
-        assert_eq!(parse_flip_cover(Some("1")), FlipCoverMode::On);
-        assert_eq!(parse_flip_cover(Some("true")), FlipCoverMode::On);
-        assert_eq!(parse_flip_cover(Some("none")), FlipCoverMode::ScalingNone);
+        assert_eq!(parse_flip_cover_env(None), FlipCoverEnv::Unset);
+        assert_eq!(parse_flip_cover_env(Some("")), FlipCoverEnv::Unset);
+        assert_eq!(parse_flip_cover_env(Some("0")), FlipCoverEnv::ExplicitOff);
+        assert_eq!(parse_flip_cover_env(Some("off")), FlipCoverEnv::ExplicitOff);
+        assert_eq!(parse_flip_cover_env(Some("1")), FlipCoverEnv::ExplicitOn);
+        assert_eq!(parse_flip_cover_env(Some("true")), FlipCoverEnv::ExplicitOn);
+        assert_eq!(parse_flip_cover_env(Some("none")), FlipCoverEnv::ExplicitScalingNone);
 
-        assert_eq!(parse_flip_windowed(None), FlipWindowedMode::Off);
-        assert_eq!(parse_flip_windowed(Some("0")), FlipWindowedMode::Off);
-        assert_eq!(parse_flip_windowed(Some("1")), FlipWindowedMode::On);
-        assert_eq!(parse_flip_windowed(Some("mpo")), FlipWindowedMode::NoTear);
-        assert_eq!(parse_flip_windowed(Some("notear")), FlipWindowedMode::NoTear);
+        assert_eq!(parse_flip_windowed_env(None), FlipWindowedEnv::Unset);
+        assert_eq!(parse_flip_windowed_env(Some("0")), FlipWindowedEnv::ExplicitOff);
+        assert_eq!(parse_flip_windowed_env(Some("1")), FlipWindowedEnv::ExplicitOn);
+        assert_eq!(parse_flip_windowed_env(Some("mpo")), FlipWindowedEnv::ExplicitNoTear);
+        assert_eq!(parse_flip_windowed_env(Some("notear")), FlipWindowedEnv::ExplicitNoTear);
 
-        // Default swap-chain parameters remain untouched when both switches are off.
+        assert_eq!(parse_startup_window_mode(None, false, false), StartupWindowMode::DefaultWindowed);
+        assert_eq!(parse_startup_window_mode(Some(""), false, false), StartupWindowMode::DefaultWindowed);
+        assert_eq!(parse_startup_window_mode(None, true, false), StartupWindowMode::Borderless);
+        assert_eq!(parse_startup_window_mode(None, false, true), StartupWindowMode::ExplicitGeometry);
+        assert_eq!(parse_startup_window_mode(Some("windowed"), false, false), StartupWindowMode::ExplicitWindowed);
+        assert_eq!(parse_startup_window_mode(Some("borderless"), false, false), StartupWindowMode::Borderless);
+        assert_eq!(parse_startup_window_mode(Some("fullscreen"), false, false), StartupWindowMode::Fullscreen);
+        assert_eq!(parse_startup_window_mode(Some("exclusive"), false, false), StartupWindowMode::Fullscreen);
+
+        // Default swap-chain parameters remain untouched when both modes are off.
         assert_eq!(
             flip_swap_chain_params(FlipCoverMode::Off, FlipWindowedMode::Off),
             (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_UNSPECIFIED, false)
@@ -15621,6 +15933,180 @@ mod oversized_generation_tests {
             flip_windowed_swap_size((2560, 1440), Some((4000, 2000)), Some((3440, 1440)), true),
             (3440, 1440)
         );
+
+        // Automatic cover default: ON iff FG on + default windowed + output < monitor + neither switch set.
+        let d_default = decide_flip_cover(
+            true,
+            StartupWindowMode::DefaultWindowed,
+            (2560, 1440),
+            Some((3440, 1440)),
+            FlipCoverEnv::Unset,
+            FlipWindowedEnv::Unset,
+        );
+        assert_eq!(d_default.mode, FlipCoverMode::On);
+        assert_eq!(d_default.reason, CoverReason::DefaultFrameGenSmallerThanMonitor);
+        assert_eq!(
+            d_default.describe(),
+            "on (default: frame generation, window smaller than the monitor)"
+        );
+
+        // Smaller on both axes (1080p on ultrawide 1440p) or height only (1080p on 1920x1200) -> default ON.
+        assert_eq!(
+            decide_flip_cover(
+                true,
+                StartupWindowMode::DefaultWindowed,
+                (1920, 1080),
+                Some((3440, 1440)),
+                FlipCoverEnv::Unset,
+                FlipWindowedEnv::Unset,
+            )
+            .mode,
+            FlipCoverMode::On
+        );
+        assert_eq!(
+            decide_flip_cover(
+                true,
+                StartupWindowMode::DefaultWindowed,
+                (1920, 1080),
+                Some((1920, 1200)),
+                FlipCoverEnv::Unset,
+                FlipWindowedEnv::Unset,
+            )
+            .mode,
+            FlipCoverMode::On
+        );
+
+        // Frame generation off -> default OFF.
+        let d_nofg = decide_flip_cover(
+            false,
+            StartupWindowMode::DefaultWindowed,
+            (2560, 1440),
+            Some((3440, 1440)),
+            FlipCoverEnv::Unset,
+            FlipWindowedEnv::Unset,
+        );
+        assert_eq!(d_nofg.mode, FlipCoverMode::Off);
+        assert_eq!(d_nofg.reason, CoverReason::FrameGenOff);
+
+        // Non-default window modes -> default OFF.
+        for wm in [
+            StartupWindowMode::ExplicitWindowed,
+            StartupWindowMode::Borderless,
+            StartupWindowMode::Fullscreen,
+            StartupWindowMode::ExplicitGeometry,
+        ] {
+            let d = decide_flip_cover(
+                true,
+                wm,
+                (2560, 1440),
+                Some((3440, 1440)),
+                FlipCoverEnv::Unset,
+                FlipWindowedEnv::Unset,
+            );
+            assert_eq!(d.mode, FlipCoverMode::Off, "wm={wm:?}");
+            assert_eq!(d.reason, CoverReason::WindowModeNotDefault(wm));
+        }
+
+        // Output already covers monitor (equal on both axes) -> default OFF.
+        let d_equal = decide_flip_cover(
+            true,
+            StartupWindowMode::DefaultWindowed,
+            (2560, 1440),
+            Some((2560, 1440)),
+            FlipCoverEnv::Unset,
+            FlipWindowedEnv::Unset,
+        );
+        assert_eq!(d_equal.mode, FlipCoverMode::Off);
+        assert_eq!(d_equal.reason, CoverReason::OutputAlreadyCoversMonitor);
+
+        // Monitor smaller than output on either axis -> default OFF.
+        for (out, mon) in [((3840, 2160), (2560, 1440)), ((2560, 1440), (1920, 1440)), ((2560, 1440), (2560, 1080))] {
+            let d = decide_flip_cover(
+                true,
+                StartupWindowMode::DefaultWindowed,
+                out,
+                Some(mon),
+                FlipCoverEnv::Unset,
+                FlipWindowedEnv::Unset,
+            );
+            assert_eq!(d.mode, FlipCoverMode::Off, "out={out:?} mon={mon:?}");
+            assert_eq!(d.reason, CoverReason::MonitorSmallerThanOutput);
+        }
+
+        // Unknown / zero monitor -> default OFF.
+        assert_eq!(
+            decide_flip_cover(
+                true,
+                StartupWindowMode::DefaultWindowed,
+                (2560, 1440),
+                None,
+                FlipCoverEnv::Unset,
+                FlipWindowedEnv::Unset,
+            )
+            .reason,
+            CoverReason::MonitorUnknown
+        );
+
+        // Explicit XIAOHU_FLIP_COVER=0/off wins even when all default conditions hold.
+        let d_off = decide_flip_cover(
+            true,
+            StartupWindowMode::DefaultWindowed,
+            (2560, 1440),
+            Some((3440, 1440)),
+            FlipCoverEnv::ExplicitOff,
+            FlipWindowedEnv::Unset,
+        );
+        assert_eq!(d_off.mode, FlipCoverMode::Off);
+        assert_eq!(d_off.reason, CoverReason::ExplicitCoverOff);
+
+        // Explicit XIAOHU_FLIP_COVER=1/none forces cover even when FG is off or borderless was requested.
+        let d_force = decide_flip_cover(
+            false,
+            StartupWindowMode::DefaultWindowed,
+            (2560, 1440),
+            Some((3440, 1440)),
+            FlipCoverEnv::ExplicitOn,
+            FlipWindowedEnv::Unset,
+        );
+        assert_eq!(d_force.mode, FlipCoverMode::On);
+        assert_eq!(d_force.reason, CoverReason::ExplicitCoverOn);
+
+        let d_none = decide_flip_cover(
+            false,
+            StartupWindowMode::Borderless,
+            (2560, 1440),
+            Some((3440, 1440)),
+            FlipCoverEnv::ExplicitScalingNone,
+            FlipWindowedEnv::Unset,
+        );
+        assert_eq!(d_none.mode, FlipCoverMode::ScalingNone);
+        assert_eq!(d_none.reason, CoverReason::ExplicitCoverScalingNone);
+
+        // Explicit XIAOHU_DISPLAY_MODE=windowed still blocks explicit XIAOHU_FLIP_COVER=1 as before.
+        let d_win_block = decide_flip_cover(
+            true,
+            StartupWindowMode::ExplicitWindowed,
+            (2560, 1440),
+            Some((3440, 1440)),
+            FlipCoverEnv::ExplicitOn,
+            FlipWindowedEnv::Unset,
+        );
+        assert_eq!(d_win_block.mode, FlipCoverMode::Off);
+        assert_eq!(d_win_block.reason, CoverReason::ExplicitWindowedDisplayMode);
+
+        // Any explicit XIAOHU_FLIP_WINDOWED disables automatic cover.
+        for we in [FlipWindowedEnv::ExplicitOff, FlipWindowedEnv::ExplicitOn, FlipWindowedEnv::ExplicitNoTear] {
+            let d = decide_flip_cover(
+                true,
+                StartupWindowMode::DefaultWindowed,
+                (2560, 1440),
+                Some((3440, 1440)),
+                FlipCoverEnv::Unset,
+                we,
+            );
+            assert_eq!(d.mode, FlipCoverMode::Off, "we={we:?}");
+            assert_eq!(d.reason, CoverReason::ExplicitFlipWindowed);
+        }
     }
 }
 
@@ -16223,6 +16709,8 @@ impl Meter {
                 crate::descriptor::fill_line();
                 crate::draw::bind_counters_line();
                 crate::draw::bind_verify_line();
+                crate::pipeline::mesh_warm_summary_line(false);
+                crate::mips::tex_ahead_summary_line(false);
                 if let Some(report) = ON_EVERY_REPORT.get() {
                     report();
                 }
@@ -18230,14 +18718,15 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let pic = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
-        let cover = flip_cover_mode();
+        let mon_for_cover = borderless_monitor_pixels().or_else(monitor_pixels);
+        let cover_decision = resolve_flip_cover_decision(pic, mon_for_cover);
+        let cover = cover_decision.mode;
         let windowed_opt = flip_windowed_mode();
         let cover_active = cover.is_on()
             && !explicit_windowed_display_mode()
             && (SHOWN_IN.load(Ordering::Acquire) == 0 || BORDERLESS_STATE.load(Ordering::Relaxed));
         let (width, height) = if cover_active {
-            let mon = borderless_monitor_pixels().or_else(monitor_pixels);
-            let target = flip_cover_swap_size(pic, mon, true);
+            let target = flip_cover_swap_size(pic, mon_for_cover, true);
             let packed = if target != pic {
                 u64::from(pic.0) << 32 | u64::from(pic.1)
             } else {
@@ -18305,6 +18794,15 @@ impl Host {
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
+            BORDERLESS_MONITOR_SIZE.store(0, Ordering::Relaxed);
+            PICTURE_SIZE.store(0, Ordering::Relaxed);
+            invalidate_monitor_pixels();
+            {
+                let mut w = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+                if w.as_ref().is_some_and(|saved| saved.hwnd == dead_hwnd.0 as usize) {
+                    *w = None;
+                }
+            }
             *presenter = None;
 
             let has_close_hook = ON_WINDOW_CLOSE.get().is_some();
@@ -18609,7 +19107,8 @@ impl Host {
                 u64::from(width) << 32 | u64::from(height),
                 Ordering::Relaxed,
             );
-            let cover_mode = flip_cover_mode();
+            let cover_decision = resolved_flip_cover_decision();
+            let cover_mode = cover_decision.mode;
             let windowed_mode = flip_windowed_mode();
             let (scaling, alpha_mode, flip_no_tearing) = flip_swap_chain_params(cover_mode, windowed_mode);
             if windowed_mode.is_on() && !cover_mode.is_on() {
@@ -18744,7 +19243,11 @@ impl Host {
                         if dm_env.is_some() {
                             "borderless (environment)"
                         } else if cover_mode.is_on() {
-                            "borderless (XIAOHU_FLIP_COVER)"
+                            if cover_decision.reason == CoverReason::DefaultFrameGenSmallerThanMonitor {
+                                "borderless (default cover)"
+                            } else {
+                                "borderless (XIAOHU_FLIP_COVER)"
+                            }
                         } else {
                             "borderless (F1 menu / settings.ini)"
                         }
@@ -18783,12 +19286,13 @@ impl Host {
                         "off (default)"
                     };
                     tracing::info!(
-                        "in effect: display: output={}x{}; tearing={}; window={}; covers_monitor={}; hdr={}",
+                        "in effect: display: output={}x{}; tearing={}; window={}; covers_monitor={}; cover={}; hdr={}",
                         width,
                         height,
                         tearing_str,
                         window_str,
                         covers_str,
+                        cover_decision.describe(),
                         hdr_str
                     );
                 });
@@ -18818,26 +19322,41 @@ fn window_alive(hwnd: HWND) -> bool {
 
 /// The monitor the title's window is on (the primary one while there is no
 /// window yet), in the monitor's own pixels whatever the process declared of
-/// its DPI awareness. Kept once it was read with the window there: this is
-/// asked at every present.
+/// its DPI awareness. Cached in [`MONITOR_PIXELS_CACHE`] once read with a live
+/// window and invalidated on window moves, display changes, and DPI changes.
 pub(crate) fn monitor_pixels() -> Option<(u32, u32)> {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    };
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     }
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
     const PER_MONITOR: isize = -4;
-    static KEPT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    if let Some(&kept) = KEPT.get() {
-        return Some(kept);
+    let cached = MONITOR_PIXELS_CACHE.load(Ordering::Relaxed);
+    if cached != 0 {
+        let w = (cached >> 32) as u32;
+        let h = cached as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
     }
-    let window = title_window();
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    let window = if shown != 0 {
+        Some(HWND(shown as *mut _))
+    } else {
+        title_window()
+    };
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     // SAFETY: plain queries; the structure is ours and of the size given.
     let known = unsafe {
         let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let known = GetMonitorInfoW(MonitorFromWindow(window.unwrap_or_default(), MONITOR_DEFAULTTOPRIMARY), &mut mi).as_bool();
+        let mon = match window {
+            Some(hwnd) => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY),
+        };
+        let known = GetMonitorInfoW(mon, &mut mi).as_bool();
         if was != 0 {
             SetThreadDpiAwarenessContext(was);
         }
@@ -18846,12 +19365,15 @@ pub(crate) fn monitor_pixels() -> Option<(u32, u32)> {
     if !known {
         return None;
     }
-    let size = ((mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32, (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32);
+    let size = (
+        (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32,
+        (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32,
+    );
     if size.0 == 0 || size.1 == 0 {
         return None;
     }
     if window.is_some() {
-        let _ = KEPT.set(size);
+        MONITOR_PIXELS_CACHE.store(u64::from(size.0) << 32 | u64::from(size.1), Ordering::Relaxed);
     }
     Some(size)
 }
@@ -18880,19 +19402,14 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
+/// Physical client-area dimensions (`[width, height]`) of the window the swap
+/// chain presents into (independent of process DPI awareness).
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
-    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
-    if hwnd.0.is_null() {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd == 0 {
         return None;
     }
-    let mut rc = RECT::default();
-    // SAFETY: plain client-rect query on the presentation window.
-    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
-        return None;
-    }
-    let w = (rc.right - rc.left).max(0) as u32;
-    let h = (rc.bottom - rc.top).max(0) as u32;
+    let (w, h) = client_size(hwnd as isize)?;
     (w > 0 && h > 0).then_some([w, h])
 }
 
@@ -19992,39 +20509,153 @@ fn window_covers_monitor(hwnd: HWND) -> Option<bool> {
     Some(mw > 0 && mh > 0 && ww >= mw && wh >= mh)
 }
 
+/// Physical pixel rectangle of the single monitor `hwnd` sits on
+/// (`MONITOR_DEFAULTTONEAREST`), independent of process DPI awareness.
+fn physical_monitor_rect(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    const PER_MONITOR: isize = -4;
+    let mut phys = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain monitor query on our window handle; thread DPI context restored.
+    let ok = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let ok = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut phys).as_bool();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        ok
+    };
+    if !ok {
+        return None;
+    }
+    let pw = phys.rcMonitor.right - phys.rcMonitor.left;
+    let ph = phys.rcMonitor.bottom - phys.rcMonitor.top;
+    (pw > 0 && ph > 0).then_some(phys.rcMonitor)
+}
+
+/// Ensures a borderless window still matches its monitor's exact physical
+/// pixel rectangle (e.g. after Alt+Tab / restore from minimize / display or
+/// DPI change), so DWM restores Independent Flip cleanly.
+fn sync_borderless_rect(hwnd: HWND, short: bool) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    const PER_MONITOR: isize = -4;
+    // SAFETY: plain iconic query on our window's thread.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    let Some(m) = physical_monitor_rect(hwnd) else {
+        return;
+    };
+    let pw = (m.right - m.left) as u32;
+    let ph = (m.bottom - m.top) as u32;
+    let packed = u64::from(pw) << 32 | u64::from(ph);
+    BORDERLESS_MONITOR_SIZE.store(packed, Ordering::Relaxed);
+    MONITOR_PIXELS_CACHE.store(packed, Ordering::Relaxed);
+    let desired_h = if short { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
+    let desired = RECT {
+        left: m.left,
+        top: m.top,
+        right: m.right,
+        bottom: m.top + desired_h,
+    };
+    let mut cur = RECT::default();
+    // SAFETY: plain rect query and SetWindowPos on our window thread under PER_MONITOR.
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let got = GetWindowRect(hwnd, &mut cur).is_ok();
+        if !got || cur != desired {
+            let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
+            let _ = SetWindowPos(
+                hwnd,
+                Some(z_after),
+                desired.left,
+                desired.top,
+                desired.right - desired.left,
+                desired.bottom - desired.top,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+    }
+    if resolved_flip_cover_mode().is_on() {
+        set_window_corner_preference(hwnd, true);
+    }
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        let needs_enter = WINDOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|w| w.hwnd != hwnd as usize);
+        if needs_enter {
             switch_borderless(HWND(hwnd));
         }
         return true;
     }
     if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if WINDOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|w| w.hwnd == hwnd as usize)
+        {
             switch_borderless(HWND(hwnd));
         }
         return true;
     }
-    if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
-        let topmost = WINDOWED
+    let is_shown = hwnd as usize == SHOWN_IN.load(Ordering::Acquire);
+    if is_shown && message == WM_MOVE {
+        invalidate_monitor_pixels();
+        return false;
+    }
+    if is_shown && (message == WM_DISPLAYCHANGE || message == WM_DPICHANGED) {
+        invalidate_monitor_pixels();
+        let saved = WINDOWED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|w| w.hwnd == hwnd as usize && w.topmost);
-        if topmost {
-            let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
-            let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            // SAFETY: the shown window on its own thread; Z-order update only.
-            unsafe {
-                let _ = SetWindowPos(
-                    HWND(hwnd),
-                    Some(z_after),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
+            .filter(|w| w.hwnd == hwnd as usize)
+            .map(|w| w.topmost);
+        if let Some(short) = saved {
+            sync_borderless_rect(HWND(hwnd), short);
+        }
+        return false;
+    }
+    if is_shown && message == WM_ACTIVATE {
+        let saved = WINDOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|w| w.hwnd == hwnd as usize)
+            .map(|w| w.topmost);
+        if let Some(topmost) = saved {
+            let active = (wparam & 0xFFFF) != WA_INACTIVE as usize && (wparam >> 16) == 0;
+            if topmost {
+                let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                // SAFETY: the shown window on its own thread; Z-order update only.
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(hwnd),
+                        Some(z_after),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            } else if active {
+                sync_borderless_rect(HWND(hwnd), false);
             }
         }
         return false;
@@ -20107,7 +20738,6 @@ impl Borderless {
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
@@ -20125,43 +20755,27 @@ fn switch_borderless(hwnd: HWND) {
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
             BORDERLESS_MONITOR_SIZE.store(0, Ordering::Relaxed);
             BORDERLESS_STATE.store(false, Ordering::Relaxed);
-            if flip_cover_mode().is_on() && !flip_windowed_mode().is_on() {
+            invalidate_monitor_pixels();
+            if resolved_flip_cover_mode().is_on() && !flip_windowed_mode().is_on() {
                 set_window_corner_preference(hwnd, false);
             }
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
+        let Some(m) = (GetWindowPlacement(hwnd, &mut placement).is_ok())
+            .then(|| physical_monitor_rect(hwnd))
+            .flatten()
+        else {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
-        }
-        // Record the physical monitor pixel dimensions for `XIAOHU_FLIP_COVER`
-        // (independent of process DPI awareness).
-        {
-            #[link(name = "user32")]
-            unsafe extern "system" {
-                fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-            }
-            const PER_MONITOR: isize = -4;
-            let mut phys = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-            let phys_ok = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut phys).as_bool();
-            if was != 0 {
-                SetThreadDpiAwarenessContext(was);
-            }
-            if phys_ok {
-                let pw = (phys.rcMonitor.right - phys.rcMonitor.left).max(0) as u32;
-                let ph = (phys.rcMonitor.bottom - phys.rcMonitor.top).max(0) as u32;
-                if pw > 0 && ph > 0 {
-                    BORDERLESS_MONITOR_SIZE.store(u64::from(pw) << 32 | u64::from(ph), Ordering::Relaxed);
-                }
-            }
-        }
-        if flip_cover_mode().is_on() {
+        };
+        let pw = (m.right - m.left) as u32;
+        let ph = (m.bottom - m.top) as u32;
+        let packed = u64::from(pw) << 32 | u64::from(ph);
+        BORDERLESS_MONITOR_SIZE.store(packed, Ordering::Relaxed);
+        MONITOR_PIXELS_CACHE.store(packed, Ordering::Relaxed);
+        if resolved_flip_cover_mode().is_on() {
             set_window_corner_preference(hwnd, true);
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -20170,7 +20784,6 @@ fn switch_borderless(hwnd: HWND) {
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
         // dimensions (or opted in via XIAOHU_NO_TEARING=1 / XIAOHU_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
@@ -20203,16 +20816,34 @@ fn switch_borderless(hwnd: HWND) {
         // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
-        let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
-        let _ = SetWindowPos(
-            hwnd,
-            Some(z_after),
-            m.left,
-            m.top,
-            m.right - m.left,
-            borderless_h,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
+        // Otherwise keep the window non-topmost so Alt+Tab places other programs cleanly above it.
+        let z_after = if short {
+            HWND_TOPMOST
+        } else if (ex_style as u32 & WS_EX_TOPMOST.0) != 0 {
+            HWND_NOTOPMOST
+        } else {
+            HWND_TOP
+        };
+        {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+            }
+            const PER_MONITOR: isize = -4;
+            let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(z_after),
+                m.left,
+                m.top,
+                m.right - m.left,
+                borderless_h,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+            if was != 0 {
+                SetThreadDpiAwarenessContext(was);
+            }
+        }
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
             hwnd: hwnd.0 as usize,
             style,

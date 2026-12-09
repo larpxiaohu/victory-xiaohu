@@ -69,6 +69,8 @@ pub struct InEffectInput {
     pub mfg_external_file: Option<String>,
     pub winmm_proxy_file: Option<String>,
 
+    pub cpu_fast: String,
+
     pub user_switches: Vec<(String, String)>,
     pub unknown_settings: Vec<String>,
 
@@ -449,7 +451,12 @@ pub fn format_block(i: &InEffectInput) -> Vec<String> {
     }
     lines.push(format!("in effect: mods: {}", mod_parts.join("; ")));
 
-    // 9. Non-default environment switches (excluding launcher profile defaults, paths masked)
+    // 9. CPU fast switches (default on, or master off / exceptions)
+    if !i.cpu_fast.is_empty() {
+        lines.push(format!("in effect: cpu fast: {}", i.cpu_fast));
+    }
+
+    // 10. Non-default environment switches (excluding launcher profile defaults, paths masked)
     let sw_str = if i.user_switches.is_empty() {
         "none".to_owned()
     } else {
@@ -854,6 +861,11 @@ pub fn log_startup(
         .label()
         .to_owned();
 
+    // CPU fast switches: log the one-line per-switch state/source once at start,
+    // and include the compact `cpu fast:` summary in the `in effect:` block.
+    xiaohu_gpu::log_cpu_fast_switches();
+    let cpu_fast = xiaohu_gpu::format_cpu_fast_in_effect(&xiaohu_gpu::cpu_fast_report());
+
     // Non-default user env switches & unknown settings keys
     let profile_keys: Vec<String> = hardware
         .map(|h| h.applied_env.iter().map(|(k, _)| k.clone()).collect())
@@ -916,6 +928,7 @@ pub fn log_startup(
         mods_loaded: mods.loaded_files,
         mfg_external_file: mods.mfg_external_file,
         winmm_proxy_file: mods.winmm_proxy_file,
+        cpu_fast,
         user_switches,
         unknown_settings,
         title_build: title_build.to_owned(),
@@ -1029,6 +1042,7 @@ mod tests {
             mods_loaded: vec!["camera_fix.asi".to_owned()],
             mfg_external_file: None,
             winmm_proxy_file: None,
+            cpu_fast: "on (default)".to_owned(),
             user_switches: vec![
                 ("XIAOHU_CUSTOM".to_owned(), "42".to_owned()),
                 ("XIAOHU_MY_FILE".to_owned(), "<path>".to_owned()),
@@ -1051,9 +1065,22 @@ mod tests {
         assert!(joined.contains("pads=DualSense; kbm=off (default); adaptive_triggers=off (default)"));
         assert!(joined.contains("key=0123456789abcdef; blobs_at_start=3588; cold=no (warm cache)"));
         assert!(joined.contains("loaded=1 (camera_fix.asi)"));
+        assert!(joined.contains("in effect: cpu fast: on (default)"));
         assert!(joined.contains("XIAOHU_CUSTOM=42 XIAOHU_MY_FILE=<path>"));
         assert!(joined.contains("in effect: unknown_settings: ray_traceing"));
         assert!(joined.contains("build=1.0.2.1; hash=b99f876b74d4a77f; title_id=7952987A"));
         assert!(!joined.contains('\\'), "block must never contain backslashes");
+    }
+
+    #[test]
+    fn format_block_shows_cpu_fast_exceptions_and_master_off() {
+        let mut input = InEffectInput::default();
+        input.cpu_fast = "on (default); exceptions: XIAOHU_FAST_BARRIERS=off (switch)".to_owned();
+        let lines = format_block(&input);
+        assert!(lines.iter().any(|l| l == "in effect: cpu fast: on (default); exceptions: XIAOHU_FAST_BARRIERS=off (switch)"));
+
+        input.cpu_fast = "off (master off)".to_owned();
+        let lines = format_block(&input);
+        assert!(lines.iter().any(|l| l == "in effect: cpu fast: off (master off)"));
     }
 }

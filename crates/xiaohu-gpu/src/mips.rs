@@ -1137,6 +1137,13 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if should_tex_ahead(crate::perf_flags::tex_ahead(), d.upload.is_some()) {
+                let t0 = std::time::Instant::now();
+                let (_, created) = hosted.texture_making(Maker::Thread);
+                if created {
+                    note_landing_made(t0.elapsed().as_nanos() as u64);
+                }
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1162,9 +1169,16 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    let mut unused_upload = None;
     let trim = with_mips(|m| {
-        let Ok(r) = record_in(&mut m.slots, handle) else { return false };
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return false };
+        let Ok(r) = record_in(&mut m.slots, handle) else {
+            unused_upload = d.upload;
+            return false;
+        };
+        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else {
+            unused_upload = d.upload;
+            return false;
+        };
         // Queued under the handles' lock, before a completion it allows.
         if !c.read_failed
             && let Some(upload) = d.upload
@@ -1173,10 +1187,14 @@ pub fn landed(into: Destination, ok: bool) {
             c.cpu_slices.extend(d.cpu);
             c.done.extend(d.done);
             c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
+        } else {
+            unused_upload = d.upload;
         }
         c.open -= 1;
         advance(&mut m.store, handle, r)
     });
+    // Drop any unqueued upload (and its `Arc<Hosted>`) outside `MIPS`.
+    drop(unused_upload);
     if trim {
         trim_store();
     }
@@ -1555,7 +1573,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> bool {
     }
     // The uploads may have drained already. The result of creating this
     // resource, including an allocation failure, is fixed for this change.
-    if hosted.texture(Maker::Thread).is_none() {
+    let (tex, created) = hosted.texture_making(Maker::Thread);
+    if created {
+        MIPS_MADE_COMPLETE.fetch_add(1, Relaxed);
+    }
+    if tex.is_none() {
         return false;
     }
     if let [Op::Copy { subresources, .. }] = ops.as_slice() {
@@ -2867,6 +2889,74 @@ fn add(i: usize, n: u64) {
     let _ = (i, n, &FRAME);
 }
 
+/// Whether `landed` should request the host texture on the storage landing
+/// thread right after detiling (`XIAOHU_TEX_AHEAD` / `VICTORY_TEX_AHEAD`,
+/// default ON): only when enabled and detiling produced a real upload.
+fn should_tex_ahead(switch_on: bool, has_upload: bool) -> bool {
+    switch_on && has_upload
+}
+
+static MIPS_MADE_LANDING: AtomicU64 = AtomicU64::new(0);
+static MIPS_MADE_COMPLETE: AtomicU64 = AtomicU64::new(0);
+static MIPS_MADE_SUBMIT_MIP: AtomicU64 = AtomicU64::new(0);
+static MIPS_MADE_SUBMIT_LOADED: AtomicU64 = AtomicU64::new(0);
+static MIPS_LANDING_ALLOC_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
+static MIPS_DRAIN_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
+
+fn note_landing_made(ns: u64) {
+    MIPS_MADE_LANDING.fetch_add(1, Relaxed);
+    MIPS_LANDING_ALLOC_STATS.record_ns(ns);
+}
+
+/// Counts a host texture created during `Host::mips_send` on the submit thread.
+pub(crate) fn note_submit_made(loaded: bool) {
+    if loaded {
+        MIPS_MADE_SUBMIT_LOADED.fetch_add(1, Relaxed);
+    } else {
+        MIPS_MADE_SUBMIT_MIP.fetch_add(1, Relaxed);
+    }
+}
+
+/// Records the duration of a non-empty `Host::mips_send` drain on the submit thread.
+pub(crate) fn note_drain_time(ns: u64) {
+    MIPS_DRAIN_STATS.record_ns(ns);
+}
+
+/// Logs one summary line for `XIAOHU_TEX_AHEAD`: texture creations on each
+/// side (landing thread, completion path, submit thread) and `mips_send` drain
+/// latency (mean, p99, longest).
+pub(crate) fn tex_ahead_summary_line(at_exit: bool) {
+    let on = crate::perf_flags::tex_ahead();
+    let landing = MIPS_MADE_LANDING.load(Relaxed);
+    let complete = MIPS_MADE_COMPLETE.load(Relaxed);
+    let submit_mip = MIPS_MADE_SUBMIT_MIP.load(Relaxed);
+    let submit_loaded = MIPS_MADE_SUBMIT_LOADED.load(Relaxed);
+    let drain_n = MIPS_DRAIN_STATS.count();
+    if !at_exit && !on && landing == 0 && complete == 0 && submit_mip == 0 && submit_loaded == 0 && drain_n == 0 {
+        return;
+    }
+    let drain = MIPS_DRAIN_STATS.snapshot();
+    let landing_alloc = MIPS_LANDING_ALLOC_STATS.snapshot();
+    let tag = if at_exit { "exit" } else { "periodic" };
+    tracing::info!(
+        when = tag,
+        enabled = on,
+        made_landing = landing,
+        made_complete = complete,
+        made_submit_mip = submit_mip,
+        made_submit_loaded = submit_loaded,
+        made_submit_total = submit_mip + submit_loaded,
+        landing_alloc_mean_us = format_args!("{:.1}", landing_alloc.mean_us),
+        landing_alloc_p99_us = format_args!("{:.1}", landing_alloc.p99_us),
+        landing_alloc_max_us = format_args!("{:.1}", landing_alloc.max_us),
+        drain_calls = drain.count,
+        drain_mean_us = format_args!("{:.1}", drain.mean_us),
+        drain_p99_us = format_args!("{:.1}", drain.p99_us),
+        drain_max_us = format_args!("{:.1}", drain.max_us),
+        "mips tex-ahead summary (XIAOHU_TEX_AHEAD)"
+    );
+}
+
 /// The drain made `n` slots showing a handle again (`Host::texture_send`).
 pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
@@ -3055,5 +3145,13 @@ mod tests {
         let (unlim_cap, unlim_override) = resolve_kept_bytes_cap(Some("0"), 32 * GIB);
         assert_eq!(kept_limit_for_budget(true, unlim_cap, unlim_override), u64::MAX);
         assert_eq!(kept_limit_for_budget(false, unlim_cap, unlim_override), 0);
+    }
+
+    #[test]
+    fn should_tex_ahead_requires_switch_and_real_upload() {
+        assert!(should_tex_ahead(true, true));
+        assert!(!should_tex_ahead(false, true));
+        assert!(!should_tex_ahead(true, false));
+        assert!(!should_tex_ahead(false, false));
     }
 }

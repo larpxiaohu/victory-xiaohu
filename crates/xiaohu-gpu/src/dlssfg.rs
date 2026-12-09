@@ -669,6 +669,12 @@ pub(crate) fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+/// Whether frame generation (any generator: DLSS, FSR, MVFG, or Streamline) is
+/// requested and available at startup.
+pub(crate) fn on_at_start() -> bool {
+    asked() > 0 && crate::dlss::on() && (crate::slfg::ready() || offered().is_ok())
+}
+
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
