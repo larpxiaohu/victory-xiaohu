@@ -738,7 +738,10 @@ $settings = @{
     VICTORY_REFLEX_BOOST = '1'
     VICTORY_ALIAS_CAST = '1'
     VICTORY_CLAMP_AHEAD = '1'
-    VICTORY_HYBRID_PCORE = '1'
+    # 3.1.7 (owner): Intel 12th-14th gen hybrid CPUs use the fast P-cores for the title and frame threads
+    # (XIAOHU_CORES=fast); the old hybrid placement put the 5 recording workers and the time-critical audio threads on
+    # E-cores only. VICTORY_HYBRID_PCORE=1 (or XIAOHU_CORES=hybrid) brings it back.
+    VICTORY_HYBRID_PCORE = 'fast'
     VICTORY_X3D_CCD_PIN = '1'
     VICTORY_SLOT_EVICT_ON_FULL = '1'
     VICTORY_INDIRECT_POOL = '1'

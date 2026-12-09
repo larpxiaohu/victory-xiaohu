@@ -23,12 +23,27 @@
 //!     host core of the fastest class (or drops masks if fewer than 14 exist).
 //!   - `free`: nothing is bound and console masks are dropped.
 //! - `VICTORY_HYBRID_PCORE=1`: on hybrid CPUs (multiple `EfficiencyClass`
-//!   tiers, e.g. Core Ultra 9 185H 6P+8E+2LP-E, i9-14900K 8P+16E, Core Ultra
-//!   7 265K 8P+12E), activates soft `SetThreadSelectedCpuSets` P-core
-//!   placement for frame/title threads, compute-tile (P+E, never LP-E)
+//!   tiers, e.g. Core Ultra 9 185H 6P+8E+2LP-E, i7-13700K 8P+8E, i9-14900K
+//!   8P+16E, Core Ultra 7 265K 8P+12E), activates soft `SetThreadSelectedCpuSets`
+//!   P-core placement for frame/title threads, compute-tile (P+E, never LP-E)
 //!   placement for new title threads, and Xbox mask remapping onto primary
 //!   P-cores + all compute-tile E-cores (`VICTORY_HYBRID_TITLE_AFFINITY` =
 //!   `remap` | `free` | `keep`). No-op override on homogeneous desktop CPUs.
+//! - `XIAOHU_HYBRID_POOLS` / `VICTORY_HYBRID_POOLS`: opt-in hybrid pool policy
+//!   in `Mode::Hybrid` (`legacy` default/off, `pcore-first`, or `soft`):
+//!   - `legacy` (default): keeps single-core pins 1:1 and maps multi-core bits
+//!     `>= p_core_physical_count` onto compute-tile E-cores.
+//!   - `pcore-first`: keeps single-core pins unchanged, places frame-critical
+//!     multi-core pools (including `0x1F00` recording workers, `0x00FF` job
+//!     workers, and elevated `0x3F00` audio threads) on all P-core logical
+//!     processors first (both SMT siblings allowed) and spills onto compute-tile
+//!     E-cores only beyond that; low-priority/background multi-core pools prefer
+//!     compute-tile E-cores; unpinned title and layer frame threads prefer all
+//!     P-core LPs.
+//!   - `soft`: replaces restrictive hard affinity masks with soft
+//!     `SetThreadSelectedCpuSets` over P+E (P-cores preferred for frame-critical
+//!     and single-core pins, compute-tile E-cores preferred for background pools;
+//!     LP-E still excluded on 3-tier CPUs).
 //! - `VICTORY_TITLE_UNPACK_AFFINITY`: alias for `fast` (`1`/`on`/`true`/`fast`),
 //!   `title`, `free`, or `off`/`0` (disables core binding unless overridden).
 //! - `VICTORY_X3D_CCD_PIN=1`: ensures dual-CCD Ryzen X3D placement selects
@@ -151,6 +166,64 @@ pub enum TitleAffinityMode {
     Free,
     /// Pass the title's original affinity masks straight through unchanged.
     Keep,
+}
+
+/// Opt-in multi-core pool remap policy in [`Mode::Hybrid`]
+/// (`XIAOHU_HYBRID_POOLS` / `VICTORY_HYBRID_POOLS`, default [`Self::Legacy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HybridPoolsPolicy {
+    /// Default (switch off): existing remap where multi-core bits
+    /// `>= p_core_physical_count` map exclusively to compute-tile E-cores.
+    Legacy,
+    /// Multi-core frame-critical pools get all P-core logical processors first
+    /// (both SMT siblings allowed) and spill onto compute-tile E-cores only
+    /// when wider than `p_core_lps.len()`; background pools prefer compute-tile
+    /// E-cores; single-core pins stay unchanged.
+    PcoreFirst,
+    /// Soft-placement alternative using `SetThreadSelectedCpuSets` over P+E
+    /// (P-cores preferred for frame-critical threads, compute-tile E-cores
+    /// preferred for background pools) without restrictive hard masks (LP-E
+    /// still excluded on 3-tier CPUs).
+    Soft,
+}
+
+/// Functional role of a title thread pool for hybrid P-core / E-core placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TitlePoolRole {
+    /// Single-core pinned thread (`mask.count_ones() <= 1`, e.g. `1<<0`, `1<<1`, `1<<13`).
+    SingleCorePin,
+    /// Frame-critical multi-core pool: command-list recording workers (`0x1F00`),
+    /// main job/worker pool (`0x00FF`), elevated/normal audio & render pools (`0x3F00`).
+    FrameCritical,
+    /// Background multi-core pool: low-priority (`priority < 0`) streaming,
+    /// movie/Bink decode, I/O, or decompression worker pools.
+    Background,
+}
+
+/// Soft `SetThreadSelectedCpuSets` preference selected by [`plan_hybrid_affinity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftCpuSetTarget {
+    /// Leave `SetThreadSelectedCpuSets` unchanged.
+    None,
+    /// Softly prefer all P-core logical processors (`topo.p_core_sets`).
+    PCores,
+    /// Softly prefer compute-tile E-core logical processors (`topo.e_core_sets`),
+    /// strictly excluding LP-E cores.
+    ECores,
+    /// Softly prefer compute-tile P+E cores (`topo.compute_tile_sets`), excluding LP-E.
+    ComputeTile,
+}
+
+/// Planned hard affinity mask and soft CPU-set preference for a title thread in
+/// [`Mode::Hybrid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HybridAffinityPlan {
+    /// Hard affinity mask to apply via `SetThreadGroupAffinity` /
+    /// `SetThreadAffinityMask`, or `None` to leave hard affinity unrestricted
+    /// within the process mask.
+    pub hard_mask: Option<usize>,
+    /// Soft `SetThreadSelectedCpuSets` preference to apply to the thread.
+    pub soft_target: SoftCpuSetTarget,
 }
 
 /// Windows SDK `SYSTEM_CPU_SET_INFORMATION` layout (32 bytes on x86-64).
@@ -677,6 +750,61 @@ fn title_affinity_mode() -> TitleAffinityMode {
     })
 }
 
+/// Parses `XIAOHU_HYBRID_POOLS` / `VICTORY_HYBRID_POOLS`:
+/// - `pcore-first` / `pcore_first` / `pcore` / `1` / `on` / `true` -> [`HybridPoolsPolicy::PcoreFirst`]
+/// - `soft` / `cpuset` / `cpusets` -> [`HybridPoolsPolicy::Soft`]
+/// - unset / empty / `legacy` / `0` / `off` / `false` / unrecognized -> [`HybridPoolsPolicy::Legacy`]
+pub fn parse_hybrid_pools_policy(raw: Option<&str>) -> HybridPoolsPolicy {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return HybridPoolsPolicy::Legacy;
+    };
+    if v.eq_ignore_ascii_case("pcore-first")
+        || v.eq_ignore_ascii_case("pcore_first")
+        || v.eq_ignore_ascii_case("pcore")
+        || v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+    {
+        return HybridPoolsPolicy::PcoreFirst;
+    }
+    if v.eq_ignore_ascii_case("soft")
+        || v.eq_ignore_ascii_case("cpuset")
+        || v.eq_ignore_ascii_case("cpusets")
+    {
+        return HybridPoolsPolicy::Soft;
+    }
+    if v.eq_ignore_ascii_case("legacy")
+        || v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        return HybridPoolsPolicy::Legacy;
+    }
+    tracing::warn!(
+        value = v,
+        "thread placement: XIAOHU_HYBRID_POOLS unrecognized; legacy is used"
+    );
+    HybridPoolsPolicy::Legacy
+}
+
+/// Cached opt-in hybrid pool placement policy (`XIAOHU_HYBRID_POOLS` /
+/// `VICTORY_HYBRID_POOLS`, default [`HybridPoolsPolicy::Legacy`]).
+pub fn hybrid_pools_policy() -> HybridPoolsPolicy {
+    static POLICY: OnceLock<HybridPoolsPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_HYBRID_POOLS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_HYBRID_POOLS")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        parse_hybrid_pools_policy(raw.as_deref())
+    })
+}
+
 /// Applies soft `SetThreadSelectedCpuSets` to `thread` (never touches hard
 /// affinity masks, so Windows may spill over under load with zero deadlock risk).
 fn apply_selected_cpu_sets(thread: *mut c_void, sets: &[u32]) -> bool {
@@ -689,6 +817,53 @@ fn apply_selected_cpu_sets(thread: *mut c_void, sets: &[u32]) -> bool {
     set_fn(thread, sets.as_ptr(), sets.len() as u32) != 0
 }
 
+/// Pure selector for the soft CPU sets applied to layer frame threads in
+/// [`Mode::Hybrid`]:
+/// - [`HybridPoolsPolicy::Legacy`]: primary physical P-core threads when
+///   `p_core_physical_count >= 4`, else all P-core threads.
+/// - [`HybridPoolsPolicy::PcoreFirst`] / [`HybridPoolsPolicy::Soft`]: all P-core
+///   logical processors (both SMT siblings allowed) so Windows fills idle
+///   physical P-cores first, uses P-SMT siblings second, and avoids spilling
+///   frame threads onto E-cores under contention.
+fn hybrid_frame_thread_sets<'a>(topo: &'a CpuTopology, policy: HybridPoolsPolicy) -> &'a [u32] {
+    if policy != HybridPoolsPolicy::Legacy {
+        return topo.p_core_sets.as_slice();
+    }
+    if topo.p_core_physical_count >= 4 && !topo.p_core_primary_sets.is_empty() {
+        topo.p_core_primary_sets.as_slice()
+    } else {
+        topo.p_core_sets.as_slice()
+    }
+}
+
+/// Pure selector for the soft CPU sets applied to newly created title threads in
+/// [`CreateThread`] under [`Mode::Hybrid`]:
+/// - [`HybridPoolsPolicy::Legacy`]: `compute_tile_sets` (P+E equally eligible).
+/// - [`HybridPoolsPolicy::PcoreFirst`] / [`HybridPoolsPolicy::Soft`]: `p_core_sets`
+///   (P-cores preferred, soft spillover to E-cores allowed, avoiding `WaitOnAddress`
+///   wakes onto E-cores when P-cores are free).
+fn hybrid_create_thread_sets<'a>(topo: &'a CpuTopology, policy: HybridPoolsPolicy) -> &'a [u32] {
+    if policy != HybridPoolsPolicy::Legacy && !topo.p_core_sets.is_empty() {
+        topo.p_core_sets.as_slice()
+    } else {
+        topo.compute_tile_sets.as_slice()
+    }
+}
+
+fn apply_soft_cpu_set_target(
+    thread: *mut c_void,
+    topo: &CpuTopology,
+    target: SoftCpuSetTarget,
+) -> bool {
+    let sets = match target {
+        SoftCpuSetTarget::None => return false,
+        SoftCpuSetTarget::PCores => topo.p_core_sets.as_slice(),
+        SoftCpuSetTarget::ECores => topo.e_core_sets.as_slice(),
+        SoftCpuSetTarget::ComputeTile => topo.compute_tile_sets.as_slice(),
+    };
+    apply_selected_cpu_sets(thread, sets)
+}
+
 /// Softly prefers P-cores on the calling thread when hybrid mode is active.
 pub fn prefer_p_cores() -> bool {
     if mode() != Mode::Hybrid {
@@ -698,8 +873,9 @@ pub fn prefer_p_cores() -> bool {
     topo.is_hybrid && apply_selected_cpu_sets(current_thread(), &topo.p_core_sets)
 }
 
-/// Softly prefers primary physical P-core threads (one per physical P-core,
-/// minimizing SMT contention) on the calling thread when hybrid mode is active.
+/// Softly prefers P-cores on the calling submit/frame thread when hybrid mode
+/// is active (primary physical P-cores in legacy policy, all P-core LPs under
+/// `XIAOHU_HYBRID_POOLS=pcore-first|soft`).
 pub fn prefer_submit_p_cores() -> bool {
     if mode() != Mode::Hybrid {
         return false;
@@ -708,11 +884,7 @@ pub fn prefer_submit_p_cores() -> bool {
     if !topo.is_hybrid {
         return false;
     }
-    let target = if topo.p_core_physical_count >= 4 && !topo.p_core_primary_sets.is_empty() {
-        topo.p_core_primary_sets.as_slice()
-    } else {
-        topo.p_core_sets.as_slice()
-    };
+    let target = hybrid_frame_thread_sets(topo, hybrid_pools_policy());
     apply_selected_cpu_sets(current_thread(), target)
 }
 
@@ -1187,6 +1359,258 @@ pub fn remap_title_affinity_mask(mask: usize) -> usize {
     remap_title_affinity_mask_for(topology(), mask)
 }
 
+fn lp_mask(lps: &[u8]) -> usize {
+    lps.iter()
+        .filter(|&&lp| u32::from(lp) < usize::BITS)
+        .fold(0usize, |m, &lp| m | (1usize << lp))
+}
+
+/// Known Xbox console mask of the title's 5 command-list recording threads
+/// (`Subrender:00`..`Subrender:04`, console processors 8..12).
+const CONSOLE_MASK_RECORDING_WORKERS: usize = 0x1F00;
+/// Known Xbox console mask of the title's high-priority job/worker pool
+/// (console processors 0..7).
+const CONSOLE_MASK_JOB_WORKERS: usize = 0x00FF;
+
+fn is_frame_critical_pool_name(lower: &str) -> bool {
+    lower.contains("subrender")
+        || lower.contains("render")
+        || lower.contains("submit")
+        || lower.contains("present")
+        || lower.contains("flip")
+        || lower.contains("job")
+        || lower.contains("physics")
+        || lower.contains("main")
+        || lower.contains("update")
+        || lower.contains("command")
+}
+
+fn is_background_pool_name(lower: &str) -> bool {
+    lower.contains("stream")
+        || lower.contains("decompress")
+        || lower.contains("inflate")
+        || lower.contains("bink")
+        || lower.contains("movie")
+        || lower.contains("video")
+        || lower.contains("preload")
+        || lower.contains("compile")
+        || lower.contains("background")
+        || lower.contains("telemetry")
+        || lower.contains("save")
+        || lower.contains("http")
+        || lower.contains("packfile")
+        || lower.contains("loader")
+        || lower.contains("fileio")
+        || lower.contains("file_io")
+}
+
+/// Classifies a title thread's pool role from its requested console affinity
+/// mask, Win32 thread priority, and optional thread description:
+/// - Single-core pins (`mask.count_ones() <= 1`) -> [`TitlePoolRole::SingleCorePin`].
+/// - Known frame-critical pools (`0x1F00` recording workers, `0x00FF` job
+///   workers) always stay [`TitlePoolRole::FrameCritical`].
+/// - Named frame-critical pools stay [`TitlePoolRole::FrameCritical`]; named
+///   streaming/decompression/movie/background pools become
+///   [`TitlePoolRole::Background`].
+/// - Low-priority multi-core pools (`priority < 0`, e.g. `BELOW_NORMAL = -1`
+///   streaming/async or `LOWEST = -2` movie decode) become
+///   [`TitlePoolRole::Background`]; normal and elevated pools (including
+///   `0x3F00` `TIME_CRITICAL` audio and `ABOVE_NORMAL` workers) stay
+///   [`TitlePoolRole::FrameCritical`].
+pub fn classify_title_pool(
+    mask: usize,
+    priority: Option<i32>,
+    description: Option<&str>,
+) -> TitlePoolRole {
+    if mask.count_ones() <= 1 {
+        return TitlePoolRole::SingleCorePin;
+    }
+    if mask == CONSOLE_MASK_RECORDING_WORKERS || mask == CONSOLE_MASK_JOB_WORKERS {
+        return TitlePoolRole::FrameCritical;
+    }
+    if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = desc.to_ascii_lowercase();
+        if is_frame_critical_pool_name(&lower) {
+            return TitlePoolRole::FrameCritical;
+        }
+        if is_background_pool_name(&lower) {
+            return TitlePoolRole::Background;
+        }
+    }
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+    if let Some(prio) = priority
+        && prio != THREAD_PRIORITY_ERROR_RETURN
+        && prio < 0
+    {
+        return TitlePoolRole::Background;
+    }
+    TitlePoolRole::FrameCritical
+}
+
+/// Pure hybrid placement planner for a title thread's `SetThreadGroupAffinity`
+/// / `SetThreadAffinityMask` request under [`HybridPoolsPolicy`].
+///
+/// - Non-hybrid CPUs or zero mask: returns `mask` unchanged with no soft set.
+/// - [`HybridPoolsPolicy::Legacy`]: exact v3.1.6 remap (`remap_title_affinity_mask_for`),
+///   no soft CPU-set change.
+/// - [`HybridPoolsPolicy::PcoreFirst`]:
+///   - Single-core pins (`SingleCorePin` or `mask.count_ones() == 1`): identical
+///     to legacy 1:1 pin through `[p_primary, p_smt, e, lpe]`.
+///   - Frame-critical multi-core pools: all P-core logical processors (both SMT
+///     siblings allowed) when `mask.count_ones() <= topo.p_core_lps.len()`,
+///     spilling onto compute-tile E-cores (`all_p | all_e`, strictly excluding
+///     LP-E) with soft `PCores` preference only when the pool is wider than the
+///     P-core LP count.
+///   - Background multi-core pools: compute-tile hard mask (`all_p | all_e`,
+///     strictly excluding LP-E) with soft `ECores` preference when at least
+///     [`MIN_OFFLOAD_E_CORES`] compute-tile E-cores exist (else `ComputeTile`).
+/// - [`HybridPoolsPolicy::Soft`]:
+///   - Drops restrictive hard masks (`hard_mask = None`) on 2-tier P+E CPUs; on
+///     3-tier CPUs with SoC LP-E cores, keeps `hard_mask = Some(all_p | all_e)`
+///     strictly to keep LP-E excluded while leaving P+E unrestricted.
+///   - Applies soft `SetThreadSelectedCpuSets`: `PCores` for frame-critical and
+///     single-core pins (P preferred over P+E), `ECores` (when `>= 4` E-cores,
+///     else `ComputeTile`) for background pools.
+pub fn plan_hybrid_affinity(
+    topo: &CpuTopology,
+    mask: usize,
+    policy: HybridPoolsPolicy,
+    role: TitlePoolRole,
+) -> HybridAffinityPlan {
+    if !topo.is_hybrid || mask == 0 {
+        return HybridAffinityPlan {
+            hard_mask: Some(mask),
+            soft_target: SoftCpuSetTarget::None,
+        };
+    }
+    if policy == HybridPoolsPolicy::Legacy {
+        return HybridAffinityPlan {
+            hard_mask: Some(remap_title_affinity_mask_for(topo, mask)),
+            soft_target: SoftCpuSetTarget::None,
+        };
+    }
+
+    let all_p_mask = lp_mask(&topo.p_core_lps);
+    let all_e_mask = lp_mask(&topo.e_core_lps);
+    let compute_tile_mask = all_p_mask | all_e_mask;
+    let has_offload_e = topo.e_core_sets.len() >= MIN_OFFLOAD_E_CORES;
+
+    match policy {
+        HybridPoolsPolicy::Legacy => unreachable!(),
+        HybridPoolsPolicy::PcoreFirst => {
+            if mask.count_ones() == 1 || role == TitlePoolRole::SingleCorePin {
+                return HybridAffinityPlan {
+                    hard_mask: Some(remap_title_affinity_mask_for(topo, mask)),
+                    soft_target: SoftCpuSetTarget::None,
+                };
+            }
+            match role {
+                TitlePoolRole::SingleCorePin => unreachable!(),
+                TitlePoolRole::FrameCritical => {
+                    let needed = mask.count_ones() as usize;
+                    if all_p_mask != 0 && needed <= topo.p_core_lps.len() {
+                        HybridAffinityPlan {
+                            hard_mask: Some(all_p_mask),
+                            soft_target: SoftCpuSetTarget::PCores,
+                        }
+                    } else if compute_tile_mask != 0 {
+                        HybridAffinityPlan {
+                            hard_mask: Some(compute_tile_mask),
+                            soft_target: SoftCpuSetTarget::PCores,
+                        }
+                    } else {
+                        HybridAffinityPlan {
+                            hard_mask: Some(remap_title_affinity_mask_for(topo, mask)),
+                            soft_target: SoftCpuSetTarget::None,
+                        }
+                    }
+                }
+                TitlePoolRole::Background => {
+                    if compute_tile_mask != 0 {
+                        HybridAffinityPlan {
+                            hard_mask: Some(compute_tile_mask),
+                            soft_target: if has_offload_e {
+                                SoftCpuSetTarget::ECores
+                            } else {
+                                SoftCpuSetTarget::ComputeTile
+                            },
+                        }
+                    } else {
+                        HybridAffinityPlan {
+                            hard_mask: Some(remap_title_affinity_mask_for(topo, mask)),
+                            soft_target: SoftCpuSetTarget::None,
+                        }
+                    }
+                }
+            }
+        }
+        HybridPoolsPolicy::Soft => {
+            let hard_mask = if !topo.lpe_core_lps.is_empty() && compute_tile_mask != 0 {
+                Some(compute_tile_mask)
+            } else {
+                None
+            };
+            let soft_target = match role {
+                TitlePoolRole::SingleCorePin | TitlePoolRole::FrameCritical => {
+                    if !topo.p_core_sets.is_empty() {
+                        SoftCpuSetTarget::PCores
+                    } else {
+                        SoftCpuSetTarget::ComputeTile
+                    }
+                }
+                TitlePoolRole::Background => {
+                    if has_offload_e {
+                        SoftCpuSetTarget::ECores
+                    } else {
+                        SoftCpuSetTarget::ComputeTile
+                    }
+                }
+            };
+            HybridAffinityPlan {
+                hard_mask,
+                soft_target,
+            }
+        }
+    }
+}
+
+fn query_thread_priority_and_desc(thread: *mut c_void) -> (Option<i32>, Option<String>) {
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+    let prio = get_thread_priority_fn()
+        .map(|f| f(thread))
+        .filter(|&p| p != THREAD_PRIORITY_ERROR_RETURN);
+    let desc = thread_description(thread);
+    (prio, desc)
+}
+
+/// Logs each unique `(console_mask, role)` remapped under an opt-in
+/// `XIAOHU_HYBRID_POOLS` policy once at info level so tester logs confirm
+/// exact pool placement.
+fn said_hybrid_pool(
+    console_mask: u64,
+    role: TitlePoolRole,
+    policy: HybridPoolsPolicy,
+    hard_mask: Option<u64>,
+    soft_target: SoftCpuSetTarget,
+    accepted: bool,
+) {
+    static SAID: Mutex<BTreeSet<(u64, TitlePoolRole)>> = Mutex::new(BTreeSet::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.insert((console_mask, role)) {
+        return;
+    }
+    let hard = hard_mask.map_or_else(|| "unrestricted".to_owned(), listed);
+    tracing::info!(
+        policy = ?policy,
+        role = ?role,
+        console = listed(console_mask),
+        hard = %hard,
+        soft = ?soft_target,
+        accepted,
+        "thread placement: hybrid pool policy placed title thread"
+    );
+}
+
 /// Why the host has no core for each console processor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoCores {
@@ -1443,10 +1867,12 @@ fn mode() -> Mode {
             .ok();
         let unpack_env = std::env::var("VICTORY_TITLE_UNPACK_AFFINITY").ok();
         let cpu_is_hybrid = topology().is_hybrid;
+        let hybrid_asked =
+            hybrid_pcore_enabled() || hybrid_pools_policy() != HybridPoolsPolicy::Legacy;
         let m = resolve_mode(
             cores_env.as_deref(),
             unpack_env.as_deref(),
-            hybrid_pcore_enabled(),
+            hybrid_asked,
             cpu_is_hybrid,
         );
         if m == Mode::Free {
@@ -1465,6 +1891,7 @@ pub fn start() {
     let ccd = ccd_topology();
     let offload_enabled = e_core_offload_enabled();
     let offload_sets = background_offload_sets();
+    let pools_policy = hybrid_pools_policy();
     static LOGGED: Once = Once::new();
     LOGGED.call_once(|| {
         if topo.is_hybrid && topo.p_core_physical_count > 0 {
@@ -1480,6 +1907,7 @@ pub fn start() {
             dual_ccd = ccd.is_dual_ccd,
             asymmetric_l3 = ccd.asymmetric_l3,
             hybrid_pcore = hybrid_pcore_enabled(),
+            hybrid_pools = ?pools_policy,
             x3d_ccd_pin = x3d_ccd_pin_enabled(),
             symmetric_ccd_pin = symmetric_ccd_pin_enabled(),
             e_core_offload = offload_enabled,
@@ -1496,6 +1924,7 @@ pub fn start() {
             e_lps = ?topo.e_core_lps,
             lpe_lps = ?topo.lpe_core_lps,
             title_affinity = ?title_affinity_mode(),
+            hybrid_pools = ?pools_policy,
             "thread placement: Intel hybrid P-core/E-core soft CpuSet placement active (LP-E excluded)"
         );
         xiaohu_gpu::on_frame_thread(frame_thread);
@@ -1687,12 +2116,7 @@ fn frame_thread() {
     if mode() == Mode::Hybrid {
         let topo = topology();
         if topo.is_hybrid {
-            let target = if topo.p_core_physical_count >= 4 && !topo.p_core_primary_sets.is_empty()
-            {
-                topo.p_core_primary_sets.as_slice()
-            } else {
-                topo.p_core_sets.as_slice()
-            };
+            let target = hybrid_frame_thread_sets(topo, hybrid_pools_policy());
             if apply_selected_cpu_sets(current_thread(), target) {
                 BOUND_THREADS[Side::Layer as usize].fetch_add(1, Relaxed);
             }
@@ -1766,7 +2190,8 @@ pub extern "system" fn CreateThread(
     };
     if mode() == Mode::Hybrid {
         let topo = topology();
-        if !topo.is_hybrid || topo.compute_tile_sets.is_empty() {
+        let sets = hybrid_create_thread_sets(topo, hybrid_pools_policy());
+        if !topo.is_hybrid || sets.is_empty() {
             let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
             register_protected_tid(thread_id_of(thread));
             return thread;
@@ -1783,9 +2208,9 @@ pub extern "system" fn CreateThread(
             return thread;
         }
         register_protected_tid(thread_id_of(thread));
-        // Softly keep title threads on the compute tile (P+E, excluding ultra-slow
-        // SoC LP-E cores) without hard-caging so worker pools can unlock E-cores.
-        if apply_selected_cpu_sets(thread, &topo.compute_tile_sets) {
+        // Softly keep title threads on the compute tile (legacy) or softly
+        // prefer P-cores (`pcore-first` / `soft`, excluding ultra-slow LP-E).
+        if apply_selected_cpu_sets(thread, sets) {
             BOUND_THREADS[Side::Title as usize].fetch_add(1, Relaxed);
         }
         if flags & CREATE_SUSPENDED == 0 {
@@ -1830,7 +2255,8 @@ fn clamp_to_process(mask: usize) -> usize {
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
 /// module's text; the answer is the mask the thread is taken to have, the
 /// better cores); in [`Mode::Hybrid`] remapped onto compute-tile cores when
-/// `remap` is active; in other modes the host's call as it is.
+/// `remap` is active (honoring [`HybridPoolsPolicy`]); in other modes the
+/// host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: Once = Once::new();
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
@@ -1843,12 +2269,49 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
                     return process_affinity_mask().unwrap_or(mask);
                 }
                 TitleAffinityMode::Remap => {
-                    let m = if mask != 0 && (mask as u64) >> CONSOLE_PROCESSORS == 0 {
-                        clamp_to_process(remap_title_affinity_mask_for(topo, mask))
+                    let policy = hybrid_pools_policy();
+                    if policy == HybridPoolsPolicy::Legacy {
+                        let m = if mask != 0 && (mask as u64) >> CONSOLE_PROCESSORS == 0 {
+                            clamp_to_process(remap_title_affinity_mask_for(topo, mask))
+                        } else {
+                            mask
+                        };
+                        return set(thread, m);
+                    }
+                    let role = if mask.count_ones() <= 1 {
+                        TitlePoolRole::SingleCorePin
                     } else {
-                        mask
+                        let (prio, desc) = query_thread_priority_and_desc(thread);
+                        classify_title_pool(mask, prio, desc.as_deref())
                     };
-                    return set(thread, m);
+                    let plan = plan_hybrid_affinity(topo, mask, policy, role);
+                    let _ = apply_soft_cpu_set_target(thread, topo, plan.soft_target);
+                    return match plan.hard_mask {
+                        Some(mapped) => {
+                            let clamped = clamp_to_process(mapped);
+                            let prev = set(thread, clamped);
+                            said_hybrid_pool(
+                                mask as u64,
+                                role,
+                                policy,
+                                Some(clamped as u64),
+                                plan.soft_target,
+                                prev != 0,
+                            );
+                            prev
+                        }
+                        None => {
+                            said_hybrid_pool(
+                                mask as u64,
+                                role,
+                                policy,
+                                None,
+                                plan.soft_target,
+                                true,
+                            );
+                            process_affinity_mask().unwrap_or(mask)
+                        }
+                    };
                 }
             }
         }
@@ -1991,13 +2454,58 @@ pub extern "system" fn SetThreadGroupAffinity(
                 TitleAffinityMode::Remap => {
                     if asked.group == 0 {
                         let raw = asked.mask;
-                        let mapped = clamp_to_process(remap_title_affinity_mask_for(topo, raw));
-                        if mapped != 0 && mapped != raw {
-                            asked.mask = mapped;
+                        let policy = hybrid_pools_policy();
+                        if policy == HybridPoolsPolicy::Legacy {
+                            let mapped =
+                                clamp_to_process(remap_title_affinity_mask_for(topo, raw));
+                            if mapped != 0 && mapped != raw {
+                                asked.mask = mapped;
+                            }
+                            let done = set(thread, &asked, previous);
+                            said(raw as u64, Some(asked.mask as u64), done != 0);
+                            return done;
                         }
-                        let done = set(thread, &asked, previous);
-                        said(raw as u64, Some(asked.mask as u64), done != 0);
-                        done
+                        let role = if raw.count_ones() <= 1 {
+                            TitlePoolRole::SingleCorePin
+                        } else {
+                            let (prio, desc) = query_thread_priority_and_desc(thread);
+                            classify_title_pool(raw, prio, desc.as_deref())
+                        };
+                        let plan = plan_hybrid_affinity(topo, raw, policy, role);
+                        let _ = apply_soft_cpu_set_target(thread, topo, plan.soft_target);
+                        match plan.hard_mask {
+                            Some(mapped) => {
+                                let clamped = clamp_to_process(mapped);
+                                if clamped != 0 {
+                                    asked.mask = clamped;
+                                }
+                                let done = set(thread, &asked, previous);
+                                said_hybrid_pool(
+                                    raw as u64,
+                                    role,
+                                    policy,
+                                    Some(asked.mask as u64),
+                                    plan.soft_target,
+                                    done != 0,
+                                );
+                                done
+                            }
+                            None => {
+                                said_hybrid_pool(
+                                    raw as u64,
+                                    role,
+                                    policy,
+                                    None,
+                                    plan.soft_target,
+                                    true,
+                                );
+                                if previous.is_null() {
+                                    return 1;
+                                }
+                                let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+                                get(thread, previous)
+                            }
+                        }
                     } else {
                         set(thread, affinity, previous)
                     }
@@ -2080,6 +2588,58 @@ mod tests {
                 logical_processor: lp,
                 core_index: 14 + lpe,
                 last_level_cache: 1,
+                efficiency_class: 0,
+            });
+        }
+        out
+    }
+
+    fn synthetic_i7_13700k() -> Vec<CpuSetEntry> {
+        let mut out = Vec::with_capacity(24);
+        for lp in 0..16u8 {
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: lp / 2,
+                last_level_cache: 0,
+                efficiency_class: 1,
+            });
+        }
+        for e in 0..8u8 {
+            let lp = 16 + e;
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: 8 + e,
+                last_level_cache: 0,
+                efficiency_class: 0,
+            });
+        }
+        out
+    }
+
+    fn synthetic_i5_12600k() -> Vec<CpuSetEntry> {
+        let mut out = Vec::with_capacity(16);
+        for lp in 0..12u8 {
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: lp / 2,
+                last_level_cache: 0,
+                efficiency_class: 1,
+            });
+        }
+        for e in 0..4u8 {
+            let lp = 12 + e;
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: 6 + e,
+                last_level_cache: 0,
                 efficiency_class: 0,
             });
         }
@@ -2233,6 +2793,306 @@ mod tests {
             .fold(0, |m, &p| m | (1 << p));
         assert_eq!(remap_title_affinity_mask_for(&t265, 0x00FF), expected_p);
         assert_eq!(remap_title_affinity_mask_for(&t265, 0x3F00), expected_e);
+    }
+
+    #[test]
+    fn hybrid_pools_policy_parser_and_pool_classifier() {
+        // Default is Legacy (switch off).
+        assert_eq!(parse_hybrid_pools_policy(None), HybridPoolsPolicy::Legacy);
+        assert_eq!(parse_hybrid_pools_policy(Some("")), HybridPoolsPolicy::Legacy);
+        assert_eq!(parse_hybrid_pools_policy(Some("legacy")), HybridPoolsPolicy::Legacy);
+        assert_eq!(parse_hybrid_pools_policy(Some("0")), HybridPoolsPolicy::Legacy);
+        assert_eq!(parse_hybrid_pools_policy(Some("off")), HybridPoolsPolicy::Legacy);
+        assert_eq!(parse_hybrid_pools_policy(Some("unknown")), HybridPoolsPolicy::Legacy);
+        // pcore-first aliases.
+        for v in ["pcore-first", "PCORE_FIRST", "pcore", "1", "on", "true"] {
+            assert_eq!(
+                parse_hybrid_pools_policy(Some(v)),
+                HybridPoolsPolicy::PcoreFirst,
+                "{v}"
+            );
+        }
+        // soft aliases.
+        for v in ["soft", "SOFT", "cpuset", "cpusets"] {
+            assert_eq!(
+                parse_hybrid_pools_policy(Some(v)),
+                HybridPoolsPolicy::Soft,
+                "{v}"
+            );
+        }
+
+        // Single-core pins.
+        assert_eq!(classify_title_pool(1 << 0, Some(0), None), TitlePoolRole::SingleCorePin);
+        assert_eq!(classify_title_pool(1 << 13, Some(15), None), TitlePoolRole::SingleCorePin);
+        // Known frame-critical console masks (recording workers 0x1F00, job workers 0x00FF).
+        assert_eq!(classify_title_pool(0x1F00, Some(0), None), TitlePoolRole::FrameCritical);
+        assert_eq!(classify_title_pool(0x1F00, Some(-1), None), TitlePoolRole::FrameCritical);
+        assert_eq!(classify_title_pool(0x00FF, Some(2), None), TitlePoolRole::FrameCritical);
+        assert_eq!(classify_title_pool(0x00FF, Some(-1), None), TitlePoolRole::FrameCritical);
+        // 0x3F00 audio TIME_CRITICAL / ABOVE_NORMAL stays frame-critical.
+        assert_eq!(classify_title_pool(0x3F00, Some(15), None), TitlePoolRole::FrameCritical);
+        assert_eq!(classify_title_pool(0x3F00, Some(1), None), TitlePoolRole::FrameCritical);
+        assert_eq!(classify_title_pool(0x3F00, None, None), TitlePoolRole::FrameCritical);
+        // Low-priority wide pools (streaming, Bink/movie decode, async I/O) are background.
+        assert_eq!(classify_title_pool(0x3FFF, Some(-1), None), TitlePoolRole::Background);
+        assert_eq!(classify_title_pool(0x3FFF, Some(-2), None), TitlePoolRole::Background);
+        assert_eq!(classify_title_pool(0x00FF_FFFF, Some(-1), None), TitlePoolRole::Background);
+        // Thread description overrides when present.
+        assert_eq!(
+            classify_title_pool(0x3FFF, Some(0), Some("StreamingWorker")),
+            TitlePoolRole::Background
+        );
+        assert_eq!(
+            classify_title_pool(0x3FFF, Some(0), Some("BinkDecompress")),
+            TitlePoolRole::Background
+        );
+        assert_eq!(
+            classify_title_pool(0x3FFF, Some(-1), Some("Subrender:00")),
+            TitlePoolRole::FrameCritical
+        );
+        // THREAD_PRIORITY_ERROR_RETURN (i32::MAX) is ignored, defaulting to frame-critical.
+        assert_eq!(
+            classify_title_pool(0x3FFF, Some(i32::MAX), None),
+            TitlePoolRole::FrameCritical
+        );
+    }
+
+    #[test]
+    fn hybrid_pools_pcore_first_and_soft_on_i7_13700k_8p_8e() {
+        let t = classify_topology(&synthetic_i7_13700k());
+        assert!(t.is_hybrid);
+        assert_eq!(t.p_core_physical_count, 8);
+        assert_eq!(t.p_core_lps.len(), 16);
+        assert_eq!(t.e_core_physical_count, 8);
+
+        let all_p: usize = 0x0000_FFFF;
+        let p_primary: usize = 0x5555;
+        let all_e: usize = 0x00FF_0000;
+        let all_compute: usize = all_p | all_e;
+
+        // Legacy reproduces v3.1.6 exactly (0x1F00/0x3F00 exiled to E-cores).
+        assert_eq!(
+            plan_hybrid_affinity(&t, 0x00FF, HybridPoolsPolicy::Legacy, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(p_primary), soft_target: SoftCpuSetTarget::None }
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t, 0x1F00, HybridPoolsPolicy::Legacy, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(all_e), soft_target: SoftCpuSetTarget::None }
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t, 0x3F00, HybridPoolsPolicy::Legacy, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(all_e), soft_target: SoftCpuSetTarget::None }
+        );
+
+        // PcoreFirst: 0x1F00 (5 recording), 0x00FF (8 jobs), 0x3F00 (6 audio), 0x3FFF (14) all fit in 16 P-LPs.
+        for mask in [0x00FFusize, 0x1F00, 0x3F00, 0x3FFF] {
+            let plan = plan_hybrid_affinity(
+                &t,
+                mask,
+                HybridPoolsPolicy::PcoreFirst,
+                TitlePoolRole::FrameCritical,
+            );
+            assert_eq!(plan.hard_mask, Some(all_p), "mask {mask:#x} must stay on all 16 P-LPs");
+            assert_eq!(plan.soft_target, SoftCpuSetTarget::PCores);
+        }
+        // Pool wider than 16 P-LPs (all 24 host LPs) spills onto compute-tile E-cores with P preferred.
+        assert_eq!(
+            plan_hybrid_affinity(
+                &t,
+                0x00FF_FFFF,
+                HybridPoolsPolicy::PcoreFirst,
+                TitlePoolRole::FrameCritical,
+            ),
+            HybridAffinityPlan { hard_mask: Some(all_compute), soft_target: SoftCpuSetTarget::PCores }
+        );
+        // Background pool prefers the 8 E-cores softly while staying on compute tile.
+        assert_eq!(
+            plan_hybrid_affinity(
+                &t,
+                0x3FFF,
+                HybridPoolsPolicy::PcoreFirst,
+                TitlePoolRole::Background,
+            ),
+            HybridAffinityPlan { hard_mask: Some(all_compute), soft_target: SoftCpuSetTarget::ECores }
+        );
+        // Single-core pins stay bit-for-bit identical to Legacy.
+        for bit in [0usize, 1, 7, 8, 13] {
+            let pin = 1usize << bit;
+            let legacy = plan_hybrid_affinity(&t, pin, HybridPoolsPolicy::Legacy, TitlePoolRole::SingleCorePin);
+            let pcore = plan_hybrid_affinity(&t, pin, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::SingleCorePin);
+            assert_eq!(pcore, legacy, "single-core pin 1<<{bit} must stay unchanged");
+        }
+
+        // Soft alternative: drops restrictive hard masks over P+E, prefers P for frame-critical & pins, E for background.
+        assert_eq!(
+            plan_hybrid_affinity(&t, 0x1F00, HybridPoolsPolicy::Soft, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: None, soft_target: SoftCpuSetTarget::PCores }
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t, 1 << 1, HybridPoolsPolicy::Soft, TitlePoolRole::SingleCorePin),
+            HybridAffinityPlan { hard_mask: None, soft_target: SoftCpuSetTarget::PCores }
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t, 0x3FFF, HybridPoolsPolicy::Soft, TitlePoolRole::Background),
+            HybridAffinityPlan { hard_mask: None, soft_target: SoftCpuSetTarget::ECores }
+        );
+
+        // Frame-thread and CreateThread soft targets: Legacy keeps primary P / compute-tile; new policies use all P-LPs.
+        assert_eq!(hybrid_frame_thread_sets(&t, HybridPoolsPolicy::Legacy), t.p_core_primary_sets.as_slice());
+        assert_eq!(hybrid_frame_thread_sets(&t, HybridPoolsPolicy::PcoreFirst), t.p_core_sets.as_slice());
+        assert_eq!(hybrid_frame_thread_sets(&t, HybridPoolsPolicy::Soft), t.p_core_sets.as_slice());
+        assert_eq!(hybrid_create_thread_sets(&t, HybridPoolsPolicy::Legacy), t.compute_tile_sets.as_slice());
+        assert_eq!(hybrid_create_thread_sets(&t, HybridPoolsPolicy::PcoreFirst), t.p_core_sets.as_slice());
+        assert_eq!(hybrid_create_thread_sets(&t, HybridPoolsPolicy::Soft), t.p_core_sets.as_slice());
+    }
+
+    #[test]
+    fn hybrid_pools_pcore_first_and_soft_on_i5_12600k_6p_4e() {
+        let t = classify_topology(&synthetic_i5_12600k());
+        assert!(t.is_hybrid);
+        assert_eq!(t.p_core_physical_count, 6);
+        assert_eq!(t.p_core_lps.len(), 12);
+        assert_eq!(t.e_core_physical_count, 4);
+
+        let all_p: usize = 0x0000_0FFF;
+        let all_e: usize = 0x0000_F000;
+        let all_compute: usize = 0x0000_FFFF;
+
+        // Legacy crushes 5 recording threads (0x1F00) onto 4 E-cores.
+        assert_eq!(remap_title_affinity_mask_for(&t, 0x1F00), all_e);
+
+        // PcoreFirst: 0x00FF (8), 0x1F00 (5), 0x3F00 (6) all fit in 12 P-LPs (0 E-cores).
+        for mask in [0x00FFusize, 0x1F00, 0x3F00] {
+            assert_eq!(
+                plan_hybrid_affinity(&t, mask, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical),
+                HybridAffinityPlan { hard_mask: Some(all_p), soft_target: SoftCpuSetTarget::PCores }
+            );
+        }
+        // 0x3FFF (14 > 12 P-LPs) spills cleanly onto compute-tile E-cores with P preferred.
+        assert_eq!(
+            plan_hybrid_affinity(&t, 0x3FFF, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(all_compute), soft_target: SoftCpuSetTarget::PCores }
+        );
+        // Background pool prefers the 4 E-cores (4 >= MIN_OFFLOAD_E_CORES).
+        assert_eq!(
+            plan_hybrid_affinity(&t, 0x3FFF, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::Background),
+            HybridAffinityPlan { hard_mask: Some(all_compute), soft_target: SoftCpuSetTarget::ECores }
+        );
+        // Single-core pins unchanged from Legacy (1<<0 -> LP 0, 1<<1 -> LP 2, 1<<13 -> LP 13).
+        assert_eq!(
+            plan_hybrid_affinity(&t, 1 << 0, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::SingleCorePin).hard_mask,
+            Some(1 << 0)
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t, 1 << 1, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::SingleCorePin).hard_mask,
+            Some(1 << 2)
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t, 1 << 13, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::SingleCorePin).hard_mask,
+            Some(1 << 13)
+        );
+        // Soft drops hard mask across P+E and prefers P-cores.
+        assert_eq!(
+            plan_hybrid_affinity(&t, 0x1F00, HybridPoolsPolicy::Soft, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: None, soft_target: SoftCpuSetTarget::PCores }
+        );
+    }
+
+    #[test]
+    fn hybrid_pools_pcore_first_and_soft_on_i9_14900k_8p_16e_and_ultra_7_265k_8p_12e() {
+        // i9-14900K (8P/16T + 16E = 32 LPs).
+        let t14 = classify_topology(&synthetic_i9_14900k());
+        let p14: usize = 0x0000_FFFF;
+        let all14: usize = 0xFFFF_FFFF;
+        assert_eq!(
+            plan_hybrid_affinity(&t14, 0x1F00, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(p14), soft_target: SoftCpuSetTarget::PCores }
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t14, 0x00FF, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(p14), soft_target: SoftCpuSetTarget::PCores }
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t14, 0x3FFF, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(p14), soft_target: SoftCpuSetTarget::PCores }
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t14, all14, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(all14), soft_target: SoftCpuSetTarget::PCores }
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t14, 0x3FFF, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::Background),
+            HybridAffinityPlan { hard_mask: Some(all14), soft_target: SoftCpuSetTarget::ECores }
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t14, 0x1F00, HybridPoolsPolicy::Soft, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: None, soft_target: SoftCpuSetTarget::PCores }
+        );
+
+        // Core Ultra 7 265K (8P/8T no-SMT + 12E = 20 LPs; P-cores are non-contiguous).
+        let t265 = classify_topology(&synthetic_ultra_7_265k());
+        let expected_p: usize = [0, 1, 6, 7, 8, 9, 18, 19].iter().fold(0, |m, &p| m | (1 << p));
+        let expected_e: usize = [2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 17]
+            .iter()
+            .fold(0, |m, &p| m | (1 << p));
+        let all265 = expected_p | expected_e;
+        // 0x00FF (8), 0x1F00 (5), 0x3F00 (6) all get the 8 P-cores first instead of E-only.
+        for mask in [0x00FFusize, 0x1F00, 0x3F00] {
+            assert_eq!(
+                plan_hybrid_affinity(&t265, mask, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical),
+                HybridAffinityPlan { hard_mask: Some(expected_p), soft_target: SoftCpuSetTarget::PCores }
+            );
+        }
+        // 0x3FFF (14 > 8 P-LPs) spills onto the 12 E-cores with P preferred.
+        assert_eq!(
+            plan_hybrid_affinity(&t265, 0x3FFF, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(all265), soft_target: SoftCpuSetTarget::PCores }
+        );
+        // Background pool prefers the 12 E-cores.
+        assert_eq!(
+            plan_hybrid_affinity(&t265, 0x3FFF, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::Background),
+            HybridAffinityPlan { hard_mask: Some(all265), soft_target: SoftCpuSetTarget::ECores }
+        );
+        // Single-core pins unchanged on 265K (1<<2 -> LP 6, 1<<13 -> LP 11).
+        assert_eq!(
+            plan_hybrid_affinity(&t265, 1 << 2, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::SingleCorePin).hard_mask,
+            Some(1 << 6)
+        );
+        assert_eq!(
+            plan_hybrid_affinity(&t265, 1 << 13, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::SingleCorePin).hard_mask,
+            Some(1 << 11)
+        );
+        // Soft mode on 265K lets Windows run across all 20 P+E cores with P preferred.
+        assert_eq!(
+            plan_hybrid_affinity(&t265, 0x1F00, HybridPoolsPolicy::Soft, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: None, soft_target: SoftCpuSetTarget::PCores }
+        );
+
+        // 3-tier Core Ultra 9 185H (6P/12T + 8E + 2LP-E): LP-E (bits 20..21) strictly excluded under ALL policies.
+        let t185 = classify_topology(&synthetic_ultra_9_185h_3tier());
+        let lpe_mask: usize = (1 << 20) | (1 << 21);
+        let compute_185: usize = 0x000F_FFFF;
+        let p_185: usize = 0x0000_0FFF;
+        assert_eq!(
+            plan_hybrid_affinity(&t185, 0x1F00, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical),
+            HybridAffinityPlan { hard_mask: Some(p_185), soft_target: SoftCpuSetTarget::PCores }
+        );
+        let spill_185 = plan_hybrid_affinity(&t185, 0x3FFF, HybridPoolsPolicy::PcoreFirst, TitlePoolRole::FrameCritical);
+        assert_eq!(spill_185.hard_mask, Some(compute_185));
+        assert_eq!(spill_185.hard_mask.unwrap() & lpe_mask, 0);
+        let soft_185 = plan_hybrid_affinity(&t185, 0x1F00, HybridPoolsPolicy::Soft, TitlePoolRole::FrameCritical);
+        assert_eq!(soft_185.hard_mask, Some(compute_185));
+        assert_eq!(soft_185.hard_mask.unwrap() & lpe_mask, 0);
+        assert_eq!(soft_185.soft_target, SoftCpuSetTarget::PCores);
+
+        // Non-hybrid Ryzen 9800X3D: no-op under all policies.
+        let t9800 = classify_topology(&synthetic_ryzen_9800x3d());
+        for policy in [HybridPoolsPolicy::Legacy, HybridPoolsPolicy::PcoreFirst, HybridPoolsPolicy::Soft] {
+            assert_eq!(
+                plan_hybrid_affinity(&t9800, 0x1F00, policy, TitlePoolRole::FrameCritical),
+                HybridAffinityPlan { hard_mask: Some(0x1F00), soft_target: SoftCpuSetTarget::None }
+            );
+        }
     }
 
     #[test]

@@ -270,7 +270,7 @@ fn is_launcher_profile_default(key: &str, value: &str) -> bool {
         ("VICTORY_REFLEX_BOOST", "1"),
         ("VICTORY_ALIAS_CAST", "1"),
         ("VICTORY_CLAMP_AHEAD", "1"),
-        ("VICTORY_HYBRID_PCORE", "1"),
+        ("VICTORY_HYBRID_PCORE", "fast"),
         ("VICTORY_X3D_CCD_PIN", "1"),
         ("VICTORY_SLOT_EVICT_ON_FULL", "1"),
         ("VICTORY_INDIRECT_POOL", "1"),
