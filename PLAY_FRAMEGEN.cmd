@@ -2,7 +2,7 @@
 rem One-click GTA VI on Xiaohu (DLSS + frame generation). ASCII only.
 rem Tip: double-click Xiaohu-Launcher.cmd for the Xiaohu Launcher window.
 rem   PLAY_FRAMEGEN.cmd          menu
-rem   PLAY_FRAMEGEN.cmd 1..7     start that mode directly
+rem   PLAY_FRAMEGEN.cmd 1..8     start that mode directly (8 = 16 GB RAM profile)
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
 rem   PLAY_FRAMEGEN.cmd preload  preload shaders for current settings without launching the game
 rem   PLAY_FRAMEGEN.cmd report   a short report of the last run (no names or paths), also on the clipboard
@@ -59,11 +59,12 @@ echo   4. Series X 1440p + frame gen                  (same as mode 1)
 echo   5. EXTREME Series S 1080p: frame gen + uncapped FPS + big pools + High priority
 echo   6. EXTREME Series X 1440p: frame gen + uncapped FPS + big pools + High priority
 echo   7. LOW SPEC (8 GB cards): Series S 1080p + frame gen, less texture memory
+echo   8. 16 GB RAM PCs: Series S 1080p, no frame gen, lower memory caps (same as PLAY_16GB.cmd)
 echo   R. Report of the last run, to paste for whoever helps you
 echo   Q. Quit
 echo.
 set "PICK="
-set /p "PICK=Choose 1-7, R or Q [Enter = 3, Recommended]: "
+set /p "PICK=Choose 1-8, R or Q [Enter = 3, Recommended]: "
 if "%PICK%"=="" set "PICK=3"
 if /i "%PICK%"=="Q" goto :end
 if /i "%PICK%"=="R" goto :report
@@ -74,12 +75,19 @@ if "%PICK%"=="4" goto :run
 if "%PICK%"=="5" goto :run
 if "%PICK%"=="6" goto :run
 if "%PICK%"=="7" goto :run
+if "%PICK%"=="8" goto :ram16
 echo Invalid choice "%PICK%". Starting default Mode 3 (Recommended).
 set "PICK=3"
 
 :run
+if "%PICK%"=="8" goto :ram16
 echo.
 %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode %PICK%
+goto :end
+
+:ram16
+echo.
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Ram16
 goto :end
 
 :report

@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod header;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -27,7 +28,7 @@ mod translate;
 mod ziplogs;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -469,6 +470,17 @@ fn compute_hardware_safe_env(
         }
         if logical_cores > 6 && is_unset("XIAOHU_DSTORAGE_WORKERS", &out) {
             out.push(("XIAOHU_DSTORAGE_WORKERS".to_owned(), "6".to_owned()));
+        }
+        // Pipeline RAM hybrid (owner, 9 Dec 2026: lazy compute off after the 16 GB tester): never evicts a
+        // drawn pipeline (no LRU cap); shares identical live pipelines and stops ahead-of-use retention when
+        // free RAM runs low. Lazy compute (XIAOHU_LAZY_COMPUTE_PIPELINES) and the LRU cap stay hand-set switches.
+        for (k, alias) in [
+            ("XIAOHU_PIPELINE_DEDUP", "VICTORY_PIPELINE_DEDUP"),
+            ("XIAOHU_PIPELINE_RAM_GUARD", "VICTORY_PIPELINE_RAM_GUARD"),
+        ] {
+            if is_unset(k, &out) && is_unset(alias, &out) {
+                out.push((k.to_owned(), "1".to_owned()));
+            }
         }
     }
 
@@ -1034,6 +1046,8 @@ fn main() -> Result<()> {
             title_args,
             ..
         } => {
+            // The log's first lines: which xiaohu this is and what it runs on.
+            header::print(&run_options(unimplemented, strict, execute, Some(console), stream_budget, card_budget, title_args.len()));
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside the executable as its own dependency.
@@ -1090,6 +1104,8 @@ fn main() -> Result<()> {
             let read: Option<(Option<u32>, bool)> = None;
             let exe = resolve_play_exe(exe)?;
             let console = resolve_play_console(console, series_s);
+            // The log's first lines: which xiaohu this is and what it runs on.
+            header::print(&run_options(unimplemented, strict, true, Some(console), stream_budget, card_budget, title_args.len()));
             advisor::check(read);
             mods::load_all(host);
             let effective_stream_budget = resolve_stream_budget(stream_budget);
@@ -1139,6 +1155,57 @@ fn main() -> Result<()> {
     result
 }
 
+/// `xiaohu run`'s options in words, for the log's `launch` line: the ones
+/// given, without the title's path or its arguments' text.
+fn run_options(
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Option<Console>,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+    title_args: usize,
+) -> String {
+    let mut options = Vec::new();
+    match console {
+        Some(Console::SeriesX) => options.push("--console series-x".to_owned()),
+        Some(Console::SeriesS) => options.push("--console series-s".to_owned()),
+        None => options.push("no --console (the settings menu's choice, else Series X)".to_owned()),
+    }
+    if execute {
+        options.push("--execute".to_owned());
+    }
+    if strict {
+        options.push("--strict".to_owned());
+    }
+    if matches!(unimplemented, Unimplemented::Zero) {
+        options.push("--unimplemented zero".to_owned());
+    }
+    if let Some(mb) = stream_budget {
+        options.push(format!("--stream-budget {mb}"));
+    }
+    if let Some(mb) = card_budget {
+        options.push(format!("--card-budget {mb}"));
+    }
+    if title_args > 0 {
+        options.push(format!("{title_args} arguments for the title"));
+    }
+    options.join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn run_options_are_said_without_the_titles_path() {
+    assert_eq!(
+        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
+        "--console series-s --execute --card-budget 6144"
+    );
+    assert_eq!(
+        run_options(Unimplemented::Zero, true, false, None, Some(2500), None, 2),
+        "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
+    );
+}
+
 fn describe_game_dir(path: Option<&std::path::Path>) -> String {
     match path {
         Some(p) if p.is_dir() => p.display().to_string(),
@@ -1146,6 +1213,22 @@ fn describe_game_dir(path: Option<&std::path::Path>) -> String {
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     }
+}
+
+fn title_profile_paths(
+    data_dir: &Path,
+    manifest: &str,
+) -> Option<(u32, PathBuf, PathBuf, PathBuf)> {
+    let title_id = xiaohu_hle::runtime::Title::from_manifest(manifest).id;
+    (title_id != 0).then(|| {
+        let profile = data_dir.join(format!("{title_id:08X}"));
+        (
+            title_id,
+            profile.clone(),
+            profile.join("saves"),
+            profile.join("storage"),
+        )
+    })
 }
 
 fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Result<()> {
@@ -1175,6 +1258,21 @@ fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Res
     println!("data_dir    : {}  (saves — Xiaohu v2.3 compatible)", cfg.data_dir.display());
     println!("cache_dir   : {}  (v3 cache — isolated from v2.3)", cfg.cache_dir.display());
     println!("logs_dir    : {}", cfg.logs_dir.display());
+    let title_paths = cfg
+        .game_dir
+        .as_deref()
+        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
+        .and_then(|manifest| title_profile_paths(&cfg.data_dir, &manifest));
+    if let Some((title_id, profile, saves, storage)) = title_paths {
+        println!("title_id    : {title_id:08X}");
+        println!("profile_dir : {}", profile.display());
+        println!("saves_dir   : {}", saves.display());
+        println!("storage_dir : {}", storage.display());
+    } else {
+        println!(
+            "save_paths  : (unresolved; XIAOHU_GAME_DIR / VICTORY_GAME_DIR must contain MicrosoftGame.config with Game/TitleId)"
+        );
+    }
     if let Some(ram_mb) = hw.ram_mb {
         let tier = if advisor::ram_16gb_active(false, false, Some(ram_mb)) {
             " (<20 GB: 16 GB safe defaults auto)"
@@ -1250,6 +1348,23 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
         assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
+
+    #[test]
+    fn config_resolves_title_specific_save_and_storage_paths() {
+        let data_dir = std::path::PathBuf::from("data");
+        let manifest = "<Game><TitleId>7952987A</TitleId></Game>";
+        let (title_id, profile, saves, storage) =
+            title_profile_paths(&data_dir, manifest).expect("manifest has a title id");
+        assert_eq!(title_id, 0x7952_987A);
+        assert_eq!(profile, data_dir.join("7952987A"));
+        assert_eq!(saves, profile.join("saves"));
+        assert_eq!(storage, profile.join("storage"));
+    }
+
+    #[test]
+    fn config_does_not_guess_save_paths_without_a_title_id() {
+        assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
     }
 
     #[test]
@@ -1432,6 +1547,10 @@ mod tests {
         assert!(ram16.contains(&("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned())));
         assert!(ram16.contains(&("XIAOHU_PRELOAD_THREADS".to_owned(), "6".to_owned())));
         assert!(ram16.contains(&("XIAOHU_DSTORAGE_WORKERS".to_owned(), "6".to_owned())));
+        assert!(!ram16.iter().any(|(k, _)| k == "XIAOHU_PIPELINE_LRU_CAP"));
+        assert!(ram16.contains(&("XIAOHU_PIPELINE_DEDUP".to_owned(), "1".to_owned())));
+        assert!(!ram16.iter().any(|(k, _)| k == "XIAOHU_LAZY_COMPUTE_PIPELINES"));
+        assert!(ram16.contains(&("XIAOHU_PIPELINE_RAM_GUARD".to_owned(), "1".to_owned())));
         assert!(!ram16.iter().any(|(k, _)| k == "XIAOHU_STREAM_BUDGET"));
 
         // 6 GB VRAM (<= 6500 MB): the stream budget default is 2500 MB (1500 starved the title).

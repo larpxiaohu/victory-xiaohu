@@ -277,11 +277,10 @@ pub fn check(read: Option<(Option<u32>, bool)>) {
         && heap_mb.is_none_or(|mb| mb < 1024)
     {
         eprintln!("[Xiaohu advisor] {}", xiaohu_core::i18n::text("advisor.nv_heap_warn"));
-        let fix_hint = xiaohu_core::i18n::text("advisor.nv_heap_fix").replace(
-            "xiaohu.exe nv-profile --mb 2048",
-            "victory.exe nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)",
+        eprintln!(
+            "[Xiaohu advisor] {}",
+            nv_heap_fix(std::env::current_exe().ok().as_deref())
         );
-        eprintln!("[Xiaohu advisor] {fix_hint}");
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
@@ -297,6 +296,42 @@ pub fn check(read: Option<(Option<u32>, bool)>) {
         tracing::warn!("{warning}");
         eprintln!("[Xiaohu advisor] {warning}");
     }
+}
+
+/// The shader heap fix with this `victory.exe` named in full (plus the
+/// one-click `Fix-NVIDIA-ShaderHeap.cmd` helper). An administrator
+/// PowerShell starts in `System32`, where a bare `victory.exe` is not found.
+#[cfg(any(windows, test))]
+fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
+    let exe = exe.map_or_else(|| "victory.exe".to_owned(), |path| path.display().to_string());
+    let cmd = format!(
+        "{} (or double-click Fix-NVIDIA-ShaderHeap.cmd)",
+        nv_heap_command(&exe)
+    );
+    xiaohu_core::i18n::format("advisor.nv_heap_fix", &[&cmd])
+}
+
+/// `nv-profile --mb 2048` for `exe`: the bare path when it needs no quoting,
+/// which runs in cmd.exe and PowerShell alike; otherwise a PowerShell call
+/// with the path as a literal single-quoted string (quotes doubled), so `$`
+/// and backticks in a folder name are not expanded.
+#[cfg(any(windows, test))]
+fn nv_heap_command(exe: &str) -> String {
+    let bare = exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    if bare {
+        return format!("{exe} nv-profile --mb 2048");
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    for c in exe.chars() {
+        // PowerShell also reads the typographic single quotes as quotes.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    format!("& '{quoted}' nv-profile --mb 2048")
 }
 
 #[cfg(not(windows))]
@@ -477,6 +512,54 @@ mod tests {
             let table = type17(16384, 3200, configured, &[]);
             assert_eq!(parse_smbios_ram_below_rated(&table), None);
         }
+    }
+
+    #[test]
+    fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {
+        assert_eq!(
+            nv_heap_command(r"D:\Games\Xiaohu\bin\victory.exe"),
+            r"D:\Games\Xiaohu\bin\victory.exe nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_single_quotes_a_path_with_a_space() {
+        assert_eq!(
+            nv_heap_command(r"C:\Games\My Xiaohu\Xiaohu\bin\victory.exe"),
+            r"& 'C:\Games\My Xiaohu\Xiaohu\bin\victory.exe' nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_keeps_dollar_literal_and_doubles_single_quotes() {
+        assert_eq!(
+            nv_heap_command(r"D:\$old\O'Neil\victory.exe"),
+            r"& 'D:\$old\O''Neil\victory.exe' nv-profile --mb 2048"
+        );
+        assert_eq!(
+            nv_heap_command("D:\\a`b\\O\u{2019}s\\victory.exe"),
+            "& 'D:\\a`b\\O\u{2019}\u{2019}s\\victory.exe' nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_fix_without_a_path_still_gives_a_command() {
+        assert!(
+            nv_heap_fix(None)
+                .ends_with("victory.exe nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)")
+        );
+    }
+
+    #[test]
+    fn heap_fix_names_this_victory_exe_in_full() {
+        let exe = std::path::Path::new(r"C:\Games\My Xiaohu\bin\victory.exe");
+        let hint = nv_heap_fix(Some(exe));
+        assert!(
+            hint.contains(
+                r"& 'C:\Games\My Xiaohu\bin\victory.exe' nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)"
+            ),
+            "{hint}"
+        );
     }
 
     #[test]

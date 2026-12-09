@@ -47,7 +47,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
 pub use xiaohu_gpu::pipeline::{
     CacheProbe, PreloadOptions, PreloadReport, common_key_count,
     configure_graphics_pipeline_residency, count_blobs_in_cache, export_common_pipelines,
-    holding_input, is_two_tier_enabled, preload as preload_pipelines, probe_cache,
+    holding_input, is_two_tier_enabled, preload as preload_pipelines, probe_cache, run_preload_child, intel_preload_enabled,
     render_phases_hooked, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline

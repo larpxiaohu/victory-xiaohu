@@ -40,6 +40,7 @@ pub mod mapmouse;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod weather;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -61,6 +62,7 @@ pub use xiaohu_gpu::descriptor::translate_as_host;
 pub use xiaohu_gpu::antilag2;
 pub use xiaohu_gpu::reflex;
 pub use xiaohu_gpu::xell;
+pub use xiaohu_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use modules::xmem::alias_pool_pages;
 pub use xiaohu_gpu::title_wc_heap;
 pub use xiaohu_gpu::wcdemand;

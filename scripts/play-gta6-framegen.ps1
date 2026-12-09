@@ -39,9 +39,8 @@ if ($DriverAdvicePrompt) {
         $adapter = $env:VICTORY_ADAPTER
         $menuFile = Join-Path $repo 'victory-settings.txt'
         if (Test-Path -LiteralPath $menuFile) {
-            foreach ($line in Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue) {
-                if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
-            }
+            $m0 = if (Get-Command Read-VictorySettingsMap -ErrorAction SilentlyContinue) { Read-VictorySettingsMap $menuFile } else { $null }
+            if ($m0 -and $m0.Contains('VICTORY_ADAPTER') -and $m0['VICTORY_ADAPTER']) { $adapter = $m0['VICTORY_ADAPTER'] }
         }
         $sel = if (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue) { Get-SelectedCard $adapter } else { $null }
         if ($sel -and (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue)) {
@@ -170,19 +169,24 @@ $adapter = $env:VICTORY_ADAPTER
 $savedFgType = ''
 $savedScaleOverride = ''
 $menuFile = Join-Path $repo 'victory-settings.txt'
-if (Test-Path -LiteralPath $menuFile) {
-    foreach ($line in Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue) {
-        if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
-        elseif ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $savedFgType = $Matches[1].Trim() }
-        elseif ($line -match '^\s*(VICTORY_MENU_DLSS|XIAOHU_UPSCALER_SCALE|VICTORY_UPSCALER_SCALE)\s*=(.+)$') {
-            $sv = $Matches[2].Trim()
-            if ($sv) { $savedScaleOverride = "$($Matches[1])=$sv" }
-        }
-        elseif ($line -match '^\s*VICTORY_STREAMLINE_DIR\s*=(.*)$') {
-            $v = $Matches[1].Trim()
-            if ($v) { $sl = $v; $slCustom = $true }
-            else { $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { $slDefault }; $slCustom = [bool]$env:VICTORY_STREAMLINE_DIR }
-        }
+$menuLines = if (Test-Path -LiteralPath $menuFile) {
+    if ($checks -and (Get-Command Read-VictorySettingsLines -ErrorAction SilentlyContinue)) {
+        Read-VictorySettingsLines $menuFile
+    } else {
+        Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue
+    }
+} else { @() }
+foreach ($line in $menuLines) {
+    if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
+    elseif ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $savedFgType = $Matches[1].Trim() }
+    elseif ($line -match '^\s*(VICTORY_MENU_DLSS|XIAOHU_UPSCALER_SCALE|VICTORY_UPSCALER_SCALE)\s*=(.+)$') {
+        $sv = $Matches[2].Trim()
+        if ($sv) { $savedScaleOverride = "$($Matches[1])=$sv" }
+    }
+    elseif ($line -match '^\s*VICTORY_STREAMLINE_DIR\s*=(.*)$') {
+        $v = $Matches[1].Trim()
+        if ($v) { $sl = $v; $slCustom = $true }
+        else { $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { $slDefault }; $slCustom = [bool]$env:VICTORY_STREAMLINE_DIR }
     }
 }
 $selectedCard = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapter } else { $null }
@@ -393,6 +397,9 @@ if ($env:XIAOHU_FLIP_COVER -and "$($env:XIAOHU_FLIP_COVER)".Trim()) {
     }
     if (-not $fcOn) { $more.XIAOHU_FLIP_COVER = '0' }
 }
+if ($env:XIAOHU_PIPELINE_LRU_CAP -and "$($env:XIAOHU_PIPELINE_LRU_CAP)".Trim()) {
+    $more.XIAOHU_PIPELINE_LRU_CAP = "$($env:XIAOHU_PIPELINE_LRU_CAP)".Trim()
+}
 if ($FaceMeshFix) {
     Write-Host "Face mesh relocation ($FACE_MESH_RELOCATION_HASH) and atmospheric scatter ($HEAT_HAZE_HASH) are enabled by default."
 }
@@ -402,10 +409,8 @@ $opts.More = $more
 $cardMB = if ($selectedCard) { [int64]$selectedCard.DedicatedMB } elseif ($checks) { Get-CardOwnMB $adapter } else { [int64]0 }
 $vramUnder8500 = $cardMB -gt 0 -and $cardMB -lt 8704
 $menuFgType = ''
-if (Test-Path -LiteralPath $menuFile) {
-    foreach ($line in Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue) {
-        if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $menuFgType = $Matches[1].Trim() }
-    }
+foreach ($line in $menuLines) {
+    if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $menuFgType = $Matches[1].Trim() }
 }
 if ($opts.FrameGen -and $amdFsr4) {
     $opts.FrameGenX = 2

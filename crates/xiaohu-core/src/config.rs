@@ -130,6 +130,12 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
 
+/// The path variable `name` as [`Config::load`] reads it ([`env_path_value`]):
+/// `None` when unset, or empty once its spaces and quotes are gone.
+pub fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).and_then(|v| env_path_value(&v))
+}
+
 /// An environment value as a path: surrounding spaces and quotes go, as cmd
 /// keeps them (`set XIAOHU_CACHE_DIR="D:\my cache"`); a value that is no
 /// Unicode is taken as it is. Empty after that, as unset.
@@ -246,13 +252,47 @@ impl EnvSource {
 
 #[derive(Default)]
 struct StartupSources {
+    loaded_file: Option<PathBuf>,
     explicit_env_keys: BTreeSet<String>,
     file_applied_keys: BTreeSet<String>,
+    cleared_file_keys: BTreeSet<String>,
     profile_keys: BTreeSet<String>,
     ignored_keys: Vec<String>,
 }
 
 static STARTUP_SOURCES: std::sync::Mutex<Option<StartupSources>> = std::sync::Mutex::new(None);
+
+/// Returns the `victory-settings.txt` path loaded at startup, if any.
+pub fn loaded_settings_file() -> Option<PathBuf> {
+    let guard = STARTUP_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|s| s.loaded_file.clone())
+}
+
+/// Computes the set of keys whose last entry in `victory-settings.txt` was
+/// explicitly empty (`KEY=`), meaning the player reset that setting to default.
+pub fn cleared_settings_keys(file_entries: &[(String, String)]) -> BTreeSet<String> {
+    let mut cleared = BTreeSet::new();
+    for (k, v) in file_entries {
+        let upper = k.to_ascii_uppercase();
+        if v.trim().is_empty() {
+            cleared.insert(upper);
+        } else {
+            cleared.remove(&upper);
+        }
+    }
+    cleared
+}
+
+/// Returns whether any key in `keys` was explicitly cleared (`KEY=`) in
+/// `victory-settings.txt` at startup.
+pub fn settings_file_cleared_any(keys: &[&str]) -> bool {
+    let guard = STARTUP_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_ref() else {
+        return false;
+    };
+    keys.iter()
+        .any(|k| s.cleared_file_keys.contains(&k.to_ascii_uppercase()))
+}
 
 /// Records keys forced by a startup hardware profile (e.g. 8/10 GB VRAM or 16 GB RAM).
 pub fn record_profile_env_keys(keys: impl IntoIterator<Item = String>) {
@@ -332,11 +372,42 @@ pub fn parse_ignored_settings_keys(text: &str) -> Vec<String> {
     out
 }
 
+/// Decodes raw bytes of `victory-settings.txt` into a UTF-8 `String`:
+/// UTF-16LE / UTF-16BE when a matching BOM is present (e.g. PowerShell 5.1 `>`
+/// or Notepad Unicode), otherwise UTF-8 with lossy replacement for any stray
+/// non-UTF-8 byte (e.g. an accented ANSI comment), and strips any leading BOM.
+pub fn decode_settings_bytes(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| -> String {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        char::decode_utf16(words)
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect()
+    };
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    }
+}
+
+/// Reads `victory-settings.txt` using [`decode_settings_bytes`], returning real
+/// I/O errors (such as `NotFound` or permission errors) untouched so callers
+/// never mistake a read failure for an empty file.
+pub fn read_settings_text(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(decode_settings_bytes(&bytes))
+}
+
 /// Parses `KEY=VALUE` lines from `victory-settings.txt`.
 ///
 /// Strips an optional UTF-8 BOM, skips blank lines and `#`/`;` comments, trims
 /// surrounding whitespace (and optional matching quotes around values), and
-/// accepts `VICTORY_*`, `XIAOHU_*`, and `XIAOHU_*` keys.
+/// accepts `VICTORY_*` and `XIAOHU_*` keys (case-insensitive, normalized to
+/// uppercase).
 pub fn parse_settings_file(text: &str) -> Vec<(String, String)> {
     text.strip_prefix('\u{FEFF}')
         .unwrap_or(text)
@@ -352,15 +423,18 @@ pub fn parse_settings_file(text: &str) -> Vec<(String, String)> {
                 return None;
             }
             let v = unquote(raw_v.trim());
-            Some((k.to_owned(), v.to_owned()))
+            Some((k.to_ascii_uppercase(), v.to_owned()))
         })
         .collect()
 }
 
 fn is_settings_key(k: &str) -> bool {
-    (k.starts_with("VICTORY_") || k.starts_with("XIAOHU_") || k.starts_with("XIAOHU_"))
+    let upper_prefix = k.len() >= 7
+        && (k[..7].eq_ignore_ascii_case("XIAOHU_")
+            || (k.len() >= 8 && k[..8].eq_ignore_ascii_case("VICTORY_")));
+    upper_prefix
         && k.bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn unquote(s: &str) -> &str {
@@ -375,7 +449,7 @@ fn unquote(s: &str) -> &str {
 }
 
 /// Candidate locations for `victory-settings.txt`, in priority order:
-/// 1. Explicit `VICTORY_SETTINGS_FILE` / `XIAOHU_SETTINGS_FILE`
+/// 1. Explicit `VICTORY_SETTINGS_FILE` / `XIAOHU_SETTINGS_FILE` / `VICTORY_MENU_FILE`
 /// 2. Beside the executable (`<exe_dir>/victory-settings.txt`)
 /// 3. Parent of the executable folder (`<exe_dir>/../victory-settings.txt`)
 /// 4. Current working directory and enclosing repo root (if any)
@@ -388,7 +462,7 @@ pub fn candidate_settings_paths() -> Vec<PathBuf> {
         }
     };
 
-    for var in ["VICTORY_SETTINGS_FILE", "XIAOHU_SETTINGS_FILE"] {
+    for var in ["VICTORY_SETTINGS_FILE", "XIAOHU_SETTINGS_FILE", "VICTORY_MENU_FILE"] {
         if let Some(p) = std::env::var_os(var).filter(|v| !v.is_empty()) {
             push_unique(PathBuf::from(p));
         }
@@ -538,6 +612,8 @@ pub fn resolve_settings_updates(
         ("VICTORY_INTEL_CMD_SIG_UNLOCK", "XIAOHU_INTEL_CMD_SIG_UNLOCK"),
         ("VICTORY_INTEL_MESH_REST", "XIAOHU_INTEL_MESH_REST"),
         ("VICTORY_MESH_REST", "XIAOHU_INTEL_MESH_REST"),
+        ("VICTORY_INTEL_INDIRECT_CUT", "XIAOHU_INTEL_INDIRECT_CUT"),
+        ("VICTORY_INTEL_HEAP_RETIRE", "XIAOHU_INTEL_HEAP_RETIRE"),
         ("VICTORY_TEST_VENDOR", "XIAOHU_TEST_VENDOR"),
         ("VICTORY_PIPELINE_TRACE", "XIAOHU_PIPELINE_TRACE"),
         ("VICTORY_NVIDIA_SHADOW_REPLACE", "XIAOHU_NVIDIA_SHADOW_REPLACE"),
@@ -560,6 +636,12 @@ pub fn resolve_settings_updates(
         ("VICTORY_CVV", "XIAOHU_CVV"),
         ("VICTORY_HDR", "XIAOHU_HDR"),
         ("VICTORY_VSYNC", "XIAOHU_VSYNC"),
+        ("VICTORY_FLIP_COVER", "XIAOHU_FLIP_COVER"),
+        ("VICTORY_FLIP_COVER_BUDGET", "XIAOHU_FLIP_COVER_BUDGET"),
+        ("VICTORY_BORDERLESS_MATCH", "XIAOHU_BORDERLESS_MATCH"),
+        ("VICTORY_STREAM_BUDGET", "XIAOHU_STREAM_BUDGET"),
+        ("VICTORY_RT_COUNTERS", "XIAOHU_RT_COUNTERS"),
+        ("VICTORY_WEATHER", "XIAOHU_WEATHER"),
     ];
     for &(src, dst) in DIRECT_ALIASES {
         if explicit_tearing_env
@@ -927,7 +1009,7 @@ pub unsafe fn load_victory_settings_at_startup() -> SettingsLoadReport {
     let file = find_settings_file();
     let file_text = file
         .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok());
+        .and_then(|p| read_settings_text(p).ok());
     let entries = file_text
         .as_deref()
         .map(parse_settings_file)
@@ -948,11 +1030,14 @@ pub unsafe fn load_victory_settings_at_startup() -> SettingsLoadReport {
         unsafe { std::env::set_var(k, v) };
     }
 
+    let cleared_file_keys = cleared_settings_keys(&entries);
     {
         let mut guard = STARTUP_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(StartupSources {
+            loaded_file: file.clone(),
             explicit_env_keys: explicit_env_keys.clone(),
             file_applied_keys: file_applied_keys.clone(),
+            cleared_file_keys,
             profile_keys: BTreeSet::new(),
             ignored_keys: ignored_keys.clone(),
         });
@@ -1435,5 +1520,51 @@ mod pipeline_dir_tests {
             u.get("XIAOHU_ALLOW_DIRECT_START").map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn decode_and_parse_handle_utf16_bom_ansi_and_lowercase_hand_added_keys() {
+        let raw = "# hand-added switches\r\nxiaohu_rt_counters=1\r\nXIAOHU_STREAM_BUDGET=\"2200\"\r\nvictory_ram16_profile=1\r\n";
+        let mut utf16le = vec![0xFFu8, 0xFE];
+        utf16le.extend(raw.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut utf16be = vec![0xFEu8, 0xFF];
+        utf16be.extend(raw.encode_utf16().flat_map(u16::to_be_bytes));
+
+        for bytes in [utf16le.as_slice(), utf16be.as_slice()] {
+            let decoded = decode_settings_bytes(bytes);
+            let parsed = parse_settings_file(&decoded);
+            assert_eq!(
+                parsed,
+                vec![
+                    ("XIAOHU_RT_COUNTERS".to_owned(), "1".to_owned()),
+                    ("XIAOHU_STREAM_BUDGET".to_owned(), "2200".to_owned()),
+                    ("VICTORY_RAM16_PROFILE".to_owned(), "1".to_owned()),
+                ]
+            );
+            assert!(parse_ignored_settings_keys(&decoded).is_empty());
+        }
+
+        // Stray non-UTF-8 byte in an ANSI comment must not drop valid keys.
+        let ansi = b"# r\xE9glages\r\nXIAOHU_RT_COUNTERS=1\r\n";
+        let decoded_ansi = decode_settings_bytes(ansi);
+        assert_eq!(
+            parse_settings_file(&decoded_ansi),
+            vec![("XIAOHU_RT_COUNTERS".to_owned(), "1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn cleared_settings_keys_tracks_explicit_empty_last_line_only() {
+        let entries = parse_settings_file(
+            "VICTORY_HW_RT=1\n\
+             VICTORY_HW_RT=\n\
+             XIAOHU_HW_RT=\n\
+             XIAOHU_HW_RT=0\n\
+             VICTORY_MENU_FRAMEGEN=\n",
+        );
+        let cleared = cleared_settings_keys(&entries);
+        assert!(cleared.contains("VICTORY_HW_RT"));
+        assert!(!cleared.contains("XIAOHU_HW_RT"));
+        assert!(cleared.contains("VICTORY_MENU_FRAMEGEN"));
     }
 }

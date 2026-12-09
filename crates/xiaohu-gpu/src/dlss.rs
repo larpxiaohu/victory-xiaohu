@@ -97,7 +97,7 @@ fn wanted_for(value: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod wanted_tests {
-    use super::wanted_for;
+    use super::{DLSS, FSR, OWN, XESS, is_on_with, wanted_for};
 
     #[test]
     fn upscaler_off_by_text_or_number_is_unhooked() {
@@ -108,6 +108,17 @@ mod wanted_tests {
         for on in ["dlss", "fsr", "dittosr", "1", "2", "3", ""] {
             assert!(wanted_for(Some(on)), "{on:?}");
         }
+    }
+
+    #[test]
+    fn is_on_requires_wanted_used_and_layer_upscaler() {
+        for up in [DLSS, FSR, XESS] {
+            assert!(is_on_with(true, false, up));
+            assert!(!is_on_with(false, false, up));
+            assert!(!is_on_with(true, true, up));
+        }
+        assert!(!is_on_with(true, false, OWN));
+        assert!(!is_on_with(false, true, OWN));
     }
 }
 
@@ -361,10 +372,17 @@ pub fn upscaler() -> u32 {
     })
 }
 
-/// DLSS or FSR answers as the title was last told, or as asked before it
-/// was told anything (for the settings menu).
+/// Pure predicate for [`on`]: a layer upscaler is active only when upscaling
+/// was not disabled at start (`wanted`), initialization did not mark it unused
+/// (`!not_used`), and the active choice is not the title's own TAA2 ([`OWN`]).
+fn is_on_with(wanted: bool, not_used: bool, upscaler: u32) -> bool {
+    wanted && !not_used && upscaler != OWN
+}
+
+/// DLSS, FSR, or XeSS answers as the title was last told, or as asked before it
+/// was told anything (for the settings menu and frame-generation stand-down).
 pub(crate) fn on() -> bool {
-    upscaler() != OWN
+    is_on_with(wanted(), NOT_USED.get().is_some(), upscaler())
 }
 
 /// The title's frame reset is about to set its output and render size, the

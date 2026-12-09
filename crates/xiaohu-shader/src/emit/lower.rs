@@ -82,6 +82,14 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
+    /// Shared-memory fences emitted before LDS accesses of an unsplit compute wave
+    /// ([`lds_wave_fence_on`]). For tests: nothing else reads it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub lds_fences: u32,
+    /// Total threads in the compute threadgroup (`x * y * z`), or 0 for non-compute stages.
+    /// For tests, as `lds_fences`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub cs_group_size: u32,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -1095,6 +1103,11 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// Shared-memory fences emitted before LDS accesses of an unsplit compute wave
+    /// ([`lds_wave_fence_on`]).
+    lds_fences: u32,
+    /// Total threads in the compute threadgroup (`x * y * z`), or 0 for non-compute stages.
+    cs_group_size: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -2891,6 +2904,107 @@ pub(super) fn prefer_local_waves(p: &Program, st: &Structured, res: &Resources) 
                 .first()
                 .is_some_and(|w| res.waterfall.reads.contains(&w.1))
     })
+}
+
+/// The forms of a translation that are for an Intel card under Windows only (Intel's driver
+/// and its compiler `igc-default64.dll`), one bit each. Every other host (NVIDIA, AMD,
+/// and Intel under Wine, where the programs go to vkd3d-proton and ANV) has none, and its
+/// translations are what they were without them.
+/// See [`committed_guard`].
+pub const INTEL_COMMITTED_GUARD: u8 = 1;
+/// See [`table_atomics`].
+pub const INTEL_TABLE_ATOMICS: u8 = 2;
+/// See [`lds_wave_fence_on`].
+pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
+
+/// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
+/// by the host (an Intel card, not under Wine).
+fn intel_form_asked(xiaohu: &str, victory: &str) -> Option<bool> {
+    let raw = std::env::var(xiaohu)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var(victory).ok());
+    match raw.as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// An Intel form as it comes out: as `asked`, else on an Intel card not under Wine.
+fn intel_form_for(asked: Option<bool>, intel: bool, wine: bool) -> bool {
+    asked.unwrap_or(intel && !wine)
+}
+
+/// `XIAOHU_LDS_WAVE_FENCE` ([`INTEL_LDS_WAVE_FENCE`]): a shared-memory fence (`dx.op.barrier`
+/// mode 8, group memory with no wait for the group's threads) before every LDS access of a
+/// compute program whose console wave is not split across host waves (`!split_lds`, a group
+/// of 32 threads or fewer included), unless the program has `by_hash::Rule::NoLdsFence`.
+///
+/// A console wave executes its LDS accesses in lockstep, so one lane's `ds_write` is seen
+/// by another lane's later `ds_read` without an `s_barrier`
+/// (`CS_GenerateShadowMasks_Checkerboard_NoHair` hands each 4x8 group's atlas slot to its
+/// lanes that way). In D3D12 that is a data race, which Intel's compiler may reorder across
+/// the SIMD16 halves of a wave of 32, producing 8x8 lit and dark shadow tiles in interiors
+/// and at night on Arc B580. Enabled by default on Intel under Windows, or via
+/// `XIAOHU_LDS_WAVE_FENCE=0|1` (alias `VICTORY_LDS_WAVE_FENCE`).
+pub fn lds_wave_fence_on() -> bool {
+    intel_forms() & INTEL_LDS_WAVE_FENCE != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`intel_forms`] as given, whatever the host and the
+    /// environment say.
+    pub(super) static TEST_INTEL_FORMS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// The Intel forms that are on (`INTEL_*` bits): 0 on any host that is not an Intel card
+/// under Windows unless a form's variable asks for it. Part of the translation cache's key
+/// where it is not 0 (`xiaohu-gpu` `shader_cache`), so the keys of other hosts do not hold it.
+/// The variables are read once; the host is asked at each call (it is told when the device
+/// is made, before any translation).
+pub fn intel_forms() -> u8 {
+    #[cfg(test)]
+    if let Some(forms) = TEST_INTEL_FORMS.get() {
+        return forms;
+    }
+    static ASKED: std::sync::OnceLock<[Option<bool>; 3]> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        [
+            intel_form_asked("XIAOHU_COMMITTED_GUARD", "VICTORY_COMMITTED_GUARD"),
+            intel_form_asked("XIAOHU_TABLE_ATOMICS", "VICTORY_TABLE_ATOMICS"),
+            intel_form_asked("XIAOHU_LDS_WAVE_FENCE", "VICTORY_LDS_WAVE_FENCE"),
+        ]
+    });
+    let (intel, wine) = (super::host_is_intel(), super::host_on_wine());
+    let mut forms = 0;
+    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE]
+        .into_iter()
+        .zip(asked)
+    {
+        if intel_form_for(*asked, intel, wine) {
+            forms |= bit;
+        }
+    }
+    forms
+}
+
+/// `XIAOHU_COMMITTED_GUARD` ([`INTEL_COMMITTED_GUARD`]): an inline ray query's `Committed*`
+/// getters are read in a block that only a committed triangle hit enters (`rayquery.rs`),
+/// not in every lane with the result selected after. Avoids Intel Xe2 driver hangs in
+/// ray-query passes while keeping non-Intel hosts unchanged.
+pub(super) fn committed_guard() -> bool {
+    intel_forms() & INTEL_COMMITTED_GUARD != 0
+}
+
+/// `XIAOHU_TABLE_ATOMICS` ([`INTEL_TABLE_ATOMICS`]): a `buffer_atomic_*` through a view bound
+/// through a descriptor table is a typed atomic where the host's table of strides marks the
+/// slot's view as one of a 32-bit integer format, as it already is everywhere for a view the
+/// program picks from the heap. The host (`xiaohu-gpu` `descriptor/host.rs`) keeps the table's
+/// words for every slot a table's view can be in while this is on.
+pub fn table_atomics() -> bool {
+    intel_forms() & INTEL_TABLE_ATOMICS != 0
 }
 
 thread_local! {
@@ -4940,6 +5054,13 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            lds_fences: 0,
+            cs_group_size: match &x.native.io {
+                StageIo::Cs(cs) => cs.threads[0]
+                    .saturating_mul(cs.threads[1])
+                    .saturating_mul(cs.threads[2]),
+                _ => 0,
+            },
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -5761,6 +5882,8 @@ impl<'a> Lower<'a> {
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
+            lds_fences: self.lds_fences,
+            cs_group_size: self.cs_group_size,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
@@ -9794,7 +9917,15 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let lds_wave_fence = !self.split_lds
+            && self.x.native.stage == HwStage::Cs
+            && self.s.threads.is_some()
+            && self.s.lds_dwords > 0
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && lds_wave_fence_on()
+            && !super::by_hash::current_no_lds_fence();
+        if live.is_none() || lds_barrier || lds_wave_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -9804,6 +9935,11 @@ impl<'a> Lower<'a> {
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        } else if lds_wave_fence {
+            // (see [`lds_wave_fence_on`]: the order a console wave keeps between its lanes)
+            let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            self.lds_fences += 1;
         }
         if let Some(live) = live {
             if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
@@ -12212,7 +12348,7 @@ impl<'a> Lower<'a> {
     /// current block, without the bits that say more of the view
     /// ([`super::shader::VIEW_STRIDE_BITS`]).
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
+        let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -12224,7 +12360,7 @@ impl<'a> Lower<'a> {
     /// [`Self::slot_stride`] reads the host's table (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
+        let Some(word) = self.slot_word(src, false)? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -12237,32 +12373,15 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
-    /// The host's dword for the buffer view `src` names, if the program
-    /// picks it from the view heap: its stride and kind
-    /// ([`super::shader::SLOT_STRIDES`]), in the current block.
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
-            return Ok(None);
-        };
-        let heap = self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
-            return Ok(None);
-        }
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
-            return Ok(Some(v));
-        }
+    /// The dword of the host's table of element strides and view flags at
+    /// heap slot `index` ([`super::shader::SLOT_STRIDES`]), in the current block.
+    fn stride_at(&mut self, index: V) -> V {
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
@@ -12278,8 +12397,58 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
-        self.strides.insert(key, v);
+        self.as_int(f)
+    }
+
+    /// The host's dword for the buffer view `src` names: its stride and kind
+    /// ([`super::shader::SLOT_STRIDES`]), in the current block.
+    ///
+    /// With `tables == false`: only views picked from `ResourceHeap` (for
+    /// structured load/store stride and d16 integer views).
+    /// With `tables == true`: also views loaded through descriptor tables
+    /// (`RootType::Table`, phi/select/lane forms; `0` when an entry names bytes
+    /// directly in the heap view), for `buffer_atomic_*` typed-view dispatch.
+    fn slot_word(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
+        let index = match src {
+            Source::Built { .. } | Source::Constant(_) => return Ok(None),
+            Source::Loaded { load, first } => {
+                let wanted = self
+                    .scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| {
+                        p.root == RootType::ResourceHeap || (tables && p.root == RootType::Table)
+                    });
+                if !wanted {
+                    return Ok(None);
+                }
+                let key = (self.cur, *load, *first);
+                if let Some(&v) = self.strides.get(&key) {
+                    return Ok(Some(v));
+                }
+                let index = self.heap_index(*load, *first, false)?;
+                let mut v = self.stride_at(index);
+                if tables && self.through_tables(src, false) {
+                    let (in_heap, _, _) = self.in_heap(index);
+                    let zero = self.s.m.i32(0);
+                    v = self.s.m.select(self.cur, in_heap, zero, v);
+                }
+                self.strides.insert(key, v);
+                return Ok(Some(v));
+            }
+            _ if !tables => return Ok(None),
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            Source::Select { scc, args } => self.select_index(*scc, args, false)?,
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                self.lane_heap_index(src, false)?
+            }
+        };
+        let mut v = self.stride_at(index);
+        if self.through_tables(src, false) {
+            let (in_heap, _, _) = self.in_heap(index);
+            let zero = self.s.m.i32(0);
+            v = self.s.m.select(self.cur, in_heap, zero, v);
+        }
         Ok(Some(v))
     }
 
@@ -15180,9 +15349,30 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    // omod, then clamp, before the one rounding to 16 bits (as
+                    // `valu16_op` does); op_sel[3] picks the destination half and
+                    // the other half is kept.
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let Fields::Valu(v) = &inst.fields else {
+                        unreachable!()
+                    };
+                    if v.omod != 0 {
+                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
+                        let k = self.s.m.f32(factor.to_bits());
+                        f = self.s.m.bin(c, Bin::Mul, f, k);
+                    }
+                    if v.clamp {
+                        f = self.unary(7, f);
+                    }
                     let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    if v.opsel >> 3 & 1 == 0 {
+                        // The low half: the shared write below, keeping the
+                        // emitted bytes (and so drivers' caches) as before.
+                        self.low_half(inst, reg, lo)
+                    } else {
+                        // A pixel interpolates in every lane; guards only hide inactive ones.
+                        return self.write_half(inst, lo, None);
+                    }
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -16602,15 +16792,45 @@ impl<'a> Lower<'a> {
             // In Descriptor: TypedBuffer"). Through such a view the atomic
             // is a typed one at the element, the byte over 4; through any
             // other it stays raw.
-            let typed_view = match (heap_stride, self.integer_view(src)?) {
-                (Some(stride), Some((int, signed))) => {
+            //
+            // With [`table_atomics`] (an Intel card under Windows) so is a
+            // view bound through a descriptor table (the exposure histograms'
+            // `214cae4f6e1ef745`: Intel's Xe2 driver drops the bins from 64 on
+            // through the raw access), by the word of the host's table at the
+            // slot the handle is made from, the host keeping `SLOT_SHIFTS` 0
+            // for such a view.
+            let typed_view = if !table_atomics() {
+                match (heap_stride, self.integer_view(src)?) {
+                    (Some(stride), Some((int, signed))) => {
+                        let four = self.s.m.i32(4);
+                        let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
+                        let typed = self.s.m.bin(c, Bin::And, int, by_four);
+                        let two = self.s.m.i32(2);
+                        Some((typed, signed, self.s.m.bin(c, Bin::LShr, off, two)))
+                    }
+                    _ => None,
+                }
+            } else {
+              match self.slot_word(src, true)? {
+                Some(word) => {
+                    let c = self.cur;
+                    let zero = self.s.m.i32(0);
                     let four = self.s.m.i32(4);
+                    let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                    let stride = self.s.m.bin(c, Bin::And, word, bits);
                     let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
+                    let int_bit = self.s.m.i32(super::shader::VIEW_INTEGER);
+                    let int_masked = self.s.m.bin(c, Bin::And, word, int_bit);
+                    let int = self.s.m.cmp(c, pred::NE, int_masked, zero);
+                    let signed_bit = self.s.m.i32(super::shader::VIEW_SIGNED);
+                    let signed_masked = self.s.m.bin(c, Bin::And, word, signed_bit);
+                    let signed = self.s.m.cmp(c, pred::NE, signed_masked, zero);
                     let typed = self.s.m.bin(c, Bin::And, int, by_four);
                     let two = self.s.m.i32(2);
                     Some((typed, signed, self.s.m.bin(c, Bin::LShr, off, two)))
                 }
-                _ => None,
+                None => None,
+              }
             };
             let at = self.begin_guarded(guard);
             let r = match typed_view {
@@ -19745,6 +19965,143 @@ mod int_image_load_tests {
         assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
+    /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the
+    /// perspective center: i and j in v0 and v1) into a half of v3, whose old value is
+    /// v1, and writes v3 to its target. `opsel`, `clamp` and `omod` are the
+    /// `v_interp_p2_f16`'s VOP3 fields.
+    fn emit_interp_f16_ps(opsel: u8, clamp: bool, omod: u8) -> Vec<u8> {
+        // v_mov_b32 v3, v1
+        // v_interp_p1ll_f16 v2, v0, attr0.x
+        // v_interp_p2_f16 v3, v1, attr0.x, v2 (op_sel, clamp, omod)
+        // exp mrt0 v3, v3, v3, v3 done vm
+        let mut words = vec![vop1(0x001, 3, 256 + 1)];
+        words.extend_from_slice(&vop3(0x342, 2, 0, 256, 0));
+        let mut p2 = vop3(0x35a, 3, 0, 256 + 1, 256 + 2);
+        p2[0] |= u32::from(clamp) << 15 | u32::from(opsel & 0xF) << 11;
+        p2[1] |= u32::from(omod & 3) << 27;
+        words.extend_from_slice(&p2);
+        words.extend_from_slice(&[0xF800_180F, 0x0303_0303, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![crate::native::PsInput {
+                    usage: crate::native::Usage::Generic,
+                    row: 0,
+                    mask: 1,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                // PERSP_CENTER_ENA: i and j in v0 and v1.
+                input_addr: 1 << 1,
+                rsrc2: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let element = |name: &str, kind, interp, usage| super::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        };
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: vec![element("TEXCOORD", 0, 2, 1)],
+            outputs: vec![element("SV_Target", 16, 0, 15)],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    /// The integer constants of the emitted module (CONSTANTS_BLOCK `CST_CODE_INTEGER`
+    /// records, signed VBR), as their low 32 bits.
+    fn dxil_int_constants(dxil: &[u8]) -> Vec<u32> {
+        let mut ks = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(11) && code == 4 && !ops.is_empty() {
+                let v = ops[0] >> 1;
+                ks.push(if ops[0] & 1 != 0 { v.wrapping_neg() } else { v } as u32);
+            }
+        });
+        ks
+    }
+
+    /// The binary operations of the emitted function with LLVM opcode `op` (7 `shl`).
+    fn dxil_binops(dxil: &[u8], op: u64) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, ops| n += usize::from(blk == Some(12) && code == 2 && ops.get(2) == Some(&op)));
+        n
+    }
+
+    /// The calls of the emitted function (FUNCTION_BLOCK `INST_CALL` records).
+    fn dxil_calls(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 34));
+        n
+    }
+
+    #[test]
+    fn interp_p2_f16_op_sel_writes_the_high_half_and_keeps_the_low() {
+        // op_sel[3] of `v_interp_p2_f16` puts the f16 result in the destination's high
+        // half and keeps its low half, as every other 16-bit VOP3 result does
+        // (`write_half`). It used to be ignored: the result always went to the low half
+        // and the high half was kept, so both forms translated alike.
+        let (low, high) = (emit_interp_f16_ps(0, false, 0), emit_interp_f16_ps(8, false, 0));
+        assert_ne!(low, high, "op_sel[3] changes nothing");
+        let (kl, kh) = (dxil_int_constants(&low), dxil_int_constants(&high));
+        // The low half written: the old value's high half kept (`& 0xFFFF0000`).
+        assert!(kl.contains(&0xFFFF_0000), "low: {kl:x?}");
+        // The high half written: the old value's low half kept (`& 0xFFFF`), the result
+        // moved up 16 bits, and no mask that keeps the old high half.
+        assert!(!kh.contains(&0xFFFF_0000), "high: {kh:x?}");
+        assert!(kh.contains(&0xFFFF) && kh.contains(&16), "high: {kh:x?}");
+        let shl = |d: &[u8]| dxil_binops(d, 7);
+        assert_eq!(shl(&high), shl(&low) + 1, "`shl`s: high {}, low {}", shl(&high), shl(&low));
+    }
+
+    #[test]
+    fn interp_p2_f16_clamp_and_omod_apply_before_the_rounding() {
+        // clamp saturates the f32 sum before it is rounded to 16 bits (one
+        // `dx.op.unary.f32` saturate call); omod scales it first (one `fmul` more).
+        let plain = emit_interp_f16_ps(0, false, 0);
+        let clamped = emit_interp_f16_ps(0, true, 0);
+        assert!(!dxil_names(&plain).iter().any(|n| n == "dx.op.unary.f32"));
+        assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
+        assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
+        // FMul is LLVM binop 2 on floats (the same code as `mul`).
+        let doubled = emit_interp_f16_ps(0, false, 1);
+        assert_eq!(dxil_binops(&doubled, 2), dxil_binops(&plain, 2) + 1);
+        // Clamp and the high half together.
+        let both = emit_interp_f16_ps(8, true, 0);
+        assert_eq!(dxil_calls(&both), dxil_calls(&plain) + 1);
+        assert!(!dxil_int_constants(&both).contains(&0xFFFF_0000));
+    }
+
     #[test]
     fn int_image_load_emits_texture_load_i32() {
         // v_cvt_f32_u32 v0, v5
@@ -19877,5 +20234,123 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod intel_form_tests {
+    use super::{
+        INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS,
+        committed_guard, intel_form_for, lds_wave_fence_on, table_atomics,
+    };
+
+    /// An Intel form is on by default on an Intel card under Windows only, and its variable
+    /// decides on any host.
+    #[test]
+    fn an_intel_form_follows_the_host_unless_asked() {
+        assert!(intel_form_for(None, true, false));
+        assert!(!intel_form_for(None, true, true), "not under Wine");
+        assert!(!intel_form_for(None, false, false), "not on another vendor's card");
+        assert!(!intel_form_for(None, false, true));
+        for (intel, wine) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(intel_form_for(Some(true), intel, wine));
+            assert!(!intel_form_for(Some(false), intel, wine));
+        }
+    }
+
+    #[test]
+    fn intel_form_bits_switch_each_feature_independently() {
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!committed_guard());
+        assert!(!table_atomics());
+        assert!(!lds_wave_fence_on());
+        TEST_INTEL_FORMS.set(Some(INTEL_COMMITTED_GUARD));
+        assert!(committed_guard());
+        assert!(!table_atomics());
+        assert!(!lds_wave_fence_on());
+        TEST_INTEL_FORMS.set(Some(INTEL_TABLE_ATOMICS));
+        assert!(!committed_guard());
+        assert!(table_atomics());
+        assert!(!lds_wave_fence_on());
+        TEST_INTEL_FORMS.set(Some(INTEL_LDS_WAVE_FENCE));
+        assert!(!committed_guard());
+        assert!(!table_atomics());
+        assert!(lds_wave_fence_on());
+        TEST_INTEL_FORMS.set(was);
+    }
+}
+
+#[cfg(test)]
+mod lds_fence_tests {
+    use super::{INTEL_LDS_WAVE_FENCE, Parts, TEST_HOST_WAVE32, TEST_INTEL_FORMS, lower};
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// A native 32-lane program in a 4x8 group (one console wave, as
+    /// `CS_GenerateShadowMasks_Checkerboard_NoHair`) that writes LDS and reads it back with no
+    /// `s_barrier`: with the LDS wave fence on, each access gets a shared-memory fence
+    /// (`dx.op.barrier` mode 8), so Intel IGC keeps the read after other lanes' writes; off
+    /// or suppressed by `Rule::NoLdsFence`, none.
+    #[test]
+    fn an_unsplit_wave_fences_its_lds_accesses() {
+        let words = [
+            0x7E02_0280,             // v_mov_b32 v1, 0
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+            1 << 8 | 1,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32 v2, v1
+            2 << 24 | 1,
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15 | 2 << 1,
+                threads: [4, 8, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let run = |on: bool, suppressed: bool| {
+            let wave = TEST_HOST_WAVE32.replace(Some(true));
+            let fence = TEST_INTEL_FORMS.replace(Some(if on { INTEL_LDS_WAVE_FENCE } else { 0 }));
+            let no_fence = super::super::by_hash::TEST_NO_LDS_FENCE.replace(suppressed);
+            let lowered = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            });
+            super::super::by_hash::TEST_NO_LDS_FENCE.set(no_fence);
+            TEST_INTEL_FORMS.set(fence);
+            TEST_HOST_WAVE32.set(wave);
+            lowered.expect("a 32-lane LDS program lowers")
+        };
+        let fenced = run(true, false);
+        assert_eq!(fenced.lds_fences, 2, "the write and the read each take a fence");
+        assert_eq!(fenced.cs_group_size, 32, "4x8 threadgroup reports 32 threads");
+        assert_eq!(run(false, false).lds_fences, 0, "no fence with the switch off");
+        assert_eq!(run(true, true).lds_fences, 0, "no fence when Rule::NoLdsFence suppresses it");
     }
 }

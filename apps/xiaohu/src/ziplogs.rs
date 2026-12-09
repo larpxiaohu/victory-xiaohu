@@ -667,6 +667,109 @@ fn add_text_file(
     }
 }
 
+/// The controls file Xiaohu reads, the first of its places that is a file,
+/// in the order `gameinput::mouse` tries them: `XIAOHU_CONTROLS_INI` /
+/// `VICTORY_MNK_BINDINGS` (`explicit`, trimmed), `<home>\controls.ini`
+/// (`home_dir`, where F1 -> Controls saves), `<root>\controls.ini`,
+/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, the working
+/// folder's (`cwd`), then the folder of the title's `settings.ini`
+/// (`settings_dir`: `<data>\7952987A` of the data folder Xiaohu uses).
+fn controls_file(
+    explicit: Option<&str>,
+    home_dir: Option<&Path>,
+    root: &Path,
+    bin_dir: &Path,
+    cwd: Option<&Path>,
+    settings_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let explicit = explicit
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    explicit
+        .into_iter()
+        .chain(home_dir.map(|d| d.join("controls.ini")))
+        .chain([
+            root.join("controls.ini"),
+            root.join("data").join("7952987A").join("controls.ini"),
+            bin_dir.join("controls.ini"),
+        ])
+        .chain(cwd.map(|d| d.join("controls.ini")))
+        .chain(settings_dir.map(|d| d.join("controls.ini")))
+        .find(|p| p.is_file())
+}
+
+/// The data folders to take each title's `crashes.log` and `settings.ini`
+/// from: the one Xiaohu uses (`configured`: `XIAOHU_DATA_DIR` /
+/// `VICTORY_DATA_DIR`, else the user's data folder), and without the
+/// override (`env_set`) the portable `data` folder beside Xiaohu as well.
+fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<PathBuf> {
+    let beside = root.join("data");
+    match configured {
+        Some(dir) if env_set || dir == beside => vec![dir],
+        Some(dir) => vec![dir, beside],
+        None => vec![beside],
+    }
+}
+
+/// Whether a file in a logs folder goes into the zip: the logs, and the
+/// text files diagnostics leave there (`*.txt`).
+fn is_log_text(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"))
+}
+
+/// The text files the layer keeps beside its compiled pipelines, which a
+/// report on pipelines compiled again or drawn wrong needs and which are in
+/// no logs folder: the static samplers' order (Wine) and the pipelines
+/// lists.
+const PIPELINE_NOTES: [&str; 3] = [
+    "static-samplers.txt",
+    "quad-pipelines.txt",
+    "drawn-pipelines.txt",
+];
+/// The largest of them taken: they are lists of names, a few hundred KB.
+const PIPELINE_NOTE_MAX: u64 = 8 << 20;
+
+/// The pipelines folders to look in, the one in use first:
+/// `XIAOHU_PIPELINE_CACHE_DIR` (`explicit`), `pipelines` under the cache
+/// xiaohu uses (`cache`), and under the `cache` folder beside xiaohu, which the
+/// launchers name.
+fn pipeline_dirs(explicit: Option<&str>, cache: Option<&Path>, root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let explicit = explicit
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    for dir in explicit
+        .into_iter()
+        .chain(cache.map(|c| c.join("pipelines")))
+        .chain([root.join("cache").join("pipelines")])
+    {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Adds each of [`PIPELINE_NOTES`] from the first of `dirs` that has it,
+/// as `cache/pipelines/<name>`.
+fn add_pipeline_notes(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    seen: &mut HashSet<String>,
+    dirs: &[PathBuf],
+) {
+    for name in PIPELINE_NOTES {
+        let found = dirs.iter().map(|dir| dir.join(name)).find(|p| p.is_file());
+        if let Some(path) = found
+            && fs::metadata(&path).is_ok_and(|m| m.len() <= PIPELINE_NOTE_MAX)
+        {
+            add_text_file(entries, seen, format!("cache/pipelines/{name}"), &path);
+        }
+    }
+}
+
 fn add_logs(
     entries: &mut Vec<(String, Vec<u8>)>,
     seen: &mut HashSet<String>,
@@ -691,8 +794,7 @@ fn add_logs(
             for ent in rd.flatten() {
                 let p = ent.path();
                 if p.is_file()
-                    && p.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+                    && is_log_text(&p)
                     && let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned())
                 {
                     add_text_file(entries, seen, format!("{prefix}/{name}"), &p);
@@ -711,7 +813,7 @@ pub fn run() -> Result<()> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    // 1. Xiaohu v3 logs (%LOCALAPPDATA%\victory\logs\*.log) plus portable logs\*.log and bin\logs\*.log
+    // 1. Xiaohu v3 logs (%LOCALAPPDATA%\victory\logs\*.log,*.txt) plus portable logs\ and bin\logs\
     add_logs(
         &mut entries,
         &mut seen,
@@ -723,11 +825,11 @@ pub fn run() -> Result<()> {
         add_text_file(&mut entries, &mut seen, zip_name, path);
     };
 
-    // 2. victory-settings.txt (active settings file) + options.ini & controls.ini
+    // 2. victory-settings.txt (active settings file) + options.ini, BUILD.txt & controls.ini
     if let Some(settings_path) = xiaohu_core::config::find_settings_file() {
         add_file(xiaohu_core::config::SETTINGS_FILE_NAME.to_owned(), &settings_path);
     }
-    for name in ["options.ini", "controls.ini"] {
+    for name in ["options.ini", "BUILD.txt"] {
         for base in [bin_dir, root] {
             let p = base.join(name);
             if p.is_file() {
@@ -736,16 +838,33 @@ pub fn run() -> Result<()> {
             }
         }
     }
+    // The data folder Xiaohu uses, and whether `XIAOHU_DATA_DIR` /
+    // `VICTORY_DATA_DIR` names it, read as Config::load reads the variable
+    // (spaces and quotes trimmed, empty = unset).
+    let configured = cfg.as_ref().map(|c| c.data_dir.clone());
+    let env_set = xiaohu_core::config::env_path("XIAOHU_DATA_DIR").is_some()
+        || xiaohu_core::config::env_path("VICTORY_DATA_DIR").is_some();
+    let explicit = std::env::var("XIAOHU_CONTROLS_INI")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("VICTORY_MNK_BINDINGS").ok());
+    let home_dir = xiaohu_core::config::home_dir().ok();
+    let cwd = std::env::current_dir().ok();
+    let settings_dir = configured.as_ref().map(|d| d.join("7952987A"));
+    if let Some(controls) = controls_file(
+        explicit.as_deref(),
+        home_dir.as_deref(),
+        root,
+        bin_dir,
+        cwd.as_deref(),
+        settings_dir.as_deref(),
+    ) {
+        add_file("controls.ini".to_owned(), &controls);
+    }
 
     // 3. data\*\crashes.log & settings.ini (from Xiaohu/Victory data_dir, plus portable data\)
-    let mut data_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(ref c) = cfg {
-        data_dirs.push(c.data_dir.clone());
-    }
-    data_dirs.push(root.join("data"));
-
-    for data_dir in &data_dirs {
-        if let Ok(rd) = fs::read_dir(data_dir) {
+    for data_dir in data_dirs(configured, env_set, root) {
+        if let Ok(rd) = fs::read_dir(&data_dir) {
             for ent in rd.flatten() {
                 let sub = ent.path();
                 if sub.is_dir() {
@@ -760,6 +879,21 @@ pub fn run() -> Result<()> {
             }
         }
     }
+
+    // 4. the text files beside the compiled pipelines
+    let explicit = std::env::var("XIAOHU_PIPELINE_CACHE_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("VICTORY_PIPELINE_CACHE_DIR").ok());
+    add_pipeline_notes(
+        &mut entries,
+        &mut seen,
+        &pipeline_dirs(
+            explicit.as_deref(),
+            cfg.as_ref().map(|c| c.cache_dir.as_path()),
+            root,
+        ),
+    );
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1045,5 +1179,227 @@ mod tests {
                 ("bin/logs/play.log".into(), b"bin".to_vec()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod contents_tests {
+    use super::{PIPELINE_NOTES, add_logs, add_pipeline_notes, pipeline_dirs};
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xiaohu-zip-contents-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Diagnostics' text files in a logs folder go in beside the logs;
+    /// an earlier zip and other files there do not.
+    #[test]
+    fn text_files_in_the_logs_folder_are_taken_with_the_logs() {
+        let root = scratch("logs");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        for name in ["play.log", "stacks.TXT", "xiaohu-logs-1.zip", "frame.png"] {
+            std::fs::write(logs.join(name), name).unwrap();
+        }
+        let mut entries = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        add_logs(&mut entries, &mut seen, None, &root, &root.join("bin"));
+        std::fs::remove_dir_all(&root).unwrap();
+        let mut names: Vec<_> = entries.into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        assert_eq!(names, ["logs/play.log", "logs/stacks.TXT"]);
+    }
+
+    /// The folder in use comes first, and one named twice is looked in once.
+    #[test]
+    fn the_pipelines_folder_in_use_is_looked_in_first() {
+        let root = Path::new("root");
+        assert_eq!(
+            pipeline_dirs(Some(" elsewhere "), Some(Path::new("cache")), root),
+            [PathBuf::from("elsewhere"), Path::new("cache").join("pipelines"), root.join("cache").join("pipelines")]
+        );
+        assert_eq!(
+            pipeline_dirs(Some(""), Some(&root.join("cache")), root),
+            [root.join("cache").join("pipelines")]
+        );
+        assert_eq!(pipeline_dirs(None, None, root), [root.join("cache").join("pipelines")]);
+    }
+
+    /// `static-samplers.txt` and the pipelines lists are taken from the
+    /// first folder that has each, redacted like every text; the compiled
+    /// pipelines beside them are not.
+    #[test]
+    fn the_notes_beside_the_pipelines_are_taken_and_nothing_else_there() {
+        let root = scratch("notes");
+        let (first, second) = (root.join("first"), root.join("second"));
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(second.join("static-samplers.txt"), "second").unwrap();
+        std::fs::write(first.join("quad-pipelines.txt"), r"C:\Users\Example Name\x").unwrap();
+        std::fs::write(second.join("quad-pipelines.txt"), "not this one").unwrap();
+        std::fs::write(first.join("created-pipelines.bin"), [0u8; 8]).unwrap();
+        let mut entries = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        add_pipeline_notes(&mut entries, &mut seen, &[first, second, root.join("missing")]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            entries,
+            [
+                ("cache/pipelines/static-samplers.txt".to_owned(), b"second".to_vec()),
+                ("cache/pipelines/quad-pipelines.txt".to_owned(), br"C:\Users\<user>\x".to_vec()),
+            ]
+        );
+        assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::{add_text_file, controls_file, data_dirs};
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xiaohu-zip-place-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn controls_file_follows_game_search_order_including_settings_dir() {
+        let root = scratch("controls");
+        let home = root.join("home");
+        let bin = root.join("bin");
+        let title = root.join("data").join("7952987A");
+        let cwd = root.join("cwd");
+        let data = root.join("user-data").join("7952987A");
+        for dir in [&home, &bin, &title, &cwd, &data] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert_eq!(controls_file(None, None, &root, &bin, None, None), None);
+
+        // The folder of the title's settings.ini comes after all other places.
+        std::fs::write(data.join("controls.ini"), "e").unwrap();
+        assert_eq!(
+            controls_file(None, Some(&home), &root, &bin, Some(&cwd), Some(&data)),
+            Some(data.join("controls.ini"))
+        );
+
+        // Working folder wins over settings_dir.
+        std::fs::write(cwd.join("controls.ini"), "w").unwrap();
+        assert_eq!(
+            controls_file(None, Some(&home), &root, &bin, Some(&cwd), Some(&data)),
+            Some(cwd.join("controls.ini"))
+        );
+
+        // bin wins over cwd and settings_dir.
+        std::fs::write(bin.join("controls.ini"), "a").unwrap();
+        assert_eq!(
+            controls_file(None, Some(&home), &root, &bin, Some(&cwd), Some(&data)),
+            Some(bin.join("controls.ini"))
+        );
+
+        // <root>\data\7952987A wins over bin.
+        std::fs::write(title.join("controls.ini"), "b").unwrap();
+        assert_eq!(
+            controls_file(None, Some(&home), &root, &bin, Some(&cwd), Some(&data)),
+            Some(title.join("controls.ini"))
+        );
+
+        // <root> wins over <root>\data\7952987A.
+        std::fs::write(root.join("controls.ini"), "c").unwrap();
+        assert_eq!(
+            controls_file(None, Some(&home), &root, &bin, Some(&cwd), Some(&data)),
+            Some(root.join("controls.ini"))
+        );
+
+        // <home> (where F1 -> Controls saves) wins over <root>.
+        std::fs::write(home.join("controls.ini"), "h").unwrap();
+        assert_eq!(
+            controls_file(None, Some(&home), &root, &bin, Some(&cwd), Some(&data)),
+            Some(home.join("controls.ini"))
+        );
+
+        // Explicit env path (trimmed) wins over everything.
+        let elsewhere = root.join("mine.ini");
+        std::fs::write(&elsewhere, "d").unwrap();
+        let given = format!(" {} ", elsewhere.display());
+        assert_eq!(
+            controls_file(Some(&given), Some(&home), &root, &bin, Some(&cwd), Some(&data)),
+            Some(elsewhere.clone())
+        );
+
+        // A missing explicit path falls through to the standard search order.
+        let missing = root.join("missing.ini").display().to_string();
+        assert_eq!(
+            controls_file(Some(&missing), Some(&home), &root, &bin, Some(&cwd), Some(&data)),
+            Some(home.join("controls.ini"))
+        );
+
+        // Removing higher-priority files falls back cleanly to cwd, then settings_dir.
+        for p in [
+            home.join("controls.ini"),
+            root.join("controls.ini"),
+            title.join("controls.ini"),
+            bin.join("controls.ini"),
+        ] {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert_eq!(
+            controls_file(None, Some(&home), &root, &bin, None, Some(&data)),
+            Some(data.join("controls.ini"))
+        );
+        assert_eq!(
+            controls_file(None, Some(&home), &root, &bin, Some(&cwd), Some(&data)),
+            Some(cwd.join("controls.ini"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn data_dirs_skips_portable_folder_when_override_env_is_set() {
+        let root = Path::new("root");
+        let configured = PathBuf::from("user-data");
+        assert_eq!(
+            data_dirs(Some(configured.clone()), true, root),
+            vec![configured.clone()]
+        );
+        assert_eq!(
+            data_dirs(Some(configured.clone()), false, root),
+            vec![configured, root.join("data")]
+        );
+        assert_eq!(
+            data_dirs(Some(root.join("data")), false, root),
+            vec![root.join("data")]
+        );
+        assert_eq!(data_dirs(None, false, root), vec![root.join("data")]);
+    }
+
+    #[test]
+    fn controls_ini_from_settings_dir_is_redacted_like_other_text_entries() {
+        let root = scratch("controls-redact");
+        let data = root.join("user-data").join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("controls.ini");
+        std::fs::write(&file, "# saved at C:\\Users\\Tester Name\\AppData\\Local\\victory\nsensitivity=1.5\n").unwrap();
+
+        let found = controls_file(None, None, &root, &root.join("bin"), None, Some(&data)).unwrap();
+        assert_eq!(found, file);
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        add_text_file(&mut entries, &mut seen, "controls.ini".to_owned(), &found);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "controls.ini");
+        let text = String::from_utf8(entries[0].1.clone()).unwrap();
+        assert!(!text.contains("Tester Name"), "username leaked: {text}");
+        assert!(text.contains(r"C:\Users\<user>\AppData\Local\victory"));
+        assert!(text.contains("sensitivity=1.5"));
     }
 }

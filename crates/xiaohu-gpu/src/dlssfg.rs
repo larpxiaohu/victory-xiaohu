@@ -240,10 +240,7 @@ fn parse_headroom_mb(
                 && effective_dedicated.is_some_and(|mb| mb > 0 && mb <= VRAM_6GB_MAX_MB)
             {
                 DEFAULT_FG_VRAM_HEADROOM_6GB_FSR_MB
-            } else if vram_budget_mb
-                .or(dedicated_mb)
-                .is_some_and(|mb| mb > 0 && mb < VRAM_8GB_BELOW_MB)
-            {
+            } else if effective_dedicated.is_some_and(|mb| mb > 0 && mb < VRAM_8GB_BELOW_MB) {
                 DEFAULT_FG_VRAM_HEADROOM_8GB_MB
             } else {
                 DEFAULT_FG_VRAM_HEADROOM_MB
@@ -641,7 +638,13 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
+    if !crate::dlss::wanted() {
+        return xiaohu_core::i18n::text("status.fg_needs_upscaler").to_owned();
+    }
     if let Some(said) = crate::slfg::status() {
+        if !crate::dlss::on() {
+            return xiaohu_core::i18n::text("status.fg_needs_upscaler").to_owned();
+        }
         return said;
     }
     let (generator, most) = match offered() {
@@ -696,13 +699,67 @@ pub(crate) fn on_at_start() -> bool {
     asked() > 0 && crate::dlss::on() && (crate::slfg::ready() || offered().is_ok())
 }
 
+/// Whether frame generation is requested (`asked() > 0`) but standing down
+/// because no layer upscaler is active (`!crate::dlss::on()`).
+pub fn needs_upscaler() -> bool {
+    asked() > 0 && !crate::dlss::on()
+}
+
+/// Pure helper for [`wanted`]: frame generation requires an active layer
+/// upscaler (DLSS, FSR, or XeSS) because depth, motion vectors, jitter, and
+/// reset inputs come solely from the intercepted upscaler dispatch. When
+/// `upscaler_on` is `false`, returns `(generator, 0)` on every vendor so all
+/// frame-generation machinery (pacer thread, `hudless` capture, VRAM headroom
+/// reserve, Reflex FPS-cap scaling, and reduced `late_most`) stands down
+/// cleanly.
+fn resolve_wanted(
+    generator: Generator,
+    offered_most: Option<u32>,
+    asked_count: u32,
+    upscaler_on: bool,
+) -> (Generator, u32) {
+    if !upscaler_on {
+        return (generator, 0);
+    }
+    match offered_most {
+        Some(most) => (generator, asked_count.min(most)),
+        None => (generator, 0),
+    }
+}
+
+/// Pure helper for [`asked_count`]: returns `0` whenever no layer upscaler is
+/// active so Streamline and Reflex auto-on stand down cleanly alongside the
+/// native FG backends.
+fn effective_asked_count(asked_count: u32, upscaler_on: bool) -> u32 {
+    if upscaler_on { asked_count } else { 0 }
+}
+
+/// Logs one clear line per stand-down transition when frame generation is asked
+/// for while no layer upscaler is active; resets once the upscaler turns back
+/// on or frame generation is turned off.
+fn log_stood_down_if_needed(generator: Generator, asked_count: u32, upscaler_on: bool) {
+    static STOOD_DOWN_LOGGED: AtomicBool = AtomicBool::new(false);
+    if asked_count > 0 && !upscaler_on {
+        if !STOOD_DOWN_LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                generator = generator.name(),
+                asked_x = asked_count + 1,
+                "frame generation: standing down (frame generation needs an upscaler: enable DLSS, FSR, or XeSS)"
+            );
+        }
+    } else {
+        STOOD_DOWN_LOGGED.store(false, Relaxed);
+    }
+}
+
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
-    match offered_by(generator) {
-        Ok(most) if can(generator) => (generator, asked().min(most)),
-        _ => (generator, 0),
-    }
+    let offered_most = offered_by(generator).ok().filter(|_| can(generator));
+    let asked_count = asked();
+    let upscaler_on = crate::dlss::on();
+    log_stood_down_if_needed(generator, asked_count, upscaler_on);
+    resolve_wanted(generator, offered_most, asked_count, upscaler_on)
 }
 
 /// The frames generated to each of the title's as of its last present (0:
@@ -783,9 +840,14 @@ pub fn prepare() -> Vec<String> {
     }
     let ((generator, start), asked) = (wanted(), asked());
     let name = generator.name();
+    let stood_down = asked > 0 && !crate::dlss::on();
     lines.push(format!(
         "frame generation {}; changed in the layer's menu, made at the first present it is on for",
         match start {
+            0 if stood_down => format!(
+                "off at the start (asked {}x, but frame generation needs an upscaler)",
+                asked + 1
+            ),
             0 => "off at the start".to_owned(),
             n if n < asked => format!("by {name} at the start, {n} generated to each frame ({}x; asked {}x)", n + 1, asked + 1),
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
@@ -1294,7 +1356,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    if generated_each() == 0 && !(crate::slfg::live() && asked_count() != 0) {
         return;
     }
     let _zone = xiaohu_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1793,8 +1855,10 @@ struct Presenting {
     /// when `even_pace_enabled()` routes `Present()` through [`pacer`]).
     pictures_pool: Vec<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
-    /// What a feature that could not be made was asked for: not asked again.
-    refused: Option<Made>,
+    /// What a feature that could not be made was asked for, and when it failed;
+    /// retried after [`REFUSED_RETRY_AFTER`] (permanent hardware/driver refusals
+    /// call [`give_up`] directly in `make_feature`).
+    refused: Option<(Made, Instant)>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's frames, with their times.
@@ -1880,7 +1944,7 @@ fn present_swap_chain(swap_chain: &IDXGISwapChain3, interpolated: bool) {
     crate::antilag2::set_frame_gen_frame_type(interpolated);
     // SAFETY: our swap chain, serialized by `SWAP_PRESENT`, whose current
     // buffer a list on the queue writes.
-    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    crate::host::present_swap_chain(swap_chain);
     PRESENTED.fetch_add(1, Relaxed);
 }
 
@@ -2746,6 +2810,14 @@ fn switch_off(presenting: &mut Option<Presenting>, host: &Host) -> (Option<IDXGI
     (late, taken)
 }
 
+/// Cooldown before retrying a transient `make_feature` failure (permanent
+/// hardware/driver refusals call [`give_up`] immediately).
+const REFUSED_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+fn refused_cooldown_active(refused: Option<(Made, Instant)>, wanted: Made, now: Instant) -> bool {
+    refused.is_some_and(|(made, at)| made == wanted && now.saturating_duration_since(at) < REFUSED_RETRY_AFTER)
+}
+
 /// Takes up `wanted` (`wanted > 0`), the generator and count asked for, at this
 /// present of the title's where they are not the ones in use; returns the count
 /// in use after.
@@ -2766,6 +2838,7 @@ fn switch_on(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
+            p.refused = None;
             p.vram_paused = false;
             p.vram_low_streak = 0;
         }
@@ -2988,7 +3061,7 @@ pub(crate) fn present(
             }
         },
     };
-    if p.refused == Some(wanted) {
+    if refused_cooldown_active(p.refused, wanted, Instant::now()) {
         return step_aside(presenting, host, swap_chain, failed);
     }
     // Opt-in / <8.5 GiB FG VRAM headroom guard (`VICTORY_FG_VRAM_HEADROOM_MB` > 0):
@@ -2999,16 +3072,19 @@ pub(crate) fn present(
         let needs_feature = p.feature.as_ref().is_none_or(|f| f.made_for != wanted);
         let over_key: Vec<_> = over.iter().map(|plane| describe(&plane.0.texture).1).collect();
         let needs_pictures = !p.has_free_pictures(picture, each as usize, &over_key);
-        let sample_now = needs_feature || needs_pictures || p.vram_paused || p.vram_sample_tick == 0;
+        let needs_alloc = needs_feature || needs_pictures;
+        let sample_now = needs_alloc || p.vram_paused || p.vram_sample_tick == 0;
         p.vram_sample_tick = (p.vram_sample_tick + 1) % VRAM_SAMPLE_INTERVAL;
         if sample_now && let Some([budget, usage, _, _]) = host.video_memory() {
-            let blocked = if needs_feature || needs_pictures {
+            let blocked = if needs_alloc {
                 !vram_allows_fg_alloc(budget, usage, headroom_bytes)
             } else {
                 vram_steady_guard_step(p.vram_paused, &mut p.vram_low_streak, budget, usage, headroom_bytes)
             };
             if blocked {
-                p.vram_paused = true;
+                if !needs_alloc {
+                    p.vram_paused = true;
+                }
                 let msg = format!(
                     "frame generation VRAM headroom guard: free {} MiB < {} MiB headroom (usage {} / budget {} MiB); \
                      stepping aside to prevent OOM",
@@ -3037,11 +3113,14 @@ pub(crate) fn present(
         }
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over, even_pace) else {
-        give_up(
-            generator,
-            format_args!("no textures for the generated frames"),
-            || None,
-        );
+        p.failures += 1;
+        if gives_up(p.failures) {
+            give_up(
+                generator,
+                format_args!("{}", failures_in_a_row("no textures for the generated frames")),
+                || None,
+            );
+        }
         return step_aside(presenting, host, swap_chain, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
@@ -3198,11 +3277,12 @@ pub(crate) fn present(
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
         Some(Some(new)) => {
+            p.refused = None;
             if let Some(old) = p.feature.replace(new) {
                 p.retire(Box::new(old));
             }
         }
-        Some(None) => p.refused = Some(wanted),
+        Some(None) => p.refused = Some((wanted, Instant::now())),
         None => {}
     }
     if !ran {
@@ -3388,6 +3468,7 @@ pub(crate) fn before_resize() {
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
+    p.refused = None;
     p.wait();
     drop(presenting);
     drop(_swap);
@@ -3894,6 +3975,9 @@ mod tests {
         assert_eq!(parse_headroom_mb(None, Some(11_200), Some(12_288), Generator::Dlss), 0);
         assert_eq!(parse_headroom_mb(None, Some(11_200), Some(12_288), Generator::Fsr), 0);
         assert_eq!(parse_headroom_mb(None, Some(8_704), Some(10_240), Generator::Dlss), 0);
+        // 10 GB / 12 GB GPUs stay at 0 even when live DXGI budget temporarily dips below 8.5 GiB.
+        assert_eq!(parse_headroom_mb(None, Some(8_200), Some(10_240), Generator::Dlss), 0);
+        assert_eq!(parse_headroom_mb(None, Some(8_400), Some(12_288), Generator::Fsr), 0);
         // 8 GB GPUs stay at 384 MiB for both DLSS-G and FSR 3 FG (even if budget dips temporarily).
         assert_eq!(parse_headroom_mb(None, Some(7_500), Some(8_192), Generator::Dlss), 384);
         assert_eq!(parse_headroom_mb(None, Some(7_500), Some(8_192), Generator::Fsr), 384);
@@ -4203,10 +4287,14 @@ mod tests {
 }
 
 /// The frames asked to be generated to each of the title's (0 off, up to
-/// five), for Streamline's frame generation (`crate::slfg`), which says
-/// itself what the card gives.
+/// five), for Streamline's frame generation (`crate::slfg`) and Reflex
+/// auto-enable (`crate::reflex`). Returns `0` when no layer upscaler is active
+/// so Streamline and Reflex stand down cleanly alongside native FG.
 pub(crate) fn asked_count() -> u32 {
-    asked()
+    let asked_count = asked();
+    let upscaler_on = crate::dlss::on();
+    log_stood_down_if_needed(chosen(), asked_count, upscaler_on);
+    effective_asked_count(asked_count, upscaler_on)
 }
 
 /// A frame's inputs for Streamline's frame generation: the copies of its
@@ -4660,5 +4748,58 @@ mod card_time_tests {
         assert!(!can_copy_whole((1920, 1080, rgba.0), [2560, 1440], rgba, false, false));
         assert!(!can_copy_whole((1920, 1080, rgba.0), [1920, 1080], rgba, true, false));
         assert!(!can_copy_whole((1920, 1080, rgba.0), [1920, 1080], rgba, false, true));
+    }
+
+    #[test]
+    fn frame_generation_stands_down_without_upscaler_for_all_generators() {
+        use super::{effective_asked_count, resolve_wanted};
+        // Every generator stands down to 0 when no layer upscaler is active.
+        for generator in Generator::ALL {
+            assert_eq!(resolve_wanted(generator, Some(1), 1, false), (generator, 0));
+            assert_eq!(resolve_wanted(generator, Some(5), 3, false), (generator, 0));
+            assert_eq!(resolve_wanted(generator, None, 1, false), (generator, 0));
+        }
+        // With an upscaler active, requested counts clamp to offered max.
+        assert_eq!(resolve_wanted(Generator::Dlss, Some(3), 2, true), (Generator::Dlss, 2));
+        assert_eq!(resolve_wanted(Generator::Dlss, Some(1), 3, true), (Generator::Dlss, 1));
+        assert_eq!(resolve_wanted(Generator::Fsr, Some(1), 1, true), (Generator::Fsr, 1));
+        assert_eq!(resolve_wanted(Generator::Fsr, Some(1), 3, true), (Generator::Fsr, 1));
+        assert_eq!(resolve_wanted(Generator::Mvfg, Some(5), 3, true), (Generator::Mvfg, 3));
+        // No generator offered -> 0 even when upscaler is active.
+        assert_eq!(resolve_wanted(Generator::Fsr, None, 1, true), (Generator::Fsr, 0));
+        // Streamline / Reflex effective asked_count also stands down without upscaler.
+        assert_eq!(effective_asked_count(0, false), 0);
+        assert_eq!(effective_asked_count(1, false), 0);
+        assert_eq!(effective_asked_count(3, false), 0);
+        assert_eq!(effective_asked_count(0, true), 0);
+        assert_eq!(effective_asked_count(1, true), 1);
+        assert_eq!(effective_asked_count(3, true), 3);
+    }
+
+    #[test]
+    fn refused_cooldown_expires_and_does_not_block_other_configs() {
+        use super::{Made, REFUSED_RETRY_AFTER, refused_cooldown_active};
+        use std::time::{Duration, Instant};
+
+        let a = Made {
+            generator: Generator::Dlss,
+            picture: (1920, 1080, 28),
+            render: [1280, 720],
+            flags: 0,
+        };
+        let b = Made {
+            picture: (2560, 1440, 28),
+            ..a
+        };
+        let t0 = Instant::now();
+        assert!(!refused_cooldown_active(None, a, t0));
+        assert!(refused_cooldown_active(Some((a, t0)), a, t0));
+        assert!(refused_cooldown_active(
+            Some((a, t0)),
+            a,
+            t0 + REFUSED_RETRY_AFTER - Duration::from_millis(1)
+        ));
+        assert!(!refused_cooldown_active(Some((a, t0)), a, t0 + REFUSED_RETRY_AFTER));
+        assert!(!refused_cooldown_active(Some((a, t0)), b, t0));
     }
 }

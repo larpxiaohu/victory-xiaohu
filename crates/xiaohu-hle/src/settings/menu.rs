@@ -158,6 +158,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("fps_pill"),
     Page0Item::Extra("perf_panel"),
     Page0Item::Opt("first_person"),
+    Page0Item::Opt("weather"),
     Page0Item::Opt("language"),
     Page0Item::Section("menu.section.controls"),
     Page0Item::Extra("mnk_mode"),
@@ -1198,18 +1199,9 @@ fn reset_all_settings(s: &mut State) {
             change_extra(s, i, def_idx);
         }
     }
-    #[cfg(test)]
-    {
-        if let Some(path) = file::victory_txt::path() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    #[cfg(not(test))]
-    if let Ok(path) = std::env::var("VICTORY_MENU_FILE")
-        && !path.trim().is_empty()
-    {
-        let _ = std::fs::remove_file(path.trim());
-    }
+    let managed = super::schema::managed_keys();
+    let managed_refs: Vec<&str> = managed.iter().map(String::as_str).collect();
+    let _ = file::victory_txt::remove_keys(&managed_refs);
     s.menu.note = Some("Reset to defaults (live changes applied; restart for resolution/console).".to_owned());
 }
 
@@ -1545,6 +1537,27 @@ fn toggle_performance_preset(s: &mut State) {
     }
 }
 
+/// Returns an immediate F1 menu hint when the player's change leaves frame
+/// generation requested while the layer's upscaler is off (all vendors).
+fn fg_needs_upscaler_note(
+    key: &str,
+    pick_text: Option<&str>,
+    upscaler_is_off: bool,
+    fg_is_on: bool,
+) -> Option<&'static str> {
+    if key == "upscaler" && pick_text == Some("off") && fg_is_on {
+        return Some(
+            "Frame generation needs an upscaler (standing down while Upscaler is Off).",
+        );
+    }
+    if key == "frame_generation" && pick_text.is_some_and(|t| t != "off") && upscaler_is_off {
+        return Some(
+            "Frame generation needs an upscaler (enable DLSS, FSR, or XeSS for it to run).",
+        );
+    }
+    None
+}
+
 fn change_opt(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     opt.env = None;
@@ -1581,6 +1594,19 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         && s.opts[u_idx].wanted.is_some_and(|i| s.opts[u_idx].def.choices[i].text == "off")
     {
         change_opt(s, u_idx, None);
+    }
+    let upscaler_is_off = s
+        .opts
+        .iter()
+        .find(|x| x.def.key == "upscaler")
+        .is_some_and(|x| x.wanted.is_some_and(|i| x.def.choices[i].text == "off"));
+    let fg_is_on = s
+        .opts
+        .iter()
+        .find(|x| x.def.key == "frame_generation")
+        .is_some_and(|x| x.wanted.is_some_and(|i| x.def.choices[i].text != "off"));
+    if let Some(note) = fg_needs_upscaler_note(def.key, pick_text, upscaler_is_off, fg_is_on) {
+        s.menu.note = Some(note.to_owned());
     }
 
     let opt = &mut s.opts[o];
@@ -1648,7 +1674,13 @@ fn change_extra(s: &mut State, idx: usize, to: usize) {
     );
     s.file.set_in_section(def.key, ini_val, "xiaohu");
     let _ = save(&s.path, &s.file.text());
-    match file::victory_txt::update(def.victory_var, victory_val) {
+    let mut aliases: Vec<&str> = Vec::new();
+    if let Some(xvar) = def.xiaohu_var
+        && !xvar.eq_ignore_ascii_case(def.victory_var)
+    {
+        aliases.push(xvar);
+    }
+    match file::victory_txt::update_many_clearing_aliases(&[(def.victory_var, victory_val)], &aliases) {
         Ok(p) => {
             println!(
                 "settings       menu: {}={} -> {} (synced {})",
@@ -1891,6 +1923,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
         "antilag2" => MenuIcon::Wave,
         "frame_rate" => MenuIcon::Gauge,
         "first_person" => MenuIcon::Eye,
+        "weather" => MenuIcon::Sun,
         "language" => MenuIcon::Globe,
         "nvapi_cvv" => MenuIcon::Bolt,
         "vsync" => MenuIcon::Monitor,
@@ -2698,13 +2731,23 @@ fn build_menu_view(s: &State) -> MenuView {
                         true,
                     )
                 } else {
-                    let status = super::ours_status(opt.def.target);
+                    let fg_needs_upscaler = opt.def.key == "frame_generation"
+                        && opt.wanted.is_some_and(|i| opt.def.choices[i].text != "off")
+                        && (xiaohu_gpu::dlssfg::needs_upscaler()
+                            || s.opts.iter().find(|x| x.def.key == "upscaler").is_some_and(|x| {
+                                x.wanted.is_some_and(|i| x.def.choices[i].text == "off")
+                            }));
+                    let status = if fg_needs_upscaler {
+                        xiaohu_core::i18n::text("status.fg_needs_upscaler").to_owned()
+                    } else {
+                        super::ours_status(opt.def.target)
+                    };
                     let suffix = if !status.is_empty() {
                         status
                     } else {
                         file::when_localized(when)
                     };
-                    (format!("{} {}", setting_about(opt.def), suffix), false)
+                    (format!("{} {}", setting_about(opt.def), suffix), fg_needs_upscaler)
                 }
             }
             Some(Entry::Extra(ex_i)) => {
@@ -4275,5 +4318,21 @@ mod swallow_tests {
         );
         let cmd = restart_powershell_command("scripts\\play-foxhound.ps1", "-SeriesS", false);
         assert!(cmd.contains("$env:XIAOHU_LAUNCHED_BY='xiaohu-launcher'"));
+    }
+
+    #[test]
+    fn fg_needs_upscaler_note_fires_when_fg_is_on_and_upscaler_is_off() {
+        let note_up = fg_needs_upscaler_note("upscaler", Some("off"), true, true);
+        assert!(note_up.is_some_and(|s| s.to_ascii_lowercase().contains("frame generation needs an upscaler")));
+
+        let note_fg = fg_needs_upscaler_note("frame_generation", Some("2x"), true, true);
+        assert!(note_fg.is_some_and(|s| s.to_ascii_lowercase().contains("frame generation needs an upscaler")));
+
+        // No hint when FG is off or upscaler is active.
+        assert_eq!(fg_needs_upscaler_note("upscaler", Some("off"), true, false), None);
+        assert_eq!(fg_needs_upscaler_note("upscaler", Some("dlss"), false, true), None);
+        assert_eq!(fg_needs_upscaler_note("frame_generation", Some("off"), true, false), None);
+        assert_eq!(fg_needs_upscaler_note("frame_generation", Some("2x"), false, true), None);
+        assert_eq!(fg_needs_upscaler_note("resolution", Some("1920x1080"), true, true), None);
     }
 }

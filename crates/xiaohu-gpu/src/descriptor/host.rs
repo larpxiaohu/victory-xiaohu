@@ -103,14 +103,12 @@ pub(crate) struct HostHeap {
     /// whole ring under the lock every taker needs. (A free run that lies
     /// across the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
-    /// View heaps: the bytes per element of the buffer view at each title
-    /// slot, for shaders that pick a buffer by an index they compute
+    /// View heaps: the bytes per element of the buffer view at each host
+    /// slot (plus `VIEW_INTEGER`/`VIEW_SIGNED` bits), for shaders that pick a
+    /// buffer by index or issue buffer atomics through typed integer views
     /// (`xiaohu_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
-    /// Shadow copy of `strides` in normal RAM so no-op writes skip touching
-    /// write-combined GPU memory (avoiding PCIe WC buffer flushes on subsequent locks).
-    strides_held: Box<[std::sync::atomic::AtomicU32]>,
+    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping ([`Strides`]).
+    strides: Option<(ID3D12Resource, u64, std::sync::Arc<Strides>)>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`xiaohu_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -285,6 +283,29 @@ fn view_stride(view: &View) -> Option<u32> {
 #[cfg(test)]
 fn view_kind(view: &View) -> u32 {
     view_stride_and_kind(view).map_or(0, |(_, k)| k)
+}
+
+/// The `SLOT_STRIDES` dword for `view`: its element stride OR'ed with
+/// `VIEW_INTEGER` / `VIEW_SIGNED` when it is a typed integer buffer view
+/// (0 for non-buffer views).
+pub(super) fn view_stride_word(view: &View) -> u32 {
+    view_stride_and_kind(view).map_or(0, |(stride, kind)| stride | kind)
+}
+
+/// With [`table_atomics`]: `SLOT_SHIFTS == 0` for any 4-byte typed integer buffer view
+/// (`VIEW_INTEGER | 4`), whose element index for `buffer_atomic_*` is `off >> 2`
+/// relative to the start of the typed view. Elsewhere `shift` as it is.
+pub(super) fn shift_for_stride(shift: u32, stride_word: u32) -> u32 {
+    use xiaohu_shader::emit::{VIEW_INTEGER, VIEW_STRIDE_BITS};
+    if !table_atomics() {
+        return shift;
+    }
+    if (stride_word & (VIEW_INTEGER | VIEW_STRIDE_BITS)) == (VIEW_INTEGER | 4) {
+        debug_assert_eq!(shift, 0, "typed 4-byte integer buffer view must have SLOT_SHIFTS == 0");
+        0
+    } else {
+        shift
+    }
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -701,7 +722,8 @@ impl HostHeap {
                 })
                 .flatten()
         };
-        let strides = table("element strides by view heap slot");
+        let strides = table("element strides by view heap slot")
+            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Strides::new(data as *mut u32, count))));
         let shifts = table("raw view shifts by view heap slot")
             .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
@@ -713,6 +735,14 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        if !sampler && table_atomics() && slots_end > xiaohu_shader::emit::SLOT_STRIDES_COUNT {
+            tracing::warn!(
+                slots_end,
+                table = xiaohu_shader::emit::SLOT_STRIDES_COUNT,
+                "host view heap: its slots go past the table of strides; atomics through tables' views in \
+                 the slots past it stay raw (XIAOHU_TABLE_ATOMICS)"
+            );
+        }
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && xiaohu_shader::emit::loop_report() { 2 } else { 1 };
         let mode = std::env::var("XIAOHU_DESCRIPTOR_STRIPES")
@@ -746,12 +776,6 @@ impl HostHeap {
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
-                let len = (count as usize).min(xiaohu_shader::emit::SLOT_STRIDES_COUNT as usize);
-                (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
-            } else {
-                Box::new([])
-            },
             strides,
             shifts,
             buffers: Mutex::default(),
@@ -781,7 +805,8 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            let strides = h.strides.as_ref().map(|s| s.2.clone());
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
@@ -1376,6 +1401,13 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
     }
 
+    /// Host slot `index` now holds a view with stride/kind word `stride_val`
+    /// (`xiaohu_shader::emit::SLOT_STRIDES`), written outside the title's view writes:
+    /// kept with [`table_atomics`] only ([`write_stride`]).
+    pub(crate) fn set_stride(&self, index: u32, stride_val: u32) {
+        write_stride(self.strides.as_ref().map(|s| &*s.2), index, stride_val);
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
@@ -1693,21 +1725,8 @@ impl HostHeap {
         let stride_info = view.and_then(view_stride_and_kind);
         let is_buffer = stride_info.is_some();
         let stride_val = stride_info.map_or(0, |(stride, kind)| stride | kind);
-        if let Some((_, _, data)) = &self.strides
-            && index < xiaohu_shader::emit::SLOT_STRIDES_COUNT
-        {
-            let write_wc = if opt
-                && let Some(held) = self.strides_held.get(index as usize)
-            {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
-            } else {
-                true
-            };
-            if write_wc {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
-            }
+        if let Some((_, _, strides)) = &self.strides {
+            strides.write(index, stride_val);
         }
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
@@ -1816,6 +1835,7 @@ impl HostHeap {
             null_view(self.cpu(index));
         }
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, 0);
         if !self.held_by_lists(index) {
@@ -1849,7 +1869,10 @@ impl HostHeap {
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+        let stride_word = if kept.is_some() { view_stride_word(view) } else { 0 };
+        let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), stride_word);
+        self.set_shift(index, shift);
+        self.set_stride(index, stride_word);
         let kept = kept.map(|k| k.0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
@@ -1865,6 +1888,7 @@ impl HostHeap {
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
         null_for_with_slot(view, self.cpu(index), Some(crate::texevents::StandinSlot::Staged));
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -1941,6 +1965,7 @@ impl HostHeap {
         }
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep_shown(index, buffer);
     }
 
@@ -1949,6 +1974,7 @@ impl HostHeap {
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.cpu(index));
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep(index, None);
     }
 
@@ -1983,6 +2009,7 @@ impl HostHeap {
             crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view")
         };
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep_shown(index, buffer);
     }
 
@@ -1991,6 +2018,7 @@ impl HostHeap {
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         self.keep(index, None);
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -2573,7 +2601,8 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), view_stride_word(&view));
+            self.set_shift(index, shift);
             let kept_res = kept.and_then(|k| k.0);
             let has_kept = kept_res.is_some();
             // A title slot keeps why it reads nothing for the draws that
@@ -3009,6 +3038,74 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
     let shift = start % 16;
     let dwords = if bytes == 0 { 0 } else { u32::try_from((shift + bytes) / 4).ok()? };
     Some(((start - shift) / 4, dwords, shift as u32))
+}
+
+/// Whether the table of strides is kept for every slot a table's view can be in, not only
+/// where a view is written into a title slot: the translator's typed atomics through
+/// tables' views are on (`xiaohu_shader::emit::table_atomics`: an Intel card under Windows,
+/// or as `XIAOHU_TABLE_ATOMICS` asks). Asked once, at the first view heap, which is made
+/// after the host device. On every other host the table is written where and as it was.
+fn table_atomics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(xiaohu_shader::emit::table_atomics)
+}
+
+/// A view heap's table of element strides and typed integer view flags
+/// (`xiaohu_shader::emit::SLOT_STRIDES`): the dwords shaders read, mapped, and (with
+/// `XIAOHU_OPT_VIEW_MIRROR`, or with [`table_atomics`]) what each holds in memory of ours,
+/// so that a store of the value a dword has skips the write-combined mapping.
+pub(crate) struct Strides {
+    card: *mut u32,
+    /// The copy: of the title's slots with `XIAOHU_OPT_VIEW_MIRROR` alone (as before the
+    /// table was kept for other slots), of the whole table with [`table_atomics`], else
+    /// empty (every store goes to the mapping).
+    held: Box<[std::sync::atomic::AtomicU32]>,
+}
+// SAFETY: the mapping stands for the run; a slot's dword is updated atomically
+// in `held` and written volatile to the upload mapping ([`Strides::write`]).
+unsafe impl Send for Strides {}
+// SAFETY: as above.
+unsafe impl Sync for Strides {}
+
+impl Strides {
+    /// Over the table mapped at `card`, of a heap with `count` title slots.
+    fn new(card: *mut u32, count: u32) -> Self {
+        let len = if table_atomics() {
+            xiaohu_shader::emit::SLOT_STRIDES_COUNT as usize
+        } else if crate::perf_flags::opt_view_mirror() {
+            (count as usize).min(xiaohu_shader::emit::SLOT_STRIDES_COUNT as usize)
+        } else {
+            0
+        };
+        Self { card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
+    }
+
+    /// Slot `index`'s dword is `val`: stored unless the copy says it holds that.
+    fn write(&self, index: u32, val: u32) {
+        if index >= xiaohu_shader::emit::SLOT_STRIDES_COUNT {
+            return;
+        }
+        if let Some(held) = self.held.get(index as usize)
+            && held.swap(val, std::sync::atomic::Ordering::Relaxed) == val
+        {
+            return;
+        }
+        // SAFETY: inside the mapping; shaders read it while we write (a
+        // dword, either value is one the slot had).
+        unsafe { self.card.add(index as usize).write_volatile(val) };
+    }
+}
+
+/// The word of the table of strides for a slot written outside the title's view writes
+/// (a staged view, a null, a raw view of ours): kept with [`table_atomics`] only, where
+/// atomics through tables' views read it. Elsewhere nothing reads those dwords and they
+/// stay as they were.
+pub(super) fn write_stride(strides: Option<&Strides>, index: u32, val: u32) {
+    if let Some(strides) = strides
+        && table_atomics()
+    {
+        strides.write(index, val);
+    }
 }
 
 /// A view heap's table of raw view shifts ([`HostHeap::set_shift`]): the

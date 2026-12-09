@@ -4,6 +4,7 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`runinfo`]: facts about the run that the log's summaries repeat.
 
 pub mod config;
 pub mod host_call;
@@ -12,6 +13,7 @@ pub mod logging;
 pub mod pad;
 pub mod pipeline_in_flight;
 pub mod policy;
+pub mod runinfo;
 pub mod switch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_home;

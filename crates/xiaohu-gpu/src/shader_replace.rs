@@ -158,6 +158,10 @@ struct File {
     rt_counters: Option<Box<File>>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
+    /// Same program and interface compiled with `XIAOHU_COMMITTED_GUARD` defined (`intel/`),
+    /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
+    /// 2M-slot heap.
+    intel: Option<Box<File>>,
 }
 
 impl File {
@@ -229,6 +233,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "nvidia-od/heap-2097152",
         "rt-counters",
         "heap-2097152/rt-counters",
+        "intel",
+        "intel/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -280,7 +286,26 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     let file = files().get(&(hash, stage))?;
+    let file = host_build(file, committed_guard());
     select_heap_variant(file)
+}
+
+/// Whether this host takes the replacements' builds with the ray queries' `Committed*`
+/// getters behind a branch: where the translator's own ray queries have them so
+/// (`xiaohu_shader::emit::intel_forms`: an Intel card under Windows, or as
+/// `XIAOHU_COMMITTED_GUARD` asks). Asked at each call: the host is known once its device is.
+fn committed_guard() -> bool {
+    xiaohu_shader::emit::intel_forms() & xiaohu_shader::emit::INTEL_COMMITTED_GUARD != 0
+}
+
+/// The build of replacement `file` for this host: its `intel/` build where `guard`
+/// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
+/// the file itself on every other host and for every other program.
+fn host_build(file: &File, guard: bool) -> &File {
+    match file.intel.as_deref() {
+        Some(intel) if guard => intel,
+        _ => file,
+    }
 }
 
 /// NVIDIA PCI vendor ID (`0x10DE`).
@@ -305,20 +330,23 @@ const NVIDIA_SMALL_SUBDIR: &str = "nvidia-small";
 /// Subfolder under `shader-replace/` holding the diagnostic RT-counters sidecar DXIL.
 const RT_COUNTERS_SUBDIR: &str = "rt-counters";
 
+/// Default OFF again since 3.1.7 (owner, 9 Dec 2026): the leaner 3.1.5 variants
+/// (about 6 % more frames with ray tracing on) are back; 3.1.6 had the counter
+/// variants on after short runs that pointed at stutter, which a later look
+/// tied to texture streaming instead (notes rtcount-why.md).
+/// `1` / `on` / `true` / `yes` select the counter variants.
 fn parse_rt_counters_switch(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|s| {
-            ["1", "on", "true", "yes"]
-                .iter()
-                .any(|on| s.eq_ignore_ascii_case(on))
-        })
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        None => false,
+        Some(s) => !["0", "off", "false", "no"]
+            .iter()
+            .any(|off| s.eq_ignore_ascii_case(off)),
+    }
 }
 
-/// Whether `XIAOHU_RT_COUNTERS=1` (alias `VICTORY_RT_COUNTERS=1`) asks for the
-/// diagnostic RT replacement variants with global `rt_count` atomics enabled.
-/// Read once at startup; default OFF.
+/// Whether the RT replacement variants with global `rt_count` atomics are used
+/// (`XIAOHU_RT_COUNTERS`, alias `VICTORY_RT_COUNTERS`). Read once at startup;
+/// default OFF (the 3.1.5 variants); `XIAOHU_RT_COUNTERS=1` selects the counter variants.
 pub fn rt_counters_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1159,6 +1187,56 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
         }
     }
+    // Attach optional Intel committed-guard sidecars from `intel/<file>` (and
+    // `intel/heap-2097152/<file>` for 2M-slot heaps).
+    let intel_dir = dir.join("intel");
+    let intel_wide_dir = intel_dir.join("heap-2097152");
+    if intel_dir.is_dir() {
+        for base in files.values_mut() {
+            let Some(fname) = base.path.file_name() else {
+                continue;
+            };
+            let intel_path = intel_dir.join(fname);
+            if !intel_path.is_file() {
+                continue;
+            }
+            match load(&intel_path) {
+                Ok((_, mut intel_file)) => {
+                    intel_file.views.clone_from(&base.views);
+                    intel_file.interface.clone_from(&base.interface);
+                    intel_file.heap = base.heap;
+                    if intel_wide_dir.is_dir() {
+                        let intel_wide_path = intel_wide_dir.join(fname);
+                        if intel_wide_path.is_file() {
+                            match load(&intel_wide_path) {
+                                Ok((_, mut wide_file)) => {
+                                    wide_file.views.clone_from(&base.views);
+                                    wide_file.interface.clone_from(&base.interface);
+                                    wide_file.heap = base.heap;
+                                    intel_file.wide = Some(Box::new(wide_file));
+                                }
+                                Err(why) => {
+                                    refused += 1;
+                                    tracing::warn!(
+                                        file = %intel_wide_path.display(),
+                                        "Intel wide shader replacement refused: {why}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    base.intel = Some(Box::new(intel_file));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(
+                        file = %intel_path.display(),
+                        "Intel shader replacement refused: {why}"
+                    );
+                }
+            }
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     let with_rt_counters = files.values().filter(|f| f.rt_counters.is_some()).count();
     let rt_counters_on = rt_counters_enabled();
@@ -1200,6 +1278,7 @@ fn compact(
         })
         .collect()
 }
+
 /// The file names of `paths` (those that are not valid Unicode left out).
 fn file_names(paths: &[PathBuf]) -> Vec<String> {
     paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
@@ -1411,6 +1490,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         small: None,
         rt_counters: None,
         wide: None,
+        intel: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1863,6 +1943,7 @@ fn hash_files_with_resolver<'a>(
 
 fn hash_files(map: &HashMap<(ReplacementHash, &'static str), File>, hw_rt: bool) -> [u8; 32] {
     hash_files_with_resolver(map, hw_rt, |hash, stage, base| {
+        let base = host_build(base, committed_guard());
         let variant = select_heap_variant(base)?;
         resolve_file(hash, stage, variant, false)
     })
@@ -2190,6 +2271,7 @@ mod tests {
             small: None,
             rt_counters: None,
             wide: None,
+            intel: None,
         };
         let digest_with = |iface: Option<Interface>, hw_rt: bool| {
             let mut m = HashMap::new();
@@ -2407,6 +2489,7 @@ mod tests {
             small: None,
             rt_counters: None,
             wide: None,
+            intel: None,
         };
         let small = File {
             path: PathBuf::from("nvidia-small/191ecaed66eea3b1.compute.dxil"),
@@ -2420,6 +2503,7 @@ mod tests {
             small: None,
             rt_counters: None,
             wide: None,
+            intel: None,
         };
         let o3 = File {
             path: PathBuf::from("191ecaed66eea3b1.compute.dxil"),
@@ -2433,6 +2517,7 @@ mod tests {
             small: Some(Box::new(small)),
             rt_counters: None,
             wide: None,
+            intel: None,
         };
         let mut m = HashMap::new();
         m.insert((ReplacementHash::parse(NVIDIA_616_OOM_HASH).unwrap(), NVIDIA_616_OOM_STAGE), o3);
@@ -2463,6 +2548,7 @@ mod tests {
             small: None,
             rt_counters: None,
             wide: None,
+            intel: None,
         };
         let wide_small = File {
             path: PathBuf::from("heap-2097152/nvidia-small/191ecaed66eea3b1.compute.dxil"),
@@ -2476,6 +2562,7 @@ mod tests {
             small: None,
             rt_counters: None,
             wide: None,
+            intel: None,
         };
         let wide = File {
             path: PathBuf::from("heap-2097152/191ecaed66eea3b1.compute.dxil"),
@@ -2489,6 +2576,7 @@ mod tests {
             small: Some(Box::new(wide_small)),
             rt_counters: None,
             wide: None,
+            intel: None,
         };
         assert_eq!(
             od_sidecar_path(&wide.path),
@@ -2510,6 +2598,7 @@ mod tests {
             small: None,
             rt_counters: None,
             wide: Some(Box::new(wide)),
+            intel: None,
         };
         let mut m = HashMap::new();
         m.insert((ReplacementHash::parse(NVIDIA_616_OOM_HASH).unwrap(), NVIDIA_616_OOM_STAGE), portable);
@@ -2609,7 +2698,7 @@ mod env_tests {
 
     #[test]
     fn rt_counters_switch_parsing_and_sidecar_check() {
-        for off in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("false"), Some("no")] {
+        for off in [None, Some(""), Some("  "), Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no")] {
             assert!(!super::parse_rt_counters_switch(off), "{off:?} must disable RT counters");
         }
         for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("yes")] {

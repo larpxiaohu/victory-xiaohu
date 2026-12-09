@@ -70,7 +70,16 @@ pub fn run(
         .unwrap_or_else(|| cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"));
     // Decide hardware ray tracing ONCE before shader cache keying, replacement
     // loading, warmup key stamping, settings menu load, or BVH hooks.
-    let ini_ray_tracing = xiaohu_hle::settings::layer_value(&settings, "ray_tracing");
+    // Respect an explicit `VICTORY_HW_RT=` / `XIAOHU_HW_RT=` reset in
+    // `victory-settings.txt` over a stale `ray_tracing = on|off` in `settings.ini`,
+    // matching `xiaohu_hle::settings::resolve_ray_tracing_menu_idx`.
+    let rt_cleared_in_file =
+        xiaohu_core::config::settings_file_cleared_any(&["VICTORY_HW_RT", "XIAOHU_HW_RT"]);
+    let ini_ray_tracing = if rt_cleared_in_file {
+        None
+    } else {
+        xiaohu_hle::settings::layer_value(&settings, "ray_tracing")
+    };
     let rt_decision = xiaohu_hle::hwrt_policy::init(ini_ray_tracing.as_deref());
     crate::outln!(
         "ray tracing    {} ({})",
@@ -296,6 +305,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -315,6 +325,7 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    let weather_status = crate::hooks::weather(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::audio_lock_fix(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
@@ -358,6 +369,7 @@ pub fn run(
         build.map_or("unknown", |b| b.label),
         &hash,
         &title_id,
+        weather_status,
     );
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
@@ -592,13 +604,13 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
 }
 
 fn has_runtime_folder(dir: &Path) -> bool {
-    ["fsr", "dlss", "amd-sdk", "fidelityfx", "nvidia-sdk"]
+    ["fsr", "dlss", "xess", "amd-sdk", "fidelityfx", "nvidia-sdk"]
         .iter()
         .any(|name| dir.join(name).is_dir())
 }
 
 /// What to say where none of the runtime folders (`fsr`, `amd-sdk`,
-/// `fidelityfx`, `dlss`, `nvidia-sdk`) is in `exe_dir` (`victory.exe`'s
+/// `fidelityfx`, `dlss`, `nvidia-sdk`, `xess`) is in `exe_dir` (`victory.exe`'s
 /// folder, or the install root two parents up when running from
 /// `target\release\`): without them neither the layer's upscaler nor its
 /// frame generation can run.
@@ -610,7 +622,7 @@ fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
         .and_then(Path::parent)
         .is_some_and(has_runtime_folder);
     (!in_exe && !in_root).then_some(
-        "neither an fsr/amd-sdk nor a dlss/nvidia-sdk folder is beside victory.exe: place the DLSS or FSR runtime folder there (or set XIAOHU_DLSS_PATH / XIAOHU_FSR_PATH)",
+        "no fsr/amd-sdk, dlss/nvidia-sdk or xess folder is beside victory.exe: place a DLSS, FSR or XeSS runtime folder there (or set XIAOHU_DLSS_PATH / XIAOHU_FSR_PATH / XIAOHU_XESS_PATH)",
     )
 }
 
@@ -634,6 +646,14 @@ mod runtimes_hint_tests {
         std::fs::create_dir_all(dir2.join("nvidia-sdk")).unwrap();
         assert!(super::runtimes_hint(&release_dir).is_none());
         let _ = std::fs::remove_dir_all(&dir2);
+
+        let dir3 = std::env::temp_dir().join(format!("xiaohu-runtimes-hint-xess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir3);
+        std::fs::create_dir_all(&dir3).unwrap();
+        assert!(super::runtimes_hint(&dir3).is_some());
+        std::fs::create_dir_all(dir3.join("xess")).unwrap();
+        assert!(super::runtimes_hint(&dir3).is_none());
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 }
 

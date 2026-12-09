@@ -5,8 +5,7 @@ tuned for **NVIDIA RTX** and **AMD Radeon (RDNA 2/3/3.5/4)** GPUs on Windows.
 Built on a clean, stable v3 engine base with **Xiaohu Launcher**, one-click
 SDK fetchers, automatic 8 GB VRAM / 16 GB RAM profiles, and full backwards
 compatibility with existing `%LOCALAPPDATA%\victory\data` saves,
-`victory-settings.txt`, `VICTORY_*` / `XIAOHU_*` environment switches, and the
-`VIctory-Launcher.cmd` forwarding shim.
+`victory-settings.txt` and `VICTORY_*` / `XIAOHU_*` environment switches.
 
 **This repository contains no game files, code, assets, or proprietary SDK DLLs.**
 You must supply your own unpacked copy of the game. This project is not
@@ -19,8 +18,7 @@ affiliated with or endorsed by the game's developer or publisher.
 ### 1. Recommended: `Xiaohu-Launcher.cmd` (GUI Launcher)
 
 Extract the release package (or build from source) into its own clean folder,
-then double-click **`Xiaohu-Launcher.cmd`** (`VIctory-Launcher.cmd` forwards to
-it automatically). Nothing extra to install -- it runs on Windows' built-in
+then double-click **`Xiaohu-Launcher.cmd`**. Nothing extra to install -- it runs on Windows' built-in
 PowerShell and WPF.
 
 - **Play (Mode 3 Recommended):** Pick a preset card and click **PLAY**.
@@ -56,8 +54,7 @@ Every action in the GUI also works directly from the `.cmd` entrypoints:
 | Script | What It Does |
 | --- | --- |
 | **`Xiaohu-Launcher.cmd`** | Opens the **Xiaohu Launcher** GUI (`Xiaohu-Launcher.cmd selftest` runs headless verification). |
-| **`VIctory-Launcher.cmd`** | Backwards-compatible shim forwarding to `Xiaohu-Launcher.cmd`. |
-| **`PLAY_FRAMEGEN.cmd`** | Interactive console launcher (`1`..`7`, default `3` Recommended, `check`, `preload`, `report`). |
+| **`PLAY_FRAMEGEN.cmd`** | Interactive console launcher (`1`..`8`, `8` = 16 GB RAM profile, default `3` Recommended, `check`, `preload`, `report`). |
 | **`PLAY_16GB.cmd`** | 16 GB RAM profile (Series S, frame generation off, lower `--stream-budget` / worker caps; ignores stale `VICTORY_MENU_FRAMEGEN`). |
 | **`Get-NVIDIA-DLSS.cmd`** | Fetches NVIDIA Streamline + DLSS / DLSS-G DLLs (~70 MB) directly from NVIDIA's GitHub into `nvidia-sdk\Streamline\bin\x64`. |
 | **`Get-AMD-FSR.cmd`** | Fetches signed AMD FidelityFX SDK v2.4.0 DLLs (~85 MB, FSR 3.1 / FSR 4 upscaler + FSR 3 / FSR 4 FG) directly from AMD's GitHub into `amd-sdk\FidelityFX\bin`. |

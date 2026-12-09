@@ -62,18 +62,9 @@ fn resolve_cache_dir() -> Result<PathBuf> {
 /// Parses `XIAOHU_*` / `VICTORY_*` key-value lines from a settings file.
 fn read_settings_kv(path: &Path) -> BTreeMap<String, String> {
     let mut kv = BTreeMap::new();
-    if let Ok(text) = std::fs::read_to_string(path) {
-        for raw in text.lines() {
-            let line = raw.trim().trim_start_matches('\u{feff}');
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                let key = k.trim();
-                if key.starts_with("XIAOHU_") || key.starts_with("VICTORY_") {
-                    kv.insert(key.to_owned(), v.trim().to_owned());
-                }
-            }
+    if let Ok(text) = xiaohu_core::config::read_settings_text(path) {
+        for (key, value) in xiaohu_core::config::parse_settings_file(&text) {
+            kv.insert(key, value);
         }
     }
     kv
@@ -612,6 +603,11 @@ pub fn run(
         }
     }
 
+    if std::env::var_os("XIAOHU_INTERNAL_PRELOAD_CHILD").is_some() {
+        xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+        xiaohu_hle::modules::d3d12x::run_preload_child(shaders_dir)?;
+        return Ok(PreloadOutcome::Completed);
+    }
     xiaohu_hle::modules::d3d12x::use_shader_cache(shaders_dir, pipelines_dir.clone());
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 
@@ -704,6 +700,9 @@ pub fn run(
         );
     }
 
+    if report.failed > 0 && xiaohu_hle::modules::d3d12x::intel_preload_enabled() {
+        anyhow::bail!("{} pipelines failed; partial cache retained for resume", report.failed);
+    }
     let key = compute_shader_key(settings_file.as_deref());
     let _ = append_preloaded_key(&pipelines_dir, &key);
     let probe = xiaohu_hle::modules::d3d12x::probe_cache(&pipelines_dir);

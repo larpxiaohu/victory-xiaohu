@@ -663,6 +663,7 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
+        crate::weather::saved(&self.name);
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             if old.number < old.highest {

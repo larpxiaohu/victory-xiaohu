@@ -61,6 +61,10 @@ pub enum Target {
     /// The title's first-person view (`xiaohu_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Weather cycle mode (`xiaohu_game::weather`, `xiaohu_hle::weather`, `XIAOHU_WEATHER`):
+    /// 0 game (unchanged), 1 story (follow story chapters & clear stuck holds/locks,
+    /// mission weather untouched), 2 varied (walk every weather type on the game clock).
+    Weather,
     /// Display language for the layer's menu, overlay and advisor
     /// (`xiaohu_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -90,6 +94,7 @@ impl Target {
             Target::Vsync => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Weather => Some("game"),
         }
     }
 
@@ -110,6 +115,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::Vsync
             | Target::FirstPerson
+            | Target::Weather
             | Target::Language => false,
         }
     }
@@ -397,7 +403,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: 2x to 6x on RTX 50 (capped to 2x on 8 GB cards; FSR makes 2x). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: 2x to 6x on RTX 50 (capped to 2x on 8 GB cards; FSR makes 2x). Frame generation needs an upscaler (DLSS, FSR, or XeSS).",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -462,6 +468,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("XIAOHU_FIRST_PERSON"),
+    },
+    Setting {
+        key: "weather",
+        page: Page::Picture,
+        label: "Weather",
+        about: "Game keeps the title's weather cycle. Story follows the story chapters' seasons and clears expired holds and stale locks while leaving mission weather untouched. Varied walks every weather type on the game clock (rain, storms and fog return; seasons and story chapters are not followed). Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::Weather,
+        choices: &[c("game", 0.0), c("story", 1.0), c("varied", 2.0)],
+        when: When::Start("the weather cycle is patched once before the title runs"),
+        env: Some("XIAOHU_WEATHER"),
     },
     Setting {
         key: "scaling_mode",

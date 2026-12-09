@@ -544,6 +544,7 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
         "exposure" => "XIAOHU_EXPOSURE".to_owned(),
         "texture_detail" => "XIAOHU_TEXTURE_DETAIL".to_owned(),
         "first_person" => "XIAOHU_FIRST_PERSON".to_owned(),
+        "weather" => "XIAOHU_WEATHER".to_owned(),
         "language" => "XIAOHU_LANGUAGE".to_owned(),
         "nvapi_cvv" => "XIAOHU_CVV".to_owned(),
         "vsync" => "XIAOHU_VSYNC".to_owned(),
@@ -688,7 +689,19 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    if let Err(e) = file::victory_txt::update_many(&refs) {
+    let aliases: &[&str] = match key {
+        "frame_generation" => &["XIAOHU_FRAME_GENERATION", "VICTORY_FRAME_GENERATION"],
+        "frame_generator" => &["XIAOHU_FRAME_GENERATOR", "VICTORY_FRAME_GENERATOR"],
+        "upscaler" => &["XIAOHU_UPSCALER"],
+        "upscaler_mode" => &["XIAOHU_UPSCALER_SCALE", "VICTORY_UPSCALER_SCALE"],
+        "resolution" => &["XIAOHU_RESOLUTION"],
+        "frame_rate" => &["XIAOHU_FRAME_RATE", "VICTORY_FRAME_RATE", "VICTORY_FPS_CAP"],
+        "reflex" => &["XIAOHU_REFLEX"],
+        "antilag2" => &["XIAOHU_ANTILAG2"],
+        "vsync" => &["VICTORY_VSYNC"],
+        _ => &[],
+    };
+    if let Err(e) = file::victory_txt::update_many_clearing_aliases(&refs, aliases) {
         tracing::debug!("settings: victory-settings.txt not updated for {key} ({e})");
     }
 }
@@ -712,6 +725,7 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_CVV" => Some("VICTORY_CVV"),
         "XIAOHU_VSYNC" => Some("VICTORY_VSYNC"),
         "XIAOHU_FIRST_PERSON" => Some("VICTORY_FIRST_PERSON"),
+        "XIAOHU_WEATHER" => Some("VICTORY_WEATHER"),
         _ => None,
     }
 }
@@ -1001,6 +1015,18 @@ fn sanitize_unknown_key(key: &str) -> Option<String> {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// Startup weather mode (`XIAOHU_WEATHER` / `weather` setting):
+/// `0` = `Game`, `1` = `Story`, `2` = `Varied`.
+static WEATHER_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Returns the startup weather mode requested by `XIAOHU_WEATHER` or settings.
+pub fn weather_mode() -> xiaohu_game::weather::WeatherMode {
+    match WEATHER_MODE.load(Ordering::Acquire) {
+        1 => xiaohu_game::weather::WeatherMode::Story,
+        2 => xiaohu_game::weather::WeatherMode::Varied,
+        _ => xiaohu_game::weather::WeatherMode::Game,
+    }
+}
 /// The title's settings manager update's condition was hooked: a change
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
@@ -1215,6 +1241,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::Weather => xiaohu_game::weather::WeatherMode::parse(&text).map(|m| match m {
+            xiaohu_game::weather::WeatherMode::Game => 0.0,
+            xiaohu_game::weather::WeatherMode::Story => 1.0,
+            xiaohu_game::weather::WeatherMode::Varied => 2.0,
+        }),
         Target::NvapiCvv | Target::AntiLag2 => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -1281,6 +1312,14 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => xiaohu_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::Vsync => xiaohu_gpu::dxgi::ask_vsync(value.map(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Weather => {
+            let mode = match value {
+                Some(v) if (v - 1.0).abs() < 0.25 => 1,
+                Some(v) if (v - 2.0).abs() < 0.25 => 2,
+                _ => 0,
+            };
+            WEATHER_MODE.store(mode, Ordering::Release);
+        }
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -1308,6 +1347,9 @@ pub(super) fn choice_label_key(text: &str) -> Option<&'static str> {
         "ultra performance" => Some("menu.choice.ultra_performance"),
         "boost" => Some("menu.choice.boost"),
         "full" => Some("menu.choice.full"),
+        "game" => Some("menu.choice.game"),
+        "story" => Some("menu.choice.story"),
+        "varied" => Some("menu.choice.varied"),
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
@@ -1337,6 +1379,7 @@ fn ours_status(target: Target) -> String {
         Target::Vsync
         | Target::Language
         | Target::FirstPerson
+        | Target::Weather
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -2102,6 +2145,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::Vsync
             | Target::FirstPerson
+            | Target::Weather
             | Target::Language => None,
         }
     }
@@ -2135,6 +2179,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::Vsync
             | Target::FirstPerson
+            | Target::Weather
             | Target::Language => {}
         }
     }

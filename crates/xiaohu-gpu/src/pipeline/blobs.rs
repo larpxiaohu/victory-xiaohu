@@ -137,6 +137,16 @@ fn adopt_legacy_entries_dir(
 
 /// Whether compiled pipelines are kept on disk and loaded from there
 /// (`XIAOHU_PIPELINE_BLOBS=0` / `VICTORY_PIPELINE_BLOBS=0` turns that off).
+static STABLE_PRELOAD_ORDER: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn stable_preload_order() {
+    STABLE_PRELOAD_ORDER.store(true, Relaxed);
+}
+
+pub(super) fn preload_cache_available() -> bool {
+    blobs_on() && entries().is_some()
+}
+
 /// Off, every pipeline is made without a blob and none is kept, while the
 /// lists of the title's creations are still read and written.
 fn blobs_on() -> bool {
@@ -491,6 +501,9 @@ impl WarmMap {
                 pairs.push((pk, bk));
             }
         }
+        if STABLE_PRELOAD_ORDER.load(Relaxed) {
+            pairs.sort_unstable();
+        }
         let mut buf = Vec::with_capacity(WARM_MAP_HEADER + pairs.len() * WARM_MAP_REC_SIZE);
         buf.extend_from_slice(WARM_MAP_TAG);
         buf.extend_from_slice(&self.fingerprint);
@@ -532,7 +545,62 @@ pub(crate) fn warm_manifest_on() -> bool {
     })
 }
 
-fn warm_map_fingerprint() -> [u8; 32] {
+/// The loaded module `name`: its path and the bytes of its file, or that it
+/// is not loaded.
+fn module_identity(name: &str) -> Vec<u8> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    const ROOM: usize = 32_768;
+    let mut out = name.as_bytes().to_vec();
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a terminated name; no reference is taken.
+    let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if handle.is_null() {
+        out.extend_from_slice(b": not loaded");
+        return out;
+    }
+    let mut path = vec![0u16; ROOM];
+    // SAFETY: a module's handle and a buffer of the length given.
+    let length = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), ROOM as u32) } as usize;
+    // The whole buffer: a path cut short.
+    let Some(path) = path.get(..length).filter(|p| !p.is_empty() && p.len() < ROOM) else {
+        out.extend_from_slice(b": no path");
+        return out;
+    };
+    let path = PathBuf::from(OsString::from_wide(path));
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(path.as_os_str().as_encoded_bytes());
+    match module_bytes(&path) {
+        Ok(identity) => {
+            out.push(1);
+            out.extend_from_slice(&identity);
+        }
+        Err(e) => {
+            out.push(0);
+            out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
+        }
+    }
+    out
+}
+
+/// The bytes of the file at `path`, hashed: a replaced module changes this
+/// even when its size and modification time are put back.
+fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut file)?;
+    Ok(*hash.finalize().as_bytes())
+}
+
+fn mix_module_identities(h: &mut blake3::Hasher, modules: &[&[u8]]) {
+    for m in modules {
+        h.update(&(m.len() as u64).to_le_bytes());
+        h.update(m);
+    }
+}
+
+pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(WARM_MAP_TAG);
     h.update(crate::shader_cache::build_digest());
@@ -556,6 +624,9 @@ fn warm_map_fingerprint() -> [u8; 32] {
     if let Some(vkd3d) = vkd3d_host() {
         h.update(vkd3d.as_bytes());
     }
+    let d3d12 = module_identity("d3d12.dll");
+    let d3d12core = module_identity("D3D12Core.dll");
+    mix_module_identities(&mut h, &[&d3d12, &d3d12core]);
     *h.finalize().as_bytes()
 }
 
@@ -855,7 +926,7 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
 
 /// Builds a single `[HEADER | blob_bytes]` buffer in one allocation at
 /// `GetCachedBlob()` time (moved into `Arc<Vec<u8>>` with zero second copy).
-fn build_record(blob: &[u8]) -> Arc<Vec<u8>> {
+pub(super) fn build_record(blob: &[u8]) -> Arc<Vec<u8>> {
     let hdr = header(blob);
     let mut buf = Vec::with_capacity(HEADER + blob.len());
     buf.extend_from_slice(&hdr);
@@ -863,7 +934,7 @@ fn build_record(blob: &[u8]) -> Arc<Vec<u8>> {
     Arc::new(buf)
 }
 
-fn validate_record(bytes: &[u8], expected_blob_len: Option<u64>) -> bool {
+pub(super) fn validate_record(bytes: &[u8], expected_blob_len: Option<u64>) -> bool {
     if bytes.len() < HEADER || &bytes[..8] != TAG {
         return false;
     }
@@ -1748,6 +1819,11 @@ impl Found {
 
 /// The entry for `key`/`name`: still in the writer's queue, in a pack file, or
 /// in a legacy loose file. No lock is ever held across disk I/O.
+pub(super) fn preload_input(key: &[u8;16]) -> (Option<Vec<u8>>, bool) {
+    let entry = read_key(key, None);
+    (entry.blob_slice().map(<[u8]>::to_vec), !matches!(entry, Found::Absent))
+}
+
 fn read_key(key: &[u8; 16], name: Option<&str>) -> Found {
     if !blobs_on() {
         return Found::Absent;
@@ -1917,6 +1993,9 @@ pub(crate) fn pipeline_key(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    if super::make::preload_process::child_active() {
+        return super::make::preload_process::child_create(key, create);
+    }
     pipeline_inner(Some(key), None, kind, create)
 }
 
@@ -2254,7 +2333,7 @@ static WRITERS: OnceLock<[Option<SyncSender<Job>>; WRITER_SHARDS]> = OnceLock::n
 
 /// Inserts `record` into `queued_map` and hands it to its bounded writer shard
 /// when a scoped disk folder is active (otherwise retains it in-process only).
-fn queue(key: [u8; 16], record: Arc<Vec<u8>>, replace: bool) {
+pub(super) fn queue(key: [u8; 16], record: Arc<Vec<u8>>, replace: bool) {
     {
         let mut map = queued_shard(&key).write().unwrap_or_else(|e| e.into_inner());
         map.entry(key)
@@ -3048,6 +3127,73 @@ mod tests {
         assert_eq!(driver_changed_map.lookup(&pairs[0].0), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_module_is_identified_by_its_bytes() {
+        // A replaced module with the same size and time must change this.
+        let dir = unique_temp_dir("module-bytes");
+        let path = dir.join("module.dll");
+        std::fs::write(&path, b"abcd").unwrap();
+        let first = module_bytes(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, b"abce").unwrap();
+        // The point of the test: the bytes change, the size and the time do
+        // not, so a path/size/mtime identity would not see it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        let second = module_bytes(&path).unwrap();
+        assert_ne!(first, second);
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(first, module_bytes(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_map_fingerprint_changes_when_d3d12_module_bytes_change() {
+        let hash_with = |mods: &[&[u8]]| {
+            let mut h = blake3::Hasher::new();
+            h.update(WARM_MAP_TAG);
+            mix_module_identities(&mut h, mods);
+            *h.finalize().as_bytes()
+        };
+        let m1 = b"d3d12.dll: C:\\Windows\\System32\\d3d12.dll\x01aaaa";
+        let m2 = b"D3D12Core.dll: E:\\D3D12\\D3D12Core.dll\x01bbbb";
+        let m2_replaced = b"D3D12Core.dll: E:\\D3D12\\D3D12Core.dll\x01bbbc";
+        let fp_a = hash_with(&[m1, m2]);
+        let fp_b = hash_with(&[m1, m2_replaced]);
+        assert_ne!(fp_a, fp_b);
+        assert_eq!(fp_a, hash_with(&[m1, m2]));
+    }
+
+    /// The stall, stack-dump and watchdog switches only change what a run
+    /// reports or whether the title's watchdog may end it, so turning one on
+    /// for a diagnostic run must keep the normal run's warm-skip manifest
+    /// (and its aliases) intact.
+    #[test]
+    fn diagnostic_switches_keep_the_warm_manifest() {
+        for key in [
+            "XIAOHU_STALL_S",
+            "VICTORY_STALL_S",
+            "XIAOHU_STACKS",
+            "VICTORY_STACKS",
+            "XIAOHU_STACKS_AT_KILL",
+            "VICTORY_STACKS_AT_KILL",
+            "XIAOHU_TITLE_WATCHDOG",
+            "VICTORY_TITLE_WATCHDOG",
+        ] {
+            assert!(
+                !xiaohu_shader::SWITCHES.contains(&key),
+                "{key} must not be hashed into the shader build digest or warm manifest"
+            );
+        }
     }
 
     #[test]

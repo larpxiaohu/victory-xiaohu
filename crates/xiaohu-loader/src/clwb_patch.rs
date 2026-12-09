@@ -432,6 +432,20 @@ pub(crate) fn find_insn_sites_in_slice(
     sites
 }
 
+/// Returns `true` if `code` (positioned at `rva`) contains any AMD/console-only
+/// instruction (`clwb`, `clzero`, `monitorx`, `mwaitx`, `insertq`, `extrq`)
+/// that ahead-of-time instruction patching would rewrite.
+pub fn contains_console_insn(code: &[u8], rva: u32) -> bool {
+    let filter = ScanFilter {
+        clwb: true,
+        clzero: true,
+        monitorx: true,
+        sse4a: true,
+    };
+    let end = rva.saturating_add(code.len() as u32);
+    !find_insn_sites_in_slice(code, rva, &[(rva, end)], filter).is_empty()
+}
+
 /// Reads the sorted `(begin_rva, end_rva)` `.pdata` function table of a mapped
 /// PE32+ image at `base`. Returns an empty vector if unavailable.
 ///

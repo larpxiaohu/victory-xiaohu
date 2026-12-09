@@ -126,6 +126,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - False positive: `victory.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p xiaohu` yourself.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
   - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Xiaohu's GPU layer.
+- **Windows Warns About Low Commit Headroom During Play:**
+  - If `play.log` (or `xiaohu-v3-*.log`) says `Windows commit headroom fell below 4 GiB` or `Windows commit headroom is low`, Xiaohu has stopped retaining additional drawn pipelines and quad mask variants because Windows is close to its system-wide commit limit. Run **`REPORT.cmd`** to see the processes using the most commit memory, or open Task Manager → **Performance → Memory** and compare the two **Committed** numbers (in use / limit). Under **Details**, right-click a column heading, choose **Select columns → Commit size**, then sort that column largest first. Compare readings over time to see which process is growing.
+  - After a crash, check **Event Viewer → Windows Logs → System** around the warning. Convert timestamps ending in `Z` in the log from UTC to Event Viewer's local time. If Windows recorded **Resource-Exhaustion-Detector** event **2004**, its message names the largest consumers at that moment (for example, a background or peripheral utility can commit tens of GB alongside Xiaohu). Check for a growing background process before changing the page file.
 - **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
   - Startup skips pipelines whose compiled blob is already on disk using `warm-map.bin` under `cache\pipelines\` (or `XIAOHU_PIPELINE_CACHE_DIR`). It rebuilds automatically for a new build, driver, static sampler table, view heap limit, or replacement shader change. If you suspect stale entries, close the game and delete just `warm-map.bin` (or run with `XIAOHU_WARM_MANIFEST=0`); do not delete the rest of `cache\`.
 - **Linux / Proton (`vkd3d-proton`):**
@@ -141,8 +144,37 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    ```powershell
    & "C:\path\to\Xiaohu\bin\victory.exe" zip-logs
    ```
-2. Find the generated `xiaohu-logs-<timestamp>.zip` inside **`Xiaohu\logs\`**.
+2. Find the generated `xiaohu-v3-logs-<timestamp>.zip` inside **`%LOCALAPPDATA%\victory\logs\`** (or **`Xiaohu\logs\`**).
 3. Open a new issue on this project's GitHub page (the **Issues** tab) and attach:
-   - The `xiaohu-logs-*.zip` file
-   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
-   - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+   - The `xiaohu-v3-logs-*.zip` file (or run `REPORT.cmd` for a short redacted summary)
+   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
+   - Which launcher mode you used (e.g. Series S vs Series X)
+
+The play launchers (`Xiaohu-Launcher.cmd`, `PLAY_FRAMEGEN.cmd`, `PLAY_16GB.cmd`) run `victory.exe zip-logs` automatically when the game ends with a code other than `0`, and print the zip's path before the window closes.
+
+**What the zip holds:** every `*.log` and `*.txt` in `%LOCALAPPDATA%\victory\logs\`, `logs\`, and `bin\logs\`, `victory-settings.txt`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+
+### What the first lines of `victory-nvidia-*.log` say
+
+Each run starts its stdout log with which build this is and what it runs on, so a report can be read without asking:
+
+```
+xiaohu         build v3.1.5 (release line not named by the build), commit 0123456789ab
+exe            victory.exe 41234432 bytes, SHA-256 <64 hex digits>
+os             Windows 10.0 build 26100
+cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors
+memory         32768 MB of RAM; commit limit 40960 MB (RAM and page file)
+launch         --console series-s --execute; XIAOHU_CONTROLS=mnk XIAOHU_DATA_DIR=<path> ...
+```
+
+- `xiaohu`: the release the program was built as. If it is not the version you meant to install, an older copy is being started.
+- `exe`: compare the SHA-256 with the release's file to rule out a damaged or modified `victory.exe`.
+- `os`: under Wine or Proton it names Wine's version and the host's kernel.
+- `launch`: the run options and every `XIAOHU_*` / `VICTORY_*` variable set. A variable whose value is a path is listed by name only.
+- `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
+
+No computer name, account name or serial number is written.
+
+### "does not translate" lines
+
+`shader: 29 of the title's 29 compute programs without a DXIL part did not translate ... (known, harmless, see #81)` is expected on every run that translates shaders and is not a crash cause. A `WARN ... shader: does not translate` line with a `hash=` is a different program: include it in a report.

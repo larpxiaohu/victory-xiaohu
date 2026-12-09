@@ -708,6 +708,12 @@ mod sampler {
             // physical memory or not, so it reads above the resident figure
             // (`crate::host::private_bytes`: one counter, no walk of the
             // working set on the present thread).
+            // Processor: the game's share and the whole PC's, of all logical
+            // processors together (`crate::host::cpu_percent`, refreshed twice a second).
+            if let Some((game, pc)) = crate::host::cpu_percent() {
+                let tone = if pc >= 90.0 { Tone::Fixed } else { Tone::Value };
+                rows.push(line("CPU", format!("game {game:.0}%  PC {pc:.0}%"), tone));
+            }
             rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             let warn = sample_memory_warning(groups.map(|g| (g[1][1], g[1][0])));

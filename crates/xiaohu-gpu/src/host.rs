@@ -26,6 +26,76 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+/// Intel's PCI vendor id, as a DXGI adapter's `VendorId`.
+pub(crate) const INTEL: u32 = crate::intelgen::PCI_VENDOR_INTEL;
+
+/// The PCI vendor id of the adapter the host device is on (0: no device yet, or its adapter
+/// could not be asked): stored once when the device is made ([`record_host_vendor`]).
+static HOST_VENDOR: AtomicU32 = AtomicU32::new(0);
+
+/// Set once when the host device is made if `XIAOHU_TEST_VENDOR=intel` forces Intel defaults.
+static TEST_INTEL_VENDOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stores the host adapter's vendor id. A vendor of 0 (not known) leaves what is stored.
+pub(crate) fn record_host_vendor(vendor: u32) {
+    if vendor != 0 {
+        HOST_VENDOR.store(vendor, Ordering::Relaxed);
+    }
+}
+
+/// The host adapter's PCI vendor id ([`HOST_VENDOR`]): falls back to `device::adapter_vendor_id()`
+/// before `Host::create` finishes (0 before the device is made). It makes no device: what asks
+/// is a pipeline or a command, which has one.
+pub(crate) fn host_vendor() -> u32 {
+    let v = HOST_VENDOR.load(Ordering::Relaxed);
+    if v != 0 {
+        v
+    } else {
+        crate::device::adapter_vendor_id()
+    }
+}
+
+/// Whether the host is an Intel GPU on Windows' own D3D12 (`VendorId == 0x8086`, not under
+/// Wine): Intel's Windows driver and compiler (`igc-default64.dll`), which the workarounds
+/// for an Arc card are for. One relaxed load on any other host.
+pub(crate) fn is_intel() -> bool {
+    let vendor = if TEST_INTEL_VENDOR.load(Ordering::Relaxed) {
+        INTEL
+    } else {
+        host_vendor()
+    };
+    vendor == INTEL && intel_for(vendor, on_wine()).0
+}
+
+/// Whether the host adapter is Intel's whatever runs it: Windows' driver, or under Wine
+/// vkd3d-proton on Mesa's ANV (there the DXGI adapter's `VendorId` is the Vulkan device's
+/// `vendorID`, 0x8086 for ANV, unless Wine or DXVK is set to report another card).
+pub(crate) fn is_intel_vendor() -> bool {
+    TEST_INTEL_VENDOR.load(Ordering::Relaxed) || host_vendor() == INTEL
+}
+
+/// [`is_intel`] and [`is_intel_vendor`] of an adapter's vendor id, under Wine or not.
+fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
+    (vendor == INTEL && !wine, vendor == INTEL)
+}
+
+#[cfg(test)]
+#[test]
+fn intel_host_is_vendor_8086_and_windows_only_for_the_driver_flag() {
+    // (vendor, wine) -> (is_intel, is_intel_vendor)
+    assert_eq!(intel_for(0x8086, false), (true, true));
+    assert_eq!(intel_for(0x8086, true), (false, true));
+    for vendor in [0, 0x10de, 0x1002, 0x1414, 0x5143] {
+        for wine in [false, true] {
+            assert_eq!(
+                intel_for(vendor, wine),
+                (false, false),
+                "{vendor:#06x} wine={wine}"
+            );
+        }
+    }
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -834,6 +904,7 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -2399,6 +2470,61 @@ pub(crate) fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
+/// Processor use over the last half second or more, as `(game %, whole PC %)`,
+/// both of all logical processors together (the F9 panel's CPU line). Two
+/// cheap calls (`GetProcessTimes`, `GetSystemTimes`); the figures are kept for
+/// 500 ms so a panel drawn every frame reads the cached pair. `None` until a
+/// second sample exists.
+pub(crate) fn cpu_percent() -> Option<(f32, f32)> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+    struct Sample {
+        at: Instant,
+        game: u64,
+        idle: u64,
+        total: u64,
+        shown: Option<(f32, f32)>,
+    }
+    static LAST: Mutex<Option<Sample>> = Mutex::new(None);
+    let ft = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(s) = last.as_ref()
+        && now.duration_since(s.at) < Duration::from_millis(500)
+    {
+        return s.shown;
+    }
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    let (mut s_idle, mut s_kernel, mut s_user) = (zero, zero, zero);
+    // SAFETY: our own process handle and stack FILETIMEs.
+    let ok = unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) != 0
+            && GetSystemTimes(&mut s_idle, &mut s_kernel, &mut s_user) != 0
+    };
+    if !ok {
+        return last.as_ref().and_then(|s| s.shown);
+    }
+    let game = ft(kernel) + ft(user);
+    let idle = ft(s_idle);
+    // The system's kernel time includes its idle time.
+    let total = ft(s_kernel) + ft(s_user);
+    let shown = last.as_ref().and_then(|s| {
+        let d_total = total.checked_sub(s.total)?;
+        if d_total == 0 {
+            return s.shown;
+        }
+        let d_game = game.saturating_sub(s.game) as f64;
+        let d_busy = d_total.saturating_sub(idle.saturating_sub(s.idle)) as f64;
+        let pct = |v: f64| (v / d_total as f64 * 100.0).clamp(0.0, 100.0) as f32;
+        Some((pct(d_game), pct(d_busy)))
+    });
+    *last = Some(Sample { at: now, game, idle, total, shown });
+    shown
+}
+
 /// The process's private memory that is in the PC's physical memory (the
 /// memory lines of the log; a walk of the working set, so off the frame's
 /// path: [`private_bytes`]). The private bytes are not that on
@@ -2785,9 +2911,67 @@ fn shader_caps_message(
     )
 }
 
+/// What [`check_shader_caps`] adds on an Intel adapter that reports no `SV_Barycentrics`
+/// (`intel`: [`is_intel_vendor`]): which cards, why, and what would be needed. Empty otherwise.
+fn intel_barycentrics_note(missing_barycentrics: bool, intel: bool) -> &'static str {
+    if missing_barycentrics && intel {
+        " On Intel Arc this is the A-series (Alchemist: A380, A580, A750, A770), whose driver reports D3D12_OPTIONS3.BarycentricsSupported = FALSE; the B-series (Battlemage: B570, B580) reports it. No driver or Windows setting turns it on. Running on an A-series card needs a translator form of these pixel shaders without SV_Barycentrics, which this build does not have. XIAOHU_ALLOW_NO_BARYCENTRICS=1 waives a refusal for logs only: every pipeline whose pixel shader needs it is refused and its draws are dropped, so the world does not draw."
+    } else {
+        ""
+    }
+}
+
+/// `XIAOHU_ALLOW_NO_BARYCENTRICS` (alias `VICTORY_ALLOW_NO_BARYCENTRICS`): waives a refusal
+/// for missing `SV_Barycentrics` alone. Read once.
+fn allow_no_barycentrics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::on("XIAOHU_ALLOW_NO_BARYCENTRICS")
+            || xiaohu_core::switch::on("VICTORY_ALLOW_NO_BARYCENTRICS")
+    })
+}
+
+/// Whether a refusal is waived by `XIAOHU_ALLOW_NO_BARYCENTRICS` (`allowed`): only one for
+/// `SV_Barycentrics` alone. Missing mesh shaders are never waived.
+fn barycentrics_waived(missing_barycentrics: bool, missing_mesh_shaders: bool, allowed: bool) -> bool {
+    allowed && missing_barycentrics && !missing_mesh_shaders
+}
+
+#[cfg(test)]
+#[test]
+fn barycentrics_refusal_on_intel_names_the_cards_and_the_switch() {
+    let note = intel_barycentrics_note(true, true);
+    for part in [
+        "A-series",
+        "A770",
+        "B-series",
+        "BarycentricsSupported = FALSE",
+        "XIAOHU_ALLOW_NO_BARYCENTRICS=1",
+    ] {
+        assert!(note.contains(part), "{part}: {note}");
+    }
+    assert_eq!(intel_barycentrics_note(true, false), "");
+    assert_eq!(intel_barycentrics_note(false, true), "");
+    assert_eq!(intel_barycentrics_note(false, false), "");
+    let whole = format!("{}{}", shader_caps_message(true, false, false, true), note);
+    assert!(whole.starts_with(&shader_caps_message(true, false, false, true)));
+    assert!(whole.contains("SV_Barycentrics") && whole.contains("not a lost device"));
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_missing_sv_barycentrics_alone_is_waived() {
+    assert!(barycentrics_waived(true, false, true));
+    assert!(!barycentrics_waived(true, false, false));
+    assert!(!barycentrics_waived(false, true, true));
+    assert!(!barycentrics_waived(true, true, true));
+    assert!(!barycentrics_waived(false, false, true));
+}
+
 /// Checks `SV_Barycentrics` and mesh shaders (SM 6.6) on the host device.
 /// Logs a clear warning and continues by default; refuses startup only when
-/// `XIAOHU_REFUSE_UNSUPPORTED_GPU=1` is set.
+/// `XIAOHU_REFUSE_UNSUPPORTED_GPU=1` is set (waived for missing `SV_Barycentrics`
+/// alone when `XIAOHU_ALLOW_NO_BARYCENTRICS=1`).
 fn check_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
@@ -2806,16 +2990,30 @@ fn check_shader_caps(device: &ID3D12Device) {
             missing_barycentrics,
             missing_mesh_shaders,
         } => {
+            let intel = intel_barycentrics_note(missing_barycentrics, is_intel_vendor());
             let refusing = refuse_unsupported_gpu();
-            let message = shader_caps_message(missing_barycentrics, missing_mesh_shaders, on_wine(), refusing);
+            if refusing
+                && barycentrics_waived(
+                    missing_barycentrics,
+                    missing_mesh_shaders,
+                    allow_no_barycentrics(),
+                )
+            {
+                tracing::warn!(
+                    "host device: no SV_Barycentrics, run anyway (XIAOHU_ALLOW_NO_BARYCENTRICS): D3D12 refuses every pipeline whose pixel shader declares it (0x80070057) and their draws are dropped; expect a world that does not draw, or a lost device.{intel}"
+                );
+                return;
+            }
+            let message =
+                shader_caps_message(missing_barycentrics, missing_mesh_shaders, on_wine(), refusing);
             if refusing {
-                tracing::error!("{message}");
+                tracing::error!("{message}{intel}");
                 if cfg!(test) {
                     panic!("host device missing required shader capabilities");
                 }
                 std::process::exit(EXIT_UNSUPPORTED_GPU);
             } else {
-                tracing::warn!("{message}");
+                tracing::warn!("{message}{intel}");
             }
         }
     }
@@ -3342,10 +3540,47 @@ fn create() -> windows::core::Result<Host> {
                     (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
                 )
             });
+        // The vendor of the adapter the device is on, by the device's own LUID: the same
+        // on every path `create_host_device` makes it by (an adapter it picked, or the
+        // default one when none was picked). Where that cannot be asked, what the pick
+        // stored stays.
+        record_host_vendor(vendor_id);
+        TEST_INTEL_VENDOR.store(crate::intelgen::test_vendor_intel(), Ordering::Relaxed);
+        let vendor = host_vendor();
         let is_amd = vendor_id == crate::antilag2::PCI_VENDOR_AMD;
         let is_nvidia = vendor_id == crate::hwrt_policy::NVIDIA_VENDOR_ID;
-        let is_intel = vendor_id == crate::intelgen::PCI_VENDOR_INTEL;
+        let is_intel_real = vendor_id == crate::intelgen::PCI_VENDOR_INTEL;
+        xiaohu_shader::emit::set_host_on_wine(on_wine());
         xiaohu_shader::emit::set_host_is_amd(is_amd);
+        // Before the translator is asked for anything (the translation cache's key later):
+        // its defaults for an Intel card under Windows.
+        xiaohu_shader::emit::set_host_intel(is_intel_vendor());
+        // The driver package's version, for a report of a device removal or a compiler
+        // crash (under Wine the value is not the Vulkan driver's: not asked).
+        let driver = native
+            .then(|| {
+                adapter
+                    .as_ref()
+                    .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+            })
+            .flatten()
+            .map_or_else(|| "unknown".to_owned(), |umd| format_driver_version(umd as u64));
+        tracing::info!(
+            vendor = format_args!("{vendor:#06x}"),
+            is_intel = is_intel(),
+            intel_vendor = is_intel_vendor(),
+            wine = !native,
+            driver = %driver,
+            "host device: adapter vendor"
+        );
+        if is_intel() {
+            tracing::info!(
+                intel_forms = xiaohu_shader::emit::intel_forms(),
+                "host device: Intel GPU on Windows detected (Intel Arc workarounds active: XIAOHU_NO_LIVE_QUADS \
+                 default, no-op blend on targets with write mask 0, the translator's Intel forms; NVIDIA and \
+                 AMD unaffected)"
+            );
+        }
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`xiaohu_shader::emit::USER_ZERO`), whichever way the device was chosen.
         xiaohu_shader::emit::set_host_nvidia(is_nvidia);
@@ -3369,16 +3604,16 @@ fn create() -> windows::core::Result<Host> {
             "nvidia user-zero: {} ({user_zero_source})",
             if user_zero_on { "on" } else { "off" }
         );
-        xiaohu_shader::emit::set_host_on_wine(on_wine());
         crate::amdgen::set_host_device_id(device_id);
         crate::amdgen::log_amd_switches(is_amd, device_id);
-        crate::intelgen::log_intel_switches(is_intel, device_id);
+        crate::intelgen::log_intel_switches(is_intel_real, device_id);
         crate::mesh_rest::log_startup();
         let antilag2 = crate::antilag2::on_device_created(&device, vendor_id, is_software);
         let xell = crate::xell::on_device_created(&device, vendor_id, is_software);
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             _antilag2: antilag2,
@@ -3410,6 +3645,82 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// Converts the UMD version returned by DXGI to NVIDIA's public driver version
+/// (e.g. `59144` for `591.44`).
+fn nvidia_driver_version_from_umd(umd: u64) -> u32 {
+    let build = ((umd >> 16) & 0xffff) as u32;
+    let revision = (umd & 0xffff) as u32;
+    (build % 10) * 10_000 + revision
+}
+
+/// The log's `gpu` line: the card the host device is on, as a report needs
+/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
+/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
+/// budget the system gives this process of it.
+fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
+    let driver = match driver {
+        Some(v) => {
+            let part = |shift: u32| (v >> shift) & 0xffff;
+            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            if vendor == 0x10de {
+                let public = nvidia_driver_version_from_umd(v);
+                text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
+            }
+            text
+        }
+        None => "driver version not given by the system".to_owned(),
+    };
+    let budget = match budget_mb {
+        Some(mb) => format!("the system's budget for this process {mb} MB"),
+        None => "budget not given by the system".to_owned(),
+    };
+    format!(
+        "gpu            {name} (vendor {vendor:#06x}, device {device:#06x}), {driver}, {own_mb} MB of its own memory, {budget}"
+    )
+}
+
+/// Says [`card_line`] for the host device's adapter in the log's summary
+/// lines, and keeps it for the summary a crashed run ends with.
+fn say_card(adapter: Option<&IDXGIAdapter3>) {
+    // SAFETY: plain queries of a live adapter that fill our structures.
+    let line = adapter.and_then(|adapter| unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let budget = adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+            .is_ok()
+            .then_some(own.Budget >> 20);
+        Some(card_line(
+            name.trim(),
+            desc.VendorId,
+            desc.DeviceId,
+            driver,
+            (desc.DedicatedVideoMemory >> 20) as u64,
+            budget,
+        ))
+    });
+    let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
+    xiaohu_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
+    let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{line}\n").as_bytes());
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_line_names_the_card_its_driver_and_its_memory() {
+    assert_eq!(
+        card_line("NVIDIA GeForce RTX 5060 Laptop GPU", 0x10de, 0x2d19, Some(0x0020_0000_000f_23b8), 7899, Some(7131)),
+        "gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA \
+         591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB"
+    );
+    assert_eq!(
+        card_line("AMD Radeon RX 7800 XT", 0x1002, 0x747e, None, 16_368, None),
+        "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
+         16368 MB of its own memory, budget not given by the system"
+    );
+}
 /// What the host device must have for the layer's barriers: D3D12 enhanced
 /// barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`), and its lists as
 /// `ID3D12GraphicsCommandList7`, whose `Barrier` records them. The title's
@@ -3603,7 +3914,7 @@ pub(crate) struct HostList {
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
-    notes: Mutex<Vec<Note>>,
+    notes: Notes,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `XIAOHU_GPU_TIMING`: a GPU timestamp before each noted command
@@ -3631,6 +3942,35 @@ pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
 type Note = (String, Option<(u64, u64)>);
+
+/// A host list's notes, shared with [`NOTED`].
+type Notes = std::sync::Arc<Mutex<Vec<Note>>>;
+
+/// With device-removed data on: the notes of every live host list, by its
+/// D3D12 list's address. A removal first seen outside a submission (a list
+/// that does not reset, a buffer that is not made) has no lists at hand to
+/// pair the runtime's marker commands with: its report read "no marker" at
+/// every command (v1.3.0-arc-rc.1 on an Arc B580). Empty with the data off.
+static NOTED: Mutex<Vec<(usize, std::sync::Weak<Mutex<Vec<Note>>>)>> = Mutex::new(Vec::new());
+
+/// The notes of a new host list over `list`, kept in [`NOTED`] with
+/// device-removed data on.
+fn notes_of(list: &ID3D12GraphicsCommandList) -> Notes {
+    let notes = Notes::default();
+    if dred_on() {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        noted.retain(|(_, n)| n.strong_count() > 0);
+        noted.push((list.as_raw() as usize, std::sync::Arc::downgrade(&notes)));
+    }
+    notes
+}
+
+/// The notes of the live host list over the D3D12 list at `list`
+/// ([`NOTED`]): the newest, if the runtime gave the address out again.
+fn noted(list: usize) -> Option<Notes> {
+    let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.iter().rev().find(|(l, _)| *l == list).and_then(|(_, n)| n.upgrade())
+}
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
@@ -8193,6 +8533,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let notes = notes_of(&list);
             Ok(HostList {
                 list,
                 list7,
@@ -8232,7 +8573,7 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
-                notes: Mutex::default(),
+                notes,
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
@@ -8706,6 +9047,7 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = xiaohu_tracy::zone!("copy_send");
+        crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
@@ -12154,32 +12496,50 @@ impl Host {
                      lists (on NVIDIA check the shader heap: victory.exe nv-profile)",
                 );
             }
+            // The marker texts the runtime kept itself, where it did (its
+            // contexts, device-removed data 1.2): for lists that are not
+            // host lists of ours.
+            let contexts = runtime_contexts(&dred);
+            let mut waiting = 0;
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
-                    text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
-                        p.BreadcrumbCount, history[done as usize].0
-                    ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
+                    if done == 0 && run.is_none() {
+                        // Behind the list the card stood in: said as a count.
+                        waiting += 1;
+                        plain = p.pNext;
+                        continue;
+                    }
+                    text.push_str(&format!(
+                        "; a list stopped at command {done} of {} ({})",
+                        p.BreadcrumbCount,
+                        op_name(history[done as usize])
+                    ));
+                    for (what, name) in [("list", p.pCommandListDebugNameW), ("queue", p.pCommandQueueDebugNameW)] {
+                        if !name.is_null() {
+                            text.push_str(&format!(", {what} {:?}", name.to_string().unwrap_or_default()));
+                        }
+                    }
+                    // The k-th marker command is the k-th note: of the lists
+                    // at hand, else of the live host list at that address.
+                    let notes = run.map(|r| r.notes.clone()).or_else(|| list.and_then(|l| noted(l as usize)));
+                    let markers = match &notes {
+                        Some(notes) => {
+                            let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
+                            text.push_str(&notes_against(history, notes.len()));
+                            marker_texts(history, &notes, fault_va)
+                        }
+                        None => contexts
                             .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
+                            .find(|(l, count, _)| Some(*l) == list.map(|l| l as usize) && *count == p.BreadcrumbCount)
+                            .map(|(_, _, texts)| texts.clone())
+                            .unwrap_or_default(),
+                    };
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
@@ -12188,6 +12548,9 @@ impl Host {
                     }
                 }
                 plain = p.pNext;
+            }
+            if waiting > 0 {
+                text.push_str(&format!("; {waiting} more lists had not started (none of their commands done)"));
             }
         }
         text
@@ -13049,6 +13412,19 @@ impl HostList {
         }
     }
 
+    /// With device-removed data on: notes a command of the layer's own
+    /// about to be recorded (a ray-tracing structure build, a pass of the
+    /// layer's compute), in every build, so the report names it as it
+    /// names the title's. Nothing with the data off.
+    pub(crate) fn note_own(&self, what: &'static str) {
+        if dred_on() {
+            #[cfg(feature = "diagnostics")]
+            self.note(|| what.to_owned(), None);
+            #[cfg(not(feature = "diagnostics"))]
+            self.marker(what.to_owned(), None);
+        }
+    }
+
     /// A marker command with `what` as its text, and the text kept in the
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
@@ -13419,7 +13795,7 @@ impl HostList {
     /// skips unwatched copies rejected by `allow`.
     pub(crate) fn refresh_heap_spans(
         &self,
-        spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)],
         mut allow: impl FnMut(&crate::shadow::Shadow) -> bool,
     ) {
         if spans.is_empty() {
@@ -13436,14 +13812,15 @@ impl HostList {
             let cur = deferred.copies_held.len();
             deferred.copies_held.reserve(spans.len().saturating_sub(cur));
             for (shadow, from, to) in spans {
-                if !allow(&shadow) {
+                let (from, to) = (*from, *to);
+                if !allow(shadow) {
                     continue;
                 }
                 let asked = to - from;
                 let ask = Ask::sized(crate::askwhy::Who::HeapViews, asked);
                 let len = shadow.clamp_len(from, asked);
                 if shadow.only_held() {
-                    let copy = std::sync::Arc::as_ptr(&shadow) as usize;
+                    let copy = std::sync::Arc::as_ptr(shadow) as usize;
                     let open_obj = shadow.uploaded_object().filter(|o| o.lock_open()).cloned();
                     let fed = shadow.fed();
                     let has_uploaded = shadow.uploaded();
@@ -13453,7 +13830,7 @@ impl HostList {
                     } else {
                         let inserted = match deferred.copies_held.entry(copy) {
                             std::collections::hash_map::Entry::Vacant(v) => {
-                                v.insert(shadow);
+                                v.insert(shadow.clone());
                                 true
                             }
                             std::collections::hash_map::Entry::Occupied(_) => false,
@@ -13487,9 +13864,9 @@ impl HostList {
                         region_notes.push((from as usize, len as usize));
                     }
                 } else {
-                    let key = (std::sync::Arc::as_ptr(&shadow) as usize, from as usize, len as usize);
+                    let key = (std::sync::Arc::as_ptr(shadow) as usize, from as usize, len as usize);
                     if deferred.refreshed.insert(key) {
-                        deferred.copies.push(Step::Refresh(shadow, from as usize, len as usize, ask));
+                        deferred.copies.push(Step::Refresh(shadow.clone(), from as usize, len as usize, ask));
                     }
                 }
             }
@@ -15213,10 +15590,11 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 /// Effective DXGI swap chain back-buffer count (`2..=4`): defaults to 4 when
-/// frame generation is requested (`crate::dlssfg::asked() > 0`) to avoid DXGI
-/// flip-queue starvation across 2x+ FG `Present()` bursts, or 3 (triple
-/// buffering) when FG is off, while honouring `VICTORY_SWAP_BUFFERS` /
-/// `XIAOHU_SWAP_BUFFERS` via [`crate::frame::pacing::swap_buffers`].
+/// frame generation is active at startup (`crate::dlssfg::on_at_start()`) to
+/// avoid DXGI flip-queue starvation across 2x+ FG `Present()` bursts, or 3
+/// (triple buffering) when FG is off or standing down without an upscaler,
+/// while honouring `VICTORY_SWAP_BUFFERS` / `XIAOHU_SWAP_BUFFERS` via
+/// [`crate::frame::pacing::swap_buffers`].
 fn swap_buffer_count() -> u32 {
     static ENV_SET: OnceLock<bool> = OnceLock::new();
     let env_set = *ENV_SET.get_or_init(|| {
@@ -15227,7 +15605,7 @@ fn swap_buffer_count() -> u32 {
     if env_set {
         configured
     } else {
-        let default_count = if crate::dlssfg::asked() > 0 { 4 } else { 3 };
+        let default_count = if crate::dlssfg::on_at_start() { 4 } else { 3 };
         configured.max(default_count).clamp(
             crate::frame::pacing::MIN_SWAP_BUFFERS,
             crate::frame::pacing::MAX_SWAP_BUFFERS,
@@ -15264,6 +15642,7 @@ fn buffers() -> u32 {
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNDERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
 static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -15284,10 +15663,16 @@ pub(crate) fn output_size() -> Option<[u32; 2]> {
     (w > 0 && h > 0).then_some([w, h])
 }
 
-/// When cover mode expands the swap chain to the full monitor, the centred
-/// picture's own size (`w << 32 | h`), or `0` when the picture fills the whole
-/// swap chain.
+/// When cover or borderless-match mode expands the swap chain to the full
+/// monitor, the picture's own size (`w << 32 | h`), or `0` when the picture
+/// fills the whole swap chain.
 static PICTURE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// When `true` alongside a non-zero [`PICTURE_SIZE`], `planes::picture_viewport`
+/// scales the picture up to fill the monitor-sized back buffer while preserving
+/// aspect ratio (`XIAOHU_BORDERLESS_MATCH=scale`). When `false`, it places the
+/// picture 1:1 centred with black bars (`XIAOHU_FLIP_COVER`).
+static PICTURE_SCALE_FIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Physical monitor size (`w << 32 | h`) captured when entering borderless
 /// mode, or `0` when windowed.
@@ -15301,8 +15686,8 @@ fn invalidate_monitor_pixels() {
     MONITOR_PIXELS_CACHE.store(0, Ordering::Relaxed);
 }
 
-/// Active centred picture size when cover mode expands the swap chain beyond
-/// the picture, or `None` when the picture fills the whole swap chain.
+/// Active picture size when cover or borderless-match expands the swap chain
+/// beyond the picture, or `None` when the picture fills the whole swap chain.
 pub(crate) fn picture_size() -> Option<[u32; 2]> {
     let packed = PICTURE_SIZE.load(Ordering::Relaxed);
     if packed == 0 {
@@ -15311,6 +15696,228 @@ pub(crate) fn picture_size() -> Option<[u32; 2]> {
     let w = (packed >> 32) as u32;
     let h = packed as u32;
     (w > 0 && h > 0).then_some([w, h])
+}
+
+/// Whether [`picture_size`] should be aspect-scaled to fill the back buffer
+/// (`XIAOHU_BORDERLESS_MATCH=scale`) rather than drawn 1:1 centred (`XIAOHU_FLIP_COVER`).
+pub(crate) fn picture_scale_fit() -> bool {
+    PICTURE_SCALE_FIT.load(Ordering::Relaxed)
+}
+
+/// Strategy for borderless fullscreen when the game's output picture is
+/// smaller than the monitor (`XIAOHU_BORDERLESS_MATCH` / `VICTORY_BORDERLESS_MATCH`,
+/// default `composed` since the owner ruled it the fix for the 4K-desktop flicker; `off` restores
+/// the stretched flip).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BorderlessMatchMode {
+    /// `off`: keep the swap chain at the picture's size and let DWM/MPO stretch it.
+    Off,
+    /// Size the borderless swap chain 1:1 to the physical monitor and scale the
+    /// picture aspect-preservingly in `planes::record` (Direct Independent Flip
+    /// with tearing kept, zero MPO hardware scaler plane, no 1-plane/2-plane
+    /// `ResizeBuffers`, and game/FG surfaces stay at output resolution).
+    MonitorScale,
+    /// Keep the picture-sized swap chain (+0 MB VRAM) and force 1px-short DWM
+    /// Composed Flip (no `ALLOW_TEARING`, no MPO hardware scaler plane).
+    Composed,
+}
+
+impl BorderlessMatchMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            BorderlessMatchMode::Off => "off",
+            BorderlessMatchMode::MonitorScale => "scale",
+            BorderlessMatchMode::Composed => "composed",
+        }
+    }
+}
+
+fn parse_borderless_match_env(raw: Option<&str>) -> BorderlessMatchMode {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BorderlessMatchMode::Composed;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" | "scale" | "monitor" => BorderlessMatchMode::MonitorScale,
+        "composed" | "no_mpo" | "no-mpo" | "nompo" => BorderlessMatchMode::Composed,
+        _ => BorderlessMatchMode::Off,
+    }
+}
+
+fn borderless_match_mode() -> BorderlessMatchMode {
+    static MODE: OnceLock<BorderlessMatchMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_BORDERLESS_MATCH")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_BORDERLESS_MATCH")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let mode = parse_borderless_match_env(raw.as_deref());
+        if mode != BorderlessMatchMode::Off {
+            tracing::info!(
+                mode = mode.as_str(),
+                "display: borderless undersized-output match active (XIAOHU_BORDERLESS_MATCH)"
+            );
+        }
+        mode
+    })
+}
+
+/// Swap-chain size for `XIAOHU_BORDERLESS_MATCH=scale`: expands to `monitor`
+/// when active, in borderless mode, and `pic` is strictly smaller than `monitor`
+/// on at least one axis without exceeding it on either axis.
+fn borderless_match_swap_size(
+    pic: (u32, u32),
+    monitor: Option<(u32, u32)>,
+    active: bool,
+) -> (u32, u32) {
+    if !active {
+        return pic;
+    }
+    match monitor {
+        Some((mw, mh))
+            if mw > 0
+                && mh > 0
+                && pic.0 > 0
+                && pic.1 > 0
+                && mw >= pic.0
+                && mh >= pic.1
+                && (mw > pic.0 || mh > pic.1) =>
+        {
+            (mw, mh)
+        }
+        _ => pic,
+    }
+}
+
+/// Bytes per pixel for a DXGI swap-chain format supported by [`swap_format`].
+const fn swap_format_bytes_per_pixel(format: DXGI_FORMAT) -> u64 {
+    match format.0 {
+        9..=14 => 8, // R16G16B16A16_FLOAT family
+        _ => 4,      // R8G8B8A8 / B8G8R8A8 / R10G10B10A2
+    }
+}
+
+/// Estimated extra local VRAM cost (in bytes) of expanding a swap chain from
+/// `pic` to `swap` (e.g. `1920x1080` -> `3840x2160` in cover or monitor-scale mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoverVramCost {
+    swap_extra_bytes: u64,
+    fg_extra_bytes: u64,
+}
+
+impl CoverVramCost {
+    const fn total_extra_bytes(self) -> u64 {
+        self.swap_extra_bytes.saturating_add(self.fg_extra_bytes)
+    }
+
+    const fn swap_extra_mb(self) -> u64 {
+        Self::bytes_to_rounded_mb(self.swap_extra_bytes)
+    }
+
+    const fn fg_extra_mb(self) -> u64 {
+        Self::bytes_to_rounded_mb(self.fg_extra_bytes)
+    }
+
+    const fn total_extra_mb(self) -> u64 {
+        Self::bytes_to_rounded_mb(self.total_extra_bytes())
+    }
+
+    const fn bytes_to_rounded_mb(bytes: u64) -> u64 {
+        if bytes == 0 {
+            0
+        } else {
+            (bytes.saturating_add(1 << 19)) >> 20
+        }
+    }
+}
+
+/// Estimates the extra VRAM of expanding the swap chain from `pic` to `swap`.
+///
+/// - Swap-chain back buffers always grow by `(swap_px - pic_px) * bpp * buffers`.
+/// - Xiaohu's NGX / FSR / MVFG path (`dlssfg.rs`) allocates its own `Pictures`
+///   and feature at the title's `own` size (not the expanded swap-chain size),
+///   so `fg_extra_bytes == 0`.
+/// - Streamline (`slfg.rs`) owns the swap chain directly and allocates its
+///   internal DLSS-G optical-flow / neural / history surfaces at swap-chain
+///   resolution (~`8 + 2 * fg_gen_count` full-res colour-equivalent surfaces).
+fn cover_extra_vram_bytes(
+    pic: (u32, u32),
+    swap: (u32, u32),
+    buffers: u32,
+    format: DXGI_FORMAT,
+    streamline: bool,
+    fg_gen_count: u32,
+) -> CoverVramCost {
+    let pic_px = u64::from(pic.0) * u64::from(pic.1);
+    let swap_px = u64::from(swap.0) * u64::from(swap.1);
+    let delta_px = swap_px.saturating_sub(pic_px);
+    if delta_px == 0 {
+        return CoverVramCost {
+            swap_extra_bytes: 0,
+            fg_extra_bytes: 0,
+        };
+    }
+    let bpp = swap_format_bytes_per_pixel(format);
+    let per_surface = delta_px.saturating_mul(bpp);
+    let swap_extra_bytes = per_surface.saturating_mul(u64::from(buffers));
+    let fg_extra_bytes = if streamline {
+        let fg_surfaces = 8u64.saturating_add(2u64.saturating_mul(u64::from(fg_gen_count.max(1))));
+        per_surface.saturating_mul(fg_surfaces)
+    } else {
+        0
+    };
+    CoverVramCost {
+        swap_extra_bytes,
+        fg_extra_bytes,
+    }
+}
+
+/// Opt-in VRAM budget guard for automatic cover mode (`XIAOHU_FLIP_COVER_BUDGET=1` /
+/// `VICTORY_FLIP_COVER_BUDGET=1`, default off).
+fn flip_cover_budget_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        ["XIAOHU_FLIP_COVER_BUDGET", "VICTORY_FLIP_COVER_BUDGET"]
+            .into_iter()
+            .any(|k| {
+                std::env::var(k)
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            })
+    })
+}
+
+/// Checks whether expanding the swap chain for cover mode fits safely inside
+/// local VRAM headroom (`XIAOHU_FLIP_COVER_BUDGET=1`).
+///
+/// - On 8 GB-class cards (`<= 8.5 GiB` dedicated VRAM): caps extra cover cost at
+///   64 MiB (blocking e.g. 1080p -> 4K +95 MiB) and requires >= 512 MiB free
+///   VRAM remaining after expansion.
+/// - On larger cards: requires >= 256 MiB free VRAM remaining after expansion.
+fn cover_fits_vram_budget(
+    cost: CoverVramCost,
+    local_mem: Option<[u64; 4]>,
+    dedicated_mb: Option<u64>,
+) -> bool {
+    let extra = cost.total_extra_bytes();
+    if extra == 0 {
+        return true;
+    }
+    let tight_8gb = dedicated_mb.is_some_and(|mb| mb > 0 && mb <= crate::dxgi::TIER_8GB_MAX_MB);
+    if tight_8gb && extra > (64u64 << 20) {
+        return false;
+    }
+    if let Some([budget, usage, _, _]) = local_mem
+        && budget > 0
+    {
+        let headroom = if tight_8gb { 512u64 << 20 } else { 256u64 << 20 };
+        let free = budget.saturating_sub(usage);
+        return free >= extra.saturating_add(headroom);
+    }
+    true
 }
 
 /// Monitor-covering borderless pillarbox mode (`XIAOHU_FLIP_COVER` /
@@ -15382,6 +15989,8 @@ enum CoverReason {
     ExplicitWindowedDisplayMode,
     ExplicitFlipWindowed,
     FrameGenOff,
+    StreamlineSwapChain,
+    VramBudgetGuard,
     WindowModeNotDefault(StartupWindowMode),
     MonitorUnknown,
     MonitorSmallerThanOutput,
@@ -15406,6 +16015,8 @@ impl CoverDecision {
             CoverReason::ExplicitWindowedDisplayMode => "off (XIAOHU_DISPLAY_MODE=windowed)",
             CoverReason::ExplicitFlipWindowed => "off (XIAOHU_FLIP_WINDOWED set)",
             CoverReason::FrameGenOff => "off (frame generation off)",
+            CoverReason::StreamlineSwapChain => "off (Streamline swap chain)",
+            CoverReason::VramBudgetGuard => "off (XIAOHU_FLIP_COVER_BUDGET: exceeds VRAM headroom)",
             CoverReason::WindowModeNotDefault(StartupWindowMode::Borderless) => {
                 "off (window mode: borderless)"
             }
@@ -15571,17 +16182,25 @@ fn startup_window_mode() -> StartupWindowMode {
 /// - Explicit `XIAOHU_FLIP_COVER` (`0`/`off` or `1`/`none`) wins (`0` keeps the
 ///   old window, `1`/`none` forces cover unless `XIAOHU_DISPLAY_MODE=windowed`).
 /// - Any explicit `XIAOHU_FLIP_WINDOWED` disables automatic cover.
+/// - Streamline FG (`streamline_active`) disables automatic cover because
+///   Streamline owns the swap chain directly and tags full-frame depth/MVs that
+///   do not align with a centred 1:1 subrect (and would allocate monitor-sized
+///   DLSS-G surfaces).
 /// - Otherwise cover turns on automatically if and only if frame generation is
 ///   on at start, the window is in default windowed mode, the monitor size is
-///   known and at least as large as the output on both axes, and the output
-///   does not already cover the monitor.
-fn decide_flip_cover(
+///   known and at least as large as the output on both axes, the output does
+///   not already cover the monitor, and `budget_ok` holds (always `true` unless
+///   opt-in `XIAOHU_FLIP_COVER_BUDGET=1` is set).
+#[allow(clippy::too_many_arguments)]
+fn decide_flip_cover_with(
     frame_gen_on: bool,
     window_mode: StartupWindowMode,
     output: (u32, u32),
     monitor: Option<(u32, u32)>,
     cover_env: FlipCoverEnv,
     windowed_env: FlipWindowedEnv,
+    streamline_active: bool,
+    budget_ok: bool,
 ) -> CoverDecision {
     match cover_env {
         FlipCoverEnv::ExplicitOff => {
@@ -15628,6 +16247,12 @@ fn decide_flip_cover(
             reason: CoverReason::FrameGenOff,
         };
     }
+    if streamline_active {
+        return CoverDecision {
+            mode: FlipCoverMode::Off,
+            reason: CoverReason::StreamlineSwapChain,
+        };
+    }
     if window_mode != StartupWindowMode::DefaultWindowed {
         return CoverDecision {
             mode: FlipCoverMode::Off,
@@ -15658,23 +16283,67 @@ fn decide_flip_cover(
             reason: CoverReason::OutputAlreadyCoversMonitor,
         };
     }
+    if !budget_ok {
+        return CoverDecision {
+            mode: FlipCoverMode::Off,
+            reason: CoverReason::VramBudgetGuard,
+        };
+    }
     CoverDecision {
         mode: FlipCoverMode::On,
         reason: CoverReason::DefaultFrameGenSmallerThanMonitor,
     }
 }
 
+#[cfg(test)]
+fn decide_flip_cover(
+    frame_gen_on: bool,
+    window_mode: StartupWindowMode,
+    output: (u32, u32),
+    monitor: Option<(u32, u32)>,
+    cover_env: FlipCoverEnv,
+    windowed_env: FlipWindowedEnv,
+) -> CoverDecision {
+    decide_flip_cover_with(
+        frame_gen_on,
+        window_mode,
+        output,
+        monitor,
+        cover_env,
+        windowed_env,
+        false,
+        true,
+    )
+}
+
 static FLIP_COVER_DECISION: OnceLock<CoverDecision> = OnceLock::new();
 
-fn resolve_flip_cover_decision(pic: (u32, u32), monitor: Option<(u32, u32)>) -> CoverDecision {
+fn resolve_flip_cover_decision(
+    host: &Host,
+    pic: (u32, u32),
+    monitor: Option<(u32, u32)>,
+    format: DXGI_FORMAT,
+) -> CoverDecision {
     *FLIP_COVER_DECISION.get_or_init(|| {
-        let decision = decide_flip_cover(
+        let streamline = crate::slfg::ready() || crate::slfg::backend_streamline();
+        let swap_if_cover = flip_cover_swap_size(pic, monitor, true);
+        let buf_count = buffers();
+        let fg_gen = crate::dlssfg::asked().max(1);
+        let cost = cover_extra_vram_bytes(pic, swap_if_cover, buf_count, format, streamline, fg_gen);
+        let budget_ok = if flip_cover_budget_enabled() {
+            cover_fits_vram_budget(cost, host.video_memory(), host.dedicated_vram_mb())
+        } else {
+            true
+        };
+        let decision = decide_flip_cover_with(
             crate::dlssfg::on_at_start(),
             startup_window_mode(),
             pic,
             monitor,
             flip_cover_env(),
             flip_windowed_env(),
+            streamline,
+            budget_ok,
         );
         tracing::info!(
             output = %format!("{}x{}", pic.0, pic.1),
@@ -15682,6 +16351,29 @@ fn resolve_flip_cover_decision(pic: (u32, u32), monitor: Option<(u32, u32)>) -> 
             "cover: {}",
             decision.describe()
         );
+        if decision.mode.is_on() && cost.total_extra_bytes() > 0 {
+            tracing::info!(
+                "cover: +{} MB at {}x{} (from {}x{}, {} buffers, swap +{} MB, fg +{} MB)",
+                cost.total_extra_mb(),
+                swap_if_cover.0,
+                swap_if_cover.1,
+                pic.0,
+                pic.1,
+                buf_count,
+                cost.swap_extra_mb(),
+                cost.fg_extra_mb(),
+            );
+        } else if decision.reason == CoverReason::VramBudgetGuard && cost.total_extra_bytes() > 0 {
+            tracing::info!(
+                "cover: skipped +{} MB at {}x{} (from {}x{}, {} buffers; XIAOHU_FLIP_COVER_BUDGET=1)",
+                cost.total_extra_mb(),
+                swap_if_cover.0,
+                swap_if_cover.1,
+                pic.0,
+                pic.1,
+                buf_count,
+            );
+        }
         decision
     })
 }
@@ -15745,18 +16437,36 @@ fn flip_windowed_swap_size(
 }
 
 /// Resolves `(Scaling, AlphaMode, force_no_tearing)` for `DXGI_SWAP_CHAIN_DESC1`.
-/// When both switches are off, returns the exact default `(STRETCH, UNSPECIFIED, false)`.
+/// When all switches are off, returns the exact default `(STRETCH, UNSPECIFIED, false)`.
+#[cfg(test)]
 fn flip_swap_chain_params(
     cover: FlipCoverMode,
     windowed: FlipWindowedMode,
 ) -> (DXGI_SCALING, DXGI_ALPHA_MODE, bool) {
+    swap_chain_params_for(cover, windowed, BorderlessMatchMode::Off, false)
+}
+
+fn swap_chain_params_for(
+    cover: FlipCoverMode,
+    windowed: FlipWindowedMode,
+    borderless_match: BorderlessMatchMode,
+    undersized: bool,
+) -> (DXGI_SCALING, DXGI_ALPHA_MODE, bool) {
     match cover {
         FlipCoverMode::On => (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_IGNORE, false),
         FlipCoverMode::ScalingNone => (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, false),
-        FlipCoverMode::Off => match windowed {
-            FlipWindowedMode::Off => (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_UNSPECIFIED, false),
-            FlipWindowedMode::On => (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, false),
-            FlipWindowedMode::NoTear => (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, true),
+        FlipCoverMode::Off => match borderless_match {
+            BorderlessMatchMode::MonitorScale => {
+                (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_IGNORE, false)
+            }
+            BorderlessMatchMode::Composed if undersized => {
+                (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_UNSPECIFIED, true)
+            }
+            _ => match windowed {
+                FlipWindowedMode::Off => (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_UNSPECIFIED, false),
+                FlipWindowedMode::On => (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, false),
+                FlipWindowedMode::NoTear => (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, true),
+            },
         },
     }
 }
@@ -16206,6 +16916,113 @@ mod oversized_generation_tests {
             assert_eq!(d.mode, FlipCoverMode::Off, "we={we:?}");
             assert_eq!(d.reason, CoverReason::ExplicitFlipWindowed);
         }
+    }
+
+    #[test]
+    fn borderless_match_and_cover_vram_budget_guards() {
+        use super::{
+            BorderlessMatchMode, CoverReason, DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SCALING_STRETCH,
+            FlipCoverEnv, FlipCoverMode, FlipWindowedEnv, FlipWindowedMode, StartupWindowMode,
+            borderless_match_swap_size, cover_extra_vram_bytes, cover_fits_vram_budget,
+            decide_flip_cover_with, parse_borderless_match_env, swap_chain_params_for,
+        };
+
+        // XIAOHU_BORDERLESS_MATCH parsing (default composed: only acts when the output is smaller than the monitor).
+        assert_eq!(parse_borderless_match_env(None), BorderlessMatchMode::Composed);
+        assert_eq!(parse_borderless_match_env(Some("")), BorderlessMatchMode::Composed);
+        assert_eq!(parse_borderless_match_env(Some("0")), BorderlessMatchMode::Off);
+        assert_eq!(parse_borderless_match_env(Some("off")), BorderlessMatchMode::Off);
+        assert_eq!(parse_borderless_match_env(Some("1")), BorderlessMatchMode::MonitorScale);
+        assert_eq!(parse_borderless_match_env(Some("scale")), BorderlessMatchMode::MonitorScale);
+        assert_eq!(parse_borderless_match_env(Some("monitor")), BorderlessMatchMode::MonitorScale);
+        assert_eq!(parse_borderless_match_env(Some("composed")), BorderlessMatchMode::Composed);
+        assert_eq!(parse_borderless_match_env(Some("no_mpo")), BorderlessMatchMode::Composed);
+        assert_eq!(parse_borderless_match_env(Some("no-mpo")), BorderlessMatchMode::Composed);
+
+        // Borderless monitor-scale swap-chain sizing.
+        assert_eq!(borderless_match_swap_size((1920, 1080), Some((3840, 2160)), true), (3840, 2160));
+        assert_eq!(borderless_match_swap_size((1920, 1080), Some((3440, 1440)), true), (3440, 1440));
+        assert_eq!(borderless_match_swap_size((1920, 1080), Some((1920, 1080)), true), (1920, 1080));
+        assert_eq!(borderless_match_swap_size((3840, 2160), Some((2560, 1440)), true), (3840, 2160));
+        assert_eq!(borderless_match_swap_size((1920, 1080), Some((3840, 2160)), false), (1920, 1080));
+
+        // Swap-chain params for BorderlessMatchMode.
+        assert_eq!(
+            swap_chain_params_for(FlipCoverMode::Off, FlipWindowedMode::Off, BorderlessMatchMode::MonitorScale, true),
+            (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_IGNORE, false)
+        );
+        assert_eq!(
+            swap_chain_params_for(FlipCoverMode::Off, FlipWindowedMode::Off, BorderlessMatchMode::Composed, true),
+            (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_UNSPECIFIED, true)
+        );
+        assert_eq!(
+            swap_chain_params_for(FlipCoverMode::Off, FlipWindowedMode::Off, BorderlessMatchMode::Composed, false),
+            (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_UNSPECIFIED, false)
+        );
+
+        // Exact cover / monitor-scale extra VRAM calculations.
+        let sdr_4k_4buf = cover_extra_vram_bytes((1920, 1080), (3840, 2160), 4, DXGI_FORMAT_R8G8B8A8_UNORM, false, 1);
+        assert_eq!(sdr_4k_4buf.swap_extra_mb(), 95);
+        assert_eq!(sdr_4k_4buf.fg_extra_mb(), 0);
+        assert_eq!(sdr_4k_4buf.total_extra_mb(), 95);
+
+        let sdr_4k_3buf = cover_extra_vram_bytes((1920, 1080), (3840, 2160), 3, DXGI_FORMAT_R8G8B8A8_UNORM, false, 0);
+        assert_eq!(sdr_4k_3buf.total_extra_mb(), 71);
+
+        let scrgb_4k_4buf = cover_extra_vram_bytes((1920, 1080), (3840, 2160), 4, DXGI_FORMAT_R16G16B16A16_FLOAT, false, 1);
+        assert_eq!(scrgb_4k_4buf.total_extra_mb(), 190);
+
+        let uw_4buf = cover_extra_vram_bytes((1920, 1080), (3440, 1440), 4, DXGI_FORMAT_R8G8B8A8_UNORM, false, 1);
+        assert_eq!(uw_4buf.total_extra_mb(), 44);
+
+        let sl_4k_2x = cover_extra_vram_bytes((1920, 1080), (3840, 2160), 4, DXGI_FORMAT_R8G8B8A8_UNORM, true, 1);
+        assert_eq!(sl_4k_2x.swap_extra_mb(), 95);
+        assert_eq!(sl_4k_2x.fg_extra_mb(), 237);
+        assert_eq!(sl_4k_2x.total_extra_mb(), 332);
+
+        let same_size = cover_extra_vram_bytes((1920, 1080), (1920, 1080), 4, DXGI_FORMAT_R8G8B8A8_UNORM, true, 1);
+        assert_eq!(same_size.total_extra_bytes(), 0);
+
+        // VRAM budget guard checks (opt-in XIAOHU_FLIP_COVER_BUDGET=1).
+        let gb = |n: u64| n << 30;
+        let mb = |n: u64| n << 20;
+        // 8 GB card rejects 1080p -> 4K (+95 MB > 64 MB 8 GB cap), even with free VRAM.
+        assert!(!cover_fits_vram_budget(sdr_4k_4buf, Some([gb(7), gb(5), 0, 0]), Some(8192)));
+        // 8 GB card allows 1080p -> 3440x1440 (+44 MB) when > 556 MB free, rejects when < 556 MB free.
+        assert!(cover_fits_vram_budget(uw_4buf, Some([gb(7), gb(6), 0, 0]), Some(8192)));
+        assert!(!cover_fits_vram_budget(uw_4buf, Some([gb(7), gb(7) - mb(400), 0, 0]), Some(8192)));
+        // 12 GB card allows 1080p -> 4K (+95 MB) with >= 351 MB free, rejects when near budget.
+        assert!(cover_fits_vram_budget(sdr_4k_4buf, Some([gb(11), gb(10), 0, 0]), Some(12288)));
+        assert!(!cover_fits_vram_budget(sdr_4k_4buf, Some([gb(11), gb(11) - mb(300), 0, 0]), Some(12288)));
+
+        // Streamline disables automatic cover (UV mismatch + 4K DLSS-G surfaces); explicit cover still overrides.
+        let d_sl = decide_flip_cover_with(
+            true,
+            StartupWindowMode::DefaultWindowed,
+            (1920, 1080),
+            Some((3840, 2160)),
+            FlipCoverEnv::Unset,
+            FlipWindowedEnv::Unset,
+            true,
+            true,
+        );
+        assert_eq!(d_sl.mode, FlipCoverMode::Off);
+        assert_eq!(d_sl.reason, CoverReason::StreamlineSwapChain);
+
+        // Budget guard refusal disables automatic cover with VramBudgetGuard reason.
+        let d_budget = decide_flip_cover_with(
+            true,
+            StartupWindowMode::DefaultWindowed,
+            (1920, 1080),
+            Some((3840, 2160)),
+            FlipCoverEnv::Unset,
+            FlipWindowedEnv::Unset,
+            false,
+            false,
+        );
+        assert_eq!(d_budget.mode, FlipCoverMode::Off);
+        assert_eq!(d_budget.reason, CoverReason::VramBudgetGuard);
     }
 }
 
@@ -16799,7 +17616,10 @@ impl Meter {
                     busy = busy_text(busy),
                 );
                 if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
-                    tracing::info!("{}", card_memory_line(groups));
+                    let line = card_memory_line(groups);
+                    // Kept for the summary a crashed run ends with.
+                    xiaohu_core::runinfo::set("card memory", line.trim_start());
+                    tracing::info!("{line}");
                 }
                 crate::reflex::line();
                 crate::antilag2::line();
@@ -18820,27 +19640,62 @@ impl Host {
         let own = (desc.Width as u32, desc.Height);
         let pic = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         let mon_for_cover = borderless_monitor_pixels().or_else(monitor_pixels);
-        let cover_decision = resolve_flip_cover_decision(pic, mon_for_cover);
+        let cover_decision = resolve_flip_cover_decision(self, pic, mon_for_cover, format);
         let cover = cover_decision.mode;
         let windowed_opt = flip_windowed_mode();
+        let match_mode = borderless_match_mode();
+        let shown_in = SHOWN_IN.load(Ordering::Acquire);
+        let startup_is_borderless = matches!(
+            startup_window_mode(),
+            StartupWindowMode::Borderless | StartupWindowMode::Fullscreen
+        );
+        let borderless_now = if shown_in == 0 {
+            startup_is_borderless || cover.is_on()
+        } else {
+            BORDERLESS_STATE.load(Ordering::Relaxed)
+        };
         let cover_active = cover.is_on()
             && !explicit_windowed_display_mode()
-            && (SHOWN_IN.load(Ordering::Acquire) == 0 || BORDERLESS_STATE.load(Ordering::Relaxed));
-        let (width, height) = if cover_active {
+            && (shown_in == 0 || BORDERLESS_STATE.load(Ordering::Relaxed));
+        let borderless_scale_active = !cover_active
+            && match_mode == BorderlessMatchMode::MonitorScale
+            && borderless_now
+            && !(crate::slfg::ready() || crate::slfg::backend_streamline());
+        let (width, height, desired_picture_size, desired_scale_fit) = if cover_active {
             let target = flip_cover_swap_size(pic, mon_for_cover, true);
             let packed = if target != pic {
                 u64::from(pic.0) << 32 | u64::from(pic.1)
             } else {
                 0
             };
-            PICTURE_SIZE.store(packed, Ordering::Relaxed);
-            target
+            (target.0, target.1, packed, false)
+        } else if borderless_scale_active {
+            let target = borderless_match_swap_size(pic, mon_for_cover, true);
+            if target != pic {
+                static MATCH_LOGGED: std::sync::Once = std::sync::Once::new();
+                MATCH_LOGGED.call_once(|| {
+                    let buf_count = buffers();
+                    let cost = cover_extra_vram_bytes(pic, target, buf_count, format, false, 0);
+                    tracing::info!(
+                        "borderless match: +{} MB at {}x{} (scaled from {}x{}, {} buffers; XIAOHU_BORDERLESS_MATCH=scale)",
+                        cost.total_extra_mb(),
+                        target.0,
+                        target.1,
+                        pic.0,
+                        pic.1,
+                        buf_count,
+                    );
+                });
+                let packed = u64::from(pic.0) << 32 | u64::from(pic.1);
+                (target.0, target.1, packed, true)
+            } else {
+                (pic.0, pic.1, 0, false)
+            }
         } else if windowed_opt.is_on() && !cover.is_on() && !is_borderless() {
-            PICTURE_SIZE.store(0, Ordering::Relaxed);
-            flip_windowed_swap_size(pic, window_client_pixels(), monitor_pixels(), true)
+            let target = flip_windowed_swap_size(pic, window_client_pixels(), monitor_pixels(), true);
+            (target.0, target.1, 0, false)
         } else {
-            PICTURE_SIZE.store(0, Ordering::Relaxed);
-            pic
+            (pic.0, pic.1, 0, false)
         };
         if xiaohu_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
@@ -18854,11 +19709,6 @@ impl Host {
                 );
             });
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::present_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -18897,6 +19747,7 @@ impl Host {
             SHOWN_IN.store(0, Ordering::Release);
             BORDERLESS_MONITOR_SIZE.store(0, Ordering::Relaxed);
             PICTURE_SIZE.store(0, Ordering::Relaxed);
+            PICTURE_SCALE_FIT.store(false, Ordering::Relaxed);
             invalidate_monitor_pixels();
             {
                 let mut w = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
@@ -18937,6 +19788,10 @@ impl Host {
             );
         }
         if presenter.is_none() {
+            // Safe to publish picture-viewport atomics here: no pacer holds a
+            // swap chain yet.
+            PICTURE_SCALE_FIT.store(desired_scale_fit, Ordering::Relaxed);
+            PICTURE_SIZE.store(desired_picture_size, Ordering::Relaxed);
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -18964,6 +19819,14 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
+                    if let Some((mw, mh)) = mon_for_cover {
+                        let over = width > mw || height > mh;
+                        let under = !over && (width < mw || height < mh);
+                        OVERSIZED_SWAPCHAIN.store(over, Ordering::Relaxed);
+                        UNDERSIZED_SWAPCHAIN.store(under, Ordering::Relaxed);
+                    }
+                    PICTURE_SCALE_FIT.store(desired_scale_fit, Ordering::Relaxed);
+                    PICTURE_SIZE.store(desired_picture_size, Ordering::Relaxed);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -18980,7 +19843,17 @@ impl Host {
                     return None;
                 }
             }
+        } else {
+            PICTURE_SCALE_FIT.store(desired_scale_fit, Ordering::Relaxed);
+            PICTURE_SIZE.store(desired_picture_size, Ordering::Relaxed);
         }
+        // The first plane is copied where it has the picture's size and no
+        // exposure adjustment or sub-buffer viewport is active; otherwise it
+        // is drawn through `planes`. Computed after `PICTURE_SIZE` /
+        // `PICTURE_SCALE_FIT` are committed under `self.presenter`.
+        let whole = own == (width, height)
+            && !crate::planes::exposure_active()
+            && crate::planes::present_viewport([width, height]).is_none();
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -19133,7 +20006,7 @@ impl Host {
                 }
                 {
                     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::Present);
-                    presented(p.swap_chain.Present(0, present_flags()));
+                    present_swap_chain(&p.swap_chain);
                 }
                 FIRST_FRAME_PRESENTED.store(true, Ordering::Relaxed);
                 crate::intelgen::note_frame_presented();
@@ -19159,7 +20032,10 @@ impl Host {
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
         let hwnd = match title_window() {
-            Some(hwnd) => hwnd,
+            Some(hwnd) => {
+                apply_window_icon_if_unset(hwnd, false);
+                hwnd
+            }
             None => window(width, height)?,
         };
         self.log_video_memory("right before the swap chain is made");
@@ -19170,7 +20046,7 @@ impl Host {
             // system has them ([`TEARING`]).
             // Disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
+            let (oversized, undersized) = {
                 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
                 #[link(name = "user32")]
                 unsafe extern "system" {
@@ -19190,20 +20066,25 @@ impl Host {
                 if known {
                     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
                     let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+                    let over = width > mw || height > mh;
+                    let under = !over && (width < mw || height < mh);
                     tracing::info!(
                         "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
-                        if width > mw || height > mh {
+                        if over {
                             " (larger than the monitor: scaled down to show)"
+                        } else if under {
+                            " (smaller than the monitor: stretched to fill in borderless)"
                         } else {
                             ""
                         }
                     );
-                    width > mw || height > mh
+                    (over, under)
                 } else {
-                    false
+                    (false, false)
                 }
             };
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
+            UNDERSIZED_SWAPCHAIN.store(undersized, Ordering::Relaxed);
             PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
             OUTPUT_SIZE.store(
                 u64::from(width) << 32 | u64::from(height),
@@ -19212,8 +20093,13 @@ impl Host {
             let cover_decision = resolved_flip_cover_decision();
             let cover_mode = cover_decision.mode;
             let windowed_mode = flip_windowed_mode();
-            let (scaling, alpha_mode, flip_no_tearing) = flip_swap_chain_params(cover_mode, windowed_mode);
-            if windowed_mode.is_on() && !cover_mode.is_on() {
+            let match_mode = borderless_match_mode();
+            let (scaling, alpha_mode, flip_no_tearing) =
+                swap_chain_params_for(cover_mode, windowed_mode, match_mode, undersized);
+            let composed_undersized = match_mode == BorderlessMatchMode::Composed && undersized;
+            if (windowed_mode.is_on() && !cover_mode.is_on())
+                || match_mode == BorderlessMatchMode::MonitorScale
+            {
                 set_window_corner_preference(hwnd, true);
             }
             TEARING.store(
@@ -19322,6 +20208,8 @@ impl Host {
                 DISPLAY_LOGGED.call_once(|| {
                     let tearing_str = if tearing_on {
                         "on (default)"
+                    } else if composed_undersized {
+                        "off (XIAOHU_BORDERLESS_MATCH=composed: smaller than monitor)"
                     } else if flip_no_tearing {
                         "off (XIAOHU_FLIP_WINDOWED=mpo)"
                     } else if crate::dxgi::tearing_env_disabled() {
@@ -19370,7 +20258,10 @@ impl Host {
                                 .ok()
                                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
                         };
-                        let composed = oversized || env_on("XIAOHU_NO_TEARING") || env_on("XIAOHU_BORDERLESS_COMPOSED");
+                        let composed = oversized
+                            || composed_undersized
+                            || env_on("XIAOHU_NO_TEARING")
+                            || env_on("XIAOHU_BORDERLESS_COMPOSED");
                         let short = Borderless { exact: env_on("XIAOHU_BORDERLESS_EXACT"), composed, wine: on_wine() }.stays_short();
                         if short { "no (1px short)" } else { "yes" }
                     } else {
@@ -19622,6 +20513,29 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
         }
         (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
     }
+}
+
+/// Calls `swap_chain.Present(0, present_flags())` with automatic tearing-refusal
+/// fallback: if DXGI rejects a tearing present (`DXGI_PRESENT_ALLOW_TEARING`),
+/// latches [`crate::dxgi::mark_tearing_refused`] and retries once with
+/// `Present(0, 0)` so subsequent presents never fail silently.
+pub(crate) fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
+    let flags = present_flags();
+    let used_tearing = flags == DXGI_PRESENT_ALLOW_TEARING;
+    // SAFETY: live swap chain serialized by the caller with its current back
+    // buffer ready to present.
+    let hr = unsafe { swap_chain.Present(0, flags) };
+    if matches!(
+        crate::dxgi::classify_present_result(hr, used_tearing),
+        crate::dxgi::PresentOutcome::TearingRefused(_)
+    ) {
+        let _ = crate::dxgi::handle_present_result(hr, crate::frame::current(), true);
+        // SAFETY: retry once without `DXGI_PRESENT_ALLOW_TEARING`.
+        let retry = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+        presented(retry);
+        return;
+    }
+    presented(hr);
 }
 
 /// The result of a swap chain's Present: one other than plain success is
@@ -20354,13 +21268,126 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     }
 }
 
+/// The marker texts the runtime kept itself (the contexts of
+/// device-removed data 1.2: the text of each marker command, by its place
+/// in the list's history), per list: its address, its command count, the
+/// texts. Empty where the runtime has none.
+///
+/// # Safety
+/// `dred` is the device's; its output is the runtime's, valid while the
+/// device lives.
+unsafe fn runtime_contexts(dred: &ID3D12DeviceRemovedExtendedData1) -> Vec<(usize, u32, Vec<(u32, String)>)> {
+    let mut lists = Vec::new();
+    // SAFETY: nodes are walked as linked; contexts have their count.
+    unsafe {
+        let Ok(output) = dred.GetAutoBreadcrumbsOutput1() else {
+            return lists;
+        };
+        let mut node = output.pHeadAutoBreadcrumbNode;
+        while let Some(n) = node.as_ref()
+            && lists.len() < 4096
+        {
+            let list = n.pCommandList.as_ref().map_or(0, |l| l.as_raw() as usize);
+            if list != 0 && n.BreadcrumbContextsCount > 0 && !n.pBreadcrumbContexts.is_null() {
+                let contexts = std::slice::from_raw_parts(n.pBreadcrumbContexts, n.BreadcrumbContextsCount.min(65536) as usize);
+                let texts = contexts
+                    .iter()
+                    .filter(|c| !c.pContextString.is_null())
+                    .map(|c| {
+                        let text: String = c.pContextString.to_string().unwrap_or_default().chars().take(400).collect();
+                        (c.BreadcrumbIndex, text)
+                    })
+                    .collect();
+                lists.push((list, n.BreadcrumbCount, texts));
+            }
+            node = n.pNext;
+        }
+    }
+    lists
+}
+
+/// The marker commands of a list's `history` with the texts noted for
+/// them, by place in the history: the k-th marker command is the k-th
+/// note (`HostList::marker`). A note of a copy says where the faulting
+/// address `fault_va` lies against the range it reads.
+fn marker_texts(history: &[D3D12_AUTO_BREADCRUMB_OP], notes: &[Note], fault_va: Option<u64>) -> Vec<(u32, String)> {
+    history
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        .zip(notes)
+        .map(|((at, _), (note, range))| {
+            let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+            (at as u32, format!("{note}{}", place.unwrap_or_default()))
+        })
+        .collect()
+}
+
+/// Says when a list's `history` has another number of marker commands
+/// than the `notes` kept for it: the host list was reset or recorded again
+/// since, and the texts paired with its commands may be another
+/// recording's. Nothing when they agree.
+fn notes_against(history: &[D3D12_AUTO_BREADCRUMB_OP], notes: usize) -> String {
+    let markers = history.iter().filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+    if markers == notes {
+        String::new()
+    } else {
+        format!(
+            " (its {markers} marker commands against {notes} texts kept: the list was recorded again since, the \
+             texts may not be these commands')"
+        )
+    }
+}
+
+/// A breadcrumb command's kind by name, with its number
+/// (`D3D12_AUTO_BREADCRUMB_OP`): the kinds our lists record.
+fn op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
+    let name = match op.0 {
+        0 => "SetMarker",
+        1 => "BeginEvent",
+        2 => "EndEvent",
+        3 => "DrawInstanced",
+        4 => "DrawIndexedInstanced",
+        5 => "ExecuteIndirect",
+        6 => "Dispatch",
+        7 => "CopyBufferRegion",
+        8 => "CopyTextureRegion",
+        9 => "CopyResource",
+        10 => "CopyTiles",
+        11 => "ResolveSubresource",
+        12 => "ClearRenderTargetView",
+        13 => "ClearUnorderedAccessView",
+        14 => "ClearDepthStencilView",
+        15 => "ResourceBarrier",
+        17 => "Present",
+        18 => "ResolveQueryData",
+        19 => "BeginSubmission",
+        20 => "EndSubmission",
+        25 => "ResolveSubresourceRegion",
+        26 => "WriteBufferImmediate",
+        31 => "BuildRaytracingAccelerationStructure",
+        32 => "EmitRaytracingAccelerationStructurePostbuildInfo",
+        33 => "CopyRaytracingAccelerationStructure",
+        34 => "DispatchRays",
+        42 => "DispatchMesh",
+        45 => "Barrier",
+        46 => "BeginCommandList",
+        _ => return format!("op {}", op.0),
+    };
+    format!("op {} {name}", op.0)
+}
+
 /// The commands that may have been running where a list stopped at
 /// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
-/// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
+/// barriers overlaps on the GPU; a barrier is either kind, the enhanced
+/// ones the host lists record too), by kind, and what the markers just
+/// before them say (`HostList::note_op`, `HostList::note_program`,
+/// `HostList::note_own`: with device-removed data on). `done` is the
+/// first command the card had not finished.
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -20370,8 +21397,9 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     let mut shown = 0;
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    // mesh draws stopped at its 45th. And past the barrier after it, to
+    // twelve in all: the card runs ahead of what it has marked done.
+    for i in from.max(done.saturating_sub(4))..history.len() {
         let op = history[i];
         if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
             continue;
@@ -20381,10 +21409,119 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .checked_sub(1)
             .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+            .map_or("no marker (a command of the layer's own, not noted)", |(_, s)| s.as_str());
+        let here = if i == done { ", the first not finished" } else { "" };
+        text.push_str(&format!("; command {i} ({}{here}): {marker}", op_name(op)));
     }
     text
+}
+
+#[cfg(test)]
+mod removal_report_tests {
+    use super::*;
+
+    const M: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    const EI: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
+    const D: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
+    const B: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+    const C: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION;
+
+    /// The shape of the Arc B580 list of v1.3.0-arc-rc.1 around the command
+    /// it stopped at: enhanced barriers, a marker before each of the
+    /// title's commands, none before the layer's copy.
+    fn history() -> Vec<D3D12_AUTO_BREADCRUMB_OP> {
+        vec![D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST, B, M, EI, M, EI, M, D, M, EI, M, D, B, M, D, B, C, B]
+    }
+
+    fn notes() -> Vec<Note> {
+        ["indirect [compute aa]", "indirect [compute bb]", "dispatch [compute cc]", "indirect [compute dd]", "dispatch [compute ee]", "dispatch [compute ff]"]
+            .into_iter()
+            .map(|n| (n.to_owned(), None))
+            .collect()
+    }
+
+    #[test]
+    fn markers_pair_with_notes_in_order() {
+        let markers = marker_texts(&history(), &notes(), None);
+        assert_eq!(markers.len(), 6);
+        assert_eq!(markers[0], (2, "indirect [compute aa]".to_owned()));
+        assert_eq!(markers[2], (6, "dispatch [compute cc]".to_owned()));
+        assert_eq!(markers[5], (13, "dispatch [compute ff]".to_owned()));
+        // Fewer notes than marker commands: the first ones pair, no panic.
+        assert_eq!(marker_texts(&history(), &notes()[..2], None).len(), 2);
+    }
+
+    #[test]
+    fn a_copy_note_places_the_fault() {
+        let history = [M, C];
+        let notes = vec![("copy".to_owned(), Some((0x1000, 0x100)))];
+        assert_eq!(marker_texts(&history, &notes, Some(0x1010))[0].1, "copy (fault at source +0x10)");
+        assert_eq!(marker_texts(&history, &notes, None)[0].1, "copy");
+    }
+
+    #[test]
+    fn stopped_command_is_named_with_its_neighbours() {
+        let history = history();
+        let markers = marker_texts(&history, &notes(), None);
+        let text = in_flight(&history, &markers, 7);
+        // Enhanced barriers bound the stretch.
+        assert!(text.starts_with(", commands 2..12 between its barriers:"), "{text}");
+        assert!(text.contains("; command 3 (op 5 ExecuteIndirect): indirect [compute aa]"), "{text}");
+        assert!(text.contains("; command 7 (op 6 Dispatch, the first not finished): dispatch [compute cc]"), "{text}");
+        assert!(text.contains("; command 9 (op 5 ExecuteIndirect): indirect [compute dd]"), "{text}");
+        // Past the barrier too, and the layer's own command says so.
+        assert!(text.contains("; command 14 (op 6 Dispatch): dispatch [compute ff]"), "{text}");
+        assert!(text.contains("; command 16 (op 7 CopyBufferRegion): no marker (a command of the layer's own, not noted)"), "{text}");
+        assert!(!text.contains("SetMarker"), "{text}");
+    }
+
+    #[test]
+    fn without_notes_every_command_says_so_and_at_most_twelve_are_shown() {
+        let mut history = vec![B];
+        history.extend(std::iter::repeat_n([M, D], 20).flatten());
+        let text = in_flight(&history, &[], 21);
+        assert_eq!(text.matches("; command ").count(), 12, "{text}");
+        assert_eq!(text.matches("no marker").count(), 12, "{text}");
+        // From just before the stopped one, not from the barrier.
+        assert!(!text.contains("; command 2 ("), "{text}");
+        assert!(text.contains("; command 18 (op 6 Dispatch)"), "{text}");
+    }
+
+    #[test]
+    fn legacy_barriers_still_bound_the_stretch() {
+        let history = [D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, D, D, D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, D];
+        assert!(in_flight(&history, &[], 1).starts_with(", commands 1..3 between its barriers:"));
+    }
+
+    #[test]
+    fn a_marker_count_that_differs_from_the_notes_is_said() {
+        assert_eq!(notes_against(&history(), 6), "");
+        let text = notes_against(&history(), 4);
+        assert!(text.contains("its 6 marker commands against 4 texts kept"), "{text}");
+    }
+
+    #[test]
+    fn ops_are_named() {
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH), "op 42 DispatchMesh");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE), "op 31 BuildRaytracingAccelerationStructure");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP(99)), "op 99");
+    }
+
+    #[test]
+    fn notes_are_found_by_list_address_only_with_the_data_on() {
+        let (list, _log) = super::pix_test_support::mock_host_list();
+        let at = list.list.as_raw() as usize;
+        // The mock is not made through `notes_of`: registered here as a
+        // made list is with the data on.
+        NOTED.lock().unwrap().push((at, std::sync::Arc::downgrade(&list.notes)));
+        list.notes.lock().unwrap().push(("dispatch [compute cc]".to_owned(), None));
+        let found = noted(at).expect("registered");
+        assert_eq!(found.lock().unwrap()[0].0, "dispatch [compute cc]");
+        drop(found);
+        drop(list);
+        assert!(noted(at).is_none(), "a dropped list's notes are gone");
+        NOTED.lock().unwrap().retain(|(l, _)| *l != at);
+    }
 }
 
 pub(crate) fn transition(
@@ -20766,7 +21903,9 @@ fn sync_borderless_rect(hwnd: HWND, short: bool) {
             SetThreadDpiAwarenessContext(was);
         }
     }
-    if resolved_flip_cover_mode().is_on() {
+    if resolved_flip_cover_mode().is_on()
+        || borderless_match_mode() == BorderlessMatchMode::MonitorScale
+    {
         set_window_corner_preference(hwnd, true);
     }
 }
@@ -20937,7 +22076,10 @@ fn switch_borderless(hwnd: HWND) {
             BORDERLESS_MONITOR_SIZE.store(0, Ordering::Relaxed);
             BORDERLESS_STATE.store(false, Ordering::Relaxed);
             invalidate_monitor_pixels();
-            if resolved_flip_cover_mode().is_on() && !flip_windowed_mode().is_on() {
+            if (resolved_flip_cover_mode().is_on()
+                || borderless_match_mode() == BorderlessMatchMode::MonitorScale)
+                && !flip_windowed_mode().is_on()
+            {
                 set_window_corner_preference(hwnd, false);
             }
             tracing::debug!("Alt+Enter: the window is back as it was");
@@ -20956,7 +22098,9 @@ fn switch_borderless(hwnd: HWND) {
         let packed = u64::from(pw) << 32 | u64::from(ph);
         BORDERLESS_MONITOR_SIZE.store(packed, Ordering::Relaxed);
         MONITOR_PIXELS_CACHE.store(packed, Ordering::Relaxed);
-        if resolved_flip_cover_mode().is_on() {
+        if resolved_flip_cover_mode().is_on()
+            || borderless_match_mode() == BorderlessMatchMode::MonitorScale
+        {
             set_window_corner_preference(hwnd, true);
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -20981,6 +22125,8 @@ fn switch_borderless(hwnd: HWND) {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
         let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
+            || (borderless_match_mode() == BorderlessMatchMode::Composed
+                && UNDERSIZED_SWAPCHAIN.load(Ordering::Relaxed))
             || env_on("XIAOHU_NO_TEARING")
             || env_on("XIAOHU_BORDERLESS_COMPOSED");
         let short = Borderless {
@@ -21317,16 +22463,112 @@ mod presenter_window_proc_tests {
     }
 }
 
+/// Resource ID of the embedded application icon (`apps/xiaohu/build.rs`, `1 ICON ...`).
+const APP_ICON_RESOURCE_ID: PCWSTR = PCWSTR(1usize as *const u16);
+
+/// Last top-level `HWND` that had the embedded application icon applied, so
+/// `presenter` does not re-post `WM_SETICON` when `lifecycle::hook` or
+/// `make_window` already set it.
+static ICON_APPLIED_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Loads the embedded big (`SM_CXICON`x`SM_CYICON`) and small
+/// (`SM_CXSMICON`x`SM_CYSMICON`) icons from the current executable's resource
+/// ID `1`. Uses `LR_SHARED` so the OS owns the cached handles.
+fn load_app_icons(instance: windows::Win32::Foundation::HINSTANCE) -> (HICON, HICON) {
+    // SAFETY: `LoadImageW` with an integer resource ID and `LR_SHARED` returns
+    // shared OS-owned icon handles (or an error when the binary has no icon
+    // resource, e.g. unit test harnesses).
+    unsafe {
+        let big_w = GetSystemMetrics(SM_CXICON);
+        let big_h = GetSystemMetrics(SM_CYICON);
+        let small_w = GetSystemMetrics(SM_CXSMICON);
+        let small_h = GetSystemMetrics(SM_CYSMICON);
+        let flags = LR_DEFAULTCOLOR | LR_SHARED;
+        let big = LoadImageW(Some(instance), APP_ICON_RESOURCE_ID, IMAGE_ICON, big_w, big_h, flags)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
+        let small = LoadImageW(Some(instance), APP_ICON_RESOURCE_ID, IMAGE_ICON, small_w, small_h, flags)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
+        (big, small)
+    }
+}
+
+/// Applies the embedded application big & small icons to `hwnd` via `WM_SETICON`
+/// and logs the handles set. When `sync` is true (called on the window's own
+/// thread), sends `WM_SETICON` synchronously; otherwise posts asynchronously to
+/// avoid cross-thread message deadlocks.
+fn apply_window_icon_if_unset(hwnd: HWND, sync: bool) -> (usize, usize) {
+    let raw = hwnd.0 as usize;
+    if raw == 0 || ICON_APPLIED_HWND.load(Ordering::Acquire) == raw {
+        return (0, 0);
+    }
+    // SAFETY: `GetModuleHandleW(None)` returns the current executable's HMODULE.
+    let instance: windows::Win32::Foundation::HINSTANCE = match unsafe { GetModuleHandleW(None) } {
+        Ok(m) => m.into(),
+        Err(_) => return (0, 0),
+    };
+    let (big, small) = load_app_icons(instance);
+    if big.is_invalid() && small.is_invalid() {
+        tracing::debug!(
+            hwnd = format_args!("{raw:#x}"),
+            "game window icon: no embedded icon resource (id=1) in current executable"
+        );
+        return (0, 0);
+    }
+    // SAFETY: `WM_SETICON` passes only integer/handle values (`HICON` in LPARAM).
+    unsafe {
+        if !big.is_invalid() {
+            let wp = WPARAM(ICON_BIG as usize);
+            let lp = LPARAM(big.0 as isize);
+            if sync {
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(wp), Some(lp));
+            } else {
+                let _ = PostMessageW(Some(hwnd), WM_SETICON, wp, lp);
+            }
+        }
+        if !small.is_invalid() {
+            let wp = WPARAM(ICON_SMALL as usize);
+            let lp = LPARAM(small.0 as isize);
+            if sync {
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(wp), Some(lp));
+            } else {
+                let _ = PostMessageW(Some(hwnd), WM_SETICON, wp, lp);
+            }
+        }
+    }
+    ICON_APPLIED_HWND.store(raw, Ordering::Release);
+    let big_raw = big.0 as usize;
+    let small_raw = small.0 as usize;
+    tracing::info!(
+        hwnd = format_args!("{raw:#x}"),
+        icon_big = format_args!("{big_raw:#x}"),
+        icon_small = format_args!("{small_raw:#x}"),
+        "game window icon set"
+    );
+    (big_raw, small_raw)
+}
+
+/// Applies the embedded application big & small icons (`WM_SETICON`) to a
+/// top-level game window on its creating thread. Returns `(hicon_big, hicon_small)`
+/// as raw handle values (zero when absent).
+pub fn apply_window_icon(hwnd: *mut std::ffi::c_void) -> (usize, usize) {
+    apply_window_icon_if_unset(HWND(hwnd), true)
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = crate::dxgi::WINDOW_CLASS_WIDE;
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
+        let (icon_big, icon_small) = load_app_icons(instance.into());
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
+            hIcon: icon_big,
+            hIconSm: icon_small,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
@@ -21338,7 +22580,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             crate::dxgi::window_title_wide(),
@@ -21351,7 +22593,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        let _ = apply_window_icon_if_unset(hwnd, true);
+        Ok(hwnd)
     }
 }
 
@@ -22116,7 +23360,7 @@ pub(crate) mod pix_test_support {
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
-            notes: Mutex::default(),
+            notes: Notes::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),

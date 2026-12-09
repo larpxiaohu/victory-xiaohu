@@ -283,6 +283,20 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             }
             _ => {}
         },
+        "weather" => match choice_text {
+            "game" => {
+                for a in ["0", "off"] {
+                    push_unique_str(&mut aliases, a);
+                }
+            }
+            "story" => {
+                push_unique_str(&mut aliases, "chapters");
+            }
+            "varied" => {
+                push_unique_str(&mut aliases, "classic");
+            }
+            _ => {}
+        },
         _ => {
             if choice_text == "off" {
                 push_unique_str(&mut aliases, "0");
@@ -670,6 +684,22 @@ fn push_opt_str(out: &mut String, opt: Option<&str>) {
     }
 }
 
+/// Returns the sorted set of `victory-settings.txt` keys owned by the F1 menu.
+pub(super) fn managed_keys() -> Vec<String> {
+    let mut keys = build_schema().managed_keys;
+    for legacy in [
+        "VICTORY_MENU_CONSOLE",
+        "VICTORY_MENU_RES",
+        "VICTORY_MENU_DLSS",
+        "VICTORY_MENU_FRAMEGEN",
+        "VICTORY_MENU_FG_TYPE",
+        "VICTORY_MENU_FPS",
+    ] {
+        keys.insert(legacy.to_owned());
+    }
+    keys.into_iter().collect()
+}
+
 /// Serializes the F1 settings menu definition to JSON for `victory.exe settings-schema`.
 pub fn menu_schema_json() -> String {
     let schema = build_schema();
@@ -973,6 +1003,19 @@ mod tests {
                 .iter()
                 .any(|m| m.key == "XIAOHU_TEARING" && m.values.contains(&"0"))
         );
+
+        // Weather must export on the curated display section and picture page, restart_needed=true, game/story/varied.
+        let weather = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "weather" && s.page == "xiaohu")
+            .expect("weather in xiaohu page schema");
+        assert!(weather.restart_needed);
+        assert_eq!(weather.key, "XIAOHU_WEATHER");
+        assert_eq!(weather.section.as_deref(), Some("display"));
+        assert!(weather.values.iter().any(|v| v.id == "game"));
+        assert!(weather.values.iter().any(|v| v.id == "story"));
+        assert!(weather.values.iter().any(|v| v.id == "varied"));
     }
 
     #[test]

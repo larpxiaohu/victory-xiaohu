@@ -109,6 +109,13 @@ pub(crate) fn flush_writer() {
     }
 }
 
+static PRELOAD_READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn preload_reader(dir: PathBuf) {
+    PRELOAD_READ_ONLY.store(true, Ordering::Relaxed);
+    use_shader_cache(dir);
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
@@ -247,6 +254,13 @@ fn build() -> &'static [u8; 32] {
             hash.update(nlq.as_bytes());
             hash.update(&[0]);
         }
+        // Forms for an Intel card under Windows (`xiaohu_shader::emit::intel_forms`):
+        // nothing hashed when none is on, so the keys of other hosts stay unchanged.
+        let intel_forms = xiaohu_shader::emit::intel_forms();
+        if intel_forms != 0 {
+            hash.update(b"INTEL_FORMS=");
+            hash.update(&[intel_forms, 0]);
+        }
         const NORMALIZED_SWITCHES: &[&str] = &[
             "XIAOHU_HW_RT",
             "XIAOHU_HW_RT_LIFT",
@@ -384,9 +398,10 @@ fn cached(
                 return Ok(shader);
             }
             tracing::debug!(key = %key.to_hex(), "shader cache: entry unreadable, translated again");
-            cache.remove(&key);
+            if !PRELOAD_READ_ONLY.load(Ordering::Relaxed) { cache.remove(&key); }
         }
     }
+    if PRELOAD_READ_ONLY.load(Ordering::Relaxed) { return translate(container); }
     // Miss path: coalesce concurrent misses for the same shader cache path so
     // only one thread translates and enqueues the background write; waiters
     // decode the shared encoded bytes directly without blocking on NTFS writes.

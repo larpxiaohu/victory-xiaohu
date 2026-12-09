@@ -1824,6 +1824,30 @@ mod gpu {
         }
     }
 
+    /// With the Intel form for tables' views (`lower::table_atomics`), an atomic through the
+    /// table's view is typed where the host's table marks the slot's view as one of a 32-bit
+    /// integer format, as one through a view picked from the heap is everywhere; a program
+    /// that picks from the heap is lowered as without the form.
+    #[test]
+    fn table_atomics_go_typed_through_integer_views_with_the_intel_form() {
+        use super::super::lower::{INTEL_TABLE_ATOMICS, TEST_INTEL_FORMS};
+        for (op, name) in [(0x32, "atomicBinOp.i32"), (0x31, "atomicCompareExchange.i32")] {
+            let was = TEST_INTEL_FORMS.replace(Some(0));
+            let (plain_heap, plain_table) = (atomic_ops(op, true), atomic_ops(op, false));
+            TEST_INTEL_FORMS.set(Some(INTEL_TABLE_ATOMICS));
+            let (heap, table) = (atomic_ops(op, true), atomic_ops(op, false));
+            TEST_INTEL_FORMS.set(was);
+            assert_eq!(plain_table.iter().filter(|o| *o == name).count(), 1, "{plain_table:?}");
+            for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
+                let typed = after(&table, handle);
+                assert_eq!(typed.iter().find(|o| o.starts_with("atomic")), Some(&name), "{handle}: {table:?}");
+            }
+            assert_eq!(table.iter().filter(|o| *o == name).count(), 3, "two typed and a raw {name}: {table:?}");
+            assert!(table.iter().any(|o| o == "handle 0x100b 0x0"), "the raw handle: {table:?}");
+            assert_eq!(heap.iter().filter(|o| *o == name).count(), plain_heap.iter().filter(|o| *o == name).count());
+        }
+    }
+
     #[test]
     fn scoped_reachability_witness() {
         let plain: Vec<u32> = Vec::new();

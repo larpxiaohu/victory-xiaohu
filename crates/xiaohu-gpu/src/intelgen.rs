@@ -216,6 +216,42 @@ pub(crate) fn intel_cmd_sig_unlock() -> bool {
     )
 }
 
+/// Whether `ExecuteIndirect`'s fast path (`XIAOHU_FAST_INDIRECT`) and GPU-owned
+/// `CopyMemoryToMemoryX` charge work units and cut host command lists under
+/// `XIAOHU_LIST_CUT` so indirect-mesh lists do not overflow Intel Arc's first
+/// 64 KiB command-allocator piece (`0x8000_xxxx_xxxx` GPU page faults).
+/// Default: ON on Intel, OFF on NVIDIA/AMD.
+/// Override: `XIAOHU_INTEL_INDIRECT_CUT=0|1`.
+#[inline]
+pub(crate) fn intel_indirect_cut() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_intel_bool(
+            "XIAOHU_INTEL_INDIRECT_CUT",
+            "VICTORY_INTEL_INDIRECT_CUT",
+            is_intel_host(),
+        )
+    })
+}
+
+/// Whether placed-buffer slices returned in `heaps::put_back` wait for in-flight
+/// submissions (`HeapSlots::retire`) before reuse and release empty `ID3D12Heap`s
+/// outside `Piece::release` (`host::retire` / `host::drop_later`) instead of
+/// synchronously inside `~ID3D12Resource`.
+/// Default: ON on Intel, OFF on NVIDIA/AMD.
+/// Override: `XIAOHU_INTEL_HEAP_RETIRE=0|1`.
+#[inline]
+pub(crate) fn intel_heap_retire() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_intel_bool(
+            "XIAOHU_INTEL_HEAP_RETIRE",
+            "VICTORY_INTEL_HEAP_RETIRE",
+            is_intel_host(),
+        )
+    })
+}
+
 // ============================================================================
 // Process-wide Intel IGC compilation mutex + lightweight blob-load mutex
 // ============================================================================
@@ -445,6 +481,8 @@ pub(crate) fn log_intel_switches(is_intel: bool, device_id: u32) {
         single_submit = intel_single_submit_mode().label(),
         copy_guard = u8::from(intel_copy_guard()),
         cmd_sig_unlock = u8::from(intel_cmd_sig_unlock()),
+        indirect_cut = u8::from(intel_indirect_cut()),
+        heap_retire = u8::from(intel_heap_retire()),
         mesh_rest = crate::mesh_rest::mode().label(),
         "intel switches: effective settings"
     );
@@ -473,6 +511,12 @@ pub(crate) fn active_intel_switches_summary() -> String {
     }
     if intel_cmd_sig_unlock() {
         active.push("cmd_sig_unlock=1".to_owned());
+    }
+    if intel_indirect_cut() {
+        active.push("indirect_cut=1".to_owned());
+    }
+    if intel_heap_retire() {
+        active.push("heap_retire=1".to_owned());
     }
     let mr = crate::mesh_rest::mode();
     if mr != crate::mesh_rest::Mode::Off {

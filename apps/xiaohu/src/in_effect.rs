@@ -48,6 +48,7 @@ pub struct InEffectInput {
     pub card_budget: String,
     pub stream_budget: String,
     pub card_mapped: String,
+    pub pipeline_cap: String,
 
     pub reflex: String,
     pub reflex_source: String,
@@ -70,6 +71,7 @@ pub struct InEffectInput {
     pub winmm_proxy_file: Option<String>,
 
     pub cpu_fast: String,
+    pub weather: String,
 
     pub user_switches: Vec<(String, String)>,
     pub unknown_settings: Vec<String>,
@@ -295,6 +297,8 @@ fn is_launcher_profile_default(key: &str, value: &str) -> bool {
         ("XIAOHU_CORES", "hybrid"),
         ("XIAOHU_NO_ADVISOR", "1"),
         ("XIAOHU_NO_MODS", "1"),
+        ("XIAOHU_WEATHER", "game"),
+        ("VICTORY_WEATHER", "game"),
     ];
     if LAUNCHER_DEFAULTS
         .iter()
@@ -346,6 +350,17 @@ pub fn collect_user_switches<'a>(
     map.into_iter().collect()
 }
 
+/// Reports `fg=off (frame generation needs an upscaler)` in `in effect: mode:`
+/// whenever frame generation was requested (`fg != "off"`) while no layer
+/// upscaler is active (`needs_upscaler`).
+fn resolve_fg_in_effect(fg: String, fg_source: String, needs_upscaler: bool) -> (String, String) {
+    if needs_upscaler && !fg.eq_ignore_ascii_case("off") {
+        ("off".to_owned(), "frame generation needs an upscaler".to_owned())
+    } else {
+        (fg, fg_source)
+    }
+}
+
 /// Formats `input` into the start-time `in effect:` log lines (pure, no I/O, no paths).
 pub fn format_block(i: &InEffectInput) -> Vec<String> {
     let mut lines = Vec::with_capacity(11);
@@ -395,7 +410,7 @@ pub fn format_block(i: &InEffectInput) -> Vec<String> {
 
     // 4. Memory profile
     lines.push(format!(
-        "in effect: memory: card_profile={} ({}); ram_16gb={} ({}); card_budget={}; stream_budget={}; card_mapped={}",
+        "in effect: memory: card_profile={} ({}); ram_16gb={} ({}); card_budget={}; stream_budget={}; card_mapped={}; pipeline_cap={}",
         i.card_profile,
         i.card_profile_source,
         if i.ram_16gb { "on" } else { "off" },
@@ -403,6 +418,7 @@ pub fn format_block(i: &InEffectInput) -> Vec<String> {
         i.card_budget,
         i.stream_budget,
         i.card_mapped,
+        i.pipeline_cap,
     ));
 
     // 5. Latency
@@ -454,6 +470,11 @@ pub fn format_block(i: &InEffectInput) -> Vec<String> {
     // 9. CPU fast switches (default on, or master off / exceptions)
     if !i.cpu_fast.is_empty() {
         lines.push(format!("in effect: cpu fast: {}", i.cpu_fast));
+    }
+
+    // 9b. Weather cycle mode (`XIAOHU_WEATHER=game|varied`)
+    if !i.weather.is_empty() {
+        lines.push(format!("in effect: weather: {}", i.weather));
     }
 
     // 10. Non-default environment switches (excluding launcher profile defaults, paths masked)
@@ -508,7 +529,26 @@ fn check_preloaded_key(pipelines_dir: &Path, full_key: &str) -> bool {
         .any(|l| l.trim().eq_ignore_ascii_case(full_key))
 }
 
+/// Formats the `in effect: weather: ...` value from the setting's source and patch status.
+pub fn format_weather_in_effect(status: crate::hooks::WeatherStatus, source: &str) -> String {
+    match status {
+        crate::hooks::WeatherStatus::Game => format!("game ({source})"),
+        crate::hooks::WeatherStatus::StoryApplied => format!("story ({source}); hooked=yes"),
+        crate::hooks::WeatherStatus::VariedApplied => format!("varied ({source}); patched=yes"),
+        crate::hooks::WeatherStatus::UnsupportedBuild(mode) => {
+            format!("{} asked ({source}); in_effect=game (unsupported build)", mode.as_str())
+        }
+        crate::hooks::WeatherStatus::Differs(mode) => {
+            format!("{} asked ({source}); in_effect=game (title bytes differ)", mode.as_str())
+        }
+        crate::hooks::WeatherStatus::Failed(mode) => {
+            format!("{} asked ({source}); in_effect=game (patch failed, reverted)", mode.as_str())
+        }
+    }
+}
+
 /// Collects all finalized startup settings and writes the `in effect:` block via `tracing::info!`.
+#[allow(clippy::too_many_arguments)]
 pub fn log_startup(
     console: Console,
     stream_budget: Option<u64>,
@@ -518,6 +558,7 @@ pub fn log_startup(
     title_build: &str,
     title_hash: &str,
     title_id: &str,
+    weather_status: crate::hooks::WeatherStatus,
 ) {
     use xiaohu_core::config::{EnvSource, env_source_any};
 
@@ -637,6 +678,9 @@ pub fn log_startup(
     } else {
         fg_gen_src
     };
+    let fg_needs_upscaler = xiaohu_gpu::dlssfg::needs_upscaler()
+        || (!fg.eq_ignore_ascii_case("off") && up_val.eq_ignore_ascii_case("off"));
+    let (fg, fg_source) = resolve_fg_in_effect(fg, fg_source, fg_needs_upscaler);
 
     let (fps_val, fps_src) = get_opt("frame_rate");
     let fps_cap = if fps_val == "default" {
@@ -803,6 +847,19 @@ pub fn log_startup(
         None => "title default (default)".to_owned(),
     };
     let card_mapped = xiaohu_gpu::card_mapped_path().unwrap_or_else(|| "pending".to_owned());
+    let pipe_src = match env_source_any(&["XIAOHU_PIPELINE_LRU_CAP", "VICTORY_PIPELINE_LRU_CAP"]) {
+        EnvSource::Default => "default",
+        EnvSource::SettingsFile => "settings.ini",
+        EnvSource::Profile => "forced by profile",
+        EnvSource::EnvOrLauncher => {
+            if std::env::var("XIAOHU_LAUNCHED_BY").as_deref() == Ok("xiaohu-launcher") {
+                "launcher"
+            } else {
+                "environment"
+            }
+        }
+    };
+    let (_, pipeline_cap) = xiaohu_gpu::pipeline::lru_cap_status_with_source(pipe_src);
 
     // Latency
     let (_, reflex_opt_src) = get_opt("reflex");
@@ -877,6 +934,8 @@ pub fn log_startup(
     // and include the compact `cpu fast:` summary in the `in effect:` block.
     xiaohu_gpu::log_cpu_fast_switches();
     let cpu_fast = xiaohu_gpu::format_cpu_fast_in_effect(&xiaohu_gpu::cpu_fast_report());
+    let (_, weather_src) = get_opt("weather");
+    let weather = format_weather_in_effect(weather_status, &weather_src);
 
     // Non-default user env switches & unknown settings keys
     let profile_keys: Vec<String> = hardware
@@ -924,6 +983,7 @@ pub fn log_startup(
         card_budget,
         stream_budget: stream_budget_str,
         card_mapped,
+        pipeline_cap,
         reflex: reflex_mode,
         reflex_source,
         reflex_fps_limit: xiaohu_gpu::reflex::current_fps_limit(),
@@ -941,6 +1001,7 @@ pub fn log_startup(
         mfg_external_file: mods.mfg_external_file,
         winmm_proxy_file: mods.winmm_proxy_file,
         cpu_fast,
+        weather,
         user_switches,
         unknown_settings,
         title_build: title_build.to_owned(),
@@ -1038,6 +1099,7 @@ mod tests {
             card_budget: "11242 MB (DXGI)".to_owned(),
             stream_budget: "title default (default)".to_owned(),
             card_mapped: "GPU_UPLOAD".to_owned(),
+            pipeline_cap: "off (default)".to_owned(),
             reflex: "boost".to_owned(),
             reflex_source: "environment / launcher".to_owned(),
             reflex_fps_limit: None,
@@ -1055,6 +1117,7 @@ mod tests {
             mfg_external_file: None,
             winmm_proxy_file: None,
             cpu_fast: "on (default)".to_owned(),
+            weather: "game (default)".to_owned(),
             user_switches: vec![
                 ("XIAOHU_CUSTOM".to_owned(), "42".to_owned()),
                 ("XIAOHU_MY_FILE".to_owned(), "<path>".to_owned()),
@@ -1094,5 +1157,81 @@ mod tests {
         input.cpu_fast = "off (master off)".to_owned();
         let lines = format_block(&input);
         assert!(lines.iter().any(|l| l == "in effect: cpu fast: off (master off)"));
+    }
+
+    #[test]
+    fn resolve_fg_in_effect_reports_stand_down_when_upscaler_is_off() {
+        assert_eq!(
+            resolve_fg_in_effect(
+                "DLSS 2x".to_owned(),
+                "environment / launcher".to_owned(),
+                false,
+            ),
+            ("DLSS 2x".to_owned(), "environment / launcher".to_owned())
+        );
+        assert_eq!(
+            resolve_fg_in_effect(
+                "off".to_owned(),
+                "default".to_owned(),
+                true,
+            ),
+            ("off".to_owned(), "default".to_owned())
+        );
+        for requested in ["DLSS 2x", "FSR 2x", "MVFG 4x", "auto 2x"] {
+            let (fg, src) = resolve_fg_in_effect(
+                requested.to_owned(),
+                "environment / launcher".to_owned(),
+                true,
+            );
+            assert_eq!(fg, "off", "{requested}");
+            assert_eq!(src, "frame generation needs an upscaler", "{requested}");
+        }
+    }
+
+    #[test]
+    fn format_block_shows_weather_in_effect() {
+        use xiaohu_game::weather::WeatherMode;
+        let mut input = InEffectInput::default();
+        input.weather =
+            format_weather_in_effect(crate::hooks::WeatherStatus::Game, "default");
+        let lines = format_block(&input);
+        assert!(lines.iter().any(|l| l == "in effect: weather: game (default)"));
+
+        input.weather = format_weather_in_effect(
+            crate::hooks::WeatherStatus::StoryApplied,
+            "environment / launcher",
+        );
+        let lines = format_block(&input);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "in effect: weather: story (environment / launcher); hooked=yes")
+        );
+
+        input.weather = format_weather_in_effect(
+            crate::hooks::WeatherStatus::VariedApplied,
+            "environment / launcher",
+        );
+        let lines = format_block(&input);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "in effect: weather: varied (environment / launcher); patched=yes")
+        );
+
+        assert_eq!(
+            format_weather_in_effect(
+                crate::hooks::WeatherStatus::Differs(WeatherMode::Story),
+                "settings.ini"
+            ),
+            "story asked (settings.ini); in_effect=game (title bytes differ)"
+        );
+        assert_eq!(
+            format_weather_in_effect(
+                crate::hooks::WeatherStatus::Differs(WeatherMode::Varied),
+                "settings.ini"
+            ),
+            "varied asked (settings.ini); in_effect=game (title bytes differ)"
+        );
     }
 }

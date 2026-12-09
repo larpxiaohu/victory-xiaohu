@@ -82,6 +82,7 @@ pub mod device;
 mod draw;
 mod latency;
 mod perf_flags;
+pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -109,6 +110,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod record_stats;
 mod reflect_fast;
 pub mod reflex;
 pub mod regions;
@@ -155,10 +157,10 @@ pub use perf_flags::{
     format_cpu_fast_in_effect, format_cpu_fast_start_line, log_cpu_fast_switches,
 };
 pub use host::{
-    WindowMessageHandler, alt_enter, card_mapped_path, dispatch_presenter_message, dxgi_budget_mb,
-    is_borderless, on_alt_enter, on_every_report, on_failure, on_frame_thread,
-    on_presenter_message, on_report, on_window_close, raytracing_tier_current,
-    raytracing_tier_text, set_borderless, set_startup_borderless,
+    WindowMessageHandler, alt_enter, apply_window_icon, card_mapped_path,
+    dispatch_presenter_message, dxgi_budget_mb, is_borderless, on_alt_enter, on_every_report,
+    on_failure, on_frame_thread, on_presenter_message, on_report, on_window_close,
+    raytracing_tier_current, raytracing_tier_text, set_borderless, set_startup_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use planes::present_picture_rect_norm;

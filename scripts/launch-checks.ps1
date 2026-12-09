@@ -719,7 +719,7 @@ function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On
         $gb = { param($mb) ([double]$mb / 1024).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) }
         if ($R.RamMB -gt 0 -and $R.RamMB -lt $checkRamMB) {
             $lines += "Memory: Windows sees $(& $gb $R.RamMB) GB of RAM, under 32 GB: the page file has to make up the rest: let RAM and page file reach about $checkCommitGB GB together, and expect more stutter than with 32 GB."
-            if (Test-SmallRamWindows ($R.RamMB / 1024)) {
+            if ($R.RamMB -lt $ram16BelowMB) {
                 $lines += '16 GB RAM profile: use PLAY_16GB.cmd (or add VICTORY_RAM16_PROFILE=1 in victory-settings.txt) for Series S, frame generation off and lower memory caps; keep a 40 GB page file on an SSD.'
             }
         }
@@ -789,6 +789,57 @@ function Read-PreloadedShaderKeys([string]$PreloadedFile) {
     return @($keys)
 }
 
+# Decodes victory-settings.txt bytes safely: UTF-16LE/BE by BOM, UTF-8 BOM stripped, else plain UTF-8.
+# Avoids PowerShell 5.1 Get-Content dropping line 1 on UTF-8 BOM or mangling UTF-16 files.
+function Read-VictorySettingsText([string]$Path, [hashtable]$Info = $null) {
+    if ($null -ne $Info) { $Info.Bom = $false; $Info.Exists = $false; $Info.Encoding = 'utf8' }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    if ($null -ne $Info) { $Info.Exists = $true }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        if ($null -ne $Info) { $Info.Bom = $true; $Info.Encoding = 'utf16le' }
+        return [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+    }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+        if ($null -ne $Info) { $Info.Bom = $true; $Info.Encoding = 'utf16be' }
+        return [Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+    }
+    $start = 0
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        $start = 3
+        if ($null -ne $Info) { $Info.Bom = $true; $Info.Encoding = 'utf8-bom' }
+    }
+    return (New-Object Text.UTF8Encoding($false)).GetString($bytes, $start, $bytes.Length - $start)
+}
+
+function Read-VictorySettingsLines([string]$Path, [hashtable]$Info = $null) {
+    $text = Read-VictorySettingsText $Path $Info
+    if ($text.Length -eq 0) { return @() }
+    $lines = @($text -split "`n")
+    if ($lines.Count -and $lines[$lines.Count - 1] -eq '') {
+        $lines = @($lines | Select-Object -First ($lines.Count - 1))
+    }
+    return @($lines | ForEach-Object { $_ -replace "`r", '' })
+}
+
+# Reads VICTORY_* and XIAOHU_* KEY=VALUE lines from victory-settings.txt into a case-insensitive
+# OrderedDictionary (uppercase keys, trimmed and matching outer quotes stripped, last line wins,
+# empty value kept as explicit unset).
+function Read-VictorySettingsMap([string]$Path) {
+    $map = New-Object 'System.Collections.Specialized.OrderedDictionary' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in (Read-VictorySettingsLines $Path)) {
+        if ($line -match '^\s*((?:VICTORY|XIAOHU)_[A-Z0-9_]+)\s*=(.*)$') {
+            $k = $Matches[1].ToUpperInvariant()
+            $v = $Matches[2].Trim()
+            if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
+                $v = $v.Substring(1, $v.Length - 2)
+            }
+            $map[$k] = $v
+        }
+    }
+    return $map
+}
+
 # Deterministic 64-hex shader key fallback for Xiaohu v3 binaries (victory.exe) when `shader-key`
 # subcommand is not compiled in: hashes the engine binary identity and relevant victory-settings.txt lines.
 function Get-FallbackShaderKey([string]$ExePath, [string]$SettingsFile) {
@@ -797,7 +848,7 @@ function Get-FallbackShaderKey([string]$ExePath, [string]$SettingsFile) {
     $parts.Add("xiaohu-v3-shader-key")
     $parts.Add("$($fi.Name.ToLowerInvariant())|$($fi.Length)|$([DateTimeOffset]$fi.LastWriteTimeUtc).ToUnixTimeSeconds()")
     if ($SettingsFile -and (Test-Path -LiteralPath $SettingsFile -PathType Leaf)) {
-        $lines = @([IO.File]::ReadAllLines($SettingsFile) | Where-Object { $_ -match '^\s*(?:VICTORY|XIAOHU)_[A-Z0-9_]+\s*=' } | Sort-Object)
+        $lines = @(Read-VictorySettingsLines $SettingsFile | Where-Object { $_ -match '^\s*(?:VICTORY|XIAOHU)_[A-Z0-9_]+\s*=' } | Sort-Object)
         foreach ($l in $lines) { $parts.Add($l.Trim()) }
     }
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -985,7 +1036,7 @@ function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [strin
     $cacheEff = if ($CacheNamed) { $CacheNamed } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { $env:XIAOHU_CACHE_DIR }
     try {
         if ($SettingsFile -and (Test-Path -LiteralPath $SettingsFile -PathType Leaf)) {
-            foreach ($line in [IO.File]::ReadAllLines($SettingsFile)) {
+            foreach ($line in (Read-VictorySettingsLines $SettingsFile)) {
                 if ($line -match '^\s*(?:VICTORY|XIAOHU)_CACHE_DIR\s*=(.*)$') {
                     $v = $Matches[1].Trim()
                     $cacheEff = if ($v) { $v } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { $env:XIAOHU_CACHE_DIR }
@@ -1921,4 +1972,224 @@ function Complete-ShaderBuildLog {
         Write-ShaderBuildLogRaw $Logger $endLine
         [void](Remove-OldShaderBuildLogs ([string]$Logger.LogsDir) ([int]$Logger.Keep))
     } catch { }
+}
+
+# ---- SSD drive detection & pipeline LRU cap eligibility (NVIDIA + SSD gate) -------------------------------------
+
+# Detects whether $Path (e.g. the pipeline cache folder) resides on a local fixed, non-USB, single-extent SSD
+# without a seek penalty (IOCTL_STORAGE_QUERY_PROPERTY + StorageDeviceSeekPenaltyProperty). Treats unknown,
+# network/UNC, removable/USB, and spanned/multi-disk volumes as not SSD. Never throws.
+function Get-CacheDriveSsdStatus([string]$Path) {
+    if (-not $Path -or -not "$Path".Trim()) {
+        return @{ IsSsd = $false; Reason = 'unknown cache path' }
+    }
+    try {
+        if (-not ('XiaohuDriveProbe' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class XiaohuDriveProbe {
+    const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, FILE_SHARE_DELETE = 4;
+    const uint OPEN_EXISTING = 3;
+    const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    const uint VOLUME_NAME_GUID = 1;
+    const uint DRIVE_REMOVABLE = 2, DRIVE_FIXED = 3, DRIVE_REMOTE = 4, DRIVE_CDROM = 5, DRIVE_RAMDISK = 6;
+    const uint IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000;
+    const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
+    const uint ERROR_MORE_DATA = 234;
+    const int BusTypeUsb = 7;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern uint GetDriveTypeW(string lpRootPathName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode,
+        IntPtr lpInBuffer, uint nInBufferSize, IntPtr lpOutBuffer, uint nOutBufferSize,
+        out uint lpBytesReturned, IntPtr lpOverlapped);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct STORAGE_PROPERTY_QUERY {
+        public uint PropertyId;
+        public uint QueryType;
+        public byte AdditionalParameters;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DEVICE_SEEK_PENALTY_DESCRIPTOR {
+        public uint Version;
+        public uint Size;
+        [MarshalAs(UnmanagedType.U1)] public bool IncursSeekPenalty;
+    }
+
+    static bool? QuerySeekPenalty(SafeFileHandle h) {
+        var q = new STORAGE_PROPERTY_QUERY { PropertyId = 7, QueryType = 0, AdditionalParameters = 0 }; // StorageDeviceSeekPenaltyProperty
+        int qSize = Marshal.SizeOf(typeof(STORAGE_PROPERTY_QUERY));
+        int dSize = Marshal.SizeOf(typeof(DEVICE_SEEK_PENALTY_DESCRIPTOR));
+        IntPtr qPtr = Marshal.AllocHGlobal(qSize);
+        IntPtr dPtr = Marshal.AllocHGlobal(dSize);
+        try {
+            Marshal.StructureToPtr(q, qPtr, false);
+            uint ret;
+            if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, qPtr, (uint)qSize, dPtr, (uint)dSize, out ret, IntPtr.Zero))
+                return null;
+            if (ret < (uint)dSize) return null;
+            var d = (DEVICE_SEEK_PENALTY_DESCRIPTOR)Marshal.PtrToStructure(dPtr, typeof(DEVICE_SEEK_PENALTY_DESCRIPTOR));
+            return d.IncursSeekPenalty;
+        } finally {
+            Marshal.FreeHGlobal(qPtr);
+            Marshal.FreeHGlobal(dPtr);
+        }
+    }
+
+    static void QueryDeviceProps(SafeFileHandle h, out bool isUsb, out bool? removable) {
+        isUsb = false;
+        removable = null;
+        var q = new STORAGE_PROPERTY_QUERY { PropertyId = 0, QueryType = 0, AdditionalParameters = 0 }; // StorageDeviceProperty
+        int qSize = Marshal.SizeOf(typeof(STORAGE_PROPERTY_QUERY));
+        int outSize = 512;
+        IntPtr qPtr = Marshal.AllocHGlobal(qSize);
+        IntPtr outPtr = Marshal.AllocHGlobal(outSize);
+        try {
+            Marshal.StructureToPtr(q, qPtr, false);
+            uint ret;
+            if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, qPtr, (uint)qSize, outPtr, (uint)outSize, out ret, IntPtr.Zero))
+                return;
+            if (ret < 32) return;
+            // STORAGE_DEVICE_DESCRIPTOR offsets: RemovableMedia at 10 (byte), BusType at 28 (int32).
+            byte rem = Marshal.ReadByte(outPtr, 10);
+            int bus = Marshal.ReadInt32(outPtr, 28);
+            removable = (rem != 0);
+            isUsb = (bus == BusTypeUsb);
+        } finally {
+            Marshal.FreeHGlobal(qPtr);
+            Marshal.FreeHGlobal(outPtr);
+        }
+    }
+
+    public static string Probe(string path) {
+        if (string.IsNullOrWhiteSpace(path)) return "not_ssd:unknown cache path";
+        string cur = path;
+        while (!Directory.Exists(cur) && !File.Exists(cur)) {
+            string parent = Path.GetDirectoryName(cur);
+            if (string.IsNullOrEmpty(parent) || parent == cur) return "not_ssd:unknown drive";
+            cur = parent;
+        }
+        string finalPath;
+        using (var dh = CreateFileW(cur, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero)) {
+            if (dh.IsInvalid) return "not_ssd:unknown drive";
+            var sb = new StringBuilder(512);
+            uint n = GetFinalPathNameByHandleW(dh, sb, (uint)sb.Capacity, VOLUME_NAME_GUID);
+            if (n == 0) return "not_ssd:unknown drive";
+            if (n >= sb.Capacity) {
+                sb = new StringBuilder((int)n + 1);
+                n = GetFinalPathNameByHandleW(dh, sb, (uint)sb.Capacity, VOLUME_NAME_GUID);
+                if (n == 0) return "not_ssd:unknown drive";
+            }
+            finalPath = sb.ToString();
+        }
+        if (finalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            return "not_ssd:network drive";
+        int slashCount = 0, fourthSlash = -1;
+        for (int i = 0; i < finalPath.Length; i++) {
+            if (finalPath[i] == '\\') {
+                slashCount++;
+                if (slashCount == 4) { fourthSlash = i; break; }
+            }
+        }
+        if (fourthSlash < 0) return "not_ssd:unknown drive";
+        string volRoot = finalPath.Substring(0, fourthSlash + 1);
+        uint dt = GetDriveTypeW(volRoot);
+        if (dt == DRIVE_REMOTE) return "not_ssd:network drive";
+        if (dt == DRIVE_REMOVABLE) return "not_ssd:removable drive";
+        if (dt == DRIVE_CDROM) return "not_ssd:optical drive";
+        if (dt == DRIVE_RAMDISK) return "not_ssd:ram disk";
+        if (dt != DRIVE_FIXED) return "not_ssd:unknown drive type";
+
+        string volDev = finalPath.Substring(0, fourthSlash);
+        using (var vh = CreateFileW(volDev, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
+            if (vh.IsInvalid) return "not_ssd:unknown volume";
+            // VOLUME_DISK_EXTENTS: 4-byte NumberOfDiskExtents + 4-byte padding + N * 24-byte DISK_EXTENT (DiskNumber at offset 8).
+            int extSize = 8 + 16 * 24;
+            IntPtr extPtr = Marshal.AllocHGlobal(extSize);
+            uint diskNum;
+            try {
+                uint ret;
+                bool ok = DeviceIoControl(vh, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, IntPtr.Zero, 0, extPtr, (uint)extSize, out ret, IntPtr.Zero);
+                if (!ok) {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == (int)ERROR_MORE_DATA) return "not_ssd:spanned volume";
+                    return "not_ssd:unknown disk extents";
+                }
+                uint count = (uint)Marshal.ReadInt32(extPtr, 0);
+                if (count == 0) return "not_ssd:no physical disk extents";
+                if (count > 1) return "not_ssd:spanned volume";
+                diskNum = (uint)Marshal.ReadInt32(extPtr, 8);
+            } finally {
+                Marshal.FreeHGlobal(extPtr);
+            }
+
+            using (var ph = CreateFileW(@"\\.\PhysicalDrive" + diskNum, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
+                SafeFileHandle qh = ph.IsInvalid ? vh : ph;
+                bool? seekPenalty = QuerySeekPenalty(qh);
+                if (!seekPenalty.HasValue && !ph.IsInvalid) seekPenalty = QuerySeekPenalty(vh);
+                bool isUsb;
+                bool? rem;
+                QueryDeviceProps(qh, out isUsb, out rem);
+                if (isUsb) return "not_ssd:USB drive";
+                if (rem == true) return "not_ssd:removable media";
+                if (!seekPenalty.HasValue) return "not_ssd:unknown seek penalty";
+                if (seekPenalty.Value) return "not_ssd:hard disk (seek penalty)";
+                return "ssd:SSD";
+            }
+        }
+    }
+}
+'@ -ErrorAction Stop
+        }
+        $raw = [XiaohuDriveProbe]::Probe($Path)
+        if ($raw -like 'ssd:*') {
+            return @{ IsSsd = $true; Reason = $raw.Substring(4) }
+        }
+        $why = if ($raw -like 'not_ssd:*') { $raw.Substring(8) } else { 'unknown drive' }
+        return @{ IsSsd = $false; Reason = $why }
+    } catch {
+        return @{ IsSsd = $false; Reason = 'unknown drive' }
+    }
+}
+
+# Pure eligibility decision for the launcher's "Use less RAM for shaders (beta)" checkbox.
+# Enabled only on NVIDIA GPUs AND when the pipeline cache folder is on a confirmed SSD.
+function Get-PipelineLruCapEligibility([string]$GpuName = '', $CacheSsd = $null) {
+    $nvRegex = 'NVIDIA|GeForce|Quadro|RTX|GTX|TITAN'
+    $isNvidia = [bool]($GpuName -and ($GpuName -match $nvRegex))
+    $isSsd = [bool]($CacheSsd -and $CacheSsd.IsSsd)
+    $ssdWhy = if ($CacheSsd -and $CacheSsd.Reason) { [string]$CacheSsd.Reason } else { 'unknown drive' }
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if (-not $isNvidia) {
+        if ($GpuName) {
+            $reasons.Add('NVIDIA card required (AMD/Intel unmeasured)')
+        } else {
+            $reasons.Add('graphics card not detected as NVIDIA (AMD/Intel unmeasured)')
+        }
+    }
+    if (-not $isSsd) {
+        $reasons.Add("shader cache folder is not on an SSD ($ssdWhy)")
+    }
+    return @{
+        Eligible = ($isNvidia -and $isSsd)
+        IsNvidia = $isNvidia
+        IsSsd    = $isSsd
+        Reason   = ($reasons -join '; ')
+    }
 }

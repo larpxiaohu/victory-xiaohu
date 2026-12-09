@@ -8363,4 +8363,22 @@ mod tests {
         assert!(!is_keydown_already_seen(encode_seen_tick(10_000), 1_000));
     }
 
+    #[test]
+    fn example_controls_ini_leaves_the_variables_their_options() {
+        // Lines in controls.ini override environment variables (such as
+        // XIAOHU_MOUSE_SENS, XIAOHU_MOUSE_INVERT_Y, XIAOHU_WHEEL_SCROLL_INVERT)
+        // and profile defaults: a copy of the example must not silently pin them.
+        let example = parse_ini_text(include_str!("../../../../../docs/controls.example.ini"));
+        for key in [
+            "sensitivity",
+            "mouse_sensitivity",
+            "invert_y",
+            "wheel_invert",
+            "vehicle_auto_center",
+            "keyboard_driving",
+        ] {
+            assert_eq!(example.get(key), None, "{key}");
+        }
+    }
+
 }

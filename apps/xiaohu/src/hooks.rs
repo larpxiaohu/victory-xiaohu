@@ -2,7 +2,126 @@
 //! the build is `xiaohu_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Installs the native fence wait on the supported retail build unless disabled via XIAOHU_OPT_FENCE_WAIT=0.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !xiaohu_hle::opt_fence_wait() {
+        return;
+    }
+    let Some(hook) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: fence wait is unavailable for this build");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        xiaohu_loader::detour(
+            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object has an address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe { xiaohu_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+                tracing::info!(
+                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -2818,6 +2937,116 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Startup outcome of the opt-in weather-cycle fix (`XIAOHU_WEATHER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeatherStatus {
+    /// Default (`game`): title weather code left untouched.
+    Game,
+    /// `story`: verified entry hook placed on `CWeather::UpdateDynamic`.
+    StoryApplied,
+    /// `varied`: all six sites matched and were patched.
+    VariedApplied,
+    /// `story` or `varied` asked on a build other than retail 1.0.2.1.
+    UnsupportedBuild(xiaohu_game::weather::WeatherMode),
+    /// `story` or `varied` asked, but verified bytes did not match; nothing written.
+    Differs(xiaohu_game::weather::WeatherMode),
+    /// `story` or `varied` asked, but hooking or writing a site failed; nothing left patched.
+    Failed(xiaohu_game::weather::WeatherMode),
+}
+
+/// Applies the opt-in weather fix (`XIAOHU_WEATHER=story|varied`) before any
+/// title thread starts. Leaves the title untouched when `XIAOHU_WEATHER` is
+/// `game` (default). Always verifies every target address/byte before writing
+/// anything and logs one line describing what happened.
+pub fn weather(blake3_hex: &str, base: usize, size: usize) -> WeatherStatus {
+    use xiaohu_game::weather::WeatherMode;
+    match xiaohu_hle::settings::weather_mode() {
+        WeatherMode::Game => WeatherStatus::Game,
+        WeatherMode::Story => {
+            // SAFETY: mapped title image of `size` bytes at `base`; no title thread runs yet.
+            match unsafe { xiaohu_hle::weather::install_story(blake3_hex, base, size) } {
+                xiaohu_hle::weather::StoryInstall::Applied => {
+                    tracing::info!(
+                        "hook: weather follows story chapters and clears expired holds / stale locks; mission weather untouched (XIAOHU_WEATHER=story, after ZiZc3's VI-Patch 3.3)"
+                    );
+                    WeatherStatus::StoryApplied
+                }
+                xiaohu_hle::weather::StoryInstall::UnsupportedBuild => {
+                    tracing::warn!(
+                        "hook: XIAOHU_WEATHER=story left out: not for this game build (1.0.2.1 only)"
+                    );
+                    WeatherStatus::UnsupportedBuild(WeatherMode::Story)
+                }
+                xiaohu_hle::weather::StoryInstall::Differs(why) => {
+                    tracing::warn!("hook: XIAOHU_WEATHER=story left out (nothing placed): {why}");
+                    WeatherStatus::Differs(WeatherMode::Story)
+                }
+                xiaohu_hle::weather::StoryInstall::Failed(why) => {
+                    tracing::warn!("hook: XIAOHU_WEATHER=story left out (hook failed): {why}");
+                    WeatherStatus::Failed(WeatherMode::Story)
+                }
+            }
+        }
+        WeatherMode::Varied => {
+            let Some(sites) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
+                tracing::warn!("hook: XIAOHU_WEATHER=varied left out: no weather sites for this build");
+                return WeatherStatus::UnsupportedBuild(WeatherMode::Varied);
+            };
+            // SAFETY: mapped title image of `size` bytes at `base`; no title thread runs yet.
+            match unsafe { xiaohu_game::weather::apply(base, size, sites) } {
+                xiaohu_game::weather::PatchOutcome::Applied => {
+                    tracing::info!(
+                        "hook: weather walks every weather type on the game clock; seasons and story chapters not followed (XIAOHU_WEATHER=varied, after ZiZc3's VI-Patch)"
+                    );
+                    WeatherStatus::VariedApplied
+                }
+                xiaohu_game::weather::PatchOutcome::Differs => {
+                    tracing::warn!(
+                        "hook: XIAOHU_WEATHER=varied left out: the title's bytes are not the ones expected (another build?)"
+                    );
+                    WeatherStatus::Differs(WeatherMode::Varied)
+                }
+                xiaohu_game::weather::PatchOutcome::Failed(why) => {
+                    tracing::warn!("hook: XIAOHU_WEATHER=varied left out (reverted): {why}");
+                    WeatherStatus::Failed(WeatherMode::Varied)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod weather_overlap_tests {
+    use super::{SETTINGS_CAVE, SETTINGS_CAVE_LEN, SETTINGS_COPY, SETTINGS_COPY_LEN};
+
+    #[test]
+    fn weather_sites_do_not_overlap_output_or_ui_pool_patches() {
+        let output_patches = [
+            ("settings_copy", SETTINGS_COPY as usize, SETTINGS_COPY_LEN),
+            ("settings_cave", SETTINGS_CAVE as usize, SETTINGS_CAVE_LEN),
+            ("sdr_mode", 0x0615_C100, 16),
+            ("temporal_scale", 0x028F_1E7E, 4),
+            ("ui_pool_series_s", 0x0247_AD45, 5),
+            ("ui_pool_series_x", 0x0247_AD4A, 5),
+        ];
+        let mut weather_ranges: Vec<(String, usize, usize)> = xiaohu_game::weather::SITES
+            .iter()
+            .map(|s| (format!("weather varied site {:#x}", s.rva), s.rva, s.len()))
+            .collect();
+        weather_ranges.push((
+            format!("weather story hook {:#x}", xiaohu_game::weather::STORY_HOOK_RVA),
+            xiaohu_game::weather::STORY_HOOK_RVA,
+            xiaohu_game::weather::STORY_HOOK_PROLOGUE.len(),
+        ));
+        for (w_name, w_rva, w_len) in weather_ranges {
+            for (name, rva, len) in output_patches {
+                let apart = w_rva + w_len <= rva || rva + len <= w_rva;
+                assert!(apart, "{w_name} overlaps {name} at {rva:#x}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod audio_lock_fix_tests {
     #[test]
@@ -2840,7 +3069,15 @@ mod audio_lock_fix_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::{fence_reached, map_upscaler_mode};
+
+    #[test]
+    fn fence_wait_uses_the_titles_wrapping_comparison() {
+        assert!(fence_reached(42, 42));
+        assert!(!fence_reached(41, 42));
+        assert!(fence_reached(1, u64::MAX - 1));
+        assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {

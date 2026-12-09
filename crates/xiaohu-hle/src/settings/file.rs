@@ -193,6 +193,7 @@ fn localize_start_reason(why: &str) -> &str {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        "the weather cycle is patched once before the title runs" => "setting.start_reason.weather",
         _ => return why,
     };
     xiaohu_core::i18n::text(key)
@@ -269,7 +270,9 @@ pub(super) mod victory_txt {
             .as_str()
     }
 
-    /// Locates `victory-settings.txt` (`VICTORY_MENU_FILE` -> `VICTORY_HOME` ->
+    /// Locates `victory-settings.txt` (`VICTORY_MENU_FILE` ->
+    /// `VICTORY_SETTINGS_FILE` -> `XIAOHU_SETTINGS_FILE` -> startup-loaded
+    /// `victory-settings.txt` -> `VICTORY_HOME` ->
     /// `%LOCALAPPDATA%\victory\victory-settings.txt`).
     pub(crate) fn path() -> Option<PathBuf> {
         #[cfg(test)]
@@ -284,6 +287,9 @@ pub(super) mod victory_txt {
                     .map(PathBuf::from)
             };
             env_path("VICTORY_MENU_FILE")
+                .or_else(|| env_path("VICTORY_SETTINGS_FILE"))
+                .or_else(|| env_path("XIAOHU_SETTINGS_FILE"))
+                .or_else(xiaohu_core::config::loaded_settings_file)
                 .or_else(|| env_path("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
                 .or_else(|| {
                     env_path("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt"))
@@ -330,10 +336,13 @@ pub(super) mod victory_txt {
             .collect()
     }
 
-    /// Reads all `KEY=VALUE` pairs from `victory-settings.txt` if present.
+    /// Reads all `KEY=VALUE` pairs from `victory-settings.txt` if present
+    /// (decoding UTF-16 BOM, UTF-8 BOM, and lossy ANSI comments safely).
     pub(crate) fn read_all() -> Vec<(String, String)> {
         let Some(p) = path() else { return Vec::new() };
-        let Ok(raw) = std::fs::read_to_string(&p) else { return Vec::new() };
+        let Ok(raw) = xiaohu_core::config::read_settings_text(&p) else {
+            return Vec::new();
+        };
         parse_all(&raw)
     }
 
@@ -394,8 +403,51 @@ pub(super) mod victory_txt {
         text
     }
 
+    /// Removes only `keys` (case-insensitive) from `existing`, keeping every
+    /// foreign/hand-added `KEY=VALUE` line, comment, and blank line in its
+    /// original order. Returns `None` when nothing remains except blank lines
+    /// and the auto-generated header.
+    pub(crate) fn remove_keys_text(existing: &str, keys: &[&str]) -> Option<String> {
+        let lines: Vec<String> = existing
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(existing)
+            .lines()
+            .map(|l| l.trim_end_matches('\r').to_owned())
+            .filter(|l| {
+                let Some((k, _)) = parse_kv(l) else {
+                    return true;
+                };
+                !keys.iter().any(|rm| k.eq_ignore_ascii_case(rm))
+            })
+            .collect();
+
+        let has_user_content = lines
+            .iter()
+            .any(|l| !l.trim().is_empty() && !is_header_line(l));
+        if !has_user_content {
+            return None;
+        }
+
+        let mut text = String::new();
+        for l in &lines {
+            text.push_str(l);
+            text.push_str("\r\n");
+        }
+        Some(text)
+    }
+
+    fn read_existing_for_write(p: &std::path::Path) -> std::io::Result<Option<String>> {
+        match xiaohu_core::config::read_settings_text(p) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Atomically updates one or more keys in `victory-settings.txt`,
     /// preserving all foreign keys and non-header comments in place.
+    /// Decodes UTF-16 / ANSI-comment files safely and returns `Err` on any
+    /// non-`NotFound` read error so an existing file is never wiped.
     pub(crate) fn update_many(updates: &[(&str, &str)]) -> std::io::Result<PathBuf> {
         let Some(p) = path() else {
             return Err(std::io::Error::new(
@@ -406,7 +458,7 @@ pub(super) mod victory_txt {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let existing = std::fs::read_to_string(&p).ok();
+        let existing = read_existing_for_write(&p)?;
         let text = update_text(existing.as_deref(), updates);
         let tmp = p.with_extension("txt.new");
         std::fs::write(&tmp, &text)?;
@@ -414,10 +466,76 @@ pub(super) mod victory_txt {
         Ok(p)
     }
 
+    /// Removes only F1-managed `keys` from `victory-settings.txt`, keeping
+    /// every foreign/hand-added key and user comment in order. Deletes the
+    /// file only if no foreign lines or user comments remain.
+    pub(crate) fn remove_keys(keys: &[&str]) -> std::io::Result<Option<PathBuf>> {
+        let Some(p) = path() else {
+            return Ok(None);
+        };
+        let Some(existing) = read_existing_for_write(&p)? else {
+            return Ok(None);
+        };
+        match remove_keys_text(&existing, keys) {
+            Some(text) => {
+                let tmp = p.with_extension("txt.new");
+                std::fs::write(&tmp, &text)?;
+                std::fs::rename(&tmp, &p)?;
+                Ok(Some(p))
+            }
+            None => {
+                let _ = std::fs::remove_file(&p);
+                Ok(None)
+            }
+        }
+    }
+
     /// Updates a single key in `victory-settings.txt`, preserving every other
     /// key and comment in place.
     pub(crate) fn update(var: &str, value: &str) -> std::io::Result<PathBuf> {
         update_many(&[(var, value)])
+    }
+
+    /// Atomically updates `updates` in `victory-settings.txt` and clears (`""`)
+    /// any alias in `clear_if_present` that already has a non-empty entry in
+    /// the file (so e.g. a stale `XIAOHU_HW_RT=1` cannot shadow a newly saved
+    /// `VICTORY_HW_RT=0`). Aliases absent from the file are not added.
+    pub(crate) fn update_many_clearing_aliases(
+        updates: &[(&str, &str)],
+        clear_if_present: &[&str],
+    ) -> std::io::Result<PathBuf> {
+        let Some(p) = path() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no folder for victory-settings.txt",
+            ));
+        };
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let existing = read_existing_for_write(&p)?;
+        let mut all: Vec<(&str, &str)> = updates.to_vec();
+        if let Some(ref raw) = existing {
+            let parsed = parse_all(raw);
+            for &alias in clear_if_present {
+                if updates.iter().any(|(k, _)| k.eq_ignore_ascii_case(alias)) {
+                    continue;
+                }
+                let has_non_empty = parsed
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(alias))
+                    .is_some_and(|(_, v)| !v.trim().is_empty());
+                if has_non_empty {
+                    all.push((alias, ""));
+                }
+            }
+        }
+        let text = update_text(existing.as_deref(), &all);
+        let tmp = p.with_extension("txt.new");
+        std::fs::write(&tmp, &text)?;
+        std::fs::rename(&tmp, &p)?;
+        Ok(p)
     }
 }
 
@@ -518,5 +636,93 @@ mod tests {
         assert_eq!(written, home.victory_settings());
         let text = std::fs::read_to_string(&written).unwrap();
         assert!(text.contains("VICTORY_TEST_KEY=1"), "{text:?}");
+    }
+
+    #[test]
+    fn victory_txt_update_preserves_utf16_and_ansi_hand_added_settings_in_order() {
+        let home = xiaohu_core::test_home::TestHome::new("victory-txt-utf16");
+        let path = home.victory_settings();
+        let initial = "# my custom switches\r\n\
+            XIAOHU_RT_COUNTERS=1\r\n\
+            VICTORY_HW_RT=0\r\n\
+            XIAOHU_STREAM_BUDGET=2200\r\n\
+            \r\n\
+            VICTORY_RAM16_PROFILE=1\r\n";
+        let mut utf16 = vec![0xFFu8, 0xFE];
+        utf16.extend(initial.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, &utf16).unwrap();
+
+        victory_txt::update("VICTORY_HW_RT", "1").expect("update UTF-16 victory-settings.txt");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = saved.split("\r\n").collect();
+        assert_eq!(lines[0], victory_txt::header());
+        assert_eq!(lines[1], "# my custom switches");
+        assert_eq!(lines[2], "XIAOHU_RT_COUNTERS=1");
+        assert_eq!(lines[3], "VICTORY_HW_RT=1");
+        assert_eq!(lines[4], "XIAOHU_STREAM_BUDGET=2200");
+        assert_eq!(lines[5], "");
+        assert_eq!(lines[6], "VICTORY_RAM16_PROFILE=1");
+        assert_eq!(lines.len(), 8);
+
+        // Non-UTF-8 ANSI comment byte must also preserve every hand-added line instead of wiping.
+        std::fs::write(&path, b"# r\xE9glages\r\nXIAOHU_RT_COUNTERS=1\r\nXIAOHU_STREAM_BUDGET=2200\r\n").unwrap();
+        victory_txt::update("XIAOHU_VSYNC", "1").expect("update ANSI-commented victory-settings.txt");
+        let saved_ansi = std::fs::read_to_string(&path).unwrap();
+        assert!(saved_ansi.contains("XIAOHU_RT_COUNTERS=1\r\n"), "{saved_ansi:?}");
+        assert!(saved_ansi.contains("XIAOHU_STREAM_BUDGET=2200\r\n"), "{saved_ansi:?}");
+        assert!(saved_ansi.contains("XIAOHU_VSYNC=1\r\n"), "{saved_ansi:?}");
+    }
+
+    #[test]
+    fn victory_txt_remove_keys_keeps_hand_added_lines_and_deletes_when_empty() {
+        let home = xiaohu_core::test_home::TestHome::new("victory-txt-reset");
+        let path = home.victory_settings();
+        let initial = format!(
+            "{}\r\n# keep this note\r\nXIAOHU_RT_COUNTERS=1\r\nVICTORY_HW_RT=1\r\nXIAOHU_STREAM_BUDGET=2200\r\nVICTORY_MENU_DLSS=quality\r\nVICTORY_RAM16_PROFILE=1\r\n",
+            victory_txt::header()
+        );
+        std::fs::write(&path, &initial).unwrap();
+
+        let kept = victory_txt::remove_keys(&["VICTORY_HW_RT", "VICTORY_MENU_DLSS"])
+            .expect("remove managed keys");
+        assert_eq!(kept.as_deref(), Some(path.as_path()));
+        let after = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = after.split("\r\n").collect();
+        assert_eq!(lines[0], victory_txt::header());
+        assert_eq!(lines[1], "# keep this note");
+        assert_eq!(lines[2], "XIAOHU_RT_COUNTERS=1");
+        assert_eq!(lines[3], "XIAOHU_STREAM_BUDGET=2200");
+        assert_eq!(lines[4], "VICTORY_RAM16_PROFILE=1");
+        assert_eq!(lines.len(), 6);
+
+        // When only managed keys + header exist, remove_keys removes the file cleanly.
+        let managed_only = format!("{}\r\nVICTORY_HW_RT=1\r\n", victory_txt::header());
+        std::fs::write(&path, &managed_only).unwrap();
+        let removed = victory_txt::remove_keys(&["VICTORY_HW_RT"]).expect("remove last managed key");
+        assert!(removed.is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn victory_txt_update_clears_stale_shadowing_alias_only_when_present() {
+        let home = xiaohu_core::test_home::TestHome::new("victory-txt-alias");
+        let path = home.victory_settings();
+        let initial = "# custom note\r\nXIAOHU_HW_RT=1\r\nXIAOHU_RT_COUNTERS=1\r\n";
+        std::fs::write(&path, initial).unwrap();
+
+        victory_txt::update_many_clearing_aliases(&[("VICTORY_HW_RT", "0")], &["XIAOHU_HW_RT"])
+            .expect("clear stale XIAOHU_HW_RT alias");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("XIAOHU_HW_RT=\r\n"), "{saved:?}");
+        assert!(saved.contains("VICTORY_HW_RT=0\r\n"), "{saved:?}");
+        assert!(saved.contains("XIAOHU_RT_COUNTERS=1\r\n"), "{saved:?}");
+
+        // When the alias is absent, it is not added as a stray empty line.
+        std::fs::write(&path, "# fresh\r\nXIAOHU_RT_COUNTERS=1\r\n").unwrap();
+        victory_txt::update_many_clearing_aliases(&[("VICTORY_HW_RT", "1")], &["XIAOHU_HW_RT"])
+            .expect("update without absent alias");
+        let saved2 = std::fs::read_to_string(&path).unwrap();
+        assert!(saved2.contains("VICTORY_HW_RT=1\r\n"), "{saved2:?}");
+        assert!(!saved2.contains("XIAOHU_HW_RT="), "{saved2:?}");
     }
 }

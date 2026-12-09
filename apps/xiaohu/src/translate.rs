@@ -195,6 +195,23 @@ pub fn run(
             s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
         });
     xiaohu_shader::emit::set_host_nvidia(nvidia);
+    // `XIAOHU_HOST_INTEL=1`: translate as for an Intel card (under Windows its forms are on,
+    // `xiaohu_shader::emit::intel_forms`, and `NO_LIVE_QUADS` takes its Intel default).
+    let intel = std::env::var("XIAOHU_HOST_INTEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("VICTORY_HOST_INTEL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+        });
+    if intel {
+        xiaohu_shader::emit::set_host_intel(true);
+    }
     // `XIAOHU_HOST_MIN_WAVE=16`: translate as for a host whose narrowest
     // wave is under 32 lanes (e.g. Intel Arc/Xe SIMD16, wave lanes 16..32).
     if let Some(n) = host_min_wave_from_env(std::env::var("XIAOHU_HOST_MIN_WAVE").ok().as_deref()) {

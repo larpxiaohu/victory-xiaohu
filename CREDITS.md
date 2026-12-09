@@ -1,0 +1,17 @@
+# Credits
+
+Xiaohu builds on other people's work. Thank you to:
+
+- **VIctory** (trustno1-coder/VIctory-NVIDIA): the original project everything started from.
+- **larp** (larpcity/larp): the v3 base, its shader fixes, many later fixes and speed-ups, and the Intel Arc fixes.
+- **Darner** (TrustNo1/Darner, tyr0nsur/Darner) and **VI-Patch** by ZiZc3: the weather fix.
+- **vodka** (skuza-oss/vodka): ideas for performance.
+- **VIctory-Intel-Arc** (MRSEEO/VIctory-Intel-Arc): ideas for Intel Arc support.
+- **larp-amd** (iceboerg00/larp-amd): ideas for AMD support.
+- **JustCity** (JustNowaa/JustCity): ideas from comparing builds.
+- **foxhound**: ideas from comparing builds.
+- **vi-ultrawide** (outcome/vi-ultrawide): the ultrawide HUD idea.
+- NVIDIA DLSS, frame generation, Reflex and Streamline; AMD FSR; Intel XeSS: upscaling and frame generation.
+- Tracy and PresentMon: measuring frame times.
+
+And to every tester who sent logs and reports.

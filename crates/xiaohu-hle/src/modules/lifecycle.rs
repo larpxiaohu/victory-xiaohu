@@ -284,6 +284,7 @@ fn hook(hwnd: HWND) {
         }
         if wm::GetParent(hwnd).is_null() {
             super::gameinput::mouse::on_window_created(hwnd);
+            xiaohu_gpu::apply_window_icon(hwnd);
         }
     }
     super::theme::apply(hwnd);

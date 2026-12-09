@@ -128,9 +128,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_float_bits, host_nvidia, host_uses_wave32, nvidia_user_zero, nvidia_user_zero_override,
+    INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, host_float_bits, host_nvidia,
+    host_uses_wave32, intel_forms, lds_wave_fence_on, nvidia_user_zero, nvidia_user_zero_override,
     parse_nvidia_user_zero_override, set_host_max_wave, set_host_nvidia, set_wave_lane_count_min,
-    wave_lane_count_min,
+    table_atomics, wave_lane_count_min,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -293,6 +294,9 @@ pub(crate) fn env_var_os(xiaohu: &str, victory: &str) -> Option<std::ffi::OsStri
 /// Whether the host GPU adapter is an AMD Radeon GPU (`VendorId == 0x1002`),
 /// reported by the GPU host once the D3D12 device is created.
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`),
+/// reported by the GPU host once the D3D12 device is created.
+static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the process is running under Wine/Proton, reported by the GPU host.
 static HOST_ON_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -305,6 +309,17 @@ pub fn set_host_is_amd(is_amd: bool) {
 /// Returns whether the active host GPU is AMD.
 pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records whether the active host GPU is Intel (called once by `xiaohu-gpu`
+/// during device creation, before shader translation or cache keying).
+pub fn set_host_intel(is_intel: bool) {
+    HOST_IS_INTEL.store(is_intel, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether the active host GPU is Intel.
+pub fn host_is_intel() -> bool {
+    HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Records whether the active host is running under Wine/Proton.
@@ -378,11 +393,13 @@ pub const DEFAULT_AMD_NO_LIVE_QUADS_HASHES: &[u64] = &[
     0xc10e_7d95_d826_6d2a,
 ];
 
-/// Selection for `XIAOHU_AMD_NO_LIVE_QUADS` (pixel shaders whose killed lanes
-/// leave at the kill instead of continuing with their quad).
+/// Selection for `XIAOHU_NO_LIVE_QUADS` / `XIAOHU_AMD_NO_LIVE_QUADS` (pixel shaders
+/// whose killed lanes leave at the kill instead of continuing with their quad).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoLiveQuads {
-    /// Follow host: default 3-shader list on Windows AMD, none elsewhere.
+    /// Follow host: `all` on Windows Intel (works around `igc-default64.dll` null-read
+    /// crashes in `CreatePipelineState`), default 3-shader list on Windows AMD, none
+    /// elsewhere (NVIDIA and Wine/Proton).
     ByHost,
     /// Disabled on every host.
     None,
@@ -396,8 +413,14 @@ pub enum NoLiveQuads {
 
 impl NoLiveQuads {
     pub fn takes(&self, is_windows_amd: bool, hash: u64) -> bool {
+        self.takes_for(is_windows_amd, false, hash)
+    }
+
+    pub fn takes_for(&self, is_windows_amd: bool, is_windows_intel: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => is_windows_amd && DEFAULT_AMD_NO_LIVE_QUADS_HASHES.contains(&hash),
+            NoLiveQuads::ByHost => {
+                is_windows_intel || (is_windows_amd && DEFAULT_AMD_NO_LIVE_QUADS_HASHES.contains(&hash))
+            }
             NoLiveQuads::None => false,
             NoLiveQuads::DefaultList => DEFAULT_AMD_NO_LIVE_QUADS_HASHES.contains(&hash),
             NoLiveQuads::All => true,
@@ -406,8 +429,12 @@ impl NoLiveQuads {
     }
 
     /// Canonical cache key string, or `None` when no program is affected on
-    /// this host (so non-AMD hosts keep identical keys).
+    /// this host (so NVIDIA and Wine hosts keep identical keys).
     pub fn cache_key(&self, is_windows_amd: bool) -> Option<String> {
+        self.cache_key_for(is_windows_amd, false)
+    }
+
+    pub fn cache_key_for(&self, is_windows_amd: bool, is_windows_intel: bool) -> Option<String> {
         let format_list = |hashes: &[u64]| -> String {
             let mut sorted = hashes.to_vec();
             sorted.sort_unstable();
@@ -419,6 +446,7 @@ impl NoLiveQuads {
                 .join(",")
         };
         match self {
+            NoLiveQuads::ByHost if is_windows_intel => Some("all".to_string()),
             NoLiveQuads::ByHost if is_windows_amd => Some(format_list(DEFAULT_AMD_NO_LIVE_QUADS_HASHES)),
             NoLiveQuads::ByHost | NoLiveQuads::None => None,
             NoLiveQuads::DefaultList => Some(format_list(DEFAULT_AMD_NO_LIVE_QUADS_HASHES)),
@@ -477,23 +505,25 @@ pub fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
     NoLiveQuads::Named(hashes)
 }
 
-/// Cached `XIAOHU_AMD_NO_LIVE_QUADS` selection.
+/// Cached `XIAOHU_NO_LIVE_QUADS` / `XIAOHU_AMD_NO_LIVE_QUADS` selection.
 fn amd_no_live_quads_cached() -> &'static NoLiveQuads {
     static SEL: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
     SEL.get_or_init(|| {
-        let raw = env_var_os("XIAOHU_AMD_NO_LIVE_QUADS", "VICTORY_AMD_NO_LIVE_QUADS");
+        let raw = env_var_os("XIAOHU_NO_LIVE_QUADS", "VICTORY_NO_LIVE_QUADS")
+            .or_else(|| env_var_os("XIAOHU_AMD_NO_LIVE_QUADS", "VICTORY_AMD_NO_LIVE_QUADS"));
         parse_no_live_quads(raw.as_deref().and_then(std::ffi::OsStr::to_str))
     })
 }
 
-/// Active `XIAOHU_AMD_NO_LIVE_QUADS` selection.
+/// Active `XIAOHU_NO_LIVE_QUADS` / `XIAOHU_AMD_NO_LIVE_QUADS` selection.
 pub fn amd_no_live_quads() -> NoLiveQuads {
     amd_no_live_quads_cached().clone()
 }
 
-/// Canonical cache key for `XIAOHU_AMD_NO_LIVE_QUADS` on the active host.
+/// Canonical cache key for `XIAOHU_NO_LIVE_QUADS` / `XIAOHU_AMD_NO_LIVE_QUADS` on the active host.
 pub fn amd_no_live_quads_key() -> Option<String> {
-    amd_no_live_quads_cached().cache_key(host_is_amd() && !host_on_wine())
+    let wine = host_on_wine();
+    amd_no_live_quads_cached().cache_key_for(host_is_amd() && !wine, host_is_intel() && !wine)
 }
 
 /// Whether pixel-shader `heap_handle` calls without `NonUniformResourceIndex`
@@ -1044,7 +1074,8 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if amd_no_live_quads_cached().takes(host_is_amd() && !host_on_wine(), by_hash::hash(c))
+    let wine = host_on_wine();
+    if amd_no_live_quads_cached().takes_for(host_is_amd() && !wine, host_is_intel() && !wine, by_hash::hash(c))
         && !structure::live_quad_sources(p).is_empty()
     {
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -2225,5 +2256,41 @@ mod tests {
         assert!(!parse_amd_bool(Some("0"), false));
         assert!(!parse_amd_bool(Some("0"), true));
         assert_eq!(parse_no_live_quads(None).cache_key(false), None);
+    }
+
+    #[test]
+    fn no_live_quads_defaults_to_all_on_intel_under_windows_only() {
+        let known = DEFAULT_AMD_NO_LIVE_QUADS_HASHES[0];
+        let other = 0x1111_2222_3333_4444u64;
+        let by_host = parse_no_live_quads(None);
+
+        // Intel Windows: all pixel shaders with live quads, cache key "all".
+        assert!(by_host.takes_for(false, true, known));
+        assert!(by_host.takes_for(false, true, other));
+        assert_eq!(by_host.cache_key_for(false, true).as_deref(), Some("all"));
+
+        // NVIDIA / Wine: none, cache key None.
+        assert!(!by_host.takes_for(false, false, known));
+        assert!(!by_host.takes_for(false, false, other));
+        assert_eq!(by_host.cache_key_for(false, false), None);
+
+        // AMD Windows: unchanged 3-shader default list.
+        assert!(by_host.takes_for(true, false, known));
+        assert!(!by_host.takes_for(true, false, other));
+        assert_eq!(by_host.cache_key_for(true, false), by_host.cache_key(true));
+
+        // Explicit overrides win on Intel Windows.
+        for off in ["0", "off", "none", "false", "no"] {
+            let asked = parse_no_live_quads(Some(off));
+            assert!(!asked.takes_for(false, true, other), "{off}");
+            assert_eq!(asked.cache_key_for(false, true), None, "{off}");
+        }
+        let named = parse_no_live_quads(Some("c10e7d95d8266d2a"));
+        assert!(named.takes_for(false, true, 0xc10e_7d95_d826_6d2a));
+        assert!(!named.takes_for(false, true, other));
+        assert_eq!(
+            named.cache_key_for(false, true).as_deref(),
+            Some("c10e7d95d8266d2a")
+        );
     }
 }

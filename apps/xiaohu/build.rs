@@ -13,6 +13,34 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+/// The commit the program is built from, for the first line of its log
+/// (`src/header.rs`): `XIAOHU_COMMIT` where the build sets it (a source
+/// archive has no repository), else what git says of the checkout, with
+/// `-dirty` when tracked files differ from it. "unknown" without either.
+fn source_commit() {
+    println!("cargo:rerun-if-env-changed=XIAOHU_COMMIT");
+    println!("cargo:rerun-if-env-changed=XIAOHU_BUILD");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
+    };
+    // A commit or a checkout moves HEAD's log (a linked worktree has its own).
+    for file in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let commit = std::env::var("XIAOHU_COMMIT").ok().filter(|c| !c.trim().is_empty()).or_else(|| {
+        let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
+        let dirty = Command::new("git").args(["diff", "--quiet", "HEAD"]).status().is_ok_and(|s| !s.success());
+        Some(if dirty { format!("{commit}-dirty") } else { commit })
+    });
+    let commit = commit.unwrap_or_else(|| "unknown".to_owned());
+    let commit: String = commit.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect();
+    println!("cargo:rustc-env=XIAOHU_COMMIT_BUILT={commit}");
+}
+
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
 #[path = "build_support/dxc_path.rs"]
@@ -21,6 +49,7 @@ use shader_sources::source_files;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -28,8 +57,99 @@ fn main() {
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        embed_icon();
     }
     replacements();
+}
+
+/// Locates the Windows SDK resource compiler (`rc.exe`) via `RC`, Windows Kits,
+/// or `PATH`, matching how [`dxc`] locates `dxc.exe`.
+fn rc_exe() -> Option<PathBuf> {
+    println!("cargo:rerun-if-env-changed=RC");
+    let named = std::env::var_os("RC").filter(|r| !r.is_empty());
+    if let Some(named) = &named
+        && !dxc_path::is_bare(named)
+    {
+        return Some(named.into());
+    }
+    if cfg!(windows) && named.is_none() {
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("x64").join("rc.exe"))
+            .filter(|exe| exe.is_file())
+            .collect();
+        found.sort();
+        if let Some(newest) = found.pop() {
+            return Some(newest);
+        }
+    }
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=PATHEXT");
+    let name = named.unwrap_or_else(|| "rc".into());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
+    dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file)
+}
+
+/// Compiles `assets/xiaohu.ico` into a Windows `.res` file (resource ID `1`,
+/// the executable's primary icon) and links it into `victory.exe`.
+fn embed_icon() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let ico = repo.join("assets").join("xiaohu.ico");
+    println!("cargo:rerun-if-changed={}", ico.display());
+    if !ico.is_file() {
+        println!(
+            "cargo:warning=icon asset {} not found; building victory.exe without an embedded icon",
+            ico.display()
+        );
+        return;
+    }
+    let Some(rc) = rc_exe() else {
+        println!(
+            "cargo:warning=rc.exe not found (set RC or install Windows Kits); building victory.exe without an embedded icon"
+        );
+        return;
+    };
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let rc_path = out_dir.join("xiaohu_icon.rc");
+    let res_path = out_dir.join("xiaohu_icon.res");
+
+    let ico_abs = std::fs::canonicalize(&ico).unwrap_or_else(|_| ico.clone());
+    let ico_str = ico_abs.to_string_lossy();
+    let ico_clean = ico_str.strip_prefix(r"\\?\").unwrap_or(&ico_str);
+    let ico_escaped = ico_clean.replace('\\', r"\\").replace('"', r#"\""#);
+    let rc_source = format!("1 ICON \"{ico_escaped}\"\r\n");
+
+    let rc_changed = std::fs::read_to_string(&rc_path).ok().as_deref() != Some(rc_source.as_str());
+    if rc_changed {
+        std::fs::write(&rc_path, &rc_source)
+            .unwrap_or_else(|e| panic!("{}: {e}", rc_path.display()));
+    }
+
+    let needs_compile = rc_changed
+        || !res_path.is_file()
+        || modified(&res_path) < modified(&ico)
+        || modified(&res_path) < modified(&rc_path);
+    if needs_compile {
+        let out = Command::new(&rc)
+            .args(["/nologo", "/fo"])
+            .arg(&res_path)
+            .arg(&rc_path)
+            .output()
+            .unwrap_or_else(|e| panic!("rc.exe ({}) did not start: {e}", rc.display()));
+        if !out.status.success() {
+            panic!(
+                "rc.exe failed for {}:\n{}{}",
+                ico.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    println!("cargo:rustc-link-arg-bins={}", res_path.display());
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -123,6 +243,7 @@ fn compile(
     opt_flag: &str,
     heap_size: Option<u32>,
     rt_counters: bool,
+    define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -145,6 +266,9 @@ fn compile(
     }
     if rt_counters {
         command.arg("-DXIAOHU_RT_COUNTERS=1");
+    }
+    if let Some(define) = define {
+        command.arg(format!("-D{define}"));
     }
     let run = command
         .arg(from)
@@ -181,6 +305,9 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
+/// The define of a replacement's build for an Intel card under Windows (`intel/`).
+const INTEL_DEFINE: &str = "XIAOHU_COMMITTED_GUARD";
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -190,6 +317,8 @@ fn replacements() {
     let nvidia_od_out = out.join("nvidia-od");
     let nvidia_small_out = out.join("nvidia-small");
     let rt_counters_out = out.join("rt-counters");
+    let intel_out = out.join("intel");
+    let wide_intel_out = intel_out.join("heap-2097152");
     let wide_out = out.join("heap-2097152");
     let wide_nvidia_od_out = wide_out.join("nvidia-od");
     let wide_nvidia_small_out = wide_out.join("nvidia-small");
@@ -200,6 +329,8 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", nvidia_od_out.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_out.display());
     println!("cargo:rerun-if-changed={}", rt_counters_out.display());
+    println!("cargo:rerun-if-changed={}", intel_out.display());
+    println!("cargo:rerun-if-changed={}", wide_intel_out.display());
     println!("cargo:rerun-if-changed={}", wide_out.display());
     println!("cargo:rerun-if-changed={}", wide_nvidia_od_out.display());
     println!("cargo:rerun-if-changed={}", wide_nvidia_small_out.display());
@@ -248,7 +379,15 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, &'static str, Option<u32>, bool)> = Vec::new();
+    let mut jobs: Vec<(
+        PathBuf,
+        PathBuf,
+        &'static str,
+        &'static str,
+        Option<u32>,
+        bool,
+        Option<&'static str>,
+    )> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) = (
             path.file_stem().and_then(|s| s.to_str()),
@@ -292,30 +431,40 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let has_rt_counters = source.contains("XIAOHU_RT_COUNTERS");
-        let mut variants: Vec<(PathBuf, &'static str, Option<u32>, bool)> =
-            vec![(out.clone(), "-O3", uses_layout.then_some(1_000_000), false)];
+        let needs_intel = source.contains(INTEL_DEFINE)
+            || source.lines().any(|line| {
+                line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
+            });
+        let mut variants: Vec<(PathBuf, &'static str, Option<u32>, bool, Option<&'static str>)> =
+            vec![(out.clone(), "-O3", uses_layout.then_some(1_000_000), false, None)];
         if name == "191ecaed66eea3b1.compute" {
-            variants.push((nvidia_od_out.clone(), "-Od", uses_layout.then_some(1_000_000), false));
+            variants.push((nvidia_od_out.clone(), "-Od", uses_layout.then_some(1_000_000), false, None));
         }
         if has_rt_counters {
-            variants.push((rt_counters_out.clone(), "-O3", uses_layout.then_some(1_000_000), true));
+            variants.push((rt_counters_out.clone(), "-O3", uses_layout.then_some(1_000_000), true, None));
+        }
+        if needs_intel {
+            variants.push((intel_out.clone(), "-O3", uses_layout.then_some(1_000_000), false, Some(INTEL_DEFINE)));
         }
         if uses_layout {
-            variants.push((wide_out.clone(), "-O3", Some(2_097_152), false));
+            variants.push((wide_out.clone(), "-O3", Some(2_097_152), false, None));
             if name == "191ecaed66eea3b1.compute" {
-                variants.push((wide_nvidia_od_out.clone(), "-Od", Some(2_097_152), false));
+                variants.push((wide_nvidia_od_out.clone(), "-Od", Some(2_097_152), false, None));
             }
             if has_rt_counters {
-                variants.push((wide_rt_counters_out.clone(), "-O3", Some(2_097_152), true));
+                variants.push((wide_rt_counters_out.clone(), "-O3", Some(2_097_152), true, None));
+            }
+            if needs_intel {
+                variants.push((wide_intel_out.clone(), "-O3", Some(2_097_152), false, Some(INTEL_DEFINE)));
             }
         }
-        for (dir, opt_flag, heap_size, rt_counters) in variants {
+        for (dir, opt_flag, heap_size, rt_counters, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.clone(), to, profile, opt_flag, heap_size, rt_counters));
+            jobs.push((path.clone(), to, profile, opt_flag, heap_size, rt_counters, define));
         }
     }
     // Optional reduced-size `-O3` sidecars in `shaders/replace/nvidia-small/`
@@ -356,7 +505,7 @@ fn replacements() {
                 if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                     continue;
                 }
-                jobs.push((path.clone(), to, profile, opt_flag, heap_size, rt_counters));
+                jobs.push((path.clone(), to, profile, opt_flag, heap_size, rt_counters, None));
             }
         }
     }
@@ -372,10 +521,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((from, to, profile, opt_flag, heap_size, rt_counters)) = jobs.get(index) else {
+                        let Some((from, to, profile, opt_flag, heap_size, rt_counters, define)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, opt_flag, *heap_size, *rt_counters) {
+                        if let Err(e) = compile(&compiler, from, to, profile, opt_flag, *heap_size, *rt_counters, *define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

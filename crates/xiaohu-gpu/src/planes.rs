@@ -356,14 +356,59 @@ pub(crate) fn centred_viewport_for(buf: [u32; 2], pic: [u32; 2]) -> Option<D3D12
     })
 }
 
+/// Computes an aspect-preserving scaled viewport inside a monitor-sized back
+/// buffer `buf` (`[buf_w, buf_h]`) for a smaller picture `pic` (`[pic_w, pic_h]`)
+/// (`XIAOHU_BORDERLESS_MATCH=scale`). Returns `None` when `buf` and `pic` share
+/// the same aspect ratio within 1% (e.g. 1920x1080 scaled to 3840x2160 fills
+/// the entire back buffer with no bars needed).
+pub(crate) fn fitted_viewport_for(buf: [u32; 2], pic: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if buf[0] == 0 || buf[1] == 0 || pic[0] == 0 || pic[1] == 0 {
+        return None;
+    }
+    let buf_ar = buf[0] as f32 / buf[1] as f32;
+    let pic_ar = pic[0] as f32 / pic[1] as f32;
+    if (buf_ar - pic_ar).abs() / pic_ar < 0.01 {
+        return None;
+    }
+    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
+    let (x, y, w, h) = if buf_ar > pic_ar {
+        // Wider monitor (e.g. 16:9 picture inside 21:9 3440x1440): pillarbox left & right.
+        let w = (bh * pic_ar).round().clamp(1.0, bw);
+        (((bw - w) * 0.5).floor(), 0.0, w, bh)
+    } else {
+        // Taller monitor (e.g. 16:9 picture inside 16:10 1920x1200): letterbox top & bottom.
+        let h = (bw / pic_ar).round().clamp(1.0, bh);
+        (0.0, ((bh - h) * 0.5).floor(), bw, h)
+    };
+    Some(D3D12_VIEWPORT {
+        TopLeftX: x,
+        TopLeftY: y,
+        Width: w,
+        Height: h,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    })
+}
+
+fn stretch_requested() -> bool {
+    static STRETCH: OnceLock<bool> = OnceLock::new();
+    *STRETCH.get_or_init(|| std::env::var("XIAOHU_STRETCH").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(crate) fn picture_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     let pic = crate::host::picture_size()?;
-    centred_viewport_for(buf, pic)
+    if crate::host::picture_scale_fit() {
+        if stretch_requested() {
+            return None;
+        }
+        fitted_viewport_for(buf, pic)
+    } else {
+        centred_viewport_for(buf, pic)
+    }
 }
 
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("XIAOHU_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+    if stretch_requested() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
@@ -531,6 +576,31 @@ mod tests {
         assert!(centred_viewport_for([2560, 1440], [2560, 1440]).is_none());
         assert!(centred_viewport_for([2560, 1440], [3840, 2160]).is_none());
         assert!(centred_viewport_for([0, 1440], [2560, 1440]).is_none());
+    }
+
+    #[test]
+    fn fitted_viewport_scales_full_on_matching_aspect_and_preserves_aspect_on_ultrawide_and_16_10() {
+        // 1920x1080 scaled to 3840x2160 (both 16:9): fills whole 4K back buffer, no bars.
+        assert!(fitted_viewport_for([3840, 2160], [1920, 1080]).is_none());
+        assert!(fitted_viewport_for([2560, 1440], [1920, 1080]).is_none());
+
+        // 1920x1080 scaled into 3440x1440 (21:9): 2560x1440 centred with 440 px bars left & right.
+        let uw = fitted_viewport_for([3440, 1440], [1920, 1080]).unwrap();
+        assert_eq!(uw.TopLeftX, 440.0);
+        assert_eq!(uw.TopLeftY, 0.0);
+        assert_eq!(uw.Width, 2560.0);
+        assert_eq!(uw.Height, 1440.0);
+
+        // 1920x1080 scaled into 1920x1200 (16:10): 1920x1080 centred with 60 px bars top & bottom.
+        let tall = fitted_viewport_for([1920, 1200], [1920, 1080]).unwrap();
+        assert_eq!(tall.TopLeftX, 0.0);
+        assert_eq!(tall.TopLeftY, 60.0);
+        assert_eq!(tall.Width, 1920.0);
+        assert_eq!(tall.Height, 1080.0);
+
+        // Zero dimensions return None.
+        assert!(fitted_viewport_for([0, 2160], [1920, 1080]).is_none());
+        assert!(fitted_viewport_for([3840, 2160], [1920, 0]).is_none());
     }
 
     #[test]

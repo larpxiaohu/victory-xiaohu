@@ -650,7 +650,11 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
             q.Abort();
         }
     }
+#ifndef XIAOHU_COMMITTED_GUARD
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* XIAOHU_COMMITTED_GUARD */
+    [branch] if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* XIAOHU_COMMITTED_GUARD */
     {
         h.hit = true;
         h.t = q.CommittedRayT();

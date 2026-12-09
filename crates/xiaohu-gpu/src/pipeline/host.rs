@@ -144,15 +144,34 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
+///
+/// On an Intel card under Windows ([`crate::host::is_intel`]) a target that
+/// is no integer one and has write mask 0 also gets a blend that writes what
+/// is there ([`host_blend_for`]).
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    host_blend_for(blend, targets, crate::host::is_intel())
+}
+
+/// [`host_blend`] for a host that is (`intel`) or is not an Intel card under
+/// Windows. Not Intel, the description is what it was before the flag: the
+/// title's, or that with blending off on integer targets.
+///
+/// Intel's Windows compiler (`igc-default64.dll`, driver 32.0.101.9175 on an
+/// Arc B580) reads a null pointer (or aborts with `0xc0000409`) compiling a
+/// pixel shader with a discard into a pipeline where a non-integer target has
+/// `RenderTargetWriteMask == 0`: it drops the masked `SV_Target` output while
+/// compiling and then reads it. Such a target gets all channels written with
+/// `0 * source + 1 * destination` instead, which keeps the output and leaves
+/// the target's pixels unchanged.
+fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, intel: bool) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+    // (By value: the title's description of target `i`.)
+    let of = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
+    let integer_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && of(i).BlendEnable.as_bool());
+    let masked =
+        intel && (0..count).any(|i| !integer_format(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
+    if !integer_blend && !masked {
         return *blend;
     }
     let mut host = *blend;
@@ -160,9 +179,29 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         host.IndependentBlendEnable = true.into();
         host.RenderTarget = [blend.RenderTarget[0]; 8];
     }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if integer_blend {
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    }
+    if masked {
+        for i in 0..count {
+            if !integer_format(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
+                host.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    LogicOpEnable: false.into(),
+                    SrcBlend: D3D12_BLEND_ZERO,
+                    DestBlend: D3D12_BLEND_ONE,
+                    BlendOp: D3D12_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D12_BLEND_ZERO,
+                    DestBlendAlpha: D3D12_BLEND_ONE,
+                    BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                    LogicOp: D3D12_LOGIC_OP_NOOP,
+                    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                };
+            }
         }
     }
     host
@@ -784,12 +823,83 @@ impl StateSummary {
     }
 }
 
+/// Shared COM handle for deduplicating identical `ID3D12PipelineState` objects
+/// across distinct title `Pending` keys that compile to the same `blob_key`
+/// (`XIAOHU_PIPELINE_DEDUP` / `XIAOHU_PIPELINE_LRU_CAP`).
+pub(crate) struct SharedPso(ID3D12PipelineState);
+
+// SAFETY: `ID3D12PipelineState` is immutable and free-threaded after creation.
+unsafe impl Send for SharedPso {}
+// SAFETY: as above.
+unsafe impl Sync for SharedPso {}
+
+static PSO_DEDUP_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of `HostPipeline` constructions that reused an already-live
+/// `ID3D12PipelineState` via `blob_key` deduplication.
+pub(crate) fn pso_dedup_hits() -> u64 {
+    PSO_DEDUP_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn shared_pso_shards() -> &'static [std::sync::RwLock<std::collections::HashMap<(usize, [u8; 16]), std::sync::Weak<SharedPso>>>; 16] {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock, Weak};
+    static SHARDS: OnceLock<[RwLock<HashMap<(usize, [u8; 16]), Weak<SharedPso>>>; 16]> = OnceLock::new();
+    SHARDS.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())))
+}
+
+fn shared_pso_get(device_raw: usize, blob_key: [u8; 16]) -> Option<Arc<SharedPso>> {
+    let shard = &shared_pso_shards()[blob_key[0] as usize & 15];
+    let map = shard.read().unwrap_or_else(|e| e.into_inner());
+    map.get(&(device_raw, blob_key)).and_then(std::sync::Weak::upgrade)
+}
+
+fn shared_pso_insert(
+    device_raw: usize,
+    blob_key: [u8; 16],
+    pso: ID3D12PipelineState,
+) -> (Arc<SharedPso>, bool) {
+    let shard = &shared_pso_shards()[blob_key[0] as usize & 15];
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(&(device_raw, blob_key)).and_then(std::sync::Weak::upgrade) {
+        return (existing, true);
+    }
+    // Periodically prune dead weak entries so the dedup table stays compact under LRU churn.
+    if map.len() > 256 && map.len().is_multiple_of(128) {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    let arc = Arc::new(SharedPso(pso));
+    map.insert((device_raw, blob_key), Arc::downgrade(&arc));
+    (arc, false)
+}
+
+/// Borrowed (legacy `OnceLock` fast path) or ref-counted (`Arc`, when
+/// evictable LRU mode is active) handle to a live [`HostPipeline`].
+pub(crate) enum HostPipelineRef<'a> {
+    Borrowed(&'a HostPipeline),
+    Owned(Arc<HostPipeline>),
+}
+
+impl std::ops::Deref for HostPipelineRef<'_> {
+    type Target = HostPipeline;
+    #[inline(always)]
+    fn deref(&self) -> &HostPipeline {
+        match self {
+            Self::Borrowed(p) => p,
+            Self::Owned(p) => p,
+        }
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    /// Keeps the `blob_key`-deduplicated `SharedPso` alive while this
+    /// `HostPipeline` is resident (`None` when dedup is off).
+    _shared_pso: Option<Arc<SharedPso>>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -1507,6 +1617,11 @@ impl HostPipeline {
                 },
             )
         };
+        let dedup_live = !preload_drop && !super::blobs::is_warming() && super::make::pipeline_dedup();
+        let device_raw = {
+            use windows::core::Interface;
+            host.device.as_raw() as usize
+        };
         if compute.is_some() {
             let c0 = code(0);
             let max_cs_kb = crate::intelgen::intel_max_cs_dxil_kb();
@@ -1529,34 +1644,50 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline_key(
-                blob_key,
-                "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| {
-                    create_pso_with_oom_retry(cached.is_some(), || {
-                        track_pipeline_call("compute", cached.is_some(), slot_slice, || unsafe {
-                            host.device.CreateComputePipelineState(&*with_cached(
-                                &desc,
-                                cached,
-                                |d, c| d.CachedPSO = c,
-                            ))
+            let (pso, shared_pso) = if dedup_live
+                && let Some(existing) = shared_pso_get(device_raw, blob_key)
+            {
+                PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (existing.0.clone(), Some(existing))
+            } else {
+                let made = super::blobs::pipeline_key(
+                    blob_key,
+                    "compute",
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    |cached| {
+                        create_pso_with_oom_retry(cached.is_some(), || {
+                            track_pipeline_call("compute", cached.is_some(), slot_slice, || unsafe {
+                                host.device.CreateComputePipelineState(&*with_cached(
+                                    &desc,
+                                    cached,
+                                    |d, c| d.CachedPSO = c,
+                                ))
+                            })
                         })
-                    })
-                },
-            );
-            let pso = match made {
-                Ok(pso) => pso,
-                Err(_) if super::blobs::passed_over() => {
-                    record_warm_map(blob_key);
-                    return (None, true, None);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                    note_pipeline_refused(&e);
-                    host.log_messages();
-                    return (None, false, None);
+                    },
+                );
+                let pso = match made {
+                    Ok(pso) => pso,
+                    Err(_) if super::blobs::passed_over() => {
+                        record_warm_map(blob_key);
+                        return (None, true, None);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                        note_pipeline_refused(&e);
+                        host.log_messages();
+                        return (None, false, None);
+                    }
+                };
+                if dedup_live {
+                    let (arc, hit) = shared_pso_insert(device_raw, blob_key, pso);
+                    if hit {
+                        PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    (arc.0.clone(), Some(arc))
+                } else {
+                    (pso, None)
                 }
             };
             record_warm_map(blob_key);
@@ -1571,6 +1702,7 @@ impl HostPipeline {
                     compute: true,
                     mesh: false,
                     pso,
+                    _shared_pso: shared_pso,
                     root,
                     stages: bound,
                     name: std::sync::Arc::from(format!("{shaders:?}")),
@@ -1623,18 +1755,34 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(host, &root, c0, c1, g, sample_mask, depth_bounds, blob_key, slot_slice) {
-                Ok(pso) => pso,
-                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => {
-                    record_warm_map(blob_key);
-                    return (None, true, None);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
-                    note_pipeline_refused(&e);
-                    host.log_messages();
-                    return (None, false, None);
+            let (pso, shared_pso) = if dedup_live
+                && let Some(existing) = shared_pso_get(device_raw, blob_key)
+            {
+                PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (existing.0.clone(), Some(existing))
+            } else {
+                let pso = match mesh_pipeline(host, &root, c0, c1, g, sample_mask, depth_bounds, blob_key, slot_slice) {
+                    Ok(pso) => pso,
+                    // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                    Err(_) if super::blobs::passed_over() => {
+                        record_warm_map(blob_key);
+                        return (None, true, None);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
+                        note_pipeline_refused(&e);
+                        host.log_messages();
+                        return (None, false, None);
+                    }
+                };
+                if dedup_live {
+                    let (arc, hit) = shared_pso_insert(device_raw, blob_key, pso);
+                    if hit {
+                        PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    (arc.0.clone(), Some(arc))
+                } else {
+                    (pso, None)
                 }
             };
             record_warm_map(blob_key);
@@ -1649,6 +1797,7 @@ impl HostPipeline {
                     compute: false,
                     mesh: true,
                     pso,
+                    _shared_pso: shared_pso,
                     root,
                     stages: bound,
                     name: std::sync::Arc::from(format!("{shaders:?}")),
@@ -1749,38 +1898,56 @@ impl HostPipeline {
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
         let mut blob_key = [0u8; 16];
-        let made = with_rect_fallback(
-            rect_gs.is_some(),
-            |with_gs| {
-                if !with_gs {
-                    desc.GS = D3D12_SHADER_BYTECODE::default();
+        let initial_key = key_for(rect_gs.as_ref());
+        let (pso, shared_pso) = if dedup_live
+            && let Some(existing) = shared_pso_get(device_raw, initial_key)
+        {
+            blob_key = initial_key;
+            PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (existing.0.clone(), Some(existing))
+        } else {
+            let made = with_rect_fallback(
+                rect_gs.is_some(),
+                |with_gs| {
+                    if !with_gs {
+                        desc.GS = D3D12_SHADER_BYTECODE::default();
+                    }
+                    blob_key = key_for(rect_gs.as_ref().filter(|_| with_gs));
+                    make(&desc, blob_key)
+                },
+                super::blobs::passed_over,
+                || {
+                    tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
+                    host.log_messages();
+                },
+            );
+            let pso = match made {
+                Fallback::Made(pso, with_gs) => {
+                    if !with_gs {
+                        rect_gs = None;
+                    }
+                    pso
                 }
-                blob_key = key_for(rect_gs.as_ref().filter(|_| with_gs));
-                make(&desc, blob_key)
-            },
-            super::blobs::passed_over,
-            || {
-                tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
-                host.log_messages();
-            },
-        );
-        let pso = match made {
-            Fallback::Made(pso, with_gs) => {
-                if !with_gs {
-                    rect_gs = None;
+                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                Fallback::PassedOver => {
+                    record_warm_map(blob_key);
+                    return (None, true, None);
                 }
-                pso
-            }
-            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-            Fallback::PassedOver => {
-                record_warm_map(blob_key);
-                return (None, true, None);
-            }
-            Fallback::Refused(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                note_pipeline_refused(&e);
-                host.log_messages();
-                return (None, false, None);
+                Fallback::Refused(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                    note_pipeline_refused(&e);
+                    host.log_messages();
+                    return (None, false, None);
+                }
+            };
+            if dedup_live {
+                let (arc, hit) = shared_pso_insert(device_raw, blob_key, pso);
+                if hit {
+                    PSO_DEDUP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (arc.0.clone(), Some(arc))
+            } else {
+                (pso, None)
             }
         };
         record_warm_map(blob_key);
@@ -1805,6 +1972,7 @@ impl HostPipeline {
                 compute: false,
                 mesh: false,
                 pso,
+                _shared_pso: shared_pso,
                 root,
                 stages: bound,
                 name: std::sync::Arc::from(format!("{shaders:?}")),
@@ -2235,8 +2403,18 @@ fn track_pipeline_call<T>(
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreatePipelineState);
     let _igc = (!cached_blob).then(crate::intelgen::igc_lock).flatten();
     let _blob = cached_blob.then(crate::intelgen::blob_load_lock).flatten();
+    let child_trace = super::make::preload_process::child_active() && pipeline_trace_enabled();
+    if child_trace {
+        tracing::info!(pid = std::process::id(), tid, pipeline_kind, cached_blob,
+            time_us = crate::host::now_us(), "offline native pipeline create entered");
+    }
     let guard = IN_FLIGHT.enter(tid, InFlightKind::Pipeline, shaders, started);
     let result = f();
+    if child_trace {
+        tracing::info!(pid = std::process::id(), tid, pipeline_kind,
+            hr = result.as_ref().err().map_or(0, |e| e.code().0),
+            time_us = crate::host::now_us(), "offline native pipeline create returned");
+    }
     let elapsed_us = crate::host::now_us().saturating_sub(started);
     if elapsed_us >= IN_FLIGHT_SLOW_US && guard.mark_slow_logged() {
         let desc = xiaohu_core::pipeline_in_flight::format_shaders(shaders);
@@ -2631,5 +2809,164 @@ mod pipeline_trace_tests {
             line,
             "pipelines: diag: adapter=\"Intel(R) Arc(TM) B580 Graphics\" device_id=0xe20b driver=32.0.101.9175 wave_lanes=16..32 shader_model=6.8 mesh_shaders=true view_heap=1000000 serialized=true amd_switches=heap_index_split=1,heap_first_lane=1 intel_switches=no_background_work=1,igc_lock=1,max_cs_dxil_kb=1536,single_submit=auto,copy_guard=1,cmd_sig_unlock=1"
         );
+    }
+}
+
+#[cfg(test)]
+mod host_blend_tests {
+    use super::*;
+
+    const ALL: u8 = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+
+    /// A target's blend as plain values, to compare two descriptions.
+    fn target(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> (bool, bool, [i32; 7], u8) {
+        (
+            t.BlendEnable.as_bool(),
+            t.LogicOpEnable.as_bool(),
+            [
+                t.SrcBlend.0,
+                t.DestBlend.0,
+                t.BlendOp.0,
+                t.SrcBlendAlpha.0,
+                t.DestBlendAlpha.0,
+                t.BlendOpAlpha.0,
+                t.LogicOp.0,
+            ],
+            t.RenderTargetWriteMask,
+        )
+    }
+
+    fn same(a: &D3D12_BLEND_DESC, b: &D3D12_BLEND_DESC) -> bool {
+        a.AlphaToCoverageEnable.as_bool() == b.AlphaToCoverageEnable.as_bool()
+            && a.IndependentBlendEnable.as_bool() == b.IndependentBlendEnable.as_bool()
+            && (0..8).all(|i| target(&a.RenderTarget[i]) == target(&b.RenderTarget[i]))
+    }
+
+    fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
+        let mut t = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: formats.len() as u32, ..Default::default() };
+        t.RTFormats[..formats.len()].copy_from_slice(formats);
+        t
+    }
+
+    /// The blend [`host_blend_for`] gives a masked target on Intel: on, `0 * source + 1 *
+    /// destination` for colour and alpha, every channel written.
+    fn is_noop(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+        t.BlendEnable.as_bool()
+            && !t.LogicOpEnable.as_bool()
+            && t.SrcBlend == D3D12_BLEND_ZERO
+            && t.DestBlend == D3D12_BLEND_ONE
+            && t.BlendOp == D3D12_BLEND_OP_ADD
+            && t.SrcBlendAlpha == D3D12_BLEND_ZERO
+            && t.DestBlendAlpha == D3D12_BLEND_ONE
+            && t.BlendOpAlpha == D3D12_BLEND_OP_ADD
+            && t.RenderTargetWriteMask == ALL
+    }
+
+    /// #3990's case: one description per target, the first masked.
+    #[test]
+    fn intel_zero_write_mask_uses_noop_blend() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.IndependentBlendEnable = true.into();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        blend.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(is_noop(&intel.RenderTarget[0]));
+        // The target that is written keeps its own blend.
+        assert_eq!(target(&intel.RenderTarget[1]), target(&blend.RenderTarget[1]));
+        assert!(intel.IndependentBlendEnable.as_bool());
+
+        let other = host_blend_for(&blend, &t, false);
+        assert!(same(&other, &blend));
+    }
+
+    /// One description for every target, masked: each target gets its own copy, and only
+    /// those that are no integer targets (and are targets of the pipeline) get the blend.
+    #[test]
+    fn intel_shared_description_is_split_per_target() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R11G11B10_FLOAT]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(intel.IndependentBlendEnable.as_bool());
+        assert!(is_noop(&intel.RenderTarget[0]));
+        assert!(is_noop(&intel.RenderTarget[2]));
+        // The integer target stays masked, with no blend (D3D12 allows none there).
+        assert_eq!(intel.RenderTarget[1].RenderTargetWriteMask, 0);
+        assert!(!intel.RenderTarget[1].BlendEnable.as_bool());
+        // Past the pipeline's targets: the title's description, as copied.
+        for i in 3..8 {
+            assert_eq!(target(&intel.RenderTarget[i]), target(&blend.RenderTarget[0]), "target {i}");
+        }
+
+        assert!(same(&host_blend_for(&blend, &t, false), &blend));
+    }
+
+    /// Without a masked target that is no integer one, an Intel host's description is the
+    /// one every host gets.
+    #[test]
+    fn intel_without_a_masked_target_is_as_any_host() {
+        // Every target written.
+        let mut written = D3D12_BLEND_DESC::default();
+        written.RenderTarget[0].RenderTargetWriteMask = ALL;
+        written.RenderTarget[0].BlendEnable = true.into();
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]);
+        assert!(same(&host_blend_for(&written, &t, true), &written));
+        assert!(same(&host_blend_for(&written, &t, false), &written));
+
+        // A masked integer target only.
+        let mut masked = D3D12_BLEND_DESC::default();
+        masked.IndependentBlendEnable = true.into();
+        masked.RenderTarget[0].RenderTargetWriteMask = ALL;
+        masked.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+        assert!(same(&host_blend_for(&masked, &t, true), &masked));
+
+        // A masked description beyond the pipeline's targets.
+        let mut beyond = D3D12_BLEND_DESC::default();
+        beyond.IndependentBlendEnable = true.into();
+        beyond.RenderTarget[0].RenderTargetWriteMask = ALL;
+        beyond.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
+        assert!(same(&host_blend_for(&beyond, &t, true), &beyond));
+
+        // No targets at all (a depth-only pipeline).
+        let none = D3D12_BLEND_DESC::default();
+        assert!(same(&host_blend_for(&none, &targets(&[]), true), &none));
+    }
+
+    /// What every host got before the Intel flag: blending off on integer targets, and
+    /// nothing else changed, whatever the write masks; with the flag both rules apply.
+    #[test]
+    fn integer_targets_lose_blending_on_every_host() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].BlendEnable = true.into();
+        blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        blend.RenderTarget[0].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+
+        for intel in [false, true] {
+            let host = host_blend_for(&blend, &t, intel);
+            assert!(host.IndependentBlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(target(&host.RenderTarget[0]), target(&blend.RenderTarget[0]), "intel={intel}");
+            assert!(!host.RenderTarget[1].BlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(host.RenderTarget[1].RenderTargetWriteMask, ALL, "intel={intel}");
+        }
+
+        // Both at once on Intel: a masked colour target beside a blended integer one.
+        let mut both = D3D12_BLEND_DESC::default();
+        both.IndependentBlendEnable = true.into();
+        both.RenderTarget[0].RenderTargetWriteMask = 0;
+        both.RenderTarget[1].BlendEnable = true.into();
+        both.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let host = host_blend_for(&both, &t, true);
+        assert!(is_noop(&host.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+        let host = host_blend_for(&both, &t, false);
+        assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
     }
 }

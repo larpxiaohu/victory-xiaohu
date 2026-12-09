@@ -280,7 +280,6 @@ impl HeapSlots {
     }
 
     /// Returns `[at, at + len)` once submission `until` has finished (`until <= finished`).
-    #[cfg(test)]
     fn retire(&mut self, at: u64, len: u64, until: u64, finished: u64) {
         if until <= finished {
             self.give(at, len);
@@ -447,6 +446,12 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let now = Instant::now();
     let low_ram = low_physical_ram();
+    let safe_retire = crate::intelgen::intel_heap_retire();
+    let (started, finished) = if safe_retire {
+        crate::host::submissions()
+    } else {
+        (0, 0)
+    };
     let do_sweep = {
         static LAST_SWEEP_US: AtomicU64 = AtomicU64::new(0);
         let now_us = crate::host::now_us();
@@ -462,7 +467,11 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         {
             let pool = &mut pools[kind];
             let became_empty = if let Some(Some(h)) = pool.heaps.get_mut(heap) {
-                h.slots.give(at, len);
+                if safe_retire {
+                    h.slots.retire(at, len, started, finished);
+                } else {
+                    h.slots.give(at, len);
+                }
                 if h.empty() {
                     h.empty_since = Some(now);
                     true
@@ -488,6 +497,15 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             for (k, pool) in pools.iter_mut().enumerate() {
                 let pc_under_pressure = k != Kind::Card as usize && low_ram;
                 for slot in &mut pool.heaps {
+                    if safe_retire
+                        && let Some(h) = slot.as_mut()
+                        && h.slots.has_retired()
+                    {
+                        h.slots.reclaim(finished);
+                        if h.empty() && h.empty_since.is_none() {
+                            h.empty_since = Some(now);
+                        }
+                    }
                     let should_release = slot.as_ref().is_some_and(|h| {
                         h.empty()
                             && (pc_under_pressure
@@ -511,7 +529,18 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         };
         crate::hostmem::heap_of_pieces_gone(place, h.slots.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        if safe_retire {
+            // Never destroy the backing ID3D12Heap re-entrantly inside
+            // Piece::release (~ID3D12Resource): wait for any in-flight
+            // submissions, or hand off to the paced background drop thread.
+            if started > finished {
+                crate::host::retire(h);
+            } else {
+                crate::host::drop_later(h);
+            }
+        } else {
+            drop(h);
+        }
     }
 }
 
@@ -844,6 +873,28 @@ mod tests {
         // The remaining `[2*STEP, 3*STEP)` has never been allocated, so it is fresh.
         let (c, fresh_c) = slots.take(STEP, 0).unwrap();
         assert_eq!((c, fresh_c), (2 * STEP, true));
+    }
+
+    /// Retiring the last live slice while submissions are still in flight keeps
+    /// the heap non-empty until `reclaim` observes `finished >= until`, after
+    /// which the sweep can observe `empty() == true` and coalesce the full heap.
+    #[test]
+    fn retired_last_slice_keeps_heap_non_empty_until_sweep_reclaim() {
+        let mut slots = HeapSlots::new(2 * STEP);
+        let (a, _) = slots.take(2 * STEP, 0).unwrap();
+        assert_eq!(a, 0);
+        assert!(!slots.empty());
+
+        // Submission 42 is still in flight (finished == 40): slice stays retired.
+        slots.retire(a, 2 * STEP, 42, 40);
+        assert!(slots.has_retired());
+        assert!(!slots.empty(), "heap must not become empty while retired slice is in flight");
+        assert_eq!(slots.take(STEP, 41), None);
+
+        // Once finished reaches 42, sweep reclaim makes the heap empty again.
+        slots.reclaim(42);
+        assert!(!slots.has_retired());
+        assert!(slots.empty());
     }
 }
 

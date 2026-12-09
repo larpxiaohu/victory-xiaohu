@@ -36,6 +36,9 @@ $inv = [Globalization.CultureInfo]::InvariantCulture
 # More names to take out (the self-test's made-up owner).
 $script:ExtraNames = @()
 $script:ShaderBuildDirOverride = ''
+$script:CommitStateOverride = $null
+$script:CommitProcessesOverride = $null
+$script:CommitEvent2004Override = $null
 $untaggedImage = '^victory-image-[0-9a-f]{16}\.dll$'
 $details = $env:VICTORY_REPORT_DETAILS -eq '1' -or $SelfTest
 try {
@@ -951,6 +954,7 @@ function Read-RunLog([string]$Path) {
         FwExecMs = (New-Object Collections.Generic.List[double]); FwPresentMs = (New-Object Collections.Generic.List[double]); FwEventSleepMs = (New-Object Collections.Generic.List[double]); FwFenceMaxMs = 0.0
         # Memory / windows / MakeResident / caches
         RamWsPeak = 0; RamWsLast = 0; RamPrivLast = 0; AvailRamMin = [int64]::MaxValue; AvailRamLast = 0
+        CommitLow = $false
         PageFaultsTotal = [int64]0; PageFaultsPeakDelta = [int64]0
         VramPeakMB = 0; VramBudgetMB = 0; Bar1Note = ''; Bar1CvvRefused = $false
         UnsizedWinPeak = 0; UnsizedWinPeakMB = 0; UnsizedWinLast = 0; UnsizedWinLastMB = 0; HasUnsized = $false
@@ -971,7 +975,7 @@ function Read-RunLog([string]$Path) {
         InEffectRt = $null; InEffectPictureSwitches = $null; InEffectMemory = $null; InEffectCardMapped = ''
         InEffectLatency = $null; AntiLag2 = ''
         InEffectInput = $null; InEffectShaders = $null; InEffectShadersReady = $null
-        InEffectMods = $null; InEffectCpuFast = ''; InEffectSwitches = ''; InEffectUnknownSettings = (New-Object System.Collections.Generic.List[string])
+        InEffectMods = $null; InEffectCpuFast = ''; InEffectWeather = ''; InEffectSwitches = ''; InEffectUnknownSettings = (New-Object System.Collections.Generic.List[string])
         InEffectTitle = $null; ChangedSettings = (New-Object System.Collections.Generic.List[object])
         # Legacy inference fields (for logs from older builds without `in effect:`)
         DoNotTranslateCount = 0; RtReplaceTotal = 0; RtReplaceHwRt = $null; BvhOffLine = $false
@@ -1138,6 +1142,7 @@ function Read-RunLog([string]$Path) {
             if ($body -match '^shaders_ready:\s*(.+)$') { $r.InEffectShadersReady = Parse-InEffectMap $Matches[1]; continue }
             if ($body -match '^mods:\s*(.+)$') { $r.InEffectMods = Parse-InEffectMap $Matches[1]; continue }
             if ($body -match '^cpu[_ ]fast:\s*(.+)$') { $r.InEffectCpuFast = $Matches[1].Trim(); continue }
+            if ($body -match '^weather:\s*(.+)$') { $r.InEffectWeather = $Matches[1].Trim(); continue }
             if ($body -match '^switches:\s*(.+)$') { $r.InEffectSwitches = $Matches[1].Trim(); continue }
             if ($body -match '^unknown_settings:\s*(.+)$') {
                 foreach ($uk in ($Matches[1] -split ',\s*')) {
@@ -1193,6 +1198,9 @@ function Read-RunLog([string]$Path) {
         }
         if (-not $r.InferredTitleHash -and $msg -match 'image mapped\b.*(?:xiaohu|victory)-image-([0-9a-f]{16})(?:-p[0-9a-f]{8})?\.dll') {
             $r.InferredTitleHash = $Matches[1]
+        }
+        if (-not $r.CommitLow -and $msg -match 'Windows commit headroom (?:fell below|is low)|Low Windows commit headroom:') {
+            $r.CommitLow = $true
         }
         if ($details) {
             if ($nt -eq 'victory_gpu::host') {
@@ -2686,6 +2694,7 @@ function Format-ProfileLine($Run) {
         if ($m['stream_budget']) { $parts += "stream $($m['stream_budget'])" }
         $cm = if ($Run.InEffectCardMapped) { $Run.InEffectCardMapped } elseif ($m['card_mapped']) { $m['card_mapped'] } else { $Run.Bar1Note }
         if ($cm) { $parts += "card-mapped $cm" }
+        if ($m['pipeline_cap']) { $parts += "pipeline cap: $($m['pipeline_cap'])" }
         if ($parts.Count -gt 0) { return ($parts -join '; ') }
     }
     $inf = @()
@@ -2815,6 +2824,11 @@ function Format-CpuFastLine($Run) {
     return ''
 }
 
+function Format-WeatherLine($Run) {
+    if ($Run.InEffectWeather -and $Run.InEffectWeather -ne 'game (default)') { return $Run.InEffectWeather }
+    return ''
+}
+
 function Format-RunSwitchesLine($Run) {
     $parts = @()
     if ($Run.InEffectSwitches -and $Run.InEffectSwitches -ne 'none') {
@@ -2857,6 +2871,146 @@ function Format-TitleLine($Run) {
     }
     if ($Run.InferredTitleHash) { return "image $($Run.InferredTitleHash) (inferred)" }
     return ''
+}
+
+function Format-CommitSize([int64]$MB) {
+    if ($MB -ge 1024) { return (([double]$MB / 1024.0).ToString('0.0', $inv) + ' GB') }
+    return "$MB MB"
+}
+
+# Privacy: bare process name only (no paths, no drive letters, no .exe suffix, no control characters).
+function Sanitize-CommitProcessName([string]$Raw) {
+    $n = "$Raw".Trim()
+    if (-not $n) { return '' }
+    if ($n -match '[\\/]') { $n = ($n -split '[\\/]')[-1].Trim() }
+    $n = $n -replace '(?i)\.exe$', ''
+    $n = ($n -replace '[\x00-\x1f\x7f-\x9f\\/:*?"<>|]', '').Trim()
+    if (-not $n -or $n -match '^[A-Za-z]:') { return '' }
+    if ($n.Length -gt 48) { $n = $n.Substring(0, 48) }
+    return $n
+}
+
+# Current Windows system-wide commit state in MB (never throws; returns $null on failure).
+function Get-SystemCommitState {
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 3 -ErrorAction Stop
+        if ($os -and $os.TotalVirtualMemorySize -gt 0) {
+            $ramMB = [int64]([math]::Floor([double]$os.TotalVisibleMemorySize / 1024.0))
+            $totMB = [int64]([math]::Floor([double]$os.TotalVirtualMemorySize / 1024.0))
+            $freeMB = [int64]([math]::Floor([double]$os.FreeVirtualMemory / 1024.0))
+            $usedMB = [math]::Max([int64]0, $totMB - $freeMB)
+            return @{ RamMB = $ramMB; TotalCommitMB = $totMB; FreeCommitMB = $freeMB; UsedCommitMB = $usedMB }
+        }
+    } catch { }
+    return $null
+}
+
+# Groups live processes by sanitized process name and returns the top commit-memory consumers (process names only).
+function Get-TopCommitProcesses([int]$Top = 5, [int64]$MinMB = 100, [object[]]$Source = $null) {
+    $procs = if ($null -ne $Source) { $Source } else {
+        try { @(Get-Process -ErrorAction SilentlyContinue) } catch { @() }
+    }
+    $byName = @{}
+    foreach ($p in $procs) {
+        if ($null -eq $p) { continue }
+        $rawName = if ($p.PSObject.Properties['ProcessName']) { "$($p.ProcessName)" } elseif ($p.PSObject.Properties['Name']) { "$($p.Name)" } else { '' }
+        $name = Sanitize-CommitProcessName $rawName
+        if (-not $name) { continue }
+        $bytes = [int64]0
+        try {
+            if ($p.PSObject.Properties['CommitBytes'] -and $null -ne $p.CommitBytes) { $bytes = [int64]$p.CommitBytes }
+            elseif ($p.PSObject.Properties['PrivateMemorySize64'] -and [int64]$p.PrivateMemorySize64 -gt 0) { $bytes = [int64]$p.PrivateMemorySize64 }
+            elseif ($p.PSObject.Properties['PagedMemorySize64'] -and [int64]$p.PagedMemorySize64 -gt 0) { $bytes = [int64]$p.PagedMemorySize64 }
+        } catch { continue }
+        if ($bytes -le 0) { continue }
+        $key = $name.ToLowerInvariant()
+        if ($byName.ContainsKey($key)) {
+            $byName[$key].Bytes += $bytes
+            $byName[$key].Count++
+        } else {
+            $byName[$key] = [pscustomobject]@{ Name = $name; Bytes = $bytes; Count = 1 }
+        }
+    }
+    $ranked = @($byName.Values |
+        ForEach-Object { [pscustomobject]@{ Name = $_.Name; CommitMB = [int64][math]::Round([double]$_.Bytes / 1MB); Count = $_.Count } } |
+        Where-Object { $_.CommitMB -ge $MinMB } |
+        Sort-Object @{ Expression = { $_.CommitMB }; Descending = $true }, @{ Expression = { $_.Name }; Ascending = $true } |
+        Select-Object -First $Top)
+    return $ranked
+}
+
+# Parses Windows System log Resource-Exhaustion-Detector Event 2004 XML into bare process names and commit sizes.
+function Read-ResourceExhaustionEvent([xml]$Xml) {
+    if ($null -eq $Xml) { return '' }
+    try {
+        $data = @{}
+        foreach ($field in $Xml.SelectNodes("/*[local-name()='Event']//*[local-name()='Data']")) {
+            $k = $field.GetAttribute('Name')
+            if ($k) { $data[$k] = $field.InnerText }
+        }
+        $entries = @()
+        for ($i = 1; $i -le 6; $i++) {
+            $rawName = $data["Process_${i}_Name"]
+            $rawBytes = $data["Process_${i}_CommitCharge"]
+            if (-not $rawName -or $rawBytes -notmatch '^\d+$') { continue }
+            $name = Sanitize-CommitProcessName $rawName
+            $mb = [int64][math]::Round(([double]$rawBytes) / 1MB)
+            if ($name -and $mb -ge 100) {
+                $entries += [pscustomobject]@{ Name = $name; CommitMB = $mb }
+            }
+        }
+        if ($entries.Count -eq 0) { return '' }
+        $top = @($entries | Sort-Object CommitMB -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Name) $(Format-CommitSize $_.CommitMB)" })
+        return ($top -join ', ')
+    } catch { return '' }
+}
+
+function Find-ResourceExhaustionSummary($From, $To) {
+    if (-not $From -or -not $To) { return '' }
+    try {
+        $ev = @(Get-WinEvent -FilterHashtable @{
+            LogName = 'System'
+            ProviderName = 'Microsoft-Windows-Resource-Exhaustion-Detector'
+            Id = 2004
+            StartTime = $From
+            EndTime = $To
+        } -MaxEvents 5 -ErrorAction Stop)
+        if ($ev.Count -eq 0) { return '' }
+        $latest = $ev | Sort-Object TimeCreated -Descending | Select-Object -First 1
+        $parsed = Read-ResourceExhaustionEvent ([xml]$latest.ToXml())
+        if ($parsed) { return "$parsed (at $($latest.TimeCreated.ToString('HH:mm:ss', $inv)))" }
+    } catch { }
+    return ''
+}
+
+# True when Windows commit headroom is low right now, a <=20 GB RAM PC has a low commit limit (<36 GB),
+# the run log reported low commit headroom / OOM, or Windows logged Resource-Exhaustion-Detector event 2004.
+function Test-CommitPressure($CommitState, $Run, [string]$Event2004 = '') {
+    if ($Event2004) { return $true }
+    if ($Run -and ($Run.CommitLow -or $Run.Oom -gt 0)) { return $true }
+    if ($CommitState -and [int64]$CommitState.TotalCommitMB -gt 0) {
+        if ([int64]$CommitState.FreeCommitMB -lt 8192) { return $true }
+        if ([int64]$CommitState.RamMB -gt 0 -and [int64]$CommitState.RamMB -le 20480 -and [int64]$CommitState.TotalCommitMB -lt 36864) { return $true }
+    }
+    return $false
+}
+
+function Format-CommitPressureLine($CommitState, $Run, [object[]]$TopProcs, [string]$Event2004 = '') {
+    if (-not (Test-CommitPressure $CommitState $Run $Event2004)) { return '' }
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($Run -and $Run.CommitLow) { $parts.Add('low headroom during run') }
+    if ($CommitState -and [int64]$CommitState.TotalCommitMB -gt 0) {
+        $parts.Add("$(Format-CommitSize $CommitState.UsedCommitMB)/$(Format-CommitSize $CommitState.TotalCommitMB) used ($(Format-CommitSize $CommitState.FreeCommitMB) free)")
+    }
+    if ($TopProcs -and $TopProcs.Count -gt 0) {
+        $names = @($TopProcs | ForEach-Object { "$($_.Name) $(Format-CommitSize $_.CommitMB)" })
+        $parts.Add("largest now: $($names -join ', ')")
+    }
+    if ($Event2004) {
+        $parts.Add("Windows event 2004: $Event2004")
+    }
+    if ($parts.Count -eq 0) { return '' }
+    return ($parts -join '; ')
 }
 
 function Format-FolderLine($FolderFlags, $ProgFree, $CacheFree) {
@@ -3040,6 +3194,19 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         }
         catch { }
     }
+    try {
+        $commitState = if ($null -ne $script:CommitStateOverride) { $script:CommitStateOverride } else { Get-SystemCommitState }
+        $ev2004 = if ($null -ne $script:CommitEvent2004Override) {
+            [string]$script:CommitEvent2004Override
+        } elseif ($run -and $run.First -and $run.Last) {
+            Find-ResourceExhaustionSummary $run.First.ToLocalTime() $run.Last.ToLocalTime().AddMinutes($AfterMinutes)
+        } else { '' }
+        if (Test-CommitPressure $commitState $run $ev2004) {
+            $topCommitProcs = @(Get-TopCommitProcesses -Top 5 -MinMB 100 -Source $script:CommitProcessesOverride)
+            $commitLine = Format-CommitPressureLine $commitState $run $topCommitProcs $ev2004
+            if ($commitLine) { & $say "Commit:    $commitLine" }
+        }
+    } catch { }
     if (-not $powerEmitted) {
         $pParts = @()
         if ($winEnv.PowerPlan) { $pParts += "plan $($winEnv.PowerPlan)" }
@@ -3221,6 +3388,10 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
     try {
         $cfLine = Format-CpuFastLine $run
         if ($cfLine) { & $say "CPU fast:  $cfLine" }
+    } catch { }
+    try {
+        $wLine = Format-WeatherLine $run
+        if ($wLine) { & $say "Weather:   $wLine" }
     } catch { }
     try {
         $swLine = Format-RunSwitchesLine $run
@@ -3564,7 +3735,7 @@ function Invoke-Report {
     $lines = @(Get-ReportLines $path "$game" | ForEach-Object {
             $p = Protect-Text $_ $ctx
             if ($p -match '^(Tail: |Launcher: |Library: |Pipeline warning: |Pipeline detail: )' -and $p.Length -gt 160) { $p.Substring(0,157) + '...' }
-            elseif ($p -match '^(GPU fault: |Config: |Hitches: |FrameWait: |Compiling: |Calling: |Last creation: )' -and $p.Length -gt 240) { $p.Substring(0,237) + '...' }
+            elseif ($p -match '^(GPU fault: |Config: |Commit: |Hitches: |FrameWait: |Compiling: |Calling: |Last creation: )' -and $p.Length -gt 240) { $p.Substring(0,237) + '...' }
             elseif ($p -and $p.StartsWith('           ') -and $p.Length -gt 120) { $p.Substring(0, 117) + '...' } else { $p }
         } | Where-Object { $null -ne $_ } | Select-Object -First 70)
     $lines | ForEach-Object { Write-Host $_ }
@@ -3687,11 +3858,21 @@ function Invoke-SelfTest {
     # The whole report on a made-up log whose lines hold the names and paths.
     $dir = Join-Path $tempRoot ("victory-report-test-" + [guid]::NewGuid().ToString('N'))
     $savedSbOverride = $script:ShaderBuildDirOverride
+    $savedCommitState = $script:CommitStateOverride
+    $savedCommitProcs = $script:CommitProcessesOverride
+    $savedCommitEv = $script:CommitEvent2004Override
     try {
         New-Item -ItemType Directory -Force $dir | Out-Null
         $emptySbDir = Join-Path $dir 'empty-shader-builds'
         New-Item -ItemType Directory -Force $emptySbDir | Out-Null
         $script:ShaderBuildDirOverride = $emptySbDir
+        $script:CommitStateOverride = @{ RamMB = [int64]16384; TotalCommitMB = [int64]28672; FreeCommitMB = [int64]3072; UsedCommitMB = [int64]25600 }
+        $script:CommitProcessesOverride = @(
+            [pscustomobject]@{ ProcessName = "C:\Users\$user\Apps\Jane Example.exe"; CommitBytes = [int64]3221225472 },
+            [pscustomobject]@{ ProcessName = "$pc-helper"; CommitBytes = [int64]1073741824 },
+            [pscustomobject]@{ ProcessName = 'browser'; CommitBytes = [int64]536870912 }
+        )
+        $script:CommitEvent2004Override = ''
         $logPath = Join-Path $dir 'victory-nvidia-test.log'
         $t = [datetime]::UtcNow.AddMinutes(-3)
         $st = { param($s) $t.AddSeconds($s).ToString('yyyy-MM-ddTHH:mm:ss.ffffff', $inv) + 'Z' }
@@ -4391,6 +4572,7 @@ function Invoke-SelfTest {
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: shaders: key=0123456789abcdef; blobs_at_start=0; cold=yes",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: mods: no_mods=off (default); loaded=2 (camera.dll, fov.asi); mfg_unlocker=mfg.dll",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: cpu fast: on (default)",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: weather: varied (environment / launcher); patched=yes",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: switches: XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: unknown_settings: ray_traceing, bad_opt",
             "$(& $st 0)  INFO xiaohu::in_effect: in effect: title: build=1.0.23.45; hash=b99f876b74d4a77f; title_id=7952987A",
@@ -4413,11 +4595,19 @@ function Invoke-SelfTest {
         & $assertEq 'in-effect Picture' (Format-PictureLine $ieRun) 'output 1920x1080 (environment / launcher); render 960x540 (scale 0.50); DLSS performance preset M (environment / launcher); HDR off'
         & $assertHas 'in-effect Ray tracing (asked-not-active)' (Format-RayTracingLine $ieRun) 'asked yes (F1 menu / settings.ini), in effect no (GPU lacks DXR 1.1); shaders 0 active / 243 in folder; RT-off look: '
         & $assertEq 'in-effect Profile' (Format-ProfileLine $ieRun) "card 12 GB (this card's default); 16 GB RAM off (default); budget 10240 MB (default); stream default (default); card-mapped GPU_UPLOAD"
+        $ieRun.InEffectMemory['pipeline_cap'] = 'on (launcher, 2000, SSD)'
+        & $assertEq 'in-effect Profile (+pipeline_cap SSD)' (Format-ProfileLine $ieRun) "card 12 GB (this card's default); 16 GB RAM off (default); budget 10240 MB (default); stream default (default); card-mapped GPU_UPLOAD; pipeline cap: on (launcher, 2000, SSD)"
+        $ieRun.InEffectMemory['pipeline_cap'] = 'off (cache on seek penalty (hard disk), not SSD, requested 2000 from launcher)'
+        & $assertHas 'in-effect Profile (+pipeline_cap HDD)' (Format-ProfileLine $ieRun) 'pipeline cap: off (cache on seek penalty (hard disk), not SSD, requested 2000 from launcher)'
+        $ieRun.InEffectMemory['pipeline_cap'] = 'off'
+        & $assertHas 'in-effect Profile (+pipeline_cap off)' (Format-ProfileLine $ieRun) 'pipeline cap: off'
+        $ieRun.InEffectMemory.Remove('pipeline_cap')
         & $assertEq 'in-effect Latency (+Anti-Lag 2 not available)' (Format-LatencyLine $ieRun) 'Reflex boost (environment / launcher) (cap 120 fps); Anti-Lag 2: not available (NVIDIA adapter)'
         & $assertEq 'in-effect Input (+KBM preset)' (Format-InputLine $ieRun) 'pads DualSense x1, Xbox x1; KBM on (FoxHound, preset suggested) (F1 menu / settings.ini); adaptive triggers on (default)'
         & $assertEq 'in-effect Shaders (cold)' (Format-ShadersLine $ieRun) 'cold start; key 0123456789abcdef; pipelines 0 from cache, 42 made, 3 skipped'
         & $assertEq 'in-effect Mods' (Format-ModsLine $ieRun) 'XIAOHU_NO_MODS=off (default); loaded 2 (camera.dll, fov.asi); mfg=mfg.dll'
         & $assertEq 'in-effect CPU fast' (Format-CpuFastLine $ieRun) 'on (default)'
+        & $assertEq 'in-effect Weather' (Format-WeatherLine $ieRun) 'varied (environment / launcher); patched=yes'
         & $assertEq 'in-effect Switches' (Format-RunSwitchesLine $ieRun) 'XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>; unknown settings.ini keys: ray_traceing, bad_opt'
         & $assertEq 'in-effect Changed' (Format-ChangedLine $ieRun) '+42s upscaler dlss->fsr (F1 menu); +1m15s ray_tracing off->on (restart)'
         # XeSS upscaler reporting in Settings and Picture lines.
@@ -4591,6 +4781,9 @@ function Invoke-SelfTest {
     catch { $bad++; Write-Host "self-test failed: $($_.Exception.Message)" }
     finally {
         $script:ShaderBuildDirOverride = $savedSbOverride
+        $script:CommitStateOverride = $savedCommitState
+        $script:CommitProcessesOverride = $savedCommitProcs
+        $script:CommitEvent2004Override = $savedCommitEv
         try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     }
     # The version in a copy from the zip (no clone, no docs folder): RELEASE\MANIFEST.txt, HOW-TO-RUN.md, FORK.md, plus victory.exe SHA-256 fallback.
@@ -4803,6 +4996,103 @@ function Invoke-SelfTest {
     }
     catch { $bad++; Write-Host "shader-build self-test failed: $($_.Exception.Message)" }
     finally { try { Remove-Item -LiteralPath $sbTmp -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+
+    # Commit-pressure process reporting self-tests: healthy omitted, low live headroom, 16 GB low limit,
+    # run-log headroom warning, Event 2004 XML parsing, privacy scrubbing, and live smoke test.
+    $cpTmp = Join-Path $tempRoot ("victory-report-cp-" + [guid]::NewGuid().ToString('N'))
+    $svCs = $script:CommitStateOverride; $svCp = $script:CommitProcessesOverride; $svCe = $script:CommitEvent2004Override
+    try {
+        New-Item -ItemType Directory -Force $cpTmp | Out-Null
+        $fakeProcs = @(
+            [pscustomobject]@{ ProcessName = 'chrome'; CommitBytes = [int64]2147483648 },
+            [pscustomobject]@{ ProcessName = 'chrome'; CommitBytes = [int64]1073741824 },
+            [pscustomobject]@{ ProcessName = 'peripheral_hub'; CommitBytes = [int64]4294967296 },
+            [pscustomobject]@{ ProcessName = 'tinyapp'; CommitBytes = [int64]33554432 },
+            [pscustomobject]@{ ProcessName = 'Discord'; CommitBytes = [int64]536870912 }
+        )
+        $script:CommitProcessesOverride = $fakeProcs
+        $script:CommitEvent2004Override = ''
+
+        # 1. Healthy 32 GB PC (40 GB free commit, no run warning) -> Commit: line omitted.
+        $script:CommitStateOverride = @{ RamMB = [int64]32768; TotalCommitMB = [int64]65536; FreeCommitMB = [int64]40960; UsedCommitMB = [int64]24576 }
+        $repHealthy = @(Get-ReportLines '' '')
+        if (@($repHealthy -like 'Commit:*').Count -ne 0) { $bad++; Write-Host ("unexpected Commit line on healthy PC: " + (@($repHealthy -like 'Commit:*') -join ' | ')) }
+        else { Write-Host 'ok: Commit: omitted when headroom is healthy' }
+
+        # 2. Low live commit headroom (< 8 GB free) -> groups/sorts top processes descending and skips tiny ones.
+        $script:CommitStateOverride = @{ RamMB = [int64]32768; TotalCommitMB = [int64]36864; FreeCommitMB = [int64]3072; UsedCommitMB = [int64]33792 }
+        $repLowNow = @(Get-ReportLines '' '')
+        $lowNowLine = @($repLowNow -like 'Commit:*') | Select-Object -First 1
+        $wantLowNow = 'Commit:    33.0 GB/36.0 GB used (3.0 GB free); largest now: peripheral_hub 4.0 GB, chrome 3.0 GB, Discord 512 MB'
+        if ($lowNowLine -ne $wantLowNow) { $bad++; Write-Host "low-commit line mismatch: '$lowNowLine' (wanted '$wantLowNow')" }
+        else { Write-Host "ok: $lowNowLine" }
+
+        # 3. 16 GB RAM PC with < 36 GB commit limit -> Commit: line emitted even if > 8 GB currently free.
+        $script:CommitStateOverride = @{ RamMB = [int64]16384; TotalCommitMB = [int64]28672; FreeCommitMB = [int64]14336; UsedCommitMB = [int64]14336 }
+        $repRam16 = @(Get-ReportLines '' '')
+        $ram16Line = @($repRam16 -like 'Commit:*') | Select-Object -First 1
+        if (-not $ram16Line -or $ram16Line -notlike '*largest now: peripheral_hub 4.0 GB, chrome 3.0 GB*') { $bad++; Write-Host "16 GB low-limit Commit line missing: $ram16Line" }
+        else { Write-Host "ok: 16 GB low commit limit triggers Commit: line" }
+
+        # 4. Run log with low commit headroom warning -> Commit: line emitted even on healthy live state.
+        $cpLog = Join-Path $cpTmp 'xiaohu-v3-commit-low.log'
+        $cpBase = (Get-Date).AddMinutes(-2)
+        $cpSt = { param([int]$s) $cpBase.AddSeconds($s).ToString('yyyy-MM-ddTHH:mm:ss.000000Z', $inv) }
+        [IO.File]::WriteAllLines($cpLog, @(
+            "$(& $cpSt 5)  WARN xiaohu_gpu::pipeline::make: used_mib=30000 limit_mib=32768 headroom_mib=2768 pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+        ), (New-Object Text.UTF8Encoding($false)))
+        $script:CommitStateOverride = @{ RamMB = [int64]32768; TotalCommitMB = [int64]65536; FreeCommitMB = [int64]40960; UsedCommitMB = [int64]24576 }
+        $repLogLow = @(Get-ReportLines $cpLog '')
+        $logLowLine = @($repLogLow -like 'Commit:*') | Select-Object -First 1
+        if (-not $logLowLine -or $logLowLine -notlike 'Commit:    low headroom during run;*largest now: peripheral_hub 4.0 GB*') { $bad++; Write-Host "run-log low-commit line mismatch: $logLowLine" }
+        else { Write-Host "ok: $logLowLine" }
+
+        # 5. Event 2004 XML parsing -> extracts bare process names + sizes only (no paths, no PIDs).
+        $evXml = [xml]@'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <EventData>
+    <Data Name="Process_1_Name">C:\Program Files\Vendor\lghub_agent.exe</Data>
+    <Data Name="Process_1_ID">4120</Data>
+    <Data Name="Process_1_CommitCharge">32104880537</Data>
+    <Data Name="Process_2_Name">victory.exe</Data>
+    <Data Name="Process_2_ID">9912</Data>
+    <Data Name="Process_2_CommitCharge">24481313587</Data>
+    <Data Name="Process_3_Name">small.exe</Data>
+    <Data Name="Process_3_ID">1234</Data>
+    <Data Name="Process_3_CommitCharge">10485760</Data>
+  </EventData>
+</Event>
+'@
+        $parsed2004 = Read-ResourceExhaustionEvent $evXml
+        if ($parsed2004 -ne 'lghub_agent 29.9 GB, victory 22.8 GB') { $bad++; Write-Host "Event 2004 parse mismatch: '$parsed2004'" }
+        else { Write-Host "ok: Event 2004 parsed cleanly: $parsed2004" }
+
+        # 6. Privacy: process names with paths, user name, or computer name leak nothing after Protect-Text.
+        $privProcs = @(
+            [pscustomobject]@{ ProcessName = "C:\Users\$user\SecretTool\Jane Example.exe"; CommitBytes = [int64]2147483648 },
+            [pscustomobject]@{ ProcessName = "$pc-agent"; CommitBytes = [int64]1073741824 }
+        )
+        $privTop = @(Get-TopCommitProcesses -Top 5 -MinMB 100 -Source $privProcs)
+        $privRaw = 'Commit:    ' + (Format-CommitPressureLine @{ RamMB = [int64]16384; TotalCommitMB = [int64]24576; FreeCommitMB = [int64]2048; UsedCommitMB = [int64]22528 } $null $privTop '')
+        $privClean = Protect-Text $privRaw $ctx
+        $privLeaks = @(@($user, $pc, 'Jane', 'SecretTool', 'Users\', 'C:\') | Where-Object { $privClean.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        $privNoRatio = $privClean -replace '\b\d+(?:\.\d+)?\s*(?:MB|GB)/\d+(?:\.\d+)?\s*(?:MB|GB)\b', ''
+        if ($privLeaks.Count -gt 0 -or $privNoRatio -match '[\\/]') { $bad++; Write-Host "Commit privacy leak [$($privLeaks -join ', ')]: $privClean" }
+        else { Write-Host "ok: Commit privacy scrubbed cleanly: $privClean" }
+
+        # 7. Live smoke test (no paths, no errors).
+        $liveTop = @(Get-TopCommitProcesses -Top 5 -MinMB 1)
+        $badLive = @($liveTop | Where-Object { $_.Name -match '[\\/]' -or -not $_.Name })
+        if ($badLive.Count -gt 0) { $bad++; Write-Host 'live Get-TopCommitProcesses returned unsafe process name' }
+        else { Write-Host "ok: live Get-TopCommitProcesses returned $($liveTop.Count) clean process names" }
+    }
+    catch { $bad++; Write-Host "commit-pressure self-test failed: $($_.Exception.Message)" }
+    finally {
+        $script:CommitStateOverride = $svCs
+        $script:CommitProcessesOverride = $svCp
+        $script:CommitEvent2004Override = $svCe
+        try { Remove-Item -LiteralPath $cpTmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    }
 
     # Guard: no user-visible string in scripts\*.ps1 or root *.cmd may carry a hard-coded v3.<digit> version.
     try {

@@ -335,6 +335,37 @@ function Set-RenderScaleSetting([hashtable]$Settings, [string]$RenderScale, $Men
     $Settings['XIAOHU_UPSCALER_SCALE'] = $val
     return $val
 }
+# Reads victory-settings.txt safely (UTF-16LE/BE BOM, UTF-8 BOM, plain UTF-8) into a case-insensitive
+# OrderedDictionary with uppercase keys and outer quotes stripped so hand-added switches survive intact.
+function Read-SettingsMenuFile([string]$Path) {
+    if (Get-Command Read-VictorySettingsMap -ErrorAction SilentlyContinue) {
+        return (Read-VictorySettingsMap $Path)
+    }
+    $map = New-Object 'System.Collections.Specialized.OrderedDictionary' ([StringComparer]::OrdinalIgnoreCase)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $map }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $text = if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+        [Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+    } elseif ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        (New-Object Text.UTF8Encoding($false)).GetString($bytes, 3, $bytes.Length - 3)
+    } else {
+        (New-Object Text.UTF8Encoding($false)).GetString($bytes)
+    }
+    foreach ($raw in ($text -split "`n")) {
+        $line = $raw -replace "`r", ''
+        if ($line -match '^\s*((?:VICTORY|XIAOHU)_[A-Z0-9_]+)\s*=(.*)$') {
+            $k = $Matches[1].ToUpperInvariant()
+            $v = $Matches[2].Trim()
+            if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
+                $v = $v.Substring(1, $v.Length - 2)
+            }
+            $map[$k] = $v
+        }
+    }
+    return $map
+}
 # End of Format-RestartArgs.
 # As given, before the menu's saved choices stand in for them below.
 $given = @{
@@ -360,13 +391,11 @@ $prebuildMode = "$($env:VICTORY_PREBUILD_MODE)".Trim().ToLowerInvariant()
 # What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'victory-settings.txt'
-$menu = [ordered]@{}
-if (Test-Path -LiteralPath $menuFile) {
-    foreach ($line in Get-Content -LiteralPath $menuFile) {
-        if ($line -match '^\s*((?:VICTORY|XIAOHU)_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
-    }
-}
-$ram16Request = if ($menu.Contains('VICTORY_RAM16_PROFILE')) { $menu['VICTORY_RAM16_PROFILE'] } else { $env:VICTORY_RAM16_PROFILE }
+$menu = Read-SettingsMenuFile $menuFile
+$ram16Request = if ($menu.Contains('VICTORY_RAM16_PROFILE')) { $menu['VICTORY_RAM16_PROFILE'] }
+    elseif ($menu.Contains('XIAOHU_RAM16_PROFILE')) { $menu['XIAOHU_RAM16_PROFILE'] }
+    elseif ($env:VICTORY_RAM16_PROFILE) { $env:VICTORY_RAM16_PROFILE }
+    else { $env:XIAOHU_RAM16_PROFILE }
 $ram16On = [bool]$Ram16 -or ($ram16Request -eq '1')
 $fpsWanted = $Fps
 $resExplicit = $PSBoundParameters.ContainsKey('Res')
@@ -1078,7 +1107,10 @@ if ($ram16AutoOn) {
     if ($reportDetails) { $launchReasons += "Auto 16 GB RAM savings on $ram16AutoHow." }
 }
 $smallRamWindows = $false
-$smallRamRequest = if ($menu.Contains('VICTORY_SMALL_RAM_WINDOWS')) { $menu['VICTORY_SMALL_RAM_WINDOWS'] } else { $env:VICTORY_SMALL_RAM_WINDOWS }
+$smallRamRequest = if ($menu.Contains('VICTORY_SMALL_RAM_WINDOWS')) { $menu['VICTORY_SMALL_RAM_WINDOWS'] }
+    elseif ($menu.Contains('XIAOHU_SMALL_RAM_WINDOWS')) { $menu['XIAOHU_SMALL_RAM_WINDOWS'] }
+    elseif ($env:VICTORY_SMALL_RAM_WINDOWS) { $env:VICTORY_SMALL_RAM_WINDOWS }
+    else { $env:XIAOHU_SMALL_RAM_WINDOWS }
 if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
     $ramGiB = $readings.RamMB / 1024
     if (-not $ramGiB) {
@@ -1473,16 +1505,20 @@ if (($ram16On -or $ram16AutoOn) -and -not $settings['VICTORY_COMPILE_MEMORY'] -a
 if (($ram16On -or $ram16AutoOn -or $card8On) -and -not $settings['XIAOHU_RT_POSITIONS_MB'] -and -not $env:XIAOHU_RT_POSITIONS_MB) {
     $settings['XIAOHU_RT_POSITIONS_MB'] = '256'
 }
-# Fresh PLAY_16GB (-Ram16) launch (not an F1 restart): keep hardware RT off (including on RTX 50 cards
-# where victory.exe would otherwise default it on) unless explicitly passed in -More or re-enabled via F1.
+# Fresh PLAY_16GB (-Ram16) launch (not an F1 restart): keep the RTX 50 automatic hardware RT default off
+# when the player has not explicitly chosen Ray Tracing on or off (in victory-settings.txt, env, or -More).
 $moreSetsHwRt = $More -and ($More.ContainsKey('VICTORY_HW_RT') -or $More.ContainsKey('XIAOHU_HW_RT'))
-if ($ignoreSavedFgForRam16 -and -not $moreSetsHwRt) {
-    if ($settings['VICTORY_HW_RT'] -eq '1' -or $settings['XIAOHU_HW_RT'] -eq '1') {
-        Write-Host '16 GB RAM profile (-Ram16): keeping Ray Tracing off on fresh launch (use F1 > SAVE AND RESTART if you want to enable it).'
+$explicitHwRt = $moreSetsHwRt -or
+    ($settings['VICTORY_HW_RT'] -and "$($settings['VICTORY_HW_RT'])".Trim() -ne '') -or
+    ($settings['XIAOHU_HW_RT'] -and "$($settings['XIAOHU_HW_RT'])".Trim() -ne '') -or
+    ($env:VICTORY_HW_RT -and "$env:VICTORY_HW_RT".Trim() -ne '') -or
+    ($env:XIAOHU_HW_RT -and "$env:XIAOHU_HW_RT".Trim() -ne '')
+if ($ignoreSavedFgForRam16 -and -not $explicitHwRt) {
+    if (-not $settings['XIAOHU_HW_RT_DEFAULT'] -and -not $env:XIAOHU_HW_RT_DEFAULT -and -not $settings['VICTORY_HW_RT_DEFAULT'] -and -not $env:VICTORY_HW_RT_DEFAULT) {
+        $settings['XIAOHU_HW_RT_DEFAULT'] = '0'
     }
-    $settings['VICTORY_HW_RT'] = '0'
-    $settings['XIAOHU_HW_RT'] = '0'
-} elseif ($settings['VICTORY_HW_RT'] -in '0', '1' -and -not $settings['XIAOHU_HW_RT'] -and -not $env:XIAOHU_HW_RT) {
+}
+if ($settings['VICTORY_HW_RT'] -in '0', '1' -and -not $settings['XIAOHU_HW_RT'] -and -not $env:XIAOHU_HW_RT) {
     $settings['XIAOHU_HW_RT'] = $settings['VICTORY_HW_RT']
 }
 if ($card12On -and ($settings['XIAOHU_HW_RT'] -eq '1' -or $settings['VICTORY_HW_RT'] -eq '1' -or $env:XIAOHU_HW_RT -eq '1' -or $env:VICTORY_HW_RT -eq '1')) {
@@ -1808,6 +1844,31 @@ try {
     }
 }
 finally { Pop-Location; Close-RunLog }
+$menuRestarted = $localAppData -and (Test-Path -LiteralPath (Join-Path $localAppData 'victory\menu-restarted.txt') -PathType Leaf)
+$lastRunDir = if ($log) { Split-Path $log -Parent } elseif ($sbLogsDir) { $sbLogsDir } else { '' }
+if (-not $menuRestarted -and $lastRunDir) {
+    try {
+        New-Item -ItemType Directory -Force -Path $lastRunDir | Out-Null
+        $lastRunFile = Join-Path $lastRunDir 'last-run.txt'
+        $logLeaf = if ($log) { [IO.Path]::GetFileName($log) } else { '' }
+        $lrLines = @(
+            "exit_code=$code"
+            "ended_utc=$((Get-Date).ToUniversalTime().ToString('o'))"
+        )
+        if ($logLeaf) { $lrLines += "log=$logLeaf" }
+        [IO.File]::WriteAllText($lastRunFile, (($lrLines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+    } catch { }
+}
+if ($code -ne 0 -and -not $menuRestarted) {
+    Write-Host ''
+    Write-Host "$xiaohuBrand ended with code $code. Bundling the logs for a bug report:"
+    try {
+        & $victory zip-logs
+        Write-Host 'Attach the zip named above to your report. Review it for personal information first.'
+    } catch {
+        Write-Warning "Could not bundle logs automatically ($($_.Exception.Message))."
+    }
+}
 # Only a line (scripts\report.ps1 reads the log when asked).
 Write-Host 'A short report of this run (no names or paths, for whoever helps you): double-click REPORT.cmd (or PLAY_FRAMEGEN.cmd report)'
 # What `run --execute` returned: a title that failed is a failed start for whoever called this script.

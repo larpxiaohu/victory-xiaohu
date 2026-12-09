@@ -117,15 +117,28 @@ function ConvertTo-SettingEntry([string]$Line) {
 }
 
 # The file's lines (an empty list where there is no file); $Info gets Bom/Exists.
+# Decodes UTF-16LE/BE BOM, UTF-8 BOM, and plain UTF-8 so files edited by PowerShell `>` or Notepad survive intact.
 function Read-SettingsFile([string]$Path, [hashtable]$Info = @{}) {
     $list = New-Object System.Collections.ArrayList
     $Info.Bom = $false; $Info.Exists = $false
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
         $Info.Exists = $true
-        $bytes = [IO.File]::ReadAllBytes($Path)
-        $start = 0
-        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3; $Info.Bom = $true }
-        $text = (New-Object Text.UTF8Encoding($false)).GetString($bytes, $start, $bytes.Length - $start)
+        $text = if (Get-Command Read-VictorySettingsText -ErrorAction SilentlyContinue) {
+            Read-VictorySettingsText $Path $Info
+        } else {
+            $bytes = [IO.File]::ReadAllBytes($Path)
+            if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+                $Info.Bom = $true
+                [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+            } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+                $Info.Bom = $true
+                [Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+            } else {
+                $start = 0
+                if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3; $Info.Bom = $true }
+                (New-Object Text.UTF8Encoding($false)).GetString($bytes, $start, $bytes.Length - $start)
+            }
+        }
         $lines = @($text -split "`n")
         if ($lines.Count -and $lines[$lines.Count - 1] -eq '') { $lines = @($lines | Select-Object -First ($lines.Count - 1)) }
         foreach ($l in $lines) { [void]$list.Add((ConvertTo-SettingEntry ($l -replace "`r", ''))) }
@@ -338,13 +351,309 @@ function Set-SavedFlipCover([string]$Dir, [string]$Choice) {
     return $h
 }
 
+$PipeLruCapIniKey = 'pipeline_lru_cap'
+function Resolve-PipelineLruCap([string]$Raw) {
+    $t = "$Raw".Trim().ToLowerInvariant()
+    if ($t -in @('1', 'on', 'true', 'yes')) { return 'on' }
+    return 'off'
+}
+function Get-SavedPipelineLruCap([string]$Dir) {
+    $ini = Read-LauncherIni $Dir
+    return (Resolve-PipelineLruCap ([string]$ini[$PipeLruCapIniKey]))
+}
+function Set-SavedPipelineLruCap([string]$Dir, [string]$Choice) {
+    $val = Resolve-PipelineLruCap $Choice
+    $h = Read-LauncherIni $Dir
+    $h[$PipeLruCapIniKey] = $val
+    Write-LauncherIni $Dir $h
+    return $h
+}
+
+$CloseWhilePlayingIniKey = 'close_while_playing'
+function Resolve-CloseWhilePlaying([string]$Raw) {
+    $t = "$Raw".Trim().ToLowerInvariant()
+    if ($t -in @('0', 'off', 'false', 'no')) { return $false }
+    return $true
+}
+function Get-SavedCloseWhilePlaying([string]$Dir) {
+    $ini = Read-LauncherIni $Dir
+    return (Resolve-CloseWhilePlaying ([string]$ini[$CloseWhilePlayingIniKey]))
+}
+function Set-SavedCloseWhilePlaying([string]$Dir, [bool]$Enabled) {
+    $h = Read-LauncherIni $Dir
+    $h[$CloseWhilePlayingIniKey] = if ($Enabled) { '1' } else { '0' }
+    Write-LauncherIni $Dir $h
+    return $h
+}
+
+# Loads a WPF ImageSource for Window.Icon from a .ico file without holding a file lock; returns $null silently if missing or unreadable.
+function Get-LauncherIconSource([string]$IconPath) {
+    if (-not $IconPath) { return $null }
+    try {
+        if (-not (Test-Path -LiteralPath $IconPath -PathType Leaf)) { return $null }
+        $bytes = [IO.File]::ReadAllBytes($IconPath)
+        if (-not $bytes -or $bytes.Length -lt 22) { return $null }
+        $ms = New-Object IO.MemoryStream (, $bytes)
+        try {
+            $dec = New-Object Windows.Media.Imaging.IconBitmapDecoder(
+                $ms,
+                [Windows.Media.Imaging.BitmapCreateOptions]::None,
+                [Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+            )
+            if ($dec.Frames -and $dec.Frames.Count -gt 0) {
+                $best = $dec.Frames | Sort-Object PixelWidth -Descending | Select-Object -First 1
+                if ($best.CanFreeze) { $best.Freeze() }
+                return $best
+            }
+        } finally {
+            $ms.Dispose()
+        }
+    } catch { }
+    return $null
+}
+
+# Returns $true if at least one running game process already has a created top-level window (MainWindowHandle != 0).
+function Test-GameWindowReady($GameProcesses) {
+    foreach ($gp in @($GameProcesses)) {
+        if ($null -eq $gp) { continue }
+        try {
+            if ($gp.PSObject.Properties['MainWindowHandle']) {
+                $mh = $gp.MainWindowHandle
+                if ($mh -is [IntPtr]) {
+                    if ($mh -ne [IntPtr]::Zero) { return $true }
+                } elseif ([int64]$mh -ne 0) {
+                    return $true
+                }
+            }
+            $procId = 0
+            if ($gp.PSObject.Properties['ProcessId']) { $procId = [int]$gp.ProcessId }
+            elseif ($gp.PSObject.Properties['Id']) { $procId = [int]$gp.Id }
+            if ($procId -gt 0) {
+                $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+                if ($p) {
+                    try { $p.Refresh() } catch { }
+                    if ($p.MainWindowHandle -ne [IntPtr]::Zero) { return $true }
+                }
+            }
+        } catch { }
+    }
+    return $false
+}
+
+# Pure state transition for watching a launched game session (both CloseWhilePlaying ON and OFF paths).
+function Resolve-GameWatchStep {
+    param(
+        [bool]$CloseWhilePlaying,
+        [bool]$GameRunning,
+        [bool]$GameWindowReady,
+        [bool]$CmdAlive,
+        [bool]$GameSeen,
+        [double]$IdleSeconds = 0.0,
+        [double]$RestartGraceSeconds = 25.0
+    )
+    if ($GameRunning) {
+        if ($CloseWhilePlaying -and $GameWindowReady) {
+            return @{
+                Action     = 'close'
+                GameSeen   = $true
+                ResetIdle  = $true
+                StatusKind = 'run'
+                StatusText = 'Game running'
+            }
+        }
+        return @{
+            Action     = 'running'
+            GameSeen   = $true
+            ResetIdle  = $true
+            StatusKind = 'run'
+            StatusText = $(if ($CloseWhilePlaying) { 'Game starting (closing launcher once window opens)' } else { 'Game running' })
+        }
+    }
+    if ($CmdAlive) {
+        return @{
+            Action     = $(if ($GameSeen) { 'waiting_cmd' } else { 'starting' })
+            GameSeen   = $GameSeen
+            ResetIdle  = $true
+            StatusKind = 'warn'
+            StatusText = $(if ($GameSeen) { 'Game ended: the console window is still open' } else { 'Starting (see the console window)' })
+        }
+    }
+    $grace = if ($GameSeen) { $RestartGraceSeconds } else { 0.0 }
+    if ($IdleSeconds -lt $grace) {
+        return @{
+            Action     = 'grace'
+            GameSeen   = $GameSeen
+            ResetIdle  = $false
+            StatusKind = 'warn'
+            StatusText = 'Waiting (an F1 restart starts the game again)'
+        }
+    }
+    return @{
+        Action     = 'restore'
+        GameSeen   = $GameSeen
+        ResetIdle  = $false
+        StatusKind = 'none'
+        StatusText = 'Game not running'
+    }
+}
+
+function Format-ExitCodeText([int]$Code) {
+    if ($Code -lt 0) {
+        $u32 = [uint32]([BitConverter]::ToUInt32([BitConverter]::GetBytes($Code), 0))
+        return ("$Code (0x{0:X8})" -f $u32)
+    }
+    return "$Code"
+}
+
+function Read-LogTailLines([string]$LogPath, [int]$MaxBytes = 65536) {
+    if (-not $LogPath -or -not (Test-Path -LiteralPath $LogPath -PathType Leaf)) { return @() }
+    $fs = $null; $rd = $null
+    try {
+        $fs = New-Object IO.FileStream($LogPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+        if ($fs.Length -gt $MaxBytes) {
+            [void]$fs.Seek(-$MaxBytes, [IO.SeekOrigin]::End)
+        }
+        $rd = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+        $text = $rd.ReadToEnd()
+        if (-not $text) { return @() }
+        return @($text -split "`r?`n")
+    } catch {
+        return @()
+    } finally {
+        if ($null -ne $rd) { $rd.Dispose() } elseif ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
+function Read-LastRunSummary {
+    param(
+        [string]$LocalAppData = '',
+        [switch]$CheckEnvLog,
+        [string]$ExplicitLogPath = ''
+    )
+    $dirs = New-Object System.Collections.Generic.List[string]
+    if (-not $ExplicitLogPath) {
+        $rawDirs = if (Get-Command Get-XiaohuLogSearchDirs -ErrorAction SilentlyContinue) {
+            @(Get-XiaohuLogSearchDirs $LocalAppData ([bool]$CheckEnvLog))
+        } else {
+            $d0 = @()
+            if ($LocalAppData) {
+                $d0 += (Join-Path $LocalAppData 'victory\logs')
+                $d0 += (Join-Path $LocalAppData 'xiaohu\logs')
+            }
+            if ($CheckEnvLog) {
+                if ($env:VICTORY_HOME) { $d0 += (Join-Path $env:VICTORY_HOME 'logs') }
+                if ($env:XIAOHU_HOME) { $d0 += (Join-Path $env:XIAOHU_HOME 'logs') }
+            }
+            @($d0 | Select-Object -Unique)
+        }
+        foreach ($d in $rawDirs) { if ($d) { $dirs.Add($d) } }
+    }
+
+    $lastRunRec = $null
+    $lastRunFileItem = $null
+    if (-not $ExplicitLogPath) {
+        foreach ($d in $dirs) {
+            $cand = Join-Path $d 'last-run.txt'
+            try {
+                if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                    $fi = Get-Item -LiteralPath $cand -ErrorAction SilentlyContinue
+                    if ($fi -and ($null -eq $lastRunFileItem -or $fi.LastWriteTimeUtc -gt $lastRunFileItem.LastWriteTimeUtc)) {
+                        $lastRunFileItem = $fi
+                    }
+                }
+            } catch { }
+        }
+    }
+
+    $logPath = if ($ExplicitLogPath) { $ExplicitLogPath } else { Find-LatestRunLog -LocalAppData $LocalAppData -CheckEnvLog:$CheckEnvLog }
+    $logItem = if ($logPath -and (Test-Path -LiteralPath $logPath -PathType Leaf)) { Get-Item -LiteralPath $logPath -ErrorAction SilentlyContinue } else { $null }
+
+    if ($lastRunFileItem) {
+        $map = @{}
+        try {
+            foreach ($line in (Get-Content -LiteralPath $lastRunFileItem.FullName -Encoding UTF8 -ErrorAction Stop)) {
+                if ($line -match '^\s*([A-Za-z0-9_]+)\s*=\s*(.*)\s*$') {
+                    $map[$Matches[1].ToLowerInvariant()] = $Matches[2].Trim()
+                }
+            }
+        } catch { }
+        $useRecord = $map.ContainsKey('exit_code') -and ($map['exit_code'] -match '^-?\d+$')
+        if ($useRecord -and $logItem) {
+            # Prefer a newer run log if someone ran without play-foxhound.ps1 after last-run.txt was written.
+            if ($logItem.LastWriteTimeUtc -gt $lastRunFileItem.LastWriteTimeUtc.AddSeconds(15)) {
+                $useRecord = $false
+            }
+        }
+        if ($useRecord) {
+            $code = [int]$map['exit_code']
+            $endedAt = $lastRunFileItem.LastWriteTime
+            if ($map.ContainsKey('ended_utc')) {
+                $dt = [DateTime]::MinValue
+                if ([DateTime]::TryParse($map['ended_utc'], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$dt)) {
+                    $endedAt = $dt.ToLocalTime()
+                }
+            }
+            $logLeaf = if ($map.ContainsKey('log') -and $map['log']) { $map['log'] } elseif ($logItem) { $logItem.Name } else { '' }
+            $kind = if ($code -eq 0) { 'ok' } else { 'crash' }
+            $title = if ($code -eq 0) { 'Last run ended normally.' } else { "Last run crashed with code $(Format-ExitCodeText $code)." }
+            $detail = if ($endedAt) { "Ended $($endedAt.ToString('g'))$(if ($logLeaf) { " ($logLeaf)" })." } else { '' }
+            return @{
+                HasRun   = $true
+                Kind     = $kind
+                ExitCode = $code
+                Title    = $title
+                Detail   = $detail
+                LogName  = $logLeaf
+                EndedAt  = $endedAt
+            }
+        }
+    }
+
+    if (-not $logItem) { return $null }
+
+    $lines = Read-LogTailLines $logItem.FullName
+    $exitCode = $null
+    $crashCodeText = ''
+    $sawCrash = $false
+    $sawClean = $false
+    foreach ($l in $lines) {
+        if ($l -match '^# (?:victory|xiaohu) exit code: (-?\d+)$') {
+            $exitCode = [int]$Matches[1]
+        } elseif ($l -match '^host abort \(the process exits with code 3\)') {
+            $sawCrash = $true
+            if ($null -eq $exitCode) { $exitCode = 3 }
+        } elseif ($l -match '^(?:VIctory|xiaohu|Xiaohu): (?:unhandled exception|host GPU failure)(.*)$') {
+            $sawCrash = $true
+            if ($Matches[1] -match '(0x[0-9A-Fa-f]{8})') { $crashCodeText = $Matches[1] }
+        } elseif ($l -match 'clean exit|exited cleanly|title exited') {
+            $sawClean = $true
+        }
+    }
+
+    $endedAt = $logItem.LastWriteTime
+    $detail = "Last log: $($logItem.Name) ($($endedAt.ToString('g')))."
+    if ($null -ne $exitCode) {
+        $kind = if ($exitCode -eq 0) { 'ok' } else { 'crash' }
+        $title = if ($exitCode -eq 0) { 'Last run ended normally.' } else { "Last run crashed with code $(Format-ExitCodeText $exitCode)." }
+        return @{ HasRun = $true; Kind = $kind; ExitCode = $exitCode; Title = $title; Detail = $detail; LogName = $logItem.Name; EndedAt = $endedAt }
+    }
+    if ($sawCrash) {
+        $title = if ($crashCodeText) { "Last run crashed with code $crashCodeText." } else { 'Last run crashed.' }
+        return @{ HasRun = $true; Kind = 'crash'; ExitCode = $null; Title = $title; Detail = $detail; LogName = $logItem.Name; EndedAt = $endedAt }
+    }
+    if ($sawClean) {
+        return @{ HasRun = $true; Kind = 'ok'; ExitCode = 0; Title = 'Last run ended normally.'; Detail = $detail; LogName = $logItem.Name; EndedAt = $endedAt }
+    }
+    return @{ HasRun = $true; Kind = 'unknown'; ExitCode = $null; Title = 'Last run finished.'; Detail = $detail; LogName = $logItem.Name; EndedAt = $endedAt }
+}
+
 # ---- Modes and starting the game --------------------------------------------------------------------------------
 
 # The modes of PLAY_FRAMEGEN.cmd (scripts\play-gta6-framegen.ps1 sets what each means) and PLAY_16GB.cmd.
 $Modes = @(
     @{ Id = '1'; Num = '1'; Title = 'Series X 1440p + frame gen'; Sub = '2560x1440 output with frame generation 2x.'; Tag = '1440P'; Kind = '' }
     @{ Id = '2'; Num = '2'; Title = 'Series X 1440p (no frame gen)'; Sub = '2560x1440 output without frame generation.'; Tag = ''; Kind = '' }
-    @{ Id = '3'; Num = '3'; Title = 'Series S 1080p + frame gen'; Sub = 'Best all-around smoothness and FPS across all PCs.'; Tag = 'RECOMMENDED'; Kind = 'rec' }
+    @{ Id = '3'; Num = '3'; Title = 'Series S 1080p + frame gen'; Sub = '1080p output with frame generation.'; Tag = ''; Kind = '' }
     @{ Id = '4'; Num = '4'; Title = 'Series X 1440p + frame gen (alt)'; Sub = 'Same as Mode 1 (uses Render scale above).'; Tag = ''; Kind = '' }
     @{ Id = '5'; Num = '5'; Title = 'EXTREME Series S 1080p'; Sub = '1080p + frame gen + uncapped FPS + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
     @{ Id = '6'; Num = '6'; Title = 'EXTREME Series X 1440p'; Sub = '1440p + frame gen + uncapped FPS + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
@@ -353,8 +662,19 @@ $Modes = @(
 )
 $ModeIds = @($Modes | ForEach-Object { $_.Id })
 
-# What PLAY (or Check setup / Preload Shaders) runs: the .cmd, its cmd.exe arguments, and the render scale / flip cover env values.
-function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [string]$RenderScale = 'medium', [string]$FlipCover = 'on') {
+function Get-RecommendedMode([int64]$RamMB) {
+    $limit = if ($ram16BelowMB -gt 0) { $ram16BelowMB } else { 20480 }
+    if ($RamMB -gt 0 -and $RamMB -lt $limit) { return '16' }
+    return '3'
+}
+
+function Test-SavedModeChoice([hashtable]$Ini) {
+    # Some distributions shipped a launcher.ini with the default mode already filled in.
+    ($ModeIds -contains $Ini['mode']) -and ($Ini['mode'] -ne '3' -or $Ini['mode_chosen'] -eq '1')
+}
+
+# What PLAY (or Check setup / Preload Shaders) runs: the .cmd, its cmd.exe arguments, and the render scale / flip cover / pipeline cap env values.
+function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [string]$RenderScale = 'medium', [string]$FlipCover = 'on', [string]$PipelineLruCap = 'off', [bool]$PipelineLruCapEligible = $true) {
     $file = if ($Mode -eq '16' -and -not $Preload) { 'PLAY_16GB.cmd' } else { 'PLAY_FRAMEGEN.cmd' }
     $path = Join-Path $repo $file
     $arg = if ($Preload) { if ($Mode -eq '16') { 'preload' } else { "preload $Mode" } } elseif ($Check) { 'check' } elseif ($Mode -eq '16') { '' } else { $Mode }
@@ -362,9 +682,133 @@ function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [strin
     $rs = Resolve-RenderScale $RenderScale
     $rsVal = Get-RenderScaleValue $rs
     $fc = Resolve-FlipCover $FlipCover
+    $pc = if ($PipelineLruCapEligible) { Resolve-PipelineLruCap $PipelineLruCap } else { 'off' }
     $envMap = @{ GTA6_RENDER_SCALE = $rsVal; XIAOHU_LAUNCHED_BY = 'xiaohu-launcher' }
     if ($fc -eq 'off') { $envMap['XIAOHU_FLIP_COVER'] = '0' }
-    return @{ File = $file; Path = $path; Arguments = "/c `"$inner`""; RenderScale = $rs; ScaleValue = $rsVal; FlipCover = $fc; Env = $envMap }
+    if ($pc -eq 'on') { $envMap['XIAOHU_PIPELINE_LRU_CAP'] = '2000' }
+    return @{ File = $file; Path = $path; Arguments = "/c `"$inner`""; RenderScale = $rs; ScaleValue = $rsVal; FlipCover = $fc; PipelineLruCap = $pc; Env = $envMap }
+}
+
+# Reconciles launcher Play-page controls (Mode, RenderScale, FlipCover, PipelineLruCap) with victory-settings.txt
+# before launching. Documented precedence rule:
+#   1. Unknown / hand-added KEY=VALUE lines (e.g. XIAOHU_RT_COUNTERS=1, XIAOHU_STREAM_BUDGET=2200,
+#      VICTORY_RAM16_PROFILE=1) and all comments / blank lines survive every save in original order.
+#   2. For keys that both the player (by hand in victory-settings.txt) and a launcher Play-page
+#      control govern (Flip Cover: XIAOHU_FLIP_COVER / VICTORY_FLIP_COVER; Render Scale:
+#      XIAOHU_UPSCALER_SCALE / VICTORY_UPSCALER_SCALE / VICTORY_MENU_DLSS; Mode 16:
+#      VICTORY_RAM16_PROFILE / XIAOHU_RAM16_PROFILE; Pipeline LRU cap:
+#      XIAOHU_PIPELINE_LRU_CAP / VICTORY_PIPELINE_LRU_CAP), the player's line in victory-settings.txt
+#      wins UNLESS the player changed that launcher control in this session.
+#   3. When a control WAS changed in this session and a conflicting key is already present in
+#      victory-settings.txt, only that owned key is updated in place (keeping every other line
+#      and comment verbatim in order). When nothing needs updating, the file is not written.
+function Resolve-LauncherPlayLaunch {
+    param(
+        [string]$SettingsPath = '',
+        [string]$Mode = '3',
+        [string]$RenderScale = 'medium',
+        [string]$FlipCover = 'on',
+        [string]$PipelineLruCap = 'off',
+        [bool]$PipelineLruCapEligible = $true,
+        [switch]$Check,
+        [switch]$Preload,
+        [bool]$ModeChangedInSession = $false,
+        [bool]$RenderScaleChangedInSession = $false,
+        [bool]$FlipCoverChangedInSession = $false,
+        [bool]$PipelineLruCapChangedInSession = $false,
+        [switch]$NoWrite
+    )
+    $cmd = Get-PlayCommand $Mode -Check:$Check -Preload:$Preload -RenderScale $RenderScale -FlipCover $FlipCover -PipelineLruCap $PipelineLruCap -PipelineLruCapEligible $PipelineLruCapEligible
+    $envOut = @{}
+    foreach ($ek in $cmd.Env.Keys) { $envOut[$ek] = $cmd.Env[$ek] }
+
+    $entries = if ($SettingsPath) { Read-SettingsFile $SettingsPath } else { New-Object System.Collections.ArrayList }
+    $map = Get-EntriesKeyMap $entries
+    $dirty = $false
+
+    # 1. Flip Cover (XIAOHU_FLIP_COVER / VICTORY_FLIP_COVER).
+    $flipKeys = @('XIAOHU_FLIP_COVER', 'VICTORY_FLIP_COVER')
+    $presentFlipKeys = @($flipKeys | Where-Object { $map.ContainsKey($_) -and "$($map[$_])".Trim() -ne '' })
+    if ($presentFlipKeys.Count -gt 0) {
+        if ($FlipCoverChangedInSession) {
+            $fcVal = if ($cmd.FlipCover -eq 'off') { '0' } else { '1' }
+            foreach ($fk in $presentFlipKeys) {
+                [void](Set-SettingEntry $entries $fk $fcVal)
+                $dirty = $true
+            }
+            if ($fcVal -eq '0') { $envOut['XIAOHU_FLIP_COVER'] = '0' }
+            elseif ($envOut.ContainsKey('XIAOHU_FLIP_COVER')) { $envOut.Remove('XIAOHU_FLIP_COVER') }
+        } else {
+            # Player's hand-edited line wins when Flip Cover was not changed in this session.
+            if ($envOut.ContainsKey('XIAOHU_FLIP_COVER')) { $envOut.Remove('XIAOHU_FLIP_COVER') }
+        }
+    }
+
+    # 2. Render Scale (XIAOHU_UPSCALER_SCALE / VICTORY_UPSCALER_SCALE / VICTORY_MENU_DLSS).
+    $scaleKeys = @('XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE')
+    $presentScaleKeys = @($scaleKeys | Where-Object { $map.ContainsKey($_) -and "$($map[$_])".Trim() -ne '' })
+    $hasMenuDlss = $map.ContainsKey('VICTORY_MENU_DLSS') -and "$($map['VICTORY_MENU_DLSS'])".Trim() -ne ''
+    if ($presentScaleKeys.Count -gt 0 -or $hasMenuDlss) {
+        if ($RenderScaleChangedInSession) {
+            foreach ($sk in $presentScaleKeys) {
+                [void](Set-SettingEntry $entries $sk $cmd.ScaleValue)
+                $dirty = $true
+            }
+            if ($hasMenuDlss) {
+                $curDlss = "$($map['VICTORY_MENU_DLSS'])".Trim().ToLowerInvariant()
+                if ($curDlss -notin @('off', '0')) {
+                    $nextDlss = if ($cmd.RenderScale -eq 'high') { 'quality' } else { 'performance' }
+                    [void](Set-SettingEntry $entries 'VICTORY_MENU_DLSS' $nextDlss)
+                    $dirty = $true
+                }
+            }
+        } else {
+            # Player's hand-edited scale/DLSS line wins when Render Scale was not changed in this session.
+            if ($envOut.ContainsKey('GTA6_RENDER_SCALE')) { $envOut.Remove('GTA6_RENDER_SCALE') }
+        }
+    }
+
+    # 3. Mode 16 / RAM16 (VICTORY_RAM16_PROFILE / XIAOHU_RAM16_PROFILE).
+    $ram16Keys = @('VICTORY_RAM16_PROFILE', 'XIAOHU_RAM16_PROFILE')
+    $presentRam16Keys = @($ram16Keys | Where-Object { $map.ContainsKey($_) -and "$($map[$_])".Trim() -ne '' })
+    if ($presentRam16Keys.Count -gt 0 -and $ModeChangedInSession) {
+        $ramVal = if ($Mode -eq '16') { '1' } else { '0' }
+        foreach ($rk in $presentRam16Keys) {
+            [void](Set-SettingEntry $entries $rk $ramVal)
+            $dirty = $true
+        }
+    }
+
+    # 4. Pipeline LRU cap (XIAOHU_PIPELINE_LRU_CAP / VICTORY_PIPELINE_LRU_CAP).
+    $pipeCapKeys = @('XIAOHU_PIPELINE_LRU_CAP', 'VICTORY_PIPELINE_LRU_CAP')
+    $presentPipeCapKeys = @($pipeCapKeys | Where-Object { $map.ContainsKey($_) -and "$($map[$_])".Trim() -ne '' })
+    if ($presentPipeCapKeys.Count -gt 0) {
+        if ($PipelineLruCapChangedInSession) {
+            $pcVal = if ($cmd.PipelineLruCap -eq 'on') { '2000' } else { '0' }
+            foreach ($pk in $presentPipeCapKeys) {
+                [void](Set-SettingEntry $entries $pk $pcVal)
+                $dirty = $true
+            }
+            if ($pcVal -eq '2000') { $envOut['XIAOHU_PIPELINE_LRU_CAP'] = '2000' }
+            elseif ($envOut.ContainsKey('XIAOHU_PIPELINE_LRU_CAP')) { $envOut.Remove('XIAOHU_PIPELINE_LRU_CAP') }
+        } else {
+            # Player's hand-added line wins when the checkbox was not changed in this session.
+            if ($envOut.ContainsKey('XIAOHU_PIPELINE_LRU_CAP')) { $envOut.Remove('XIAOHU_PIPELINE_LRU_CAP') }
+        }
+    }
+
+    $wrote = $false
+    if ($dirty -and -not $NoWrite -and -not $script:ReadOnlyMode -and $SettingsPath) {
+        Write-SettingsFile $SettingsPath $entries
+        $wrote = $true
+    }
+    return @{
+        Command         = $cmd
+        Env             = $envOut
+        Dirty           = $dirty
+        SettingsUpdated = $wrote
+        FilePath        = $SettingsPath
+    }
 }
 
 # PowerShell for the report: pwsh where there is one, as REPORT.cmd chooses (`where pwsh`).
@@ -660,6 +1104,16 @@ function Get-F1SettingCurrentValue($SettingSpec, $KeyMap, [hashtable]$LegacyIni 
     return @{ ValueId = [string]$SettingSpec.default; FromLegacyIni = $false; LegacyKey = '' }
 }
 
+# All vendors: frame generation needs a layer upscaler (DLSS, FSR, or XeSS) for
+# depth and motion-vector inputs; returns a clear hint when Upscaler is Off and
+# Frame Generation is enabled, or '' otherwise.
+function Get-FgNeedsUpscalerHint([string]$UpscalerId, [string]$FrameGenId) {
+    if ($UpscalerId -ieq 'off' -and $FrameGenId -and $FrameGenId -inotmatch '^(off|default)$') {
+        return 'Frame generation needs an upscaler (DLSS, FSR, or XeSS) -- it will stand down while Upscaler is Off.'
+    }
+    return ''
+}
+
 # Builds the structured settings model from the JSON schema, victory-settings.txt entries, locale catalog, and launcher.ini.
 function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '') {
     $msgs = $LocaleInfo.Messages
@@ -715,6 +1169,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 Section       = if ($s.section) { [string]$s.section } else { '' }
                 Label         = (Resolve-LocaleText $msgs ([string]$s.label_key) ([string]$s.label_fallback))
                 About         = (Resolve-LocaleText $msgs ([string]$s.about_key) ([string]$s.about_fallback))
+                Hint          = ''
                 Key           = [string]$s.key
                 Kind          = [string]$s.kind
                 DefaultId     = [string]$s.default
@@ -759,15 +1214,23 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             })
     }
 
+    $upCurId = if ($itemsById.ContainsKey('upscaler')) { [string]$itemsById['upscaler'].CurrentId } else { '' }
+    $fgCurId = if ($itemsById.ContainsKey('frame_generation')) { [string]$itemsById['frame_generation'].CurrentId } else { '' }
+    $fgNeedsUpscalerHint = Get-FgNeedsUpscalerHint $upCurId $fgCurId
+    if ($itemsById.ContainsKey('frame_generation')) {
+        $itemsById['frame_generation'].Hint = $fgNeedsUpscalerHint
+    }
+
     return [pscustomobject]@{
-        Version          = [int]$Schema.version
-        Header           = if ($Schema.header) { [string]$Schema.header } else { $DefaultSettingsHeader }
-        LocaleTag        = [string]$LocaleInfo.Tag
-        Pages            = @($pagesOut)
-        AllItems         = @($allItems)
-        ItemsById        = $itemsById
-        ManagedKeys      = $managed
-        LegacyMigrations = @($legacyMigrations)
+        Version             = [int]$Schema.version
+        Header              = if ($Schema.header) { [string]$Schema.header } else { $DefaultSettingsHeader }
+        LocaleTag           = [string]$LocaleInfo.Tag
+        Pages               = @($pagesOut)
+        AllItems            = @($allItems)
+        ItemsById           = $itemsById
+        ManagedKeys         = $managed
+        LegacyMigrations    = @($legacyMigrations)
+        FgNeedsUpscalerHint = $fgNeedsUpscalerHint
     }
 }
 
@@ -781,8 +1244,21 @@ function Apply-F1SettingToEntries($SettingSpec, [string]$ChoiceId, $Entries, [st
         throw "unknown choice '$ChoiceId' for setting '$($SettingSpec.id)'"
     }
     Ensure-SettingsHeader $Entries $Header
+    $writtenKeys = @{}
     foreach ($w in @($chosen.writes)) {
-        [void](Set-SettingEntry $Entries ([string]$w.key) ([string]$w.value))
+        $wk = [string]$w.key
+        [void](Set-SettingEntry $Entries $wk ([string]$w.value))
+        $writtenKeys[$wk.ToUpperInvariant()] = $true
+    }
+    if ($SettingSpec.PSObject.Properties['read_keys'] -and $SettingSpec.read_keys) {
+        $aliasMap = Get-EntriesKeyMap $Entries
+        foreach ($rkRaw in @($SettingSpec.read_keys)) {
+            $rk = [string]$rkRaw
+            if (-not $rk -or $writtenKeys.ContainsKey($rk.ToUpperInvariant())) { continue }
+            if ($aliasMap.ContainsKey($rk) -and "$($aliasMap[$rk])".Trim() -ne '') {
+                [void](Set-SettingEntry $Entries $rk '')
+            }
+        }
     }
     if ($chosen.PSObject.Properties['clear_if'] -and $chosen.clear_if) {
         $map = Get-EntriesKeyMap $Entries
@@ -900,7 +1376,7 @@ function Get-SelfTestSchemaFixture {
       "id": "frame_generation", "page": "xiaohu", "section": "framegen",
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
       "label_key": "setting.frame_generation.label", "label_fallback": "Frame Generation",
-      "about_key": "setting.frame_generation.about", "about_fallback": "Frame generation multiplier.",
+      "about_key": "setting.frame_generation.about", "about_fallback": "Frame generation multiplier. Frame generation needs an upscaler (DLSS, FSR, or XeSS).",
       "key": "VICTORY_MENU_FRAMEGEN", "read_keys": ["VICTORY_MENU_FRAMEGEN", "XIAOHU_FRAME_GENERATION"],
       "kind": "choice", "default": "default", "restart_needed": false,
       "values": [
@@ -1689,11 +2165,16 @@ function Invoke-SelfTestHeadless {
         Write-SettingsFile $sp $reEntries
         $mOff = New-F1SettingsModel $schema (Read-SettingsFile $sp) $locEn @{}
         & $check ($mOff.ItemsById['upscaler'].CurrentId -eq 'off') 'upscaler=off round-trips via VICTORY_MENU_DLSS=off'
+        & $check (($mOff.FgNeedsUpscalerHint -match 'frame generation needs an upscaler') -and ($mOff.ItemsById['frame_generation'].Hint -match 'frame generation needs an upscaler')) 'upscaler=off with frame_generation=4x surfaces frame-generation-needs-upscaler hint on model and item'
+        $mOffIntel = New-F1SettingsModel $schema (Read-SettingsFile $sp) $locEn @{} 'Intel(R) Arc(TM) B580 Graphics'
+        & $check ($mOffIntel.FgNeedsUpscalerHint -match 'frame generation needs an upscaler') 'frame-generation-needs-upscaler hint also surfaces on Intel model'
         $reEntries2 = Read-SettingsFile $sp
         Apply-F1SettingToEntries $mOff.ItemsById['upscaler'].Spec 'default' $reEntries2 $mOff.Header
         Write-SettingsFile $sp $reEntries2
         $mDef = New-F1SettingsModel $schema (Read-SettingsFile $sp) $locEn @{}
         & $check ($mDef.ItemsById['upscaler'].CurrentId -eq 'default') 'upscaler=default clears stale VICTORY_MENU_DLSS=off cleanly'
+        & $check ((-not $mDef.FgNeedsUpscalerHint) -and (-not $mDef.ItemsById['frame_generation'].Hint)) 'restoring upscaler clears frame-generation-needs-upscaler hint'
+        & $check (((Get-FgNeedsUpscalerHint 'off' '2x') -match 'frame generation needs an upscaler') -and (-not (Get-FgNeedsUpscalerHint 'off' 'off')) -and (-not (Get-FgNeedsUpscalerHint 'off' 'default')) -and (-not (Get-FgNeedsUpscalerHint 'fsr' '2x'))) 'Get-FgNeedsUpscalerHint fires only when upscaler=off and frame_generation is enabled'
 
         # 7. Old launcher.ini fallback & one-time migration (keeping mode=7 untouched).
         $migDir = Join-Path $tmp 'migrate'
@@ -1711,6 +2192,8 @@ function Invoke-SelfTestHeadless {
 
         # 8. Play commands, render scale persistence, paste validation, stray merge, reset backup, game_dir.txt.
         $c3 = Get-PlayCommand '3'; $c16 = Get-PlayCommand '16'
+        & $check ((Get-RecommendedMode 16282) -eq '16' -and (Get-RecommendedMode 20479) -eq '16' -and (Get-RecommendedMode 20480) -eq '3' -and (Get-RecommendedMode 0) -eq '3') 'physical RAM below 20 GiB recommends the 16 GB mode independently of commit'
+        & $check ((-not (Test-SavedModeChoice @{mode='3'})) -and (Test-SavedModeChoice @{mode='3'; mode_chosen='1'}) -and (Test-SavedModeChoice @{mode='2'})) 'a shipped mode=3 permits hardware selection and explicit choices persist'
         $c3Med = Get-PlayCommand '3' -RenderScale 'medium'
         $c3High = Get-PlayCommand '3' -RenderScale 'high'
         $c16High = Get-PlayCommand '16' -RenderScale 'high'
@@ -1857,15 +2340,156 @@ function Invoke-SelfTestHeadless {
                     $rRsOff -eq '' -and (-not $sRsOff.ContainsKey('XIAOHU_UPSCALER_SCALE')) -and
                     $rsRestart -like "*-RenderScale '0.75'*")
 
-                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk }
+                $bomFile = Join-Path $tmp 'pf-bom-settings.txt'
+                $bomBytes = [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes("XIAOHU_RT_COUNTERS=1`r`nXIAOHU_STREAM_BUDGET=`"2200`"`r`nvictory_ram16_profile=1`r`n")
+                [IO.File]::WriteAllBytes($bomFile, $bomBytes)
+                $mBom = Read-SettingsMenuFile $bomFile
+                $sBom = @{}
+                Join-Settings $sBom $mBom @{}
+                $bomOk = ($mBom.Contains('XIAOHU_RT_COUNTERS') -and $mBom['XIAOHU_RT_COUNTERS'] -eq '1' -and
+                    $mBom.Contains('XIAOHU_STREAM_BUDGET') -and $mBom['XIAOHU_STREAM_BUDGET'] -eq '2200' -and
+                    $mBom.Contains('VICTORY_RAM16_PROFILE') -and $mBom['VICTORY_RAM16_PROFILE'] -eq '1' -and
+                    $sBom['XIAOHU_RT_COUNTERS'] -eq '1' -and $sBom['XIAOHU_STREAM_BUDGET'] -eq '2200' -and $sBom['VICTORY_RAM16_PROFILE'] -eq '1')
+
+                $u16File = Join-Path $tmp 'pf-utf16-settings.txt'
+                $u16Bytes = [byte[]](0xFF, 0xFE) + [Text.Encoding]::Unicode.GetBytes("XIAOHU_RT_COUNTERS=1`r`nXIAOHU_STREAM_BUDGET=2200`r`nVICTORY_RAM16_PROFILE=1`r`n")
+                [IO.File]::WriteAllBytes($u16File, $u16Bytes)
+                $mU16 = Read-SettingsMenuFile $u16File
+                $u16Ok = ($mU16['XIAOHU_RT_COUNTERS'] -eq '1' -and $mU16['XIAOHU_STREAM_BUDGET'] -eq '2200' -and $mU16['VICTORY_RAM16_PROFILE'] -eq '1')
+
+                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok }
             }
             & $check ($pfTestRes.AllModes -and $pfTestRes.UpAlias -and $pfTestRes.UpEmpty) 'play-foxhound.ps1 Resolve-MenuDlssMode passes through ultraperformance and every F1 upscaler_mode value'
             & $check ($pfTestRes.DefKeepsBoost -and $pfTestRes.ExplicitOnWins -and $pfTestRes.ExplicitBoostKept) 'play-foxhound.ps1 Resolve-ReflexSettings keeps default boost and lets explicit VICTORY_REFLEX win'
             & $check ($pfTestRes.NoModsSet -and $pfTestRes.NoModsCleared) 'play-foxhound.ps1 Join-Settings sets XIAOHU_NO_MODS=1 when off and clears it when empty'
             & $check ($pfTestRes.RenderScaleOk) 'play-foxhound.ps1 RenderScale helpers set XIAOHU_UPSCALER_SCALE for 0.5/0.75, respect victory-settings.txt, and survive F1 restart args'
+            & $check ($pfTestRes.BomMenuOk -and $pfTestRes.Utf16MenuOk) 'play-foxhound.ps1 Read-SettingsMenuFile reads UTF-8 BOM line 1, UTF-16LE, quoted values, and lowercase keys into Join-Settings'
         } else {
             & $check $false 'could not locate play-foxhound.ps1 helper block'
         }
+
+        # 9a. Play-path settings merge rule & UTF-16 preservation:
+        #     hand-added lines and comments survive every save in order; player's hand-set line wins
+        #     over launcher controls unless that control was changed in this session.
+        $playKeepDir = Join-Path $tmp 'play-keep'
+        New-Item -ItemType Directory -Force $playKeepDir | Out-Null
+        $playSp = Join-Path $playKeepDir $SettingsName
+        $playSeedLines = @(
+            '# hand-added player settings',
+            'XIAOHU_RT_COUNTERS=1',
+            'XIAOHU_STREAM_BUDGET=2200',
+            'VICTORY_RAM16_PROFILE=1',
+            'XIAOHU_FLIP_COVER=1',
+            'XIAOHU_UPSCALER_SCALE=0.6',
+            'CUSTOM_USER_NOTE=keep_me',
+            '',
+            '; trailing comment'
+        )
+        $playSeedText = ($playSeedLines -join "`r`n") + "`r`n"
+        [IO.File]::WriteAllText($playSp, $playSeedText, (New-Object Text.UTF8Encoding($false)))
+
+        # (a) Untouched launcher controls: file not rewritten; player's lines win over launcher.ini choices.
+        $resUntouched = Resolve-LauncherPlayLaunch -SettingsPath $playSp -Mode '3' -RenderScale 'medium' -FlipCover 'off'
+        $afterUntouched = [IO.File]::ReadAllText($playSp, (New-Object Text.UTF8Encoding($false)))
+        & $check ((-not $resUntouched.SettingsUpdated) -and (-not $resUntouched.Dirty) -and ($afterUntouched -ceq $playSeedText) -and (-not $resUntouched.Env.ContainsKey('XIAOHU_FLIP_COVER')) -and (-not $resUntouched.Env.ContainsKey('GTA6_RENDER_SCALE'))) 'Play with untouched controls leaves victory-settings.txt verbatim and lets hand-set lines win'
+
+        # (b) Flip Cover changed in session to off: only XIAOHU_FLIP_COVER updated in place; every other line/comment stays in order.
+        $resFlip = Resolve-LauncherPlayLaunch -SettingsPath $playSp -Mode '3' -RenderScale 'medium' -FlipCover 'off' -FlipCoverChangedInSession $true
+        $flipLines = @((Read-VictorySettingsLines $playSp))
+        & $check ($resFlip.SettingsUpdated -and $resFlip.Env['XIAOHU_FLIP_COVER'] -eq '0' -and (-not $resFlip.Env.ContainsKey('GTA6_RENDER_SCALE')) -and
+            $flipLines.Count -eq 9 -and
+            $flipLines[0] -ceq '# hand-added player settings' -and
+            $flipLines[1] -ceq 'XIAOHU_RT_COUNTERS=1' -and
+            $flipLines[2] -ceq 'XIAOHU_STREAM_BUDGET=2200' -and
+            $flipLines[3] -ceq 'VICTORY_RAM16_PROFILE=1' -and
+            $flipLines[4] -ceq 'XIAOHU_FLIP_COVER=0' -and
+            $flipLines[5] -ceq 'XIAOHU_UPSCALER_SCALE=0.6' -and
+            $flipLines[6] -ceq 'CUSTOM_USER_NOTE=keep_me' -and
+            $flipLines[7] -ceq '' -and
+            $flipLines[8] -ceq '; trailing comment') 'Play with Flip Cover changed in session updates XIAOHU_FLIP_COVER in place while keeping all foreign lines and comments in order'
+
+        # (c) Render Scale changed to high AND Mode changed to 3 in session: updates scale and RAM16 in place, keeping hand-added switches & comments.
+        $resScaleMode = Resolve-LauncherPlayLaunch -SettingsPath $playSp -Mode '3' -RenderScale 'high' -FlipCover 'off' -ModeChangedInSession $true -RenderScaleChangedInSession $true
+        $smLines = @((Read-VictorySettingsLines $playSp))
+        & $check ($resScaleMode.SettingsUpdated -and
+            $smLines.Count -eq 9 -and
+            $smLines[1] -ceq 'XIAOHU_RT_COUNTERS=1' -and
+            $smLines[2] -ceq 'XIAOHU_STREAM_BUDGET=2200' -and
+            $smLines[3] -ceq 'VICTORY_RAM16_PROFILE=0' -and
+            $smLines[4] -ceq 'XIAOHU_FLIP_COVER=0' -and
+            $smLines[5] -ceq 'XIAOHU_UPSCALER_SCALE=0.75' -and
+            $smLines[6] -ceq 'CUSTOM_USER_NOTE=keep_me' -and
+            $smLines[8] -ceq '; trailing comment') 'Play with Mode + Render Scale changed in session updates owned keys in place while keeping XIAOHU_RT_COUNTERS, XIAOHU_STREAM_BUDGET, and comments in order'
+
+        # (c2) Pipeline LRU cap checkbox: Get-PlayCommand + launcher.ini + settings-keep + eligibility.
+        $cPipeOff = Get-PlayCommand '3' -PipelineLruCap 'off' -PipelineLruCapEligible $true
+        $cPipeOn = Get-PlayCommand '3' -PipelineLruCap 'on' -PipelineLruCapEligible $true
+        $cPipeInelig = Get-PlayCommand '3' -PipelineLruCap 'on' -PipelineLruCapEligible $false
+        & $check ((-not $cPipeOff.Env.ContainsKey('XIAOHU_PIPELINE_LRU_CAP')) -and $cPipeOn.Env['XIAOHU_PIPELINE_LRU_CAP'] -eq '2000' -and (-not $cPipeInelig.Env.ContainsKey('XIAOHU_PIPELINE_LRU_CAP'))) 'Get-PlayCommand passes XIAOHU_PIPELINE_LRU_CAP=2000 only when ticked and eligible'
+        $pipeIniDir = Join-Path $tmp 'pipecap-ini'; New-Item -ItemType Directory -Force $pipeIniDir | Out-Null
+        & $check ((Get-SavedPipelineLruCap $pipeIniDir) -eq 'off') 'pipeline_lru_cap defaults to off when launcher.ini is absent'
+        $null = Set-SavedPipelineLruCap $pipeIniDir 'on'
+        & $check ((Get-SavedPipelineLruCap $pipeIniDir) -eq 'on') 'pipeline_lru_cap=on saves and reads back from launcher.ini'
+        $null = Set-SavedPipelineLruCap $pipeIniDir 'off'
+        & $check ((Get-SavedPipelineLruCap $pipeIniDir) -eq 'off') 'pipeline_lru_cap=off saves and reads back from launcher.ini'
+        $pipeKeepSp = Join-Path $pipeIniDir $SettingsName
+        $pipeSeedText = "# user pipe cap`r`nXIAOHU_PIPELINE_LRU_CAP=1500`r`n"
+        [IO.File]::WriteAllText($pipeKeepSp, $pipeSeedText, (New-Object Text.UTF8Encoding($false)))
+        $resPipeUntouched = Resolve-LauncherPlayLaunch -SettingsPath $pipeKeepSp -Mode '3' -PipelineLruCap 'on' -PipelineLruCapEligible $true
+        & $check ((-not $resPipeUntouched.SettingsUpdated) -and (-not $resPipeUntouched.Env.ContainsKey('XIAOHU_PIPELINE_LRU_CAP')) -and ([IO.File]::ReadAllText($pipeKeepSp, (New-Object Text.UTF8Encoding($false))) -ceq $pipeSeedText)) 'Pipeline LRU cap untouched leaves hand-added XIAOHU_PIPELINE_LRU_CAP=1500 intact'
+        $resPipeChanged = Resolve-LauncherPlayLaunch -SettingsPath $pipeKeepSp -Mode '3' -PipelineLruCap 'on' -PipelineLruCapEligible $true -PipelineLruCapChangedInSession $true
+        $pipeChangedLines = @((Read-VictorySettingsLines $pipeKeepSp))
+        & $check ($resPipeChanged.SettingsUpdated -and $resPipeChanged.Env['XIAOHU_PIPELINE_LRU_CAP'] -eq '2000' -and $pipeChangedLines[0] -ceq '# user pipe cap' -and $pipeChangedLines[1] -ceq 'XIAOHU_PIPELINE_LRU_CAP=2000') 'Pipeline LRU cap changed in session updates XIAOHU_PIPELINE_LRU_CAP in place while keeping comments'
+        $elNvSsd = Get-PipelineLruCapEligibility -GpuName 'NVIDIA GeForce RTX 4070' -CacheSsd @{ IsSsd = $true; Reason = 'SSD' }
+        $elAmdSsd = Get-PipelineLruCapEligibility -GpuName 'AMD Radeon RX 7900 XTX' -CacheSsd @{ IsSsd = $true; Reason = 'SSD' }
+        $elNvHdd = Get-PipelineLruCapEligibility -GpuName 'NVIDIA GeForce RTX 3070' -CacheSsd @{ IsSsd = $false; Reason = 'hard disk (seek penalty)' }
+        $elBothBad = Get-PipelineLruCapEligibility -GpuName 'Intel Arc B580' -CacheSsd @{ IsSsd = $false; Reason = 'USB drive' }
+        & $check ($elNvSsd.Eligible -and (-not $elAmdSsd.Eligible) -and ($elAmdSsd.Reason -like '*NVIDIA*') -and (-not $elNvHdd.Eligible) -and ($elNvHdd.Reason -like '*SSD*') -and (-not $elBothBad.Eligible) -and ($elBothBad.Reason -like '*NVIDIA*') -and ($elBothBad.Reason -like '*SSD*')) 'Get-PipelineLruCapEligibility enables NVIDIA+SSD and blocks non-NVIDIA or non-SSD with reason'
+        $liveSsd = Get-CacheDriveSsdStatus $tmp
+        & $check ($null -ne $liveSsd -and $liveSsd.ContainsKey('IsSsd') -and $liveSsd.ContainsKey('Reason')) "Get-CacheDriveSsdStatus probes temp folder without throwing (IsSsd=$($liveSsd.IsSsd), Reason=$($liveSsd.Reason))"
+        $selfSrc = [IO.File]::ReadAllText($PSCommandPath)
+        & $check (($selfSrc -like '*x:Name="PipeLruCapChk"*') -and ($selfSrc -like '*x:Name="PipeLruCapReason"*')) 'launcher XAML defines PipeLruCapChk checkbox and PipeLruCapReason label'
+
+        # (d) UTF-16LE victory-settings.txt survives launcher read + F1 save intact as plain UTF-8.
+        $u16Dir = Join-Path $tmp 'utf16-keep'
+        New-Item -ItemType Directory -Force $u16Dir | Out-Null
+        $u16Sp = Join-Path $u16Dir $SettingsName
+        $u16Raw = "# utf16 user note`r`nXIAOHU_RT_COUNTERS=1`r`nVICTORY_HW_RT=0`r`nXIAOHU_STREAM_BUDGET=2200`r`nVICTORY_RAM16_PROFILE=1`r`n"
+        [IO.File]::WriteAllBytes($u16Sp, [byte[]](0xFF, 0xFE) + [Text.Encoding]::Unicode.GetBytes($u16Raw))
+        $u16Info = @{}
+        $u16Entries = Read-SettingsFile $u16Sp $u16Info
+        Apply-F1SettingToEntries $model0.ItemsById['ray_tracing'].Spec 'on' $u16Entries $model0.Header
+        Write-SettingsFile $u16Sp $u16Entries
+        $u16OutLines = @((Read-VictorySettingsLines $u16Sp))
+        & $check ($u16Info.Bom -and
+            $u16OutLines[1] -ceq '# utf16 user note' -and
+            $u16OutLines[2] -ceq 'XIAOHU_RT_COUNTERS=1' -and
+            $u16OutLines[3] -ceq 'VICTORY_HW_RT=1' -and
+            $u16OutLines[4] -ceq 'XIAOHU_STREAM_BUDGET=2200' -and
+            $u16OutLines[5] -ceq 'VICTORY_RAM16_PROFILE=1') 'UTF-16LE victory-settings.txt survives launcher F1 save with all hand-added lines and comments in order'
+
+        # (e) Saving a setting clears stale non-empty alias keys (e.g. XIAOHU_HW_RT) only when present.
+        $aliasDir = Join-Path $tmp 'rt-alias-clear'
+        New-Item -ItemType Directory -Force $aliasDir | Out-Null
+        $aliasSp = Join-Path $aliasDir $SettingsName
+        [IO.File]::WriteAllText($aliasSp, "# keep me`r`nXIAOHU_HW_RT=1`r`nVICTORY_HW_RT=1`r`nXIAOHU_CUSTOM=42`r`n", [Text.UTF8Encoding]::new($false))
+        $aliasEntries = Read-SettingsFile $aliasSp
+        Apply-F1SettingToEntries $model0.ItemsById['ray_tracing'].Spec 'off' $aliasEntries $model0.Header
+        Write-SettingsFile $aliasSp $aliasEntries
+        $aliasMap = Get-EntriesKeyMap (Read-SettingsFile $aliasSp)
+        & $check ($aliasMap['VICTORY_HW_RT'] -eq '0' -and
+            $aliasMap.ContainsKey('XIAOHU_HW_RT') -and
+            $aliasMap['XIAOHU_HW_RT'] -eq '' -and
+            $aliasMap['XIAOHU_CUSTOM'] -eq '42') 'saving ray_tracing clears stale XIAOHU_HW_RT alias while preserving custom lines'
+        $noAliasDir = Join-Path $tmp 'rt-no-alias'
+        New-Item -ItemType Directory -Force $noAliasDir | Out-Null
+        $noAliasSp = Join-Path $noAliasDir $SettingsName
+        [IO.File]::WriteAllText($noAliasSp, "VICTORY_HW_RT=1`r`n", [Text.UTF8Encoding]::new($false))
+        $noAliasEntries = Read-SettingsFile $noAliasSp
+        Apply-F1SettingToEntries $model0.ItemsById['ray_tracing'].Spec 'off' $noAliasEntries $model0.Header
+        Write-SettingsFile $noAliasSp $noAliasEntries
+        $noAliasMap = Get-EntriesKeyMap (Read-SettingsFile $noAliasSp)
+        & $check ($noAliasMap['VICTORY_HW_RT'] -eq '0' -and -not $noAliasMap.ContainsKey('XIAOHU_HW_RT')) 'saving ray_tracing does not synthesize XIAOHU_HW_RT when absent'
 
         # 9b. Prebuild choice decision, time estimate, progress parser, disk check, and launcher.ini preference round-trip.
         $lcPath = Join-Path $scripts 'launch-checks.ps1'
@@ -2023,6 +2647,66 @@ function Invoke-SelfTestHeadless {
         $pbRead = Get-SavedPrebuildChoice $pbIniDir
         $pbIniAll = Read-LauncherIni $pbIniDir
         & $check ($pbRead -eq 'all' -and $pbIniAll['mode'] -eq '3') 'prebuild_choice round-trips in launcher.ini while preserving mode'
+
+        # 9c. Launcher icon loading + silent fallback, Close-while-playing setting & watch state machine, and last-run banner parsing.
+        $icoAsset = Join-Path $repo 'assets\xiaohu.ico'
+        $pngAsset = Join-Path $repo 'assets\xiaohu.png'
+        & $check ((Test-Path -LiteralPath $icoAsset -PathType Leaf) -and (Test-Path -LiteralPath $pngAsset -PathType Leaf)) 'assets\xiaohu.ico and assets\xiaohu.png exist'
+        $icoOk = $false
+        $icoMissingNull = $false
+        $icoCorruptNull = $false
+        try {
+            Add-Type -AssemblyName PresentationCore -ErrorAction SilentlyContinue
+            $loadedIcon = Get-LauncherIconSource $icoAsset
+            $icoOk = ($null -ne $loadedIcon) -and ($loadedIcon.PixelWidth -ge 16)
+            $icoMissingNull = ($null -eq (Get-LauncherIconSource (Join-Path $tmp 'missing-icon.ico')))
+            $corruptIcoPath = Join-Path $tmp 'corrupt-icon.ico'
+            [IO.File]::WriteAllText($corruptIcoPath, 'not an ico file')
+            $icoCorruptNull = ($null -eq (Get-LauncherIconSource $corruptIcoPath))
+        } catch { $icoOk = $false }
+        & $check ($icoOk -and $icoMissingNull -and $icoCorruptNull) 'Get-LauncherIconSource loads assets\xiaohu.ico and falls back silently on missing or corrupt files'
+
+        $cwpDir = Join-Path $tmp 'cwp-ini'
+        New-Item -ItemType Directory -Force -Path $cwpDir | Out-Null
+        Write-LauncherIni $cwpDir @{ mode = '3' }
+        & $check ((Get-SavedCloseWhilePlaying $cwpDir) -eq $true) 'Close the launcher while playing defaults to ON when unset in launcher.ini'
+        $null = Set-SavedCloseWhilePlaying $cwpDir $false
+        $cwpIniOff = Read-LauncherIni $cwpDir
+        & $check ((Get-SavedCloseWhilePlaying $cwpDir) -eq $false -and $cwpIniOff['mode'] -eq '3') 'Close the launcher while playing saves OFF to launcher.ini while preserving mode'
+        $null = Set-SavedCloseWhilePlaying $cwpDir $true
+        & $check ((Get-SavedCloseWhilePlaying $cwpDir) -eq $true) 'Close the launcher while playing saves ON to launcher.ini'
+
+        # Watch state machine: CloseWhilePlaying = ON vs OFF paths.
+        $stStartOn = Resolve-GameWatchStep -CloseWhilePlaying $true -GameRunning $false -GameWindowReady $false -CmdAlive $true -GameSeen $false
+        $stNoWinOn = Resolve-GameWatchStep -CloseWhilePlaying $true -GameRunning $true -GameWindowReady $false -CmdAlive $true -GameSeen $false
+        $stWinUpOn = Resolve-GameWatchStep -CloseWhilePlaying $true -GameRunning $true -GameWindowReady $true -CmdAlive $true -GameSeen $true
+        $stEarlyFailOn = Resolve-GameWatchStep -CloseWhilePlaying $true -GameRunning $false -GameWindowReady $false -CmdAlive $false -GameSeen $false
+        & $check ($stStartOn.Action -eq 'starting' -and $stNoWinOn.Action -eq 'running' -and $stWinUpOn.Action -eq 'close' -and $stEarlyFailOn.Action -eq 'restore') 'Close-while-playing ON waits for game window, closes once window is up, and restores if startup fails early'
+
+        $stWinUpOff = Resolve-GameWatchStep -CloseWhilePlaying $false -GameRunning $true -GameWindowReady $true -CmdAlive $true -GameSeen $true
+        $stGraceOff = Resolve-GameWatchStep -CloseWhilePlaying $false -GameRunning $false -GameWindowReady $false -CmdAlive $false -GameSeen $true -IdleSeconds 10.0
+        $stRestOff = Resolve-GameWatchStep -CloseWhilePlaying $false -GameRunning $false -GameWindowReady $false -CmdAlive $false -GameSeen $true -IdleSeconds 26.0
+        & $check ($stWinUpOff.Action -eq 'running' -and $stGraceOff.Action -eq 'grace' -and $stRestOff.Action -eq 'restore') 'Close-while-playing OFF stays open while playing, honors F1 restart grace, and restores on exit'
+
+        $winReadyZero = Test-GameWindowReady @([pscustomobject]@{ MainWindowHandle = [IntPtr]::Zero })
+        $winReadyLive = Test-GameWindowReady @([pscustomobject]@{ MainWindowHandle = [IntPtr]0x1234 })
+        & $check ((-not $winReadyZero) -and $winReadyLive) 'Test-GameWindowReady distinguishes zero vs non-zero MainWindowHandle'
+
+        # Last-run summary parsing: last-run.txt (normal & crash), log-tail fallback, and empty logs dir.
+        $lrRoot = Join-Path $tmp 'last-run-test'
+        $lrLogs = Join-Path $lrRoot 'victory\logs'
+        New-Item -ItemType Directory -Force -Path $lrLogs | Out-Null
+        $lrEmpty = Read-LastRunSummary -LocalAppData $lrRoot
+        & $check ($null -eq $lrEmpty) 'Read-LastRunSummary returns null when no run logs exist'
+        [IO.File]::WriteAllText((Join-Path $lrLogs 'victory-nvidia-test.log'), "start`r`n# xiaohu exit code: 3`r`n")
+        $lrFromLog = Read-LastRunSummary -LocalAppData $lrRoot
+        & $check ($null -ne $lrFromLog -and $lrFromLog.Kind -eq 'crash' -and $lrFromLog.ExitCode -eq 3 -and $lrFromLog.Title -like '*crashed with code 3*') 'Read-LastRunSummary falls back to run log exit code when last-run.txt is absent'
+        [IO.File]::WriteAllText((Join-Path $lrLogs 'last-run.txt'), "exit_code=0`r`nended_utc=2026-12-09T17:00:00Z`r`nlog=victory-nvidia-test.log`r`n")
+        $lrNormal = Read-LastRunSummary -LocalAppData $lrRoot
+        & $check ($null -ne $lrNormal -and $lrNormal.Kind -eq 'ok' -and $lrNormal.ExitCode -eq 0 -and $lrNormal.Title -like '*ended normally*') 'Read-LastRunSummary reports normal exit from last-run.txt'
+        [IO.File]::WriteAllText((Join-Path $lrLogs 'last-run.txt'), "exit_code=-1073741819`r`nended_utc=2026-12-09T17:05:00Z`r`nlog=victory-nvidia-test.log`r`n")
+        $lrCrash = Read-LastRunSummary -LocalAppData $lrRoot
+        & $check ($null -ne $lrCrash -and $lrCrash.Kind -eq 'crash' -and $lrCrash.ExitCode -eq -1073741819 -and $lrCrash.Title -like '*0xC0000005*') 'Read-LastRunSummary formats negative Win32 crash exit code with hex'
 
         # 10. Mods management (all under $tmp with injected folder roots; never touches owner folders or %LOCALAPPDATA%).
         $modsSandbox = Join-Path $tmp 'mods-sandbox'
@@ -2553,6 +3237,21 @@ $ReadPc = {
     $o.ShaderStatus = $null
     if ($o.Checks -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
         try { $o.ShaderStatus = Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile -CacheNamed $cacheNamed } catch { }
+    }
+    $o.CacheSsd = @{ IsSsd = $false; Reason = 'unknown drive' }
+    if ($o.Checks -and (Get-Command Get-CacheDriveSsdStatus -ErrorAction SilentlyContinue)) {
+        try {
+            $pipeCacheDir = if ($env:XIAOHU_PIPELINE_CACHE_DIR -and "$($env:XIAOHU_PIPELINE_CACHE_DIR)".Trim()) {
+                "$($env:XIAOHU_PIPELINE_CACHE_DIR)".Trim()
+            } elseif ($env:VICTORY_PIPELINE_CACHE_DIR -and "$($env:VICTORY_PIPELINE_CACHE_DIR)".Trim()) {
+                "$($env:VICTORY_PIPELINE_CACHE_DIR)".Trim()
+            } elseif ($o.ShaderStatus -and $o.ShaderStatus.CacheDir) {
+                Join-Path $o.ShaderStatus.CacheDir 'pipelines'
+            } else {
+                Join-Path (Get-CacheDir $cacheNamed $Repo) 'pipelines'
+            }
+            $o.CacheSsd = Get-CacheDriveSsdStatus $pipeCacheDir
+        } catch { }
     }
     return $o
 }
@@ -3198,6 +3897,7 @@ $Xaml = @'
               <Setter TargetName="Box" Property="Background" Value="#F59E0B"/><Setter TargetName="Box" Property="BorderBrush" Value="#F59E0B"/>
               <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
             </Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
@@ -3263,8 +3963,22 @@ $Xaml = @'
         <Grid x:Name="Pages" Grid.Column="1">
           <!-- PLAY -->
           <Grid x:Name="PagePlay">
-           <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-           <ScrollViewer x:Name="PlayScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,14" Focusable="False">
+           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+           <!-- Last run result banner: shown when opening the launcher after a run, with one-click Report access. -->
+           <Border x:Name="LastRunCard" Grid.Row="0" Style="{StaticResource Card}" Margin="26,14,26,0" Padding="14,10" Visibility="Collapsed">
+             <Grid>
+               <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+               <Ellipse x:Name="LastRunDot" Width="10" Height="10" Fill="#3FCF8E" VerticalAlignment="Center" Margin="0,0,10,0"/>
+               <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                 <TextBlock x:Name="LastRunTitle" Text="" FontSize="14" FontWeight="SemiBold" Foreground="#F5F7FA" TextWrapping="Wrap"/>
+                 <TextBlock x:Name="LastRunDetail" Style="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,1,0,0" Visibility="Collapsed"/>
+               </StackPanel>
+               <Button x:Name="LastRunReportBtn" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Report of the last run" Padding="12,6" VerticalAlignment="Center"
+                       AutomationProperties.Name="Report of the last run"
+                       ToolTip="Open the Report page and build a report of the last run"/>
+             </Grid>
+           </Border>
+           <ScrollViewer x:Name="PlayScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,14" Focusable="False">
             <Grid x:Name="PlayGrid">
               <Grid.ColumnDefinitions><ColumnDefinition x:Name="PlayCol0" Width="330"/><ColumnDefinition x:Name="PlayCol1" Width="*"/></Grid.ColumnDefinitions>
               <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -3324,7 +4038,7 @@ $Xaml = @'
                   </Grid>
                 </Border>
                 <TextBlock Text="Choose a mode" Style="{StaticResource H1}"/>
-                <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,12" Text="Mode 3 is recommended for all PCs (best all-around smoothness and FPS). RTX 50 cards (12 GB+) get 4x frame generation automatically (8 GB cards cap at 2x). Your choice is remembered."/>
+                <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,12" Text="The launcher recommends a mode for your PC. RTX 50 cards (12 GB+) get 4x frame generation automatically (8 GB cards cap at 2x). Your choice is remembered."/>
                 <Border x:Name="RenderScaleBox" Style="{StaticResource Card}" Padding="14,10" Margin="0,0,0,12">
                   <StackPanel>
                     <TextBlock Text="Render scale" FontSize="14.5" FontWeight="SemiBold"/>
@@ -3350,6 +4064,15 @@ $Xaml = @'
                               Content="Fill the screen for frame generation (recommended)"
                               AutomationProperties.Name="Fill the screen for frame generation (recommended)"
                               ToolTip="Covers the monitor around the centred game picture when frame generation is on so Windows does not drop generated frames. Untick to keep a regular window (XIAOHU_FLIP_COVER=0)."/>
+                    <!-- 9 Dec 2026: the owner chose the RAM hybrid (16 GB profile) over the shader swap cap; the box is hidden and Play never passes the cap. -->
+                    <StackPanel Visibility="Collapsed">
+                    <CheckBox x:Name="PipeLruCapChk" Style="{StaticResource DarkCheck}" IsChecked="False" Margin="0,8,0,0"
+                              AutomationProperties.Name="Use less RAM for shaders (beta)"
+                              ToolTip="Keeps fewer compiled shaders in memory and reloads them from the SSD cache (XIAOHU_PIPELINE_LRU_CAP=2000). Helps 16 GB PCs; available on NVIDIA cards with the shader cache on an SSD.">
+                      <TextBlock TextWrapping="Wrap" Text="Use less RAM for shaders (beta) - keeps fewer compiled shaders in memory and reloads them from the SSD cache; helps 16 GB PCs"/>
+                    </CheckBox>
+                    <TextBlock x:Name="PipeLruCapReason" Style="{StaticResource Muted}" FontSize="12" Margin="28,2,0,0" Visibility="Collapsed"/>
+                    </StackPanel>
                   </StackPanel>
                 </Border>
                 <UniformGrid x:Name="ModeGrid" Columns="2" Margin="0,0,-12,0" KeyboardNavigation.DirectionalNavigation="Contained">
@@ -3359,7 +4082,7 @@ $Xaml = @'
             </Grid>
            </ScrollViewer>
            <!-- Windows 10 NVIDIA driver notice: above the PLAY bar, in the launcher's warning style (not a pop-up). -->
-           <Border x:Name="DriverNoticeCard" Grid.Row="1" Style="{StaticResource WarnCard}" Margin="26,6,26,10" Padding="15,10,15,7" Visibility="Collapsed">
+           <Border x:Name="DriverNoticeCard" Grid.Row="2" Style="{StaticResource WarnCard}" Margin="26,6,26,10" Padding="15,10,15,7" Visibility="Collapsed">
              <Grid>
                <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" FontSize="17" Foreground="#F5B94A" VerticalAlignment="Top" Margin="0,2,0,0"/>
@@ -3380,7 +4103,7 @@ $Xaml = @'
              </Grid>
            </Border>
            <!-- The PLAY bar: always in view, below whatever scrolls. -->
-           <Border Grid.Row="2" Margin="26,0,26,18" CornerRadius="16" Background="#11151E" BorderBrush="#4A3716" BorderThickness="1" Padding="20,14">
+           <Border Grid.Row="3" Margin="26,0,26,18" CornerRadius="16" Background="#11151E" BorderBrush="#4A3716" BorderThickness="1" Padding="20,14">
              <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="0" Opacity="0.5"/></Border.Effect>
              <Grid>
                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -3534,6 +4257,17 @@ $Xaml = @'
                     <ComboBoxItem Content="Build the common ones" Tag="common"/>
                     <ComboBoxItem Content="Play now" Tag="now"/>
                   </ComboBox>
+                </Grid>
+              </Border>
+              <Border x:Name="CloseOnPlayBox" Style="{StaticResource Card}" Padding="14,10" Margin="0,10,0,0">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
+                    <TextBlock Text="Close the launcher while playing" FontSize="14" FontWeight="SemiBold" Foreground="#E9ECF2"/>
+                    <TextBlock Style="{StaticResource Muted}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0" Text="Exits the launcher once the game window opens so it stays out of the way. Open the launcher again anytime for the last run's result and Report (saved in launcher.ini)."/>
+                  </StackPanel>
+                  <CheckBox x:Name="CloseOnPlayChk" Grid.Column="1" Style="{StaticResource DarkCheck}" IsChecked="True" VerticalAlignment="Center"
+                            Content="On" AutomationProperties.Name="Close the launcher while playing"/>
                 </Grid>
               </Border>
               <Border x:Name="StrayBox" Style="{StaticResource WarnCard}" Visibility="Collapsed" Margin="0,10,0,0">
@@ -3828,6 +4562,10 @@ try {
 } catch {
     Show-Fatal "The launcher window could not be built: $($_.Exception.Message)`r`nPLAY_FRAMEGEN.cmd still works."
     exit 1
+}
+$launcherIcon = Get-LauncherIconSource (Join-Path $repo 'assets\xiaohu.ico')
+if ($null -ne $launcherIcon) {
+    try { $window.Icon = $launcherIcon } catch { }
 }
 $ui = @{}
 foreach ($m in [regex]::Matches($Xaml, 'x:Name="([A-Za-z0-9_]+)"')) {
@@ -4337,7 +5075,7 @@ function Select-RenderScale([string]$Choice) {
 }
 
 function Save-Mode {
-    try { $h = Read-LauncherIni $script:SettingsDir; $h['mode'] = $script:Mode; Write-LauncherIni $script:SettingsDir $h } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
+    try { $h = Read-LauncherIni $script:SettingsDir; $h['mode'] = $script:Mode; if ($script:ModeFromUser) { $h['mode_chosen'] = '1' }; Write-LauncherIni $script:SettingsDir $h } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
 }
 
 function Save-RenderScale {
@@ -4358,6 +5096,51 @@ function Select-FlipCover([string]$Choice) {
 
 function Save-FlipCover {
     try { $null = Set-SavedFlipCover $script:SettingsDir $script:FlipCover } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
+}
+
+$script:PipelineLruCap = 'off'
+$script:PipelineLruCapEligibility = @{ Eligible = $true; IsNvidia = $true; IsSsd = $true; Reason = '' }
+function Select-PipelineLruCap([string]$Choice) {
+    $val = Resolve-PipelineLruCap $Choice
+    $script:PipelineLruCap = $val
+    $eligible = [bool]($script:PipelineLruCapEligibility -and $script:PipelineLruCapEligibility.Eligible)
+    $want = ($eligible -and ($val -eq 'on'))
+    if ($ui.PipeLruCapChk -and ([bool]$ui.PipeLruCapChk.IsChecked -ne $want)) {
+        $script:Selecting = $true
+        $ui.PipeLruCapChk.IsChecked = $want
+        $script:Selecting = $false
+    }
+}
+
+function Save-PipelineLruCap {
+    try { $null = Set-SavedPipelineLruCap $script:SettingsDir $script:PipelineLruCap } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
+}
+
+function Update-PipelineLruCapUi($Eligibility) {
+    if ($null -eq $Eligibility) {
+        $Eligibility = @{ Eligible = $false; IsNvidia = $false; IsSsd = $false; Reason = 'hardware check not ready yet' }
+    }
+    $script:PipelineLruCapEligibility = $Eligibility
+    $eligible = [bool]$Eligibility.Eligible
+    if ($ui.PipeLruCapChk) {
+        $ui.PipeLruCapChk.IsEnabled = $eligible
+        $want = ($eligible -and ($script:PipelineLruCap -eq 'on'))
+        if ([bool]$ui.PipeLruCapChk.IsChecked -ne $want) {
+            $script:Selecting = $true
+            $ui.PipeLruCapChk.IsChecked = $want
+            $script:Selecting = $false
+        }
+    }
+    if ($ui.PipeLruCapReason) {
+        if ($eligible) {
+            $ui.PipeLruCapReason.Text = ''
+            $ui.PipeLruCapReason.Visibility = 'Collapsed'
+        } else {
+            $why = if ($Eligibility.Reason) { [string]$Eligibility.Reason } else { 'requires an NVIDIA card and SSD shader cache' }
+            $ui.PipeLruCapReason.Text = "Unavailable: $why."
+            $ui.PipeLruCapReason.Visibility = 'Visible'
+        }
+    }
 }
 
 # ---- This PC ----------------------------------------------------------------------------------------------------
@@ -4547,10 +5330,17 @@ function Show-Readings($r, $err) {
     if ($r.GpuName) { Set-Row 'Gpu' $gpuState $r.GpuName ($gpuSub -join '; ') } else { Set-Row 'Gpu' 'none' 'not read' ($gpuSub -join '; ') }
     # NVIDIA Shader Heap
     Show-NvidiaHeapStatus $r.NvHeap ([bool]$r.Built)
+    # Pipeline LRU cap eligibility (NVIDIA GPU + SSD shader cache folder)
+    $pipeElig = if (Get-Command Get-PipelineLruCapEligibility -ErrorAction SilentlyContinue) {
+        Get-PipelineLruCapEligibility -GpuName ([string]$r.GpuName) -CacheSsd $r.CacheSsd
+    } else {
+        @{ Eligible = $false; IsNvidia = $false; IsSsd = $false; Reason = 'launch-checks.ps1 not loaded' }
+    }
+    Update-PipelineLruCapUi $pipeElig
     # RAM
     if ($r.RamMB -gt 0) {
         $sub = @()
-        if ($r.RamMB -lt 20480) { $sub += 'under 20 GB: automatic 16 GB RAM savings turn on (PLAY_16GB.cmd also available)' }
+        if ((Get-RecommendedMode $r.RamMB) -eq '16') { $sub += '16 GB RAM profile recommended (PLAY_16GB.cmd)' }
         elseif ($r.RamMB -lt 30720) { $sub += 'under 32 GB: expect more stutter than with 32 GB' }
         if ($r.CommitMB -gt 0) { $sub += "RAM and page file reach about $(Format-GB $r.CommitMB)$(if ($r.CommitMB -lt 61440) { ' (about 60 GB wanted)' })" }
         Set-Row 'Ram' $(if ($r.RamMB -ge 30720 -and ($r.CommitMB -eq 0 -or $r.CommitMB -ge 61440)) { 'ok' } else { 'warn' }) "$(Format-GB $r.RamMB)" ($sub -join '; ')
@@ -4620,17 +5410,16 @@ function Show-Readings($r, $err) {
     $skip = '^(Memory: |16 GB RAM profile: |The card has |Hardware-accelerated GPU scheduling)'
     $ui.CheckList.ItemsSource = @($r.CheckLines | Where-Object { $_ -and $_ -notmatch $skip })
     Show-DriverAdvice $r.DriverAdvice
-    # Recommendation: always recommend Mode 3 across all PCs for the best all-around smoothness and FPS.
-    $script:Recommended = '3'
-    $title = if ($r.IsIntel) {
+    $script:Recommended = Get-RecommendedMode $r.RamMB
+    $title = if ($script:Recommended -eq '16') { '16 GB RAM profile (Recommended)' }
+    elseif ($r.IsIntel) {
         if ($r.HasXess) { 'Mode 3: Series S 1080p + Intel XeSS + frame gen (Recommended)' } else { 'Mode 3: Series S 1080p + AMD FSR 3.1 + frame gen (Recommended)' }
     } else { 'Mode 3: Series S 1080p + frame gen (Recommended)' }
-    $why = @('Recommended across all PCs for the best all-around smoothness and FPS (Mode 1 is optional for Series X 1440p).')
+    $why = @(if ($script:Recommended -eq '16') {
+        "Windows sees $(Format-GB $r.RamMB) of RAM. The 16 GB profile uses Series S, turns off frame generation and lowers memory caps."
+    } else { 'Mode 3 uses Series S 1080p with frame generation. Mode 1 offers Series X 1440p.' })
     if ($r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
         $why += "This card has $(Format-GB $r.CardMB) of VRAM (under 10 GB): the 8 GB profile turns on automatically, and Mode 7 (LOW SPEC) is also available."
-    }
-    if ($r.RamMB -gt 0 -and $r.RamMB -lt 20480) {
-        $why += "Windows sees $(Format-GB $r.RamMB) of RAM (under 20 GB): automatic 16 GB RAM savings turn on, and the 16 GB RAM profile (PLAY_16GB.cmd) is available for a strict memory budget (keep a 40 GB page file on an SSD)."
     }
     if ($r.IsIntel) {
         $why += if ($r.HasXess) { 'This Intel card uses Series S with Intel XeSS (falls back to AMD FidelityFX FSR 3.1; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' } else { 'This Intel card uses Series S with AMD FidelityFX FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' }
@@ -4639,7 +5428,7 @@ function Show-Readings($r, $err) {
     if ($r.VfgAuto -and $r.Vfg) {
         $why += 'Optional NVIDIA VFG files are installed (selectable in F1 > Frame Gen Type).'
     }
-    if ($r.Hags -eq 'off') { $why += 'Turn GPU scheduling on first, or frame generation stays off.' }
+    if ($script:Recommended -ne '16' -and $r.Hags -eq 'off') { $why += 'Turn GPU scheduling on first, or frame generation stays off.' }
     $ui.RecTitle.Text = $title; $ui.RecWhy.Text = ($why -join ' ')
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
     if (-not $script:ModeFromUser -and -not $script:ModeSaved) { Select-Mode $script:Recommended }
@@ -4732,6 +5521,14 @@ function New-F1SettingRowControl($Item) {
         $sub.Margin = New-Object Windows.Thickness(0, 2, 0, 0)
         [void]$left.Children.Add($sub)
     }
+    $hintBlock = New-Object Windows.Controls.TextBlock
+    $hintBlock.Foreground = $Brush.warn
+    $hintBlock.TextWrapping = 'Wrap'
+    $hintBlock.FontSize = 12
+    $hintBlock.Margin = New-Object Windows.Thickness(0, 4, 0, 0)
+    $hintBlock.Text = if ($Item.Hint) { [string]$Item.Hint } else { '' }
+    $hintBlock.Visibility = if ($Item.Hint) { 'Visible' } else { 'Collapsed' }
+    [void]$left.Children.Add($hintBlock)
     [Windows.Controls.Grid]::SetColumn($left, 0)
     [void]$grid.Children.Add($left)
 
@@ -4758,7 +5555,7 @@ function New-F1SettingRowControl($Item) {
         [Windows.Controls.Grid]::SetColumn($tb, 1)
         [void]$grid.Children.Add($tb)
         if (-not $script:F1Controls.ContainsKey($Item.Id)) { $script:F1Controls[$Item.Id] = New-Object System.Collections.ArrayList }
-        [void]$script:F1Controls[$Item.Id].Add(@{ Kind = 'toggle'; Control = $tb; OnLabel = $onLabel; OffLabel = $offLabel })
+        [void]$script:F1Controls[$Item.Id].Add(@{ Kind = 'toggle'; Control = $tb; OnLabel = $onLabel; OffLabel = $offLabel; HintBlock = $hintBlock })
     } else {
         $cb = New-Object Windows.Controls.ComboBox
         $cb.Style = $ui.RootBorder.FindResource('F1Combo')
@@ -4785,7 +5582,7 @@ function New-F1SettingRowControl($Item) {
         [Windows.Controls.Grid]::SetColumn($cb, 1)
         [void]$grid.Children.Add($cb)
         if (-not $script:F1Controls.ContainsKey($Item.Id)) { $script:F1Controls[$Item.Id] = New-Object System.Collections.ArrayList }
-        [void]$script:F1Controls[$Item.Id].Add(@{ Kind = 'choice'; Control = $cb })
+        [void]$script:F1Controls[$Item.Id].Add(@{ Kind = 'choice'; Control = $cb; HintBlock = $hintBlock })
     }
     return $grid
 }
@@ -4963,6 +5760,10 @@ function Sync-F1ControlsFromEntries($Entries) {
                         }
                     }
                 }
+                if ($entry.HintBlock) {
+                    $entry.HintBlock.Text = if ($item.Hint) { [string]$item.Hint } else { '' }
+                    $entry.HintBlock.Visibility = if ($item.Hint) { 'Visible' } else { 'Collapsed' }
+                }
             }
         }
     } finally {
@@ -4987,7 +5788,8 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
         if ($iniDirty) { Write-LauncherIni $script:SettingsDir $ini }
         $script:SetStamp = ''
         Update-SettingsUi
-        $ui.SetStatus.Text = "$($Item.Label) -> $ChoiceId saved to $path."
+        $fgHint = if ($script:F1Model -and $Item.Id -in @('upscaler', 'frame_generation')) { [string]$script:F1Model.FgNeedsUpscalerHint } else { '' }
+        $ui.SetStatus.Text = if ($fgHint) { "$($Item.Label) -> $ChoiceId saved to $path. $fgHint" } else { "$($Item.Label) -> $ChoiceId saved to $path." }
         Start-ShaderStatusRefresh
     } catch {
         $ui.SetStatus.Text = "Not saved: $($_.Exception.Message)"
@@ -5113,8 +5915,72 @@ function Start-Report([switch]$NoSave) {
 # ---- Playing ----------------------------------------------------------------------------------------------------
 
 $script:GameCmd = $null; $script:GameSeen = $false; $script:IdleSince = $null; $script:Minimized = $false
+$script:CloseWhilePlaying = $true; $script:CloseOnLaunch = $true; $script:CloseWhilePlayingSyncing = $false
 $GameTimer = New-Object Windows.Threading.DispatcherTimer
-$GameTimer.Interval = [TimeSpan]::FromSeconds(2)
+$GameTimer.Interval = [TimeSpan]::FromSeconds(1)
+
+function Sync-CloseWhilePlayingChk {
+    if (-not $ui.CloseOnPlayChk) { return }
+    $script:CloseWhilePlaying = Get-SavedCloseWhilePlaying $script:SettingsDir
+    $script:CloseWhilePlayingSyncing = $true
+    $ui.CloseOnPlayChk.IsChecked = [bool]$script:CloseWhilePlaying
+    $ui.CloseOnPlayChk.Content = if ($script:CloseWhilePlaying) { 'On' } else { 'Off' }
+    $script:CloseWhilePlayingSyncing = $false
+}
+
+function Show-LastRunSummary($Summary) {
+    if (-not $ui.LastRunCard) { return }
+    if (-not $Summary -or -not $Summary.HasRun) {
+        $ui.LastRunCard.Visibility = 'Collapsed'
+        return
+    }
+    $ui.LastRunTitle.Text = [string]$Summary.Title
+    if ($Summary.Detail) {
+        $ui.LastRunDetail.Text = [string]$Summary.Detail
+        $ui.LastRunDetail.Visibility = 'Visible'
+    } else {
+        $ui.LastRunDetail.Text = ''
+        $ui.LastRunDetail.Visibility = 'Collapsed'
+    }
+    if ($Summary.Kind -eq 'crash') {
+        $ui.LastRunCard.Background = $Brush.warnBg
+        $ui.LastRunCard.BorderBrush = $Brush.warnBd
+        $ui.LastRunDot.Fill = $Brush.bad
+        $ui.LastRunTitle.Foreground = $Brush.warnText
+    } elseif ($Summary.Kind -eq 'ok') {
+        $ui.LastRunCard.Background = $Brush.okBg
+        $ui.LastRunCard.BorderBrush = $Brush.okBd
+        $ui.LastRunDot.Fill = $Brush.ok
+        $ui.LastRunTitle.Foreground = $Brush.text
+    } else {
+        $ui.LastRunCard.Background = $Brush.cardBg
+        $ui.LastRunCard.BorderBrush = $Brush.cardBd
+        $ui.LastRunDot.Fill = $Brush.none
+        $ui.LastRunTitle.Foreground = $Brush.text
+    }
+    $ui.LastRunCard.Visibility = 'Visible'
+}
+
+function Update-LastRunBanner {
+    if ($Snapshot) {
+        if ($SnapshotLog -and $SnapshotLog -ine 'none') {
+            Show-LastRunSummary (Read-LastRunSummary -ExplicitLogPath $SnapshotLog)
+        } else {
+            Show-LastRunSummary $null
+        }
+        return
+    }
+    if ($SelfTest) {
+        Show-LastRunSummary $null
+        return
+    }
+    try {
+        $sum = Read-LastRunSummary -LocalAppData $env:LOCALAPPDATA -CheckEnvLog
+        Show-LastRunSummary $sum
+    } catch {
+        Show-LastRunSummary $null
+    }
+}
 
 $script:PreloadCmd = $null; $script:PreloadStampBefore = ''; $script:PreloadRefreshed = $false
 $PreloadTimer = New-Object Windows.Threading.DispatcherTimer
@@ -5252,25 +6118,39 @@ function Show-PrebuildChoiceDialog($Decision, $StatusObj) {
 }
 
 function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
-    $c = Get-PlayCommand $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover
+    $pipeElig = [bool]($script:PipelineLruCapEligibility -and $script:PipelineLruCapEligibility.Eligible)
+    $launch = Resolve-LauncherPlayLaunch -SettingsPath (Get-SettingsPath) -Mode $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover `
+        -PipelineLruCap 'off' -PipelineLruCapEligible $pipeElig `
+        -ModeChangedInSession ([bool]$script:ModeChangedInSession) `
+        -RenderScaleChangedInSession ([bool]$script:RenderScaleChangedInSession) `
+        -FlipCoverChangedInSession ([bool]$script:FlipCoverChangedInSession) `
+        -PipelineLruCapChangedInSession ([bool]$script:PipelineLruCapChangedInSession)
+    $c = $launch.Command
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     if (@(Get-GameProcesses).Count) { Set-Status 'The game is already running. Close it first.'; return }
     Save-Mode
     Save-RenderScale
     Save-FlipCover
+    Save-PipelineLruCap
+    if ($launch.SettingsUpdated) {
+        $script:SetStamp = ''
+        Update-SettingsUi
+    }
     $prevHandled = $env:VICTORY_PREBUILD_HANDLED
     $prevMode = $env:VICTORY_PREBUILD_MODE
     $prevAdviceShown = $env:VICTORY_DRIVER_ADVICE_SHOWN
     $prevRenderScale = $env:GTA6_RENDER_SCALE
     $prevFlipCover = $env:XIAOHU_FLIP_COVER
+    $prevPipeLruCap = $env:XIAOHU_PIPELINE_LRU_CAP
     $prevLaunchedBy = $env:XIAOHU_LAUNCHED_BY
     try {
         if ($PrebuildHandled) { $env:VICTORY_PREBUILD_HANDLED = '1' } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($PrebuildMode) { $env:VICTORY_PREBUILD_MODE = $PrebuildMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         $env:VICTORY_DRIVER_ADVICE_SHOWN = '1'
-        $env:GTA6_RENDER_SCALE = $c.ScaleValue
+        if ($launch.Env.ContainsKey('GTA6_RENDER_SCALE')) { $env:GTA6_RENDER_SCALE = $launch.Env['GTA6_RENDER_SCALE'] } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
         $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
-        if ($c.Env.ContainsKey('XIAOHU_FLIP_COVER')) { $env:XIAOHU_FLIP_COVER = $c.Env['XIAOHU_FLIP_COVER'] }
+        if ($launch.Env.ContainsKey('XIAOHU_FLIP_COVER')) { $env:XIAOHU_FLIP_COVER = $launch.Env['XIAOHU_FLIP_COVER'] } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
+        if ($launch.Env.ContainsKey('XIAOHU_PIPELINE_LRU_CAP')) { $env:XIAOHU_PIPELINE_LRU_CAP = $launch.Env['XIAOHU_PIPELINE_LRU_CAP'] } else { Remove-Item Env:XIAOHU_PIPELINE_LRU_CAP -ErrorAction SilentlyContinue }
         $script:GameCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
     } catch {
         Set-Status "Could not start $($c.File): $($_.Exception.Message)"
@@ -5281,12 +6161,15 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
         if ($null -ne $prevAdviceShown) { $env:VICTORY_DRIVER_ADVICE_SHOWN = $prevAdviceShown } else { Remove-Item Env:VICTORY_DRIVER_ADVICE_SHOWN -ErrorAction SilentlyContinue }
         if ($null -ne $prevRenderScale) { $env:GTA6_RENDER_SCALE = $prevRenderScale } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
         if ($null -ne $prevFlipCover) { $env:XIAOHU_FLIP_COVER = $prevFlipCover } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
+        if ($null -ne $prevPipeLruCap) { $env:XIAOHU_PIPELINE_LRU_CAP = $prevPipeLruCap } else { Remove-Item Env:XIAOHU_PIPELINE_LRU_CAP -ErrorAction SilentlyContinue }
         if ($null -ne $prevLaunchedBy) { $env:XIAOHU_LAUNCHED_BY = $prevLaunchedBy } else { Remove-Item Env:XIAOHU_LAUNCHED_BY -ErrorAction SilentlyContinue }
     }
     $script:GameSeen = $false; $script:IdleSince = $null
+    $script:CloseWhilePlaying = Get-SavedCloseWhilePlaying $script:SettingsDir
+    $script:CloseOnLaunch = [bool]$script:CloseWhilePlaying
     Set-LaunchButtonsEnabled $false
     Set-GameState 'warn' 'Starting (see the console window)'
-    Set-Status "Started $($c.File)$(if ($script:Mode -ne '16') { " $($script:Mode)" }). The launcher comes back when the game has ended."
+    Set-Status "Started $($c.File)$(if ($script:Mode -ne '16') { " $($script:Mode)" }). $(if ($script:CloseOnLaunch) { 'The launcher will close once the game window opens.' } else { 'The launcher comes back when the game has ended.' })"
     $script:Minimized = $true
     $window.WindowState = 'Minimized'
     $GameTimer.Start()
@@ -5556,23 +6439,48 @@ function Start-Game {
     Start-GameNow
 }
 
-# The .cmd's window, then the game (victory.exe); an F1 restart closes the window and starts the game again a few
-# seconds later without one, so the launcher waits a little before it calls the game ended.
+# The .cmd's window, then the game (victory.exe); when "Close the launcher while playing" is ON, once victory.exe
+# has its window up the launcher exits so the game runs independently; when OFF (or if startup fails before the
+# window opens), an F1 restart closes the window and starts the game again a few seconds later without one, so the
+# launcher waits a little before it calls the game ended and restores itself.
 $GameTimer.Add_Tick({
         try {
-            $cmdAlive = $script:GameCmd -and -not $script:GameCmd.HasExited
+            $cmdAlive = [bool]($script:GameCmd -and -not $script:GameCmd.HasExited)
             $game = @(Get-GameProcesses)
-            if ($game.Count) { $script:GameSeen = $true; $script:IdleSince = $null; Set-GameState 'run' 'Game running'; return }
-            if ($cmdAlive) { $script:IdleSince = $null; Set-GameState 'warn' $(if ($script:GameSeen) { 'Game ended: the console window is still open' } else { 'Starting (see the console window)' }); return }
-            if (-not $script:IdleSince) { $script:IdleSince = Get-Date }
-            $grace = if ($script:GameSeen) { 25 } else { 0 }
-            if (((Get-Date) - $script:IdleSince).TotalSeconds -lt $grace) { Set-GameState 'warn' 'Waiting (an F1 restart starts the game again)'; return }
+            $gameRunning = $game.Count -gt 0
+            $windowReady = if ($gameRunning -and $script:CloseOnLaunch) { Test-GameWindowReady $game } else { $false }
+            if (-not $gameRunning -and -not $cmdAlive -and -not $script:IdleSince) { $script:IdleSince = Get-Date }
+            $idleSec = if ($script:IdleSince) { ((Get-Date) - $script:IdleSince).TotalSeconds } else { 0.0 }
+            $step = Resolve-GameWatchStep -CloseWhilePlaying ([bool]$script:CloseOnLaunch) -GameRunning $gameRunning -GameWindowReady $windowReady -CmdAlive $cmdAlive -GameSeen ([bool]$script:GameSeen) -IdleSeconds $idleSec
+            $script:GameSeen = [bool]$step.GameSeen
+            if ($step.ResetIdle) { $script:IdleSince = $null }
+            if ($step.Action -eq 'close') {
+                $GameTimer.Stop()
+                $PreloadTimer.Stop()
+                $script:Minimized = $false
+                foreach ($j in @($script:Jobs)) { try { $j.Ps.Stop(); $j.Ps.Dispose(); $j.Rs.Dispose() } catch { } }
+                $script:Jobs.Clear()
+                $window.Close()
+                return
+            }
+            if ($step.Action -in @('running', 'starting', 'waiting_cmd', 'grace')) {
+                Set-GameState $step.StatusKind $step.StatusText
+                return
+            }
             $GameTimer.Stop()
             Set-LaunchButtonsEnabled $true
             Set-GameState 'none' 'Game not running'
+            Update-LastRunBanner
             Start-ShaderStatusRefresh
             Update-ModsUi
-            Set-Status $(if ($script:GameSeen) { 'The game has ended. The Report page makes a report of that run.' } else { 'The console window was closed.' })
+            $endedMsg = if ($script:GameSeen) {
+                $lr = Read-LastRunSummary -LocalAppData $env:LOCALAPPDATA -CheckEnvLog
+                if ($lr -and $lr.Kind -eq 'crash') { "$($lr.Title) Use Report of the last run for details." }
+                else { 'The game has ended. The Report page makes a report of that run.' }
+            } else {
+                'The console window was closed.'
+            }
+            Set-Status $endedMsg
             if ($script:Minimized) { $script:Minimized = $false; $window.WindowState = 'Normal'; [void]$window.Activate() }
         } catch { Set-Status "Watching the game: $($_.Exception.Message)" }
     })
@@ -5613,10 +6521,16 @@ if (-not (Test-Path -LiteralPath (Join-Path $repo 'HOW-TO-RUN.md'))) {
 }
 if (Test-Path -LiteralPath (Join-Path $repo 'kbm.md')) { $ui.TileKbmSub.Text = 'kbm.md' }
 
+$script:ModeChangedInSession = $false
+$script:RenderScaleChangedInSession = $false
+$script:FlipCoverChangedInSession = $false
+$script:PipelineLruCapChangedInSession = $false
+
 foreach ($m in $Modes) {
     $ui["Mode$($m.Id)"].Add_Checked({
             param($s, $e)
             if ($script:Selecting) { return }
+            $script:ModeChangedInSession = $true
             Select-Mode ([string]$s.Tag) -FromUser
             Save-Mode
             $ui.RecUse.IsEnabled = $script:Recommended -and $script:Mode -ne $script:Recommended
@@ -5627,17 +6541,27 @@ foreach ($rsBtn in @($ui.ScaleMedium, $ui.ScaleHigh)) {
     $rsBtn.Add_Checked({
             param($s, $e)
             if ($script:Selecting) { return }
+            $script:RenderScaleChangedInSession = $true
             Select-RenderScale ([string]$s.Tag)
             Save-RenderScale
         })
 }
 $ui.FlipCoverChk.Add_Click({
         if ($script:Selecting) { return }
+        $script:FlipCoverChangedInSession = $true
         $choice = if ($ui.FlipCoverChk.IsChecked) { 'on' } else { 'off' }
         Select-FlipCover $choice
         Save-FlipCover
     })
-$ui.RecUse.Add_Click({ if ($script:Recommended) { Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
+$ui.PipeLruCapChk.Add_Click({
+        if ($script:Selecting) { return }
+        if (-not $ui.PipeLruCapChk.IsEnabled) { return }
+        $script:PipelineLruCapChangedInSession = $true
+        $choice = if ($ui.PipeLruCapChk.IsChecked) { 'on' } else { 'off' }
+        Select-PipelineLruCap $choice
+        Save-PipelineLruCap
+    })
+$ui.RecUse.Add_Click({ if ($script:Recommended) { $script:ModeChangedInSession = $true; Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
 $ui.PlayBtn.Add_Click({ Start-Game })
 $ui.DriverPlayAnywayBtn.Add_Click({ Start-Game })
 $ui.DriverDownloadBtn.Add_Click({
@@ -5679,6 +6603,23 @@ $ui.PrebuildPrefCombo.Add_SelectionChanged({
             }
         }
     })
+$ui.CloseOnPlayChk.Add_Click({
+        if ($script:CloseWhilePlayingSyncing -or $script:ReadOnlyMode) { return }
+        $on = [bool]$ui.CloseOnPlayChk.IsChecked
+        $script:CloseWhilePlaying = $on
+        $ui.CloseOnPlayChk.Content = if ($on) { 'On' } else { 'Off' }
+        try {
+            $null = Set-SavedCloseWhilePlaying $script:SettingsDir $on
+            $ui.SetStatus.Text = if ($on) { 'Saved to launcher.ini: the launcher will close once the game window opens.' } else { 'Saved to launcher.ini: the launcher will stay open while playing.' }
+        } catch {
+            $ui.SetStatus.Text = "Could not save launcher.ini: $($_.Exception.Message)"
+        }
+    })
+$ui.LastRunReportBtn.Add_Click({
+        $ui.NavReport.IsChecked = $true
+        Show-Page 'Report'
+        Start-Report
+    })
 $ui.PbCancelBtn.Add_Click({ Hide-PrebuildOverlay; Set-Status 'Ready.' })
 $ui.PbContinueBtn.Add_Click({
         $picked = if ($ui.PbOptAll.IsChecked) { 'all' } elseif ($ui.PbOptNow.IsChecked) { 'now' } else { 'common' }
@@ -5718,18 +6659,29 @@ $ui.PbProgCancelBtn.Add_Click({
         }
     })
 $ui.CheckBtn.Add_Click({
-        $c = Get-PlayCommand $script:Mode -Check -RenderScale $script:RenderScale -FlipCover $script:FlipCover
+        $pipeElig = [bool]($script:PipelineLruCapEligibility -and $script:PipelineLruCapEligibility.Eligible)
+        $launch = Resolve-LauncherPlayLaunch -SettingsPath (Get-SettingsPath) -Mode $script:Mode -Check -RenderScale $script:RenderScale -FlipCover $script:FlipCover `
+            -PipelineLruCap 'off' -PipelineLruCapEligible $pipeElig `
+            -ModeChangedInSession ([bool]$script:ModeChangedInSession) `
+            -RenderScaleChangedInSession ([bool]$script:RenderScaleChangedInSession) `
+            -FlipCoverChangedInSession ([bool]$script:FlipCoverChangedInSession) `
+            -PipelineLruCapChangedInSession ([bool]$script:PipelineLruCapChangedInSession) `
+            -NoWrite
+        $c = $launch.Command
         if (Test-Path -LiteralPath $c.Path) {
             $prevRenderScale = $env:GTA6_RENDER_SCALE
             $prevFlipCover = $env:XIAOHU_FLIP_COVER
+            $prevPipeLruCap = $env:XIAOHU_PIPELINE_LRU_CAP
             try {
-                $env:GTA6_RENDER_SCALE = $c.ScaleValue
-                if ($c.Env.ContainsKey('XIAOHU_FLIP_COVER')) { $env:XIAOHU_FLIP_COVER = $c.Env['XIAOHU_FLIP_COVER'] }
+                if ($launch.Env.ContainsKey('GTA6_RENDER_SCALE')) { $env:GTA6_RENDER_SCALE = $launch.Env['GTA6_RENDER_SCALE'] } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
+                if ($launch.Env.ContainsKey('XIAOHU_FLIP_COVER')) { $env:XIAOHU_FLIP_COVER = $launch.Env['XIAOHU_FLIP_COVER'] } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
+                if ($launch.Env.ContainsKey('XIAOHU_PIPELINE_LRU_CAP')) { $env:XIAOHU_PIPELINE_LRU_CAP = $launch.Env['XIAOHU_PIPELINE_LRU_CAP'] } else { Remove-Item Env:XIAOHU_PIPELINE_LRU_CAP -ErrorAction SilentlyContinue }
                 Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo | Out-Null
                 Set-Status "Started $($c.File) check in a console window."
             } finally {
                 if ($null -ne $prevRenderScale) { $env:GTA6_RENDER_SCALE = $prevRenderScale } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
                 if ($null -ne $prevFlipCover) { $env:XIAOHU_FLIP_COVER = $prevFlipCover } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
+                if ($null -ne $prevPipeLruCap) { $env:XIAOHU_PIPELINE_LRU_CAP = $prevPipeLruCap } else { Remove-Item Env:XIAOHU_PIPELINE_LRU_CAP -ErrorAction SilentlyContinue }
             }
         }
         else { Set-Status "$($c.File) is not in this folder." }
@@ -5984,12 +6936,19 @@ $window.Add_PreviewKeyDown({
 # ---- Start ------------------------------------------------------------------------------------------------------
 
 function Initialize-Window {
+    $script:ModeChangedInSession = $false
+    $script:RenderScaleChangedInSession = $false
+    $script:FlipCoverChangedInSession = $false
+    $script:PipelineLruCapChangedInSession = $false
     $ini = Read-LauncherIni $script:SettingsDir
-    $script:ModeSaved = $ModeIds -contains $ini['mode']
+    $script:ModeSaved = Test-SavedModeChoice $ini
     Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } else { '3' })
     Select-RenderScale ([string]$ini[$RenderScaleIniKey])
     Select-FlipCover ([string]$ini[$FlipCoverIniKey])
+    Select-PipelineLruCap ([string]$ini[$PipeLruCapIniKey])
     Sync-PrebuildPrefCombo
+    Sync-CloseWhilePlayingChk
+    Update-LastRunBanner
     Update-SettingsUi
     Update-SavesUi
     Update-ModsUi
@@ -6013,12 +6972,13 @@ function Invoke-SelfTest {
     $realStampsBefore = Get-RealSettingsWatchStamps $repo
     & $check ($null -ne $window) 'window built from the XAML'
     $need = @('RootBorder', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSaves', 'NavMods', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
-        'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh', 'FlipCoverChk',
+        'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh', 'FlipCoverChk', 'PipeLruCapChk', 'PipeLruCapReason',
         'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
         'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'D3d12Actions', 'D3d12Get',
-        'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn',
+        'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
+        'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunReportBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
         'LinkLogs', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'NvHeapActions', 'NvHeapFixBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
@@ -6132,6 +7092,16 @@ function Invoke-SelfTest {
         Show-DriverAdvice $advSoft @{}
         & $check ($ui.DriverNoticeCard.Visibility -eq 'Collapsed') 'UI keeps notice above Play collapsed for Windows 11 soft readiness line'
 
+        # Window icon, Close-while-playing checkbox, and Last-run result banner UI states.
+        & $check ($null -ne $window.Icon) 'WPF window Icon is populated from assets\xiaohu.ico'
+        & $check ([bool]$ui.CloseOnPlayChk.IsChecked) 'Close the launcher while playing checkbox defaults to checked'
+        Show-LastRunSummary @{ HasRun = $true; Kind = 'ok'; ExitCode = 0; Title = 'Last run ended normally.'; Detail = 'Ended 12:00.' }
+        & $check ($ui.LastRunCard.Visibility -eq 'Visible' -and $ui.LastRunTitle.Text -ceq 'Last run ended normally.' -and $ui.LastRunReportBtn.Content -ceq 'Report of the last run') 'UI shows LastRunCard with Report of the last run button for normal exit'
+        Show-LastRunSummary @{ HasRun = $true; Kind = 'crash'; ExitCode = 3; Title = 'Last run crashed with code 3.'; Detail = 'Ended 12:05.' }
+        & $check ($ui.LastRunCard.Visibility -eq 'Visible' -and $ui.LastRunTitle.Text -ceq 'Last run crashed with code 3.') 'UI shows LastRunCard with crash exit code'
+        Show-LastRunSummary $null
+        & $check ($ui.LastRunCard.Visibility -eq 'Collapsed') 'UI collapses LastRunCard when no last run summary is present'
+
         # victory-settings.txt round trip on a TEMP folder.
         $script:SettingsDir = $tmp
         $sp = Get-SettingsPath
@@ -6222,6 +7192,24 @@ function Invoke-SelfTest {
         & $check ($script:FlipCover -eq 'off' -and (-not $ui.FlipCoverChk.IsChecked)) 'UI unticks FlipCoverChk'
         Select-FlipCover 'on'
         & $check ($script:FlipCover -eq 'on' -and $ui.FlipCoverChk.IsChecked) 'UI ticks FlipCoverChk'
+        # Pipeline LRU cap checkbox: default off, on/off when NVIDIA+SSD, greyed out with reason when non-NVIDIA or non-SSD.
+        & $check ((Get-SavedPipelineLruCap $tmp) -eq 'off') 'launcher.ini defaults pipeline_lru_cap to off when absent'
+        $null = Set-SavedPipelineLruCap $tmp 'on'
+        & $check ((Get-SavedPipelineLruCap $tmp) -eq 'on' -and (Read-LauncherIni $tmp)['mode'] -eq '7') 'launcher.ini saves pipeline_lru_cap=on while keeping mode=7'
+        $eligOk = Get-PipelineLruCapEligibility -GpuName 'NVIDIA GeForce RTX 4070' -CacheSsd @{ IsSsd = $true; Reason = 'SSD' }
+        Update-PipelineLruCapUi $eligOk
+        Select-PipelineLruCap 'off'
+        & $check ($ui.PipeLruCapChk.IsEnabled -and (-not $ui.PipeLruCapChk.IsChecked) -and $ui.PipeLruCapReason.Visibility -eq 'Collapsed') 'PipeLruCapChk enabled and unticked (off) on NVIDIA + SSD'
+        Select-PipelineLruCap 'on'
+        & $check ($ui.PipeLruCapChk.IsEnabled -and $ui.PipeLruCapChk.IsChecked -and $ui.PipeLruCapReason.Visibility -eq 'Collapsed') 'PipeLruCapChk ticks on for NVIDIA + SSD'
+        $eligHdd = Get-PipelineLruCapEligibility -GpuName 'NVIDIA GeForce RTX 3070' -CacheSsd @{ IsSsd = $false; Reason = 'hard disk (seek penalty)' }
+        Update-PipelineLruCapUi $eligHdd
+        & $check ((-not $ui.PipeLruCapChk.IsEnabled) -and (-not $ui.PipeLruCapChk.IsChecked) -and $ui.PipeLruCapReason.Visibility -eq 'Visible' -and $ui.PipeLruCapReason.Text -like '*SSD*') 'PipeLruCapChk greyed out with SSD reason when cache is on a hard disk'
+        $eligAmd = Get-PipelineLruCapEligibility -GpuName 'AMD Radeon RX 7900 XTX' -CacheSsd @{ IsSsd = $true; Reason = 'SSD' }
+        Update-PipelineLruCapUi $eligAmd
+        & $check ((-not $ui.PipeLruCapChk.IsEnabled) -and (-not $ui.PipeLruCapChk.IsChecked) -and $ui.PipeLruCapReason.Visibility -eq 'Visible' -and $ui.PipeLruCapReason.Text -like '*NVIDIA*') 'PipeLruCapChk greyed out with NVIDIA reason on non-NVIDIA card'
+        Update-PipelineLruCapUi $eligOk
+        Select-PipelineLruCap 'off'
         Write-LauncherIni $tmp @{ mode = '7' }
         $fake = Join-Path $tmp 'Fake Game [Repack]'; New-Item -ItemType Directory -Force $fake | Out-Null
         & $check (-not (Test-GameDir $fake)) 'an empty folder is not a game folder'
@@ -6251,7 +7239,7 @@ function Invoke-SelfTest {
         & $check ($v -and $v -ne 'reading...') ("{0,-24} {1}{2}" -f $r.Label, $v, $(if ($s) { "  ($s)" }))
     }
     & $check ($ui.VersionText.Text -and $ui.VersionText.Text -ne 'reading version...') "version: $($ui.VersionText.Text)"
-    & $check ($script:Recommended -eq '3' -and $ui.RecTitle.Text -ne 'Reading this PC...') "recommended: $($ui.RecTitle.Text) -- $($ui.RecWhy.Text)"
+    & $check ($script:Recommended -eq (Get-RecommendedMode $script:Readings.RamMB) -and $ui.RecTitle.Text -ne 'Reading this PC...') "recommended: $($ui.RecTitle.Text) -- $($ui.RecWhy.Text)"
     & $check ($ModeIds -contains $script:Mode -and $ui["Mode$($script:Mode)"].IsChecked) "mode card selected: $($script:Mode)"
     & $check ($null -ne $script:ShaderStatus -and $ui.ShaderTitle.Text -ne 'Checking shader cache...') "shader cache status: $($ui.ShaderPillText.Text) -- $($ui.ShaderTitle.Text)"
     foreach ($l in @($ui.CheckList.ItemsSource | Where-Object { $_ })) { Write-Host "     check: $l" }
@@ -6507,7 +7495,7 @@ function Invoke-Snapshot {
 
     # Initialize data exactly as a normal start would, without ever showing a window or writing any file.
     $ini = Read-LauncherIni $script:SettingsDir
-    $script:ModeSaved = $ModeIds -contains $ini['mode']
+    $script:ModeSaved = Test-SavedModeChoice $ini
     Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } else { '3' })
     Sync-PrebuildPrefCombo
     Update-SettingsUi
