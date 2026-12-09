@@ -192,6 +192,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     };
     let Some(copy) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
+    list.leave_mesh();
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);

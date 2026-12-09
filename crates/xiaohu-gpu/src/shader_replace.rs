@@ -154,6 +154,8 @@ struct File {
     od: Option<Box<File>>,
     /// Optional reduced-size `-O3` sidecar in `nvidia-small/<file>`.
     small: Option<Box<File>>,
+    /// Optional diagnostic sidecar with `rt_count` atomics enabled in `rt-counters/<file>`.
+    rt_counters: Option<Box<File>>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
 }
@@ -220,7 +222,14 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "rt-counters",
+        "heap-2097152/rt-counters",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -292,6 +301,50 @@ const NVIDIA_OD_SUBDIR: &str = "nvidia-od";
 
 /// Subfolder under `shader-replace/` holding the reduced-size `-O3` sidecar DXIL.
 const NVIDIA_SMALL_SUBDIR: &str = "nvidia-small";
+
+/// Subfolder under `shader-replace/` holding the diagnostic RT-counters sidecar DXIL.
+const RT_COUNTERS_SUBDIR: &str = "rt-counters";
+
+fn parse_rt_counters_switch(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| {
+            ["1", "on", "true", "yes"]
+                .iter()
+                .any(|on| s.eq_ignore_ascii_case(on))
+        })
+}
+
+/// Whether `XIAOHU_RT_COUNTERS=1` (alias `VICTORY_RT_COUNTERS=1`) asks for the
+/// diagnostic RT replacement variants with global `rt_count` atomics enabled.
+/// Read once at startup; default OFF.
+pub fn rt_counters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = ["XIAOHU_RT_COUNTERS", "VICTORY_RT_COUNTERS"]
+            .into_iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+        parse_rt_counters_switch(raw.as_deref())
+    })
+}
+
+/// Whether RT replacement diagnostic counters are actively loaded for this run
+/// (`XIAOHU_RT_COUNTERS=1` and at least one `rt-counters/` sidecar is available
+/// for the active descriptor-heap variant).
+pub fn rt_counters_active() -> bool {
+    if !rt_counters_enabled() {
+        return false;
+    }
+    files()
+        .values()
+        .any(|f| select_heap_variant(f).is_some_and(|v| v.rt_counters.is_some()))
+}
 
 /// Selected build for `191ecaed66eea3b1.compute`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,9 +639,14 @@ fn small_sidecar_path(base_path: &Path) -> PathBuf {
 }
 
 /// Resolves the active `File` variant for `(hash, stage)`, applying the
-/// `191ecaed66eea3b1.compute` policy and logging the decision once when
-/// `log_decision` is `true`.
+/// `XIAOHU_RT_COUNTERS` diagnostic variant and the `191ecaed66eea3b1.compute`
+/// policy, logging the decision once when `log_decision` is `true`.
 fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
+    if rt_counters_enabled()
+        && let Some(diag) = base.rt_counters.as_deref()
+    {
+        return Some(diag);
+    }
     if hash != NVIDIA_616_OOM_HASH || stage != NVIDIA_616_OOM_STAGE {
         return Some(base);
     }
@@ -987,14 +1045,42 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
         }
     }
+    // Attach optional diagnostic RT-counters sidecars from `rt-counters/<file>`.
+    let rt_counters_dir = dir.join(RT_COUNTERS_SUBDIR);
+    if rt_counters_dir.is_dir() {
+        for base in files.values_mut() {
+            let Some(fname) = base.path.file_name() else {
+                continue;
+            };
+            let counters_path = rt_counters_dir.join(fname);
+            if !counters_path.is_file() {
+                continue;
+            }
+            match load(&counters_path) {
+                Ok((_, mut counters_file)) => {
+                    counters_file.views.clone_from(&base.views);
+                    counters_file.interface.clone_from(&base.interface);
+                    counters_file.heap = base.heap;
+                    base.rt_counters = Some(Box::new(counters_file));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(
+                        file = %counters_path.display(),
+                        "rt-counters shader replacement refused: {why}"
+                    );
+                }
+            }
+        }
+    }
     // A wide variant inherits the portable file's interface and structure views.
     // Only installed replacements qualify, so removing one also removes its variant.
-    // If matching wide `-Od` or `-O3` small sidecars exist under `heap-2097152/`,
-    // attach them to `wide.od` / `wide.small`; if absent, `decide_nvidia_shadow_replace`
-    // safely falls back to generic translation when explicitly requested.
+    // If matching wide `-Od`, `-O3` small, or `rt-counters` sidecars exist under
+    // `heap-2097152/`, attach them to `wide.od` / `wide.small` / `wide.rt_counters`.
     let wide_dir = dir.join("heap-2097152");
     let wide_od_dir = wide_dir.join(NVIDIA_OD_SUBDIR);
     let wide_small_dir = wide_dir.join(NVIDIA_SMALL_SUBDIR);
+    let wide_rt_counters_dir = wide_dir.join(RT_COUNTERS_SUBDIR);
     for file in files.values_mut() {
         let fname = file.path.file_name().expect("loaded from the folder");
         let path = wide_dir.join(fname);
@@ -1044,6 +1130,26 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                             }
                         }
                     }
+                    if wide_rt_counters_dir.is_dir() {
+                        let wide_counters_path = wide_rt_counters_dir.join(fname);
+                        if wide_counters_path.is_file() {
+                            match load(&wide_counters_path) {
+                                Ok((_, mut counters_file)) => {
+                                    counters_file.views.clone_from(&file.views);
+                                    counters_file.interface.clone_from(&file.interface);
+                                    counters_file.heap = file.heap;
+                                    wide.rt_counters = Some(Box::new(counters_file));
+                                }
+                                Err(why) => {
+                                    refused += 1;
+                                    tracing::warn!(
+                                        file = %wide_counters_path.display(),
+                                        "wide rt-counters shader replacement refused: {why}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     file.wide = Some(Box::new(wide));
                 }
                 Err(why) => {
@@ -1054,6 +1160,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
+    let with_rt_counters = files.values().filter(|f| f.rt_counters.is_some()).count();
+    let rt_counters_on = rt_counters_enabled();
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
@@ -1061,11 +1169,19 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         with_od = files.values().filter(|f| f.od.is_some()).count(),
         with_small = files.values().filter(|f| f.small.is_some()).count(),
+        with_rt_counters,
+        rt_counters = rt_counters_on,
         with_wide = files.values().filter(|f| f.wide.is_some()).count(),
         hw_rt = xiaohu_shader::emit::hw_rt(),
         refused,
         "shader replacements: folder read"
     );
+    if rt_counters_on && with_rt_counters == 0 {
+        tracing::warn!(
+            folder = %dir.display(),
+            "XIAOHU_RT_COUNTERS=1 requested, but no rt-counters sidecars were found; RT replacement counters stay off"
+        );
+    }
     if let Some(why) = nothing_usable(files.len(), &names) {
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
@@ -1293,6 +1409,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         od: None,
         small: None,
+        rt_counters: None,
         wide: None,
     };
     Ok(((hash, stage), file))
@@ -2071,6 +2188,7 @@ mod tests {
             interface: iface,
             od: None,
             small: None,
+            rt_counters: None,
             wide: None,
         };
         let digest_with = |iface: Option<Interface>, hw_rt: bool| {
@@ -2287,6 +2405,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            rt_counters: None,
             wide: None,
         };
         let small = File {
@@ -2299,6 +2418,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            rt_counters: None,
             wide: None,
         };
         let o3 = File {
@@ -2311,6 +2431,7 @@ mod tests {
             interface: None,
             od: Some(Box::new(od)),
             small: Some(Box::new(small)),
+            rt_counters: None,
             wide: None,
         };
         let mut m = HashMap::new();
@@ -2340,6 +2461,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            rt_counters: None,
             wide: None,
         };
         let wide_small = File {
@@ -2352,6 +2474,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            rt_counters: None,
             wide: None,
         };
         let wide = File {
@@ -2364,6 +2487,7 @@ mod tests {
             interface: None,
             od: Some(Box::new(wide_od)),
             small: Some(Box::new(wide_small)),
+            rt_counters: None,
             wide: None,
         };
         assert_eq!(
@@ -2384,6 +2508,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            rt_counters: None,
             wide: Some(Box::new(wide)),
         };
         let mut m = HashMap::new();
@@ -2480,5 +2605,65 @@ mod env_tests {
         assert_eq!(sanitize_lut_input(-0.01_f32).to_bits(), (-126.0_f32).to_bits());
         assert!(sanitize_lut_input(f32::NAN).is_finite());
         assert!(sanitize_lut_input(f32::INFINITY).is_finite());
+    }
+
+    #[test]
+    fn rt_counters_switch_parsing_and_sidecar_check() {
+        for off in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!super::parse_rt_counters_switch(off), "{off:?} must disable RT counters");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("yes")] {
+            assert!(super::parse_rt_counters_switch(on), "{on:?} must enable RT counters");
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for name in [
+            "08e50a381bf0a55d.compute.hlsl",
+            "0fa0a1fcb90a8d21.compute.hlsl",
+            "381ef16494cc782d.compute.hlsl",
+            "41d9434155880e8a.compute.hlsl",
+            "6d7fe7745ab9c6d8.compute.hlsl",
+            "8e5d070d8d4793ea.compute.hlsl",
+        ] {
+            let src = std::fs::read_to_string(dir.join(name)).expect(name);
+            assert!(
+                src.contains("#if defined(XIAOHU_RT_COUNTERS) && XIAOHU_RT_COUNTERS"),
+                "{name} must guard diagnostic rt_count behind XIAOHU_RT_COUNTERS"
+            );
+        }
+    }
+
+    #[test]
+    fn all_replacement_ray_queries_skip_procedural_primitives() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read shaders/replace").flatten() {
+            let path = entry.path();
+            if !matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("hlsl" | "hlsli")
+            ) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read replacement source");
+            for (idx, line) in src.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if let Some(pos) = trimmed.find("RayQuery<") {
+                    let tail = &trimmed[pos..];
+                    let end = tail.find('>').expect("single-line RayQuery<...>");
+                    let flags = &tail[..=end];
+                    assert!(
+                        flags.contains("RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES"),
+                        "{}:{} missing RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: {flags}",
+                        path.display(),
+                        idx + 1
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 380, "expected >= 380 RayQuery declarations, saw {checked}");
     }
 }

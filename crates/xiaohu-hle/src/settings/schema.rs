@@ -160,6 +160,7 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             "off" => push_unique_str(&mut aliases, "0"),
             "dlss" => push_unique_str(&mut aliases, "1"),
             "fsr" => push_unique_str(&mut aliases, "2"),
+            "xess" => push_unique_str(&mut aliases, "3"),
             _ => {}
         },
         "upscaler_mode" => match choice_text {
@@ -303,7 +304,8 @@ fn build_opt_spec(
 
     let (default_detail_key, default_detail_fallback) = match def.target.layer_default() {
         Some(ours) => match def.target {
-            Target::Upscaler | Target::FrameGenerator => (None, Some("DLSS / FSR".to_owned())),
+            Target::Upscaler => (None, Some("DLSS / XeSS / FSR".to_owned())),
+            Target::FrameGenerator => (None, Some("DLSS / FSR".to_owned())),
             _ => (choice_label_key(ours), Some(title_case_choice(ours))),
         },
         None => (Some("menu.value.title"), Some("Title".to_owned())),

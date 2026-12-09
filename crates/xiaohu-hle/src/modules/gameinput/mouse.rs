@@ -26,7 +26,11 @@
 //!   F1/F10 settings menu open, world map open (`crate::mapmouse`), or `F6` toggle
 //! - Live mouse buttons (`GetAsyncKeyState` ORed with WndProc latches, including
 //!   `WM_*BUTTONDBLCLK` so rapid clicks never drop)
+//! - WndProc key-down latches (`WM_KEYDOWN` / `WM_SYSKEYDOWN`, non-repeat) drained
+//!   once per poll and ORed with `host::keys()`, so taps shorter than a poll still
+//!   register once even if already released
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -454,6 +458,22 @@ static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// WndProc key-down latch (256 bits, one per Windows virtual key `0..=255`).
+///
+/// Set on non-repeat `WM_KEYDOWN` / `WM_SYSKEYDOWN` so a key tap shorter than
+/// an input poll counts as held for exactly one poll even if already released.
+/// Drained atomically on each M&K poll (`poll_keys_with_latch`) and cleared on
+/// focus loss, F1/F10 settings menu open, and capture release.
+static KEY_LATCH: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Bitmask of keys seen held on the previous `poll_keys_with_latch` call, used
+/// to detect live `host::keys()` rising edges without locking.
+static PREV_POLLED_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Per-VK Win32 tick (`SEEN_TICK_VALID | GetTickCount()`) recorded when a live
+/// poll observed that key transition from up to down, so a delayed queued
+/// `WM_KEYDOWN` from the same press cannot re-latch a second press.
+static KEY_SEEN_DOWN_TICK: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+const SEEN_TICK_VALID: u64 = 1 << 32;
+const SEEN_TICK_WINDOW_MS: i32 = 5_000;
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -3288,12 +3308,256 @@ pub(super) fn mouse_button_held(vk: u8) -> bool {
     }
 }
 
-/// Drops all pending mouse look deltas, aiming flag, and velocity filter state
-/// across both Standard and FoxHound backends.
+/// Snapshot of latched keyboard virtual keys (`0..=255`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KeyLatch([u64; 4]);
+
+impl KeyLatch {
+    fn is_empty(self) -> bool {
+        self.0 == [0; 4]
+    }
+}
+
+fn encode_seen_tick(tick: u32) -> u64 {
+    SEEN_TICK_VALID | u64::from(tick)
+}
+
+fn is_keydown_already_seen(seen_entry: u64, msg_time: u32) -> bool {
+    if seen_entry & SEEN_TICK_VALID == 0 {
+        return false;
+    }
+    let seen_tick = seen_entry as u32;
+    let delta = seen_tick.wrapping_sub(msg_time) as i32;
+    (0..=SEEN_TICK_WINDOW_MS).contains(&delta)
+}
+
+#[cfg(windows)]
+fn os_tick_count() -> Option<u32> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        // SAFETY: plain Win32 millisecond tick counter query.
+        Some(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() })
+    }
+}
+
+#[cfg(not(windows))]
+fn os_tick_count() -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+fn os_message_time() -> Option<u32> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        // SAFETY: plain Win32 query for the current message's millisecond timestamp.
+        Some(unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetMessageTime() } as u32)
+    }
+}
+
+#[cfg(windows)]
+fn map_vsc_to_vk_ex(scancode: u32) -> Option<u8> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+    // SAFETY: plain keyboard-layout lookup.
+    let vk = unsafe { MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX) };
+    u8::try_from(vk).ok().filter(|&v| v != 0)
+}
+
+/// Resolves a `WM_KEYDOWN` / `WM_SYSKEYDOWN` `(wparam, lparam)` into the
+/// specific Windows virtual key code used by `host::keys()` (`VK_LSHIFT`/
+/// `VK_RSHIFT`, `VK_LCONTROL`/`VK_RCONTROL`, `VK_LMENU`/`VK_RMENU`), falling
+/// back to the generic modifier VK when no scan code is present, and
+/// recovering the physical VK when an active IME reports `VK_PROCESSKEY`.
+#[cfg(windows)]
+fn resolve_keydown_vk(wparam: usize, lparam: isize) -> Option<u8> {
+    let raw = u8::try_from(wparam).ok()?;
+    let scancode = ((lparam >> 16) & 0xFF) as u32;
+    let extended = (lparam & (1 << 24)) != 0;
+    let vk = match raw {
+        0x10 => {
+            if scancode != 0 {
+                map_vsc_to_vk_ex(scancode).unwrap_or(match scancode {
+                    0x2A => 0xA0,
+                    0x36 => 0xA1,
+                    _ => 0x10,
+                })
+            } else {
+                0x10
+            }
+        }
+        0x11 => {
+            if scancode != 0 || extended {
+                if extended { 0xA3 } else { 0xA2 }
+            } else {
+                0x11
+            }
+        }
+        0x12 => {
+            if scancode != 0 || extended {
+                if extended { 0xA5 } else { 0xA4 }
+            } else {
+                0x12
+            }
+        }
+        0xE5 => {
+            if scancode != 0 {
+                map_vsc_to_vk_ex(if extended { scancode | 0xE000 } else { scancode })
+                    .or_else(|| map_vsc_to_vk_ex(scancode))
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        other => other,
+    };
+    if (0x08..=0xFE).contains(&vk) && vk != 0xE5 {
+        Some(vk)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn already_seen_by_poll(vk: u8) -> bool {
+    let Some(msg_time) = os_message_time() else {
+        return false;
+    };
+    let seen = |code: u8| {
+        is_keydown_already_seen(
+            KEY_SEEN_DOWN_TICK[usize::from(code)].load(Ordering::Relaxed),
+            msg_time,
+        )
+    };
+    match vk {
+        0x10 => seen(0x10) || seen(0xA0) || seen(0xA1),
+        0x11 => seen(0x11) || seen(0xA2) || seen(0xA3),
+        0x12 => seen(0x12) || seen(0xA4) || seen(0xA5),
+        _ => seen(vk),
+    }
+}
+
+fn latch_key_down(vk: u8) {
+    if !(0x08..=0xFE).contains(&vk) {
+        return;
+    }
+    let idx = usize::from(vk >> 6);
+    let bit = 1u64 << (vk & 63);
+    KEY_LATCH[idx].fetch_or(bit, Ordering::Relaxed);
+}
+
+fn take_latched_keys() -> KeyLatch {
+    KeyLatch(std::array::from_fn(|i| KEY_LATCH[i].swap(0, Ordering::AcqRel)))
+}
+
+/// Clears all latched key-downs and live rising-edge tracking (on focus loss,
+/// F1/F10 menu open, input mute, or capture release).
+pub(super) fn clear_key_latch() {
+    for word in &KEY_LATCH {
+        word.store(0, Ordering::Relaxed);
+    }
+    for word in &PREV_POLLED_KEYS {
+        word.store(0, Ordering::Relaxed);
+    }
+    for entry in &KEY_SEEN_DOWN_TICK {
+        entry.store(0, Ordering::Relaxed);
+    }
+}
+
+fn note_polled_keys(keys: &[KeyState]) {
+    let mut curr = [0u64; 4];
+    for k in keys {
+        let vk = k.virtual_key;
+        if (0x08..=0xFE).contains(&vk) {
+            curr[usize::from(vk >> 6)] |= 1u64 << (vk & 63);
+        }
+    }
+    let mut tick: Option<u64> = None;
+    for (i, &bits) in curr.iter().enumerate() {
+        let prev = PREV_POLLED_KEYS[i].swap(bits, Ordering::Relaxed);
+        let mut rising = bits & !prev;
+        while rising != 0 {
+            let bit = rising.trailing_zeros() as usize;
+            rising &= !(1u64 << bit);
+            if tick.is_none() {
+                tick = os_tick_count().map(encode_seen_tick);
+            }
+            if let Some(encoded) = tick {
+                KEY_SEEN_DOWN_TICK[i * 64 + bit].store(encoded, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn merge_latched_keys<'a>(keys: &'a [KeyState], latched: KeyLatch) -> Cow<'a, [KeyState]> {
+    if latched.is_empty() {
+        return Cow::Borrowed(keys);
+    }
+    let mut merged = keys.to_vec();
+    for (word_idx, &word) in latched.0.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= !(1u64 << bit);
+            let vk = (word_idx * 64 + bit) as u8;
+            if !merged.iter().any(|k| k.virtual_key == vk) {
+                merged.push(KeyState {
+                    virtual_key: vk,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    Cow::Owned(merged)
+}
+
+/// Drains WndProc key-down latches once for this poll and ORs them into the
+/// live `host::keys()` slice (shared by Standard and FoxHound M&K backends).
+pub(super) fn poll_keys_with_latch(keys: &[KeyState]) -> Cow<'_, [KeyState]> {
+    note_polled_keys(keys);
+    let latched = take_latched_keys();
+    merge_latched_keys(keys, latched)
+}
+
+#[cfg(windows)]
+fn maybe_latch_keydown(wparam: usize, lparam: isize, target: usize) {
+    // F1 / F10 open the settings menu (never latch; clear any pending taps).
+    if wparam == 0x70 || wparam == 0x79 {
+        clear_key_latch();
+        return;
+    }
+    // F9 toggles the performance overlay and is stripped by `perf_key`.
+    if wparam == 0x78 {
+        return;
+    }
+    let is_repeat = (lparam & (1 << 30)) != 0;
+    if is_repeat
+        || REBIND_CAPTURING.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING
+        || !owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+    {
+        return;
+    }
+    if let Some(vk) = resolve_keydown_vk(wparam, lparam)
+        && !already_seen_by_poll(vk)
+    {
+        latch_key_down(vk);
+    }
+}
+
+/// Drops all pending mouse look deltas, aiming flag, key-down latches, and
+/// velocity filter state across both Standard and FoxHound backends.
 pub(super) fn clear_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    clear_key_latch();
     ARMED_AIMING.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
@@ -3972,6 +4236,7 @@ fn release_capture_locked() {
     let hidden_here = thread_hidden_by_hwnd();
     let prev_hwnd = CAPTURE_HWND.swap(0, Ordering::AcqRel);
     let prev = CAPTURED.swap(false, Ordering::AcqRel);
+    clear_key_latch();
     if prev {
         os_unclip();
         if hidden_here != 0 {
@@ -4232,6 +4497,7 @@ fn handle_mnk_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
+                clear_key_latch();
                 let _ = set_capture(hwnd, false);
             }
             return WindowAction::PassThrough;
@@ -4241,6 +4507,7 @@ fn handle_mnk_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
+                clear_key_latch();
                 let _ = set_capture(hwnd, false);
             }
             return WindowAction::PassThrough;
@@ -4263,6 +4530,7 @@ fn handle_mnk_window_message(
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
+                    clear_key_latch();
                     let _ = set_capture(hwnd, false);
                 }
             }
@@ -4323,6 +4591,7 @@ fn handle_mnk_window_message(
     // and track the open/close handoff so capture restores cleanly on close.
     let menu_open = crate::settings::is_open();
     if menu_open {
+        clear_key_latch();
         if owns_capture(target) {
             let _ = set_capture(hwnd, false);
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
@@ -4352,6 +4621,9 @@ fn handle_mnk_window_message(
             return WindowAction::PassThrough;
         }
         if route.let_go {
+            if matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) {
+                maybe_latch_keydown(wparam, lparam, target);
+            }
             return WindowAction::PassThrough;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
@@ -4464,10 +4736,12 @@ fn handle_mnk_window_message(
         wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x70 /* VK_F1 */ || wparam == 0x79 /* VK_F10 */ {
+                clear_key_latch();
                 if owns_capture(target) && !menu_open {
                     let _ = set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
                 }
+                return WindowAction::DefProc;
             } else if message == wm::WM_KEYDOWN
                 && !is_repeat
                 && !menu_open
@@ -4517,6 +4791,9 @@ fn handle_mnk_window_message(
                         return WindowAction::Handled(0);
                     }
                 }
+            }
+            if !menu_open {
+                maybe_latch_keydown(wparam, lparam, target);
             }
             WindowAction::DefProc
         }
@@ -5205,6 +5482,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         clear_motion();
         return PadState::default();
     }
+    let keys = poll_keys_with_latch(keys);
+    let keys = keys.as_ref();
     let cfg = load_config();
     let mb = live_mouse_buttons();
     let on_any = |vks: &[u8]| -> f32 {
@@ -5460,6 +5739,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_x: rx,
         right_y: ry,
     }
+}
+
+#[cfg(test)]
+pub(super) static KEY_LATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(super) fn latch_key_down_for_test(vk: u8) {
+    latch_key_down(vk);
 }
 
 #[cfg(test)]
@@ -6478,6 +6765,7 @@ mod tests {
         menu_open: bool,
         menu_capture: u8,
         mouse_buttons: u32,
+        key_latch: [u64; 4],
         right_stick_mouse_active: bool,
         raw_dx: i32,
         raw_dy: i32,
@@ -6506,6 +6794,7 @@ mod tests {
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
+                key_latch: std::array::from_fn(|i| KEY_LATCH[i].load(Ordering::Relaxed)),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_dx: RAW_DX.load(Ordering::Relaxed),
                 raw_dy: RAW_DY.load(Ordering::Relaxed),
@@ -6522,6 +6811,7 @@ mod tests {
             CAPTURE_HWND.store(0, Ordering::Relaxed);
             set_thread_hidden_by_hwnd_for_test(0);
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            clear_key_latch();
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
@@ -6547,6 +6837,10 @@ mod tests {
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
+            clear_key_latch();
+            for (word, saved) in KEY_LATCH.iter().zip(self.key_latch) {
+                word.store(saved, Ordering::Relaxed);
+            }
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_DX.store(self.raw_dx, Ordering::Relaxed);
             RAW_DY.store(self.raw_dy, Ordering::Relaxed);
@@ -7799,6 +8093,274 @@ mod tests {
         assert_eq!(picture_center_in_client(1000, 1000, [0.1, 0.2, 0.4, 0.6]), (300, 500));
         // Zero/invalid client size never panics.
         assert_eq!(picture_center_in_client(0, 0, [0.0, 0.0, 1.0, 1.0]), (0, 0));
+    }
+
+    #[cfg(windows)]
+    fn suggested_bindings_for_test() -> Bindings {
+        let mut entries: HashMap<String, String> = Profile::Suggested
+            .preset()
+            .iter()
+            .chain(Profile::Suggested.behavior().iter())
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        entries.insert("profile".to_owned(), "suggested".to_owned());
+        build_bindings(&entries, false, 1.0, None).0
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_latch_short_tap_registers_once_without_double_press() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _kguard = KEY_LATCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        let hwnd = 0x4100usize as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+
+        let cfg = suggested_bindings_for_test();
+        let lshift_lparam: isize = (0x2A << 16) | 1;
+        let rshift_lparam: isize = (0x36 << 16) | 1;
+
+        // Short Left Shift tap: WM_KEYDOWN + WM_KEYUP both happen before the poll.
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYUP, 0x10, lshift_lparam));
+
+        // Poll 1 sees A even though host::keys() is already empty.
+        let p1 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p1, 0, false, false, false), A);
+        assert!(key_held(&p1, 0x10));
+        assert!(key_held(&p1, 0xA0));
+        assert!(!key_held(&p1, 0xA1));
+
+        // Poll 2 sees neutral: exactly one A press, no double press.
+        let p2 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p2, 0, false, false, false), 0);
+
+        // Short Right Shift tap via WM_SYSKEYDOWN (e.g. Shift+Alt) latches 0xA1 -> A once.
+        assert!(!handle_presenter_message(hwnd, wm::WM_SYSKEYDOWN, 0x10, rshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_SYSKEYUP, 0x10, rshift_lparam));
+        let p3 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p3, 0, false, false, false), A);
+        assert!(key_held(&p3, 0xA1));
+        assert!(!key_held(&p3, 0xA0));
+        let p4 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p4, 0, false, false, false), 0);
+
+        // End-to-end with gameinput::taps::Taps at 20 fps (50 ms title frame):
+        // tap shorter than a 4 ms poll still reaches one GetCurrentReading and never two.
+        let mut taps = super::super::taps::Taps::default();
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYUP, 0x10, lshift_lparam));
+        let k_poll1 = poll_keys_with_latch(&[]);
+        let pad1 = PadState {
+            buttons: eval_buttons(&cfg, &k_poll1, 0, false, false, false),
+            ..Default::default()
+        };
+        let t1 = taps.poll(pad1, true, 4_000);
+        assert_eq!(t1.buttons, A);
+        let k_poll2 = poll_keys_with_latch(&[]);
+        let pad2 = PadState {
+            buttons: eval_buttons(&cfg, &k_poll2, 0, false, false, false),
+            ..Default::default()
+        };
+        assert_eq!(pad2.buttons, 0);
+        // Title reads at 50 ms (20 fps): sees A once, marks read, next frame sees 0.
+        let frame1 = taps.poll(pad2, true, 50_000);
+        assert_eq!(frame1.buttons, A);
+        taps.read(frame1);
+        let frame2 = taps.poll(PadState::default(), true, 100_000);
+        assert_eq!(frame2.buttons, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_latch_held_key_and_auto_repeat_behave_unchanged() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _kguard = KEY_LATCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        let hwnd = 0x4101usize as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+
+        let cfg = suggested_bindings_for_test();
+        let lshift_down: isize = (0x2A << 16) | 1;
+        let lshift_repeat: isize = (1 << 30) | (0x2A << 16) | 1;
+
+        let held_lshift = [ks(0xA0)];
+
+        // Initial keydown while Shift stays held across polls.
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_down));
+        let p1 = poll_keys_with_latch(&held_lshift);
+        assert_eq!(eval_buttons(&cfg, &p1, 0, false, false, false), A);
+
+        // OS auto-repeat arrives while held: must not re-arm the latch.
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_repeat));
+        let p2 = poll_keys_with_latch(&held_lshift);
+        assert_eq!(eval_buttons(&cfg, &p2, 0, false, false, false), A);
+
+        // Release Shift right after an auto-repeat: next poll is immediately neutral.
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_repeat));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYUP, 0x10, lshift_down));
+        let p3 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p3, 0, false, false, false), 0);
+
+        // Normal tap still held during Poll 1, released before Poll 2: no double press.
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_down));
+        let p4 = poll_keys_with_latch(&held_lshift);
+        assert_eq!(eval_buttons(&cfg, &p4, 0, false, false, false), A);
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYUP, 0x10, lshift_down));
+        let p5 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p5, 0, false, false, false), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_latch_release_before_poll_then_press_again_across_polls() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _kguard = KEY_LATCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        let hwnd = 0x4102usize as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+
+        let cfg = suggested_bindings_for_test();
+        let lshift_lparam: isize = (0x2A << 16) | 1;
+
+        // First quick tap (down + up before Poll 1).
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYUP, 0x10, lshift_lparam));
+        let p1 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p1, 0, false, false, false), A);
+
+        // Second quick tap (down + up before Poll 2) registers again.
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYUP, 0x10, lshift_lparam));
+        let p2 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p2, 0, false, false, false), A);
+
+        // No tap before Poll 3 -> neutral.
+        let p3 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p3, 0, false, false, false), 0);
+
+        // Two distinct bound keys tapped before one poll (Shift -> A, Space -> X) both latch.
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x20, 0));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYUP, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYUP, 0x20, 0));
+        let p4 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p4, 0, false, false, false), A | X);
+        let p5 = poll_keys_with_latch(&[]);
+        assert_eq!(eval_buttons(&cfg, &p5, 0, false, false, false), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_latch_cleared_on_focus_loss_menu_open_and_capture_release() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _kguard = KEY_LATCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        let hwnd = 0x4103usize as windows_sys::Win32::Foundation::HWND;
+        let other = 0x4104usize as windows_sys::Win32::Foundation::HWND;
+        let cfg = suggested_bindings_for_test();
+        let lshift_lparam: isize = (0x2A << 16) | 1;
+
+        // 1. WM_KILLFOCUS clears latched keys.
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert_eq!(eval_buttons(&cfg, &poll_keys_with_latch(&[]), 0, false, false, false), 0);
+
+        // 2. WM_ACTIVATE deactivate clears latched keys.
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_ACTIVATE, 0, 0));
+        assert_eq!(eval_buttons(&cfg, &poll_keys_with_latch(&[]), 0, false, false, false), 0);
+
+        // 3. F1 / F10 menu open clears latched keys and suppresses latching while menu is open.
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x70, 0));
+        assert_eq!(eval_buttons(&cfg, &poll_keys_with_latch(&[]), 0, false, false, false), 0);
+
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert_eq!(eval_buttons(&cfg, &poll_keys_with_latch(&[]), 0, false, false, false), 0);
+        crate::settings::set_menu_open_for_test(false);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+
+        // 4. Explicit capture release clears latched keys.
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!set_capture(hwnd, false));
+        assert_eq!(eval_buttons(&cfg, &poll_keys_with_latch(&[]), 0, false, false, false), 0);
+
+        // 5. Stray WM_KEYDOWN on non-owning window does not latch while hwnd owns capture.
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_presenter_message(other, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert_eq!(eval_buttons(&cfg, &poll_keys_with_latch(&[]), 0, false, false, false), 0);
+
+        // 6. Focus loss clears latched keys even when mouse capture was off (e.g. F6 / map).
+        assert!(!set_capture(hwnd, false));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
+        assert!(!handle_presenter_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert_eq!(eval_buttons(&cfg, &poll_keys_with_latch(&[]), 0, false, false, false), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_keydown_vk_and_seen_tick_dedup() {
+        // Modifier side resolution + generic fallback + IME VK_PROCESSKEY recovery.
+        assert_eq!(resolve_keydown_vk(0x10, (0x2A << 16) | 1), Some(0xA0));
+        assert_eq!(resolve_keydown_vk(0x10, (0x36 << 16) | 1), Some(0xA1));
+        assert_eq!(resolve_keydown_vk(0x10, 0), Some(0x10));
+        assert_eq!(resolve_keydown_vk(0x11, (0x1D << 16) | 1), Some(0xA2));
+        assert_eq!(resolve_keydown_vk(0x11, (1 << 24) | (0x1D << 16) | 1), Some(0xA3));
+        assert_eq!(resolve_keydown_vk(0x12, (0x38 << 16) | 1), Some(0xA4));
+        assert_eq!(resolve_keydown_vk(0x12, (1 << 24) | (0x38 << 16) | 1), Some(0xA5));
+        assert_eq!(resolve_keydown_vk(0xE5, (0x2A << 16) | 1), Some(0xA0));
+        assert_eq!(resolve_keydown_vk(0xE5, 0), None);
+        assert_eq!(resolve_keydown_vk(0x01, 0), None);
+        assert_eq!(resolve_keydown_vk(0x0D, 0), Some(0x0D));
+
+        // Delayed WM_KEYDOWN deduplication against polled rising-edge GetTickCount().
+        assert!(!is_keydown_already_seen(0, 1000));
+        assert!(is_keydown_already_seen(encode_seen_tick(1000), 1000));
+        assert!(is_keydown_already_seen(encode_seen_tick(1016), 1000));
+        assert!(!is_keydown_already_seen(encode_seen_tick(1000), 1016));
+        // 32-bit wraparound across u32::MAX.
+        assert!(is_keydown_already_seen(encode_seen_tick(5), u32::MAX - 10));
+        assert!(!is_keydown_already_seen(encode_seen_tick(u32::MAX - 10), 5));
+        // Expired entries outside the 5 s window do not suppress new presses.
+        assert!(!is_keydown_already_seen(encode_seen_tick(10_000), 1_000));
     }
 
 }

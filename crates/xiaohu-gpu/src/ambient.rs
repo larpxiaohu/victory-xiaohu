@@ -1724,6 +1724,7 @@ fn make_with(
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             };
+            let _igc = crate::intelgen::igc_lock();
             device.CreateComputePipelineState(&desc)
         }
     };
@@ -1930,6 +1931,7 @@ fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
             ..Default::default()
         };
+        let _igc = crate::intelgen::igc_lock();
         Ok(NeutralPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
     }
 }

@@ -402,6 +402,14 @@ function Test-AmdCard([string]$Name) {
     return [bool]($Name -and ($Name -match 'Radeon|^AMD\s|\bAMD\b'))
 }
 
+# An Intel GPU (Arc discrete/integrated, Iris, UHD), by adapter name.
+function Test-IntelCard([string]$Name) {
+    if (-not $Name) { return $false }
+    if (Test-AmdCard $Name) { return $false }
+    if ($Name -match 'NVIDIA|GeForce|Quadro|TITAN|Tesla') { return $false }
+    return [bool]($Name -match '\bIntel\b|\bArc(?:\(TM\))?\s+(?:Pro\b|Mobile\b|Graphics\b|[AB]\d{2,3}M?\b|1[34]0[VT]\b)')
+}
+
 # An NVIDIA card, by adapter name or vendor string.
 function Test-NvidiaCard([string]$Name) {
     if (-not $Name) { return $false }
@@ -1374,6 +1382,13 @@ function ConvertFrom-PreloadProgressLine([string]$Line) {
             EtaSec = if ($Matches[9]) { [int]$Matches[9] } else { -1 }
         }
     }
+    if ($t -match '^\[preload\]\s+milestone=([A-Za-z0-9_-]+)\s+done=(\d+)\s*/\s*(\d+)\s+\|\s+cached:\s*(\d+)\s+\|\s+compiled:\s*(\d+)\s+\|\s+failed:\s*(\d+)\s+\|\s+(\d+)s') {
+        return @{
+            Kind = 'milestone'; Name = $Matches[1]; Done = [int]$Matches[2]; Total = [int]$Matches[3]
+            Cached = [int]$Matches[4]; Compiled = [int]$Matches[5]; Failed = [int]$Matches[6]
+            ElapsedSec = [int]$Matches[7]
+        }
+    }
     if ($t -match '^\[preload\]\s+resuming:\s*(\d+)\s*/\s*(\d+)\s+already cached') {
         return @{ Kind = 'resuming'; Cached = [int]$Matches[1]; Total = [int]$Matches[2] }
     }
@@ -1399,18 +1414,36 @@ function ConvertFrom-PreloadProgressLine([string]$Line) {
     return $null
 }
 
+# Opt-in switch (XIAOHU_LAUNCHER_EARLY_START / VICTORY_LAUNCHER_EARLY_START, default OFF):
+# when enabled, once `preload --all` emits `milestone=tier1_ready` (menu + opening world + common
+# shaders flushed on disk), the launcher automatically stops `preload` cleanly and starts the game
+# immediately instead of waiting for the player to click "Play now (common ready)".
+function Test-LauncherEarlyStart([string]$Raw = '') {
+    $v = if ($Raw) { $Raw.Trim().ToLowerInvariant() } else { '' }
+    return ($v -in @('1', 'true', 'on', 'yes'))
+}
+
 # One bar for the whole shader build. Step 1 (translating shaders) fills the first part, step 2 (building
 # pipelines) the rest; with no step 1 (every shader already translated) step 2 has the whole bar. The percent
 # in the text is the bar's own value, so the two always agree, and the bar never moves back.
 #   $Parsed: a 'translate' or 'compile' line from ConvertFrom-PreloadProgressLine
 #   $TranslateSeen: a 'translate' line came earlier in this build
 #   $Shown: the bar's value now (0..100)
-function Get-PrebuildBarState([hashtable]$Parsed, [bool]$TranslateSeen, [double]$Shown) {
+#   $Tier1Ready: true once `milestone=tier1_ready` has fired in a two-stage `--all` build
+function Get-PrebuildBarState([hashtable]$Parsed, [bool]$TranslateSeen, [double]$Shown, [bool]$Tier1Ready = $false) {
     $share = 40.0   # step 1's part of the bar: a full rebuild here took 2.5 min translating and 3.5 min building
     $p = [Math]::Min(100.0, [Math]::Max(0.0, [double]$Parsed.Percent))
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $done = ([int]$Parsed.Done).ToString('N0', $inv); $total = ([int]$Parsed.Total).ToString('N0', $inv)
     if ($Parsed.Kind -eq 'translate') {
+        if ($Tier1Ready) {
+            $v = $Shown
+            return @{
+                Value = $v
+                Count = ('{0}% (step 2 of 2)' -f $v.ToString('N1', $inv))
+                Detail = "Menu and common shaders ready; translating remaining world shaders, $done / $total ($([int]$Parsed.ElapsedSec)s elapsed)."
+            }
+        }
         $v = [Math]::Max($Shown, $p * $share / 100.0)
         return @{
             Value = $v

@@ -344,6 +344,8 @@
     "status.fg_next_present": "{0}: wird beim nächsten Present aktiv.",
     "status.fsr_answers": "FSR aktiv.",
     "status.fsr_version_answers": "FSR {0} aktiv.",
+    "status.xess_answers": "XeSS aktiv.",
+    "status.xess_version_answers": "XeSS {0} aktiv.",
     "status.not_readied": "nicht bereit",
     "status.not_there": "Nicht verfügbar: {0}.",
     "status.reflex_next_frame": "Wird beim nächsten Frame an den Treiber übergeben.",

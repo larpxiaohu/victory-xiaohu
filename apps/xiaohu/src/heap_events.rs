@@ -207,6 +207,7 @@ extern "system" fn flipping() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
     // The tick's frame is built: its number goes to the render thread.
     xiaohu_hle::reflex::frame_built();
+    xiaohu_hle::xell::frame_built();
     if !heapfeed::on() {
         return original();
     }

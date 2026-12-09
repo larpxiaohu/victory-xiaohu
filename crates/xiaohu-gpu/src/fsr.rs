@@ -428,6 +428,9 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
             message: Some(message as Message),
         };
         let mut context: ffx::Context = std::ptr::null_mut();
+        // Serialize FidelityFX compute PSO creation with `igc_lock()` on Intel Arc
+        // so it cannot race with background pipeline workers inside `igc-default64.dll`.
+        let _igc = crate::intelgen::igc_lock();
         // SAFETY: the runtime's call with a chain of our descriptions, alive
         // for the call.
         let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
@@ -579,6 +582,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
+            list.leave_mesh();
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();

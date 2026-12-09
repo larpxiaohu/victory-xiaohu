@@ -1097,39 +1097,48 @@ fn write_restart_marker() {
     }
 }
 
-fn spawn_launcher_restart(play: String, args: String, preload: bool) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+/// Environment variables cleared before spawning the F1 "Save & Restart"
+/// relaunch shell so saved `victory-settings.txt` changes take effect cleanly.
+/// `XIAOHU_LAUNCHED_BY` is intentionally NOT cleared here so the relaunched
+/// launcher/runtime keeps its launcher token.
+const RESTART_CLEAR_ENV: &[&str] = &[
+    "XIAOHU_FRAME_GENERATION",
+    "XIAOHU_FRAME_GENERATOR",
+    "XIAOHU_UPSCALER",
+    "XIAOHU_UPSCALER_SCALE",
+    "XIAOHU_RESOLUTION",
+    "XIAOHU_FRAME_RATE",
+    "XIAOHU_REFLEX",
+    "XIAOHU_SHARPENING",
+    "XIAOHU_CONTROLS",
+    "XIAOHU_CONTROLS_INI",
+    "XIAOHU_PROMPTS",
+    "XIAOHU_CORES",
+    "XIAOHU_DLSS_PRESET",
+    "XIAOHU_DS_TRIGGERS",
+    "XIAOHU_PERF_OVERLAY",
+    "XIAOHU_HW_RT",
+    "VICTORY_HW_RT",
+];
 
+fn restart_powershell_command(play: &str, args: &str, preload: bool) -> String {
     let esc = |s: &str| s.replace('\'', "''");
     let preload_env = if preload {
         "$env:VICTORY_PRELOAD='1'; "
     } else {
         "Remove-Item Env:VICTORY_PRELOAD -ErrorAction SilentlyContinue; "
     };
-    let ps_cmd = format!(
-        "Start-Sleep -Milliseconds 1500; $env:VICTORY_MENU_RESTART='1'; {preload_env}& '{}' {args}",
-        esc(&play)
-    );
-    const RESTART_CLEAR_ENV: &[&str] = &[
-        "XIAOHU_FRAME_GENERATION",
-        "XIAOHU_FRAME_GENERATOR",
-        "XIAOHU_UPSCALER",
-        "XIAOHU_UPSCALER_SCALE",
-        "XIAOHU_RESOLUTION",
-        "XIAOHU_FRAME_RATE",
-        "XIAOHU_REFLEX",
-        "XIAOHU_SHARPENING",
-        "XIAOHU_CONTROLS",
-        "XIAOHU_CONTROLS_INI",
-        "XIAOHU_PROMPTS",
-        "XIAOHU_CORES",
-        "XIAOHU_DLSS_PRESET",
-        "XIAOHU_DS_TRIGGERS",
-        "XIAOHU_PERF_OVERLAY",
-        "XIAOHU_HW_RT",
-        "VICTORY_HW_RT",
-    ];
+    format!(
+        "Start-Sleep -Milliseconds 1500; $env:VICTORY_MENU_RESTART='1'; $env:XIAOHU_LAUNCHED_BY='xiaohu-launcher'; {preload_env}& '{}' {args}",
+        esc(play)
+    )
+}
+
+fn spawn_launcher_restart(play: String, args: String, preload: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    let ps_cmd = restart_powershell_command(&play, &args, preload);
     let mut launched = false;
     for shell in ["pwsh.exe", "powershell.exe"] {
         let mut cmd = std::process::Command::new(shell);
@@ -4256,5 +4265,15 @@ mod swallow_tests {
         let brand = format!("Xiaohu v{}", xiaohu_core::VERSION);
         assert!(action_about(Action::PreloadShaders).contains(&brand));
         assert!(action_about(Action::Close).contains(&brand));
+    }
+
+    #[test]
+    fn launch_gate_restart_relaunch_preserves_and_sets_launch_token() {
+        assert!(
+            !RESTART_CLEAR_ENV.contains(&"XIAOHU_LAUNCHED_BY"),
+            "RESTART_CLEAR_ENV must not clear XIAOHU_LAUNCHED_BY"
+        );
+        let cmd = restart_powershell_command("scripts\\play-foxhound.ps1", "-SeriesS", false);
+        assert!(cmd.contains("$env:XIAOHU_LAUNCHED_BY='xiaohu-launcher'"));
     }
 }

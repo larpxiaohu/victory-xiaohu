@@ -1,7 +1,11 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders
 //! (`shaders/replace/`) into `target/shader-replace/` using `dxc` (with
-//! `-Qstrip_reflect` and defensive `-Qstrip_debug`).
+//! `-Qstrip_reflect` and defensive `-Qstrip_debug`). Reruns when any shader
+//! source/include/sidecar, the resolved `dxc` binary (resolved via `DXC`,
+//! Windows Kits, or `PATH`/`PATHEXT` in `build_support/dxc_path.rs`), or the
+//! output folder changes, and rebuilds outputs older than the source,
+//! includes, or `dxc`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,6 +15,8 @@ use std::time::SystemTime;
 
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
+#[path = "build_support/dxc_path.rs"]
+mod dxc_path;
 use shader_sources::source_files;
 
 fn main() {
@@ -48,24 +54,40 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The newest include under `dir`, by modification time.
-fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
+/// Walks `dir` for the shaders' inputs: a rerun line for every file the
+/// compile reads (sources, includes, and the `.views`/`.interface` copies),
+/// and the newest include's modification time, since every `.hlsl` output
+/// depends on any include.
+fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            newest_include(&path, newest);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            shader_inputs(&path, newest);
+            continue;
+        }
+        let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        if matches!(kind, "hlsli" | "h") {
             *newest = (*newest).max(modified(&path));
         }
     }
 }
 
+/// The compiler: a file's path wherever one can be told, so that it is
+/// watched (`replacements`) and the file watched is the file run.
 fn dxc() -> PathBuf {
-    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+    let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
+    if let Some(named) = &named
+        && !dxc_path::is_bare(named)
+    {
         return named.into();
     }
-    #[cfg(windows)]
-    {
+    if cfg!(windows) && named.is_none() {
         let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
         let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
             .into_iter()
@@ -79,7 +101,16 @@ fn dxc() -> PathBuf {
             return newest;
         }
     }
-    "dxc".into()
+    // A bare name (`DXC=dxc`, or no `DXC` and no Windows Kits) is looked for
+    // on the path here, not left to the system when dxc is started: cargo
+    // watches files, so only a file found now can be watched, and a path
+    // that changes gives another one.
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=PATHEXT");
+    let name = named.unwrap_or_else(|| "dxc".into());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
+    dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
 }
 
 /// One file compiled; written beside the output and renamed, so a reader
@@ -91,6 +122,7 @@ fn compile(
     profile: &str,
     opt_flag: &str,
     heap_size: Option<u32>,
+    rt_counters: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -110,6 +142,9 @@ fn compile(
         // No -validator-version pin: Windows SDK dxc (1.8) rejects 1.9, and
         // the DXIL it emits matches every existing replacement shader.
         command.arg(format!("-DXIAOHU_VIEW_HEAP_SIZE={size}u"));
+    }
+    if rt_counters {
+        command.arg("-DXIAOHU_RT_COUNTERS=1");
     }
     let run = command
         .arg(from)
@@ -154,31 +189,66 @@ fn replacements() {
     let out = repo.join("target").join("shader-replace");
     let nvidia_od_out = out.join("nvidia-od");
     let nvidia_small_out = out.join("nvidia-small");
+    let rt_counters_out = out.join("rt-counters");
     let wide_out = out.join("heap-2097152");
     let wide_nvidia_od_out = wide_out.join("nvidia-od");
     let wide_nvidia_small_out = wide_out.join("nvidia-small");
+    let wide_rt_counters_out = wide_out.join("rt-counters");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_sources.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-changed={}", nvidia_od_out.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_out.display());
+    println!("cargo:rerun-if-changed={}", rt_counters_out.display());
     println!("cargo:rerun-if-changed={}", wide_out.display());
     println!("cargo:rerun-if-changed={}", wide_nvidia_od_out.display());
     println!("cargo:rerun-if-changed={}", wide_nvidia_small_out.display());
+    println!("cargo:rerun-if-changed={}", wide_rt_counters_out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=XIAOHU_DXC_JOBS");
     println!("cargo:rerun-if-env-changed=VICTORY_DXC_JOBS");
+    // The compiler is an input too: a newer dxc can emit different DXIL, and
+    // an output kept from the old one would never be rebuilt. The compiler's
+    // file is watched (`dxc` finds the one a bare name has on the path, and
+    // watches `PATH` then); `DXC` itself is watched above. One that is no
+    // file cannot be watched: say so, since its outputs are not rebuilt when
+    // it is replaced.
+    let compiler = dxc();
+    if compiler.is_file() {
+        println!("cargo:rerun-if-changed={}", compiler.display());
+    } else {
+        println!(
+            "cargo:warning=dxc ({}) is not a file found by DXC, the Windows Kits or PATH: the compiler is not \
+             cache-tracked, so replacing it does not rebuild target/shader-replace; name its file in DXC",
+            compiler.display()
+        );
+    }
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
         )
     });
+    // `source_files` lists one directory: an unexpected subdirectory under it
+    // would be skipped without a word, so refuse any other than `nvidia-small`.
+    for path in &files {
+        if path.is_dir() && path != &nvidia_small_sources {
+            panic!(
+                "{}: unexpected subdirectories under shaders/replace are not compiled; move its files up",
+                path.display()
+            );
+        }
+    }
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
-    newest_include(&shaders, &mut include);
+    shader_inputs(&shaders, &mut include);
+    // The compiler is an input like an include: an output older than the
+    // compiler is rebuilt, so a dxc update does not keep stale DXIL.
+    if compiler.is_file() {
+        include = include.max(modified(&compiler));
+    }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, &'static str, Option<u32>)> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, &'static str, Option<u32>, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) = (
             path.file_stem().and_then(|s| s.to_str()),
@@ -198,6 +268,17 @@ fn replacements() {
         };
         let from = modified(path);
         if kind != "hlsl" {
+            // A `.views`/`.interface` is data for the `.hlsl` of the same
+            // name (the stem): one without it would be copied for nothing.
+            let source = sources.join(format!("{name}.hlsl"));
+            if !source.is_file() {
+                failed.push(format!(
+                    "{}: no source named {}",
+                    path.display(),
+                    source.display()
+                ));
+                continue;
+            }
             let to = out.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
@@ -207,25 +288,34 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
-        let mut variants: Vec<(PathBuf, &'static str, Option<u32>)> =
-            vec![(out.clone(), "-O3", uses_layout.then_some(1_000_000))];
+        let uses_layout = source.lines().any(|line| {
+            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+        });
+        let has_rt_counters = source.contains("XIAOHU_RT_COUNTERS");
+        let mut variants: Vec<(PathBuf, &'static str, Option<u32>, bool)> =
+            vec![(out.clone(), "-O3", uses_layout.then_some(1_000_000), false)];
         if name == "191ecaed66eea3b1.compute" {
-            variants.push((nvidia_od_out.clone(), "-Od", uses_layout.then_some(1_000_000)));
+            variants.push((nvidia_od_out.clone(), "-Od", uses_layout.then_some(1_000_000), false));
+        }
+        if has_rt_counters {
+            variants.push((rt_counters_out.clone(), "-O3", uses_layout.then_some(1_000_000), true));
         }
         if uses_layout {
-            variants.push((wide_out.clone(), "-O3", Some(2_097_152)));
+            variants.push((wide_out.clone(), "-O3", Some(2_097_152), false));
             if name == "191ecaed66eea3b1.compute" {
-                variants.push((wide_nvidia_od_out.clone(), "-Od", Some(2_097_152)));
+                variants.push((wide_nvidia_od_out.clone(), "-Od", Some(2_097_152), false));
+            }
+            if has_rt_counters {
+                variants.push((wide_rt_counters_out.clone(), "-O3", Some(2_097_152), true));
             }
         }
-        for (dir, opt_flag, heap_size) in variants {
+        for (dir, opt_flag, heap_size, rt_counters) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.clone(), to, profile, opt_flag, heap_size));
+            jobs.push((path.clone(), to, profile, opt_flag, heap_size, rt_counters));
         }
     }
     // Optional reduced-size `-O3` sidecars in `shaders/replace/nvidia-small/`
@@ -255,23 +345,22 @@ fn replacements() {
             let uses_layout = source
                 .lines()
                 .any(|line| matches!(line.trim(), "#include \"../view_heap_layout.hlsli\"" | "#include \"view_heap_layout.hlsli\""));
-            let mut variants: Vec<(PathBuf, &'static str, Option<u32>)> =
-                vec![(nvidia_small_out.clone(), "-O3", uses_layout.then_some(1_000_000))];
+            let mut variants: Vec<(PathBuf, &'static str, Option<u32>, bool)> =
+                vec![(nvidia_small_out.clone(), "-O3", uses_layout.then_some(1_000_000), false)];
             if uses_layout {
-                variants.push((wide_nvidia_small_out.clone(), "-O3", Some(2_097_152)));
+                variants.push((wide_nvidia_small_out.clone(), "-O3", Some(2_097_152), false));
             }
-            for (dir, opt_flag, heap_size) in variants {
+            for (dir, opt_flag, heap_size, rt_counters) in variants {
                 std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
                 let to = dir.join(format!("{name}.dxil"));
                 if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                     continue;
                 }
-                jobs.push((path.clone(), to, profile, opt_flag, heap_size));
+                jobs.push((path.clone(), to, profile, opt_flag, heap_size, rt_counters));
             }
         }
     }
     if !jobs.is_empty() {
-        let compiler = dxc();
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
@@ -283,10 +372,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((from, to, profile, opt_flag, heap_size)) = jobs.get(index) else {
+                        let Some((from, to, profile, opt_flag, heap_size, rt_counters)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, opt_flag, *heap_size) {
+                        if let Err(e) = compile(&compiler, from, to, profile, opt_flag, *heap_size, *rt_counters) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

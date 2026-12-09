@@ -264,6 +264,7 @@ pub(super) fn title_case_choice(s: &str) -> String {
     match s {
         "dlss" => return "DLSS".to_owned(),
         "fsr" => return "FSR".to_owned(),
+        "xess" => return "XeSS".to_owned(),
         "mvfg" => return "MVFG".to_owned(),
         "2x" => return "2X".to_owned(),
         "3x" => return "3X".to_owned(),
@@ -573,6 +574,10 @@ pub(super) fn victory_writes_for_opt(key: &str, pick_text: Option<&str>) -> Vec<
                 ("VICTORY_UPSCALER".to_owned(), "dlss".to_owned()),
                 ("VICTORY_PC_FSR".to_owned(), String::new()),
             ],
+            Some("xess") => vec![
+                ("VICTORY_UPSCALER".to_owned(), "xess".to_owned()),
+                ("VICTORY_PC_FSR".to_owned(), String::new()),
+            ],
             _ => vec![
                 ("VICTORY_UPSCALER".to_owned(), String::new()),
                 ("VICTORY_PC_FSR".to_owned(), String::new()),
@@ -752,7 +757,8 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = title_case_choice(xiaohu_core::i18n::text("menu.value.default"));
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => "DLSS / FSR".to_owned(),
+                    Target::Upscaler => "DLSS / XeSS / FSR".to_owned(),
+                    Target::FrameGenerator => "DLSS / FSR".to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
@@ -1177,7 +1183,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
-            "3" if s.target == Target::FrameGenerator => Some(3.0),
+            "3" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::Sharpening => match text.trim() {

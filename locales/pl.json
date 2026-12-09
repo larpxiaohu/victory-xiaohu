@@ -340,6 +340,8 @@
     "status.fg_next_present": "{0}: zostanie zastosowane przy następnym wyświetleniu klatki gry.",
     "status.fsr_answers": "FSR aktywny.",
     "status.fsr_version_answers": "FSR {0} aktywny.",
+    "status.xess_answers": "XeSS aktywny.",
+    "status.xess_version_answers": "XeSS {0} aktywny.",
     "status.not_readied": "nieprzygotowane",
     "status.not_there": "Niedostępne: {0}.",
     "status.reflex_next_frame": "Zostanie przekazane sterownikowi przy następnej klatce gry.",

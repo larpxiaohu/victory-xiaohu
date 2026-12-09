@@ -516,3 +516,149 @@ fn bvh_miss_shade_occludes_shadow_containers_only_when_opt_in_and_hw_rt_off() {
         }
     }
 }
+
+/// Synthetic compute shader that dynamically loads a 4-dword descriptor from
+/// the view heap (`RootType::Heap`, `s[6:7]`) at `s0 << 5` and reads its low
+/// two dwords (`s28`, `s29`) as numbers, optionally with an `image_bvh` test
+/// (`with_bvh = true`, mirroring `CS_TraceShadowRays_*`).
+fn heap_descriptor_address_program(with_bvh: bool) -> (NativeProgram, Vec<u32>) {
+    let mut w = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0 (table base hi)
+        0xBE87_0380, // s_mov_b32 s7, 0 (view heap base hi)
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x8F15_8500, // s_lshl_b32 s21, s0, 5 (dynamic heap slot * 32)
+        0xF408_0703,
+        0x2A00_0000, // s_load_dwordx4 s[28:31], s[6:7], s21
+        0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+        0xE038_1000,
+        0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+        0xE038_1010,
+        0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
+        0xE038_1020,
+        0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
+        0xE030_1030,
+        0x8002_1114, // buffer_load_dword v17, v20, s[8:11], 0 offen offset:48
+    ];
+    for k in 0..4u32 {
+        w.push(0x7E00_0200 | (13 + k) << 17 | (0x81 + k));
+    }
+    if with_bvh {
+        w.extend([
+            0xBE98_03FF,
+            0x0000_0000, // s_mov_b32 s24, 0
+            0xBE99_0B81, // s_brev_b32 s25, 1 (bvh::BOX_SORT)
+            0xBE9A_03C1, // s_mov_b32 s26, -1
+            0xBE9B_03FF,
+            0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+            0xBE94_037E, // s_mov_b32 s20, exec_lo
+            0x7DAA_2280, // v_cmpx_ne_u32 exec_lo, 0, v17
+            // image_bvh64_intersect_ray v[13:16], [v1..v12], s[24:27]
+            0xF19C_9F07,
+            0x0006_0D01,
+            0x0504_0302,
+            0x0908_0706,
+            0x000C_0B0A,
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+        ]);
+    }
+    w.extend([
+        0x7E1A_021C, // v_mov_b32 v13, s28 (read heap descriptor dword 0 as data)
+        0x7E1C_021D, // v_mov_b32 v14, s29 (read heap descriptor dword 1 as data)
+        0x342A_0084, // v_lshlrev_b32 v21, 4, v0
+        0xE078_1000,
+        0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ]);
+    let mut native = synthetic_native(&w);
+    native.layout.push(RootParam {
+        root: RootType::ResourceHeap,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data: 6,
+        slot: 0,
+    });
+    (native, w)
+}
+
+fn try_lower_native(native: &NativeProgram, measured: bool) -> Result<lower::Lowered, crate::ShaderError> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, native).expect("io::raise");
+    let parts = lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    if measured {
+        lower::with_measured_descriptors(|| lower::lower(&parts))
+    } else {
+        lower::lower(&parts)
+    }
+}
+
+#[test]
+fn heap_structure_descriptor_only_data_resolves_only_on_retry_with_hw_rt_off_and_bvh_miss() {
+    let (bvh_native, _) = heap_descriptor_address_program(true);
+    let (plain_native, _) = heap_descriptor_address_program(false);
+    let expect_only_data = |res: Result<lower::Lowered, crate::ShaderError>, ctx: &str| match res {
+        Err(crate::ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {}
+        Err(other) => panic!("{ctx}: expected ONLY_DATA, got {other:?}"),
+        Ok(_) => panic!("{ctx}: expected ONLY_DATA, but lowering succeeded"),
+    };
+
+    // First pass (MEASURED=false) always refuses with ONLY_DATA so already-translating
+    // programs never change a single byte.
+    {
+        let _g = HwRt::on(false);
+        let _m = Miss::set(true);
+        expect_only_data(try_lower_native(&bvh_native, false), "first pass");
+    }
+
+    // Retry (MEASURED=true) under !hw_rt && bvh_miss translates cleanly on both
+    // 32-lane (NVIDIA) and 16-lane-min (Intel Arc) hosts.
+    for min_lanes in [32u32, 16u32] {
+        let _g = HwRt::on(false);
+        let _m = Miss::set(true);
+        let prev_min = lower::TEST_HOST_MIN_WAVE.replace(Some(min_lanes));
+        let res = try_lower_native(&bvh_native, true);
+        lower::TEST_HOST_MIN_WAVE.set(prev_min);
+        let mut l = res.unwrap_or_else(|e| panic!("min_lanes={min_lanes}: expected Ok, got {e}"));
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut l.dxil)
+                .unwrap_or_else(|e| panic!("min_lanes={min_lanes}: invalid DXIL: {e}"));
+        }
+    }
+
+    // Under hw_rt=true, still refuses with ONLY_DATA so RT-on .interface
+    // replacements keep their unchanged path.
+    {
+        let _g = HwRt::on(true);
+        let _m = Miss::set(true);
+        expect_only_data(try_lower_native(&bvh_native, true), "hw_rt=true");
+    }
+
+    // Under bvh_miss=false, still refuses with ONLY_DATA.
+    {
+        let _g = HwRt::on(false);
+        let _m = Miss::set(false);
+        expect_only_data(try_lower_native(&bvh_native, true), "bvh_miss=false");
+    }
+
+    // A non-BVH shader reading a heap descriptor as data still refuses with ONLY_DATA.
+    {
+        let _g = HwRt::on(false);
+        let _m = Miss::set(true);
+        expect_only_data(try_lower_native(&plain_native, true), "non-BVH shader");
+    }
+}

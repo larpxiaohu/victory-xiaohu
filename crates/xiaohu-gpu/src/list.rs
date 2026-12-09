@@ -1165,6 +1165,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         if !host.is_empty() {
             list.noted_barrier();
+            list.leave_mesh();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1570,6 +1571,7 @@ fn stage_same_subresource_copy(
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
     };
+    list.leave_mesh();
     uses(list, resource, COPY_SOURCE);
     // SAFETY: open list and live resources; `scratch` starts and ends in COMMON.
     unsafe {
@@ -1631,6 +1633,33 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels)
             == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels)
         {
+            if crate::intelgen::intel_copy_guard()
+                && !crate::intelgen::copy_resource_compatible(
+                    a.SampleDesc.Count,
+                    a.SampleDesc.Quality,
+                    b.SampleDesc.Count,
+                    b.SampleDesc.Quality,
+                    to_copy.shape()[2],
+                    from_copy.shape()[2],
+                    crate::resource::family(a.Format.0 as u32),
+                    crate::resource::family(b.Format.0 as u32),
+                )
+            {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    tracing::warn!(
+                        to_fmt = a.Format.0,
+                        from_fmt = b.Format.0,
+                        to_planes = to_copy.shape()[2],
+                        from_planes = from_copy.shape()[2],
+                        to_samples = a.SampleDesc.Count,
+                        from_samples = b.SampleDesc.Count,
+                        "copy resource: skipped mismatched format/plane/sample pair (XIAOHU_INTEL_COPY_GUARD=1)"
+                    );
+                });
+                return;
+            }
+            list.leave_mesh();
             uses(list, dst, COPY_DEST);
             uses(list, src, COPY_SOURCE);
             crate::texture::host_written(dst);
@@ -1684,6 +1713,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                             continue;
                         }
                         if !copied_any {
+                            list.leave_mesh();
                             uses(list, dst, COPY_DEST);
                             uses(list, src, COPY_SOURCE);
                             crate::texture::host_written(dst);
@@ -1950,6 +1980,7 @@ extern "system" fn copy_texture_region(
         }
     }
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    list.leave_mesh();
     if let Some(src_sub) = same_host_legacy_src {
         let to_src = subresource_transition(to, src_sub, COPY_DEST, COPY_SOURCE);
         let to_dst = subresource_transition(to, src_sub, COPY_SOURCE, COPY_DEST);
@@ -2126,6 +2157,7 @@ fn read_back(
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
+    list.leave_mesh();
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
@@ -2155,6 +2187,7 @@ pub(crate) fn copy_into_block(
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
+    list.leave_mesh();
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
@@ -2217,6 +2250,7 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        list.leave_mesh();
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -2300,6 +2334,7 @@ extern "system" fn clear_rtv(
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
+    list.leave_mesh();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
@@ -2348,6 +2383,7 @@ extern "system" fn clear_dsv(
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
+    list.leave_mesh();
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2443,6 +2479,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
+        host.leave_mesh();
         crate::query::begin(host, heap, kind, index);
     }
 }
@@ -2450,6 +2487,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
+        host.leave_mesh();
         crate::query::end(host, heap, kind, index);
     }
 }

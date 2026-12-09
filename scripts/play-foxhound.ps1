@@ -781,23 +781,35 @@ $vram8gbBelowMB = 8704
 $cardMB = if ($NoCard8GB -or -not $checks) { [int64]0 } elseif ($selectedCard) { [int64]$selectedCard.DedicatedMB } else { Get-CardOwnMB $adapter }
 $vramUnder8500 = -not $NoCard8GB -and $cardMB -gt 0 -and $cardMB -lt $vram8gbBelowMB
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
-$intelCard = [bool]($gpuName -and ($gpuName -match '\bIntel\b'))
+$intelCard = if ($checks -and (Get-Command Test-IntelCard -ErrorAction SilentlyContinue)) { Test-IntelCard $gpuName } else { [bool]($gpuName -and ($gpuName -match '\bIntel\b')) }
+$xessDir = if ($env:XIAOHU_XESS_PATH) { $env:XIAOHU_XESS_PATH } elseif ($env:VICTORY_XESS_PATH) { $env:VICTORY_XESS_PATH } else { Join-Path $repo 'xess' }
+$hasIntelXess = $intelCard -and (Test-Path -LiteralPath (Join-Path $xessDir 'libxess.dll') -PathType Leaf)
 $amdCard = $checks -and (Test-AmdCard $gpuName)
 $amdFsr4 = $checks -and (Test-AmdFsr4Card $gpuName)
+if ($intelCard) {
+    # NVIDIA Reflex is NVIDIA-only; never leave default Reflex boost wired on Intel cards.
+    $settings.Remove('VICTORY_REFLEX_BOOST')
+}
 $vfgDir = if ($checks) { Get-VfgDir $repo } elseif ($env:VICTORY_VFG_RUNTIME) { $env:VICTORY_VFG_RUNTIME } else { Join-Path $repo 'nvidia-sdk\vfg' }
 $hasVfgFiles = if ($checks) { Test-VfgFiles $vfgDir } else { Test-Path -LiteralPath (Join-Path $vfgDir 'NVVideoEffects.dll') -PathType Leaf }
 $fgAsked = $FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)
 # `auto` probes DLSS Frame Generation (RTX 40/50, or RTX 20/30 with user-modified NVIDIA SDK DLLs / MFG Unlocker)
 # and falls back to native AMD FSR 3 on stock RTX 20/30. On AMD RDNA 2/3/3.5/4 cards, `auto` and `fsr` upgrade
-# to AMD PC FidelityFX FSR 4/3.1 (`fsr4`). NVIDIA VFG only ships Ada/Blackwell models, so `auto` never hijacks
-# RTX 20/30 to VFG; explicit `-FgType vfg` / F1 stays available.
-$effectiveFgType = if ($amdFsr4 -and $FgType -in 'auto', 'fsr') { 'fsr4' } else { $FgType }
+# to AMD PC FidelityFX FSR 4/3.1 (`fsr4`). On Intel cards, DLSS/DLSS-G/VFG are unavailable: `auto`/`dlss`/`vfg`
+# route to PC FidelityFX FSR 3.1 upscaling and analytical FSR 3 frame generation (2X max), or MVFG if selected.
+# NVIDIA VFG only ships Ada/Blackwell models, so `auto` never hijacks RTX 20/30 to VFG; explicit `-FgType vfg` / F1 stays available on NVIDIA.
+$effectiveFgType = if ($amdFsr4 -and $FgType -in 'auto', 'fsr') { 'fsr4' }
+    elseif ($intelCard -and $FgType -in 'auto', 'dlss', 'fsr4', 'vfg') { 'fsr' }
+    else { $FgType }
 $isMvfg = $effectiveFgType -in 'mvfg', 'vfg'
 if ($amdFsr4 -and $FgType -eq 'fsr') {
     Write-Host 'AMD card: FSR 3 frame generation needs DLSS, which AMD cards do not have; FSR 4 is used.'
 }
-$pcFsr = $effectiveFgType -eq 'fsr4'
-if ($pcFsr -and $FrameGen -and $timesWanted -gt 2) {
+if ($intelCard -and $FgType -in 'dlss', 'vfg') {
+    Write-Host 'Intel card: DLSS / NVIDIA VFG are unavailable; AMD FSR 3 (2X max) is used.'
+}
+$pcFsr = ($effectiveFgType -eq 'fsr4') -or ($intelCard -and -not $isMvfg)
+if (($pcFsr -or ($intelCard -and $effectiveFgType -eq 'fsr')) -and $FrameGen -and $timesWanted -gt 2) {
     $timesWanted = 2
     Write-Host 'FSR: 2X MAX (capped from higher frame generation multiplier).'
 }
@@ -833,13 +845,25 @@ if ($noDlss -and -not $pcFsr) {
     }
     # Never force XIAOHU_UPSCALER=off when forcing Series S on Intel/non-DLSS GPUs:
     # leaving amd_fidelityfx_loader_xbox.dll unhooked causes a black screen.
-    if (-not $settings['XIAOHU_UPSCALER'] -and -not $env:XIAOHU_UPSCALER) {
+    # On Intel cards with xess\libxess.dll present, leave XIAOHU_UPSCALER unset so the
+    # runtime's Intel default order picks XeSS first and falls back to FSR.
+    if (-not $settings['XIAOHU_UPSCALER'] -and -not $env:XIAOHU_UPSCALER -and -not $hasIntelXess) {
         $settings['XIAOHU_UPSCALER'] = 'fsr'
     }
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
+}
+if ($intelCard -and -not $SeriesS) {
+    if ($hasIntelXess) {
+        Write-Host 'Intel card: Series X modes 1, 2, 4 and 6 need DLSS. Switching this run to Series S with Intel XeSS.'
+        if ($reportDetails) { $launchReasons += 'Intel card: Series S with Intel XeSS upscaling (falls back to AMD FSR 3.1; DLSS and Reflex off).' }
+    } else {
+        Write-Host 'Intel card: Series X modes 1, 2, 4 and 6 need DLSS. Switching this run to Series S with AMD FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS).'
+        if ($reportDetails) { $launchReasons += 'Intel card: Series S with PC FSR 3.1 upscaling (DLSS and Reflex off).' }
+    }
+    $SeriesS = $true
 }
 if ($pcFsr) {
     if (-not $checks) {
@@ -848,6 +872,12 @@ if ($pcFsr) {
     if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
     $settings.VICTORY_PC_FSR = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
     $settings.VICTORY_DLSS_MODE = if ($Dlss -eq 'off') { 'quality' } else { $Dlss }
+    if ($intelCard) {
+        if (-not $hasIntelXess -and -not $settings['XIAOHU_UPSCALER'] -and -not $env:XIAOHU_UPSCALER) {
+            $settings.XIAOHU_UPSCALER = 'fsr'
+        }
+        $settings.Remove('VICTORY_DLSS')
+    }
     if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
         if ($reportDetails) { $launchReasons += 'AMD FidelityFX PC upscaler DLL missing.' }
         Write-Host "No AMD FidelityFX upscaler DLL in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches it from AMD"
@@ -908,7 +938,7 @@ if ($effectiveFgType -in 'auto', 'fsr', 'fsr4' -and $fgAsked) {
     if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
     # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
     # its first 30 s, and in this window) reports whether it runs.
-    $settings.VICTORY_FSR_FRAMEGEN = if ($pcFsr) { '4' } else { '1' }; $settings.VICTORY_FIDELITYFX_DIR = $fx
+    $settings.VICTORY_FSR_FRAMEGEN = if ($effectiveFgType -eq 'fsr4') { '4' } else { '1' }; $settings.VICTORY_FIDELITYFX_DIR = $fx
     if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
         if ($reportDetails) { $launchReasons += 'AMD FSR 3 / FSR 4 frame generation files missing.' }
         Write-Host "No AMD FSR files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
@@ -1233,7 +1263,7 @@ if ($isMvfg -and $settings.VICTORY_DLSS -ne '1') {
     $SeriesS = $true
     $settings.Remove('VICTORY_NATIVE_1440P')
     $settings.Remove('VICTORY_RENDER_1080P')
-    if (-not $settings['XIAOHU_UPSCALER'] -and -not $env:XIAOHU_UPSCALER) {
+    if (-not $settings['XIAOHU_UPSCALER'] -and -not $env:XIAOHU_UPSCALER -and -not $hasIntelXess) {
         $settings['XIAOHU_UPSCALER'] = 'fsr'
     }
 }
@@ -1401,11 +1431,15 @@ if (-not $settings['XIAOHU_FSR_PATH'] -and -not $env:XIAOHU_FSR_PATH) {
 if (-not $settings['XIAOHU_UPSCALER'] -and -not $env:XIAOHU_UPSCALER -and $Dlss -eq 'off' -and -not $pcFsr) {
     if ($SeriesS -or $intelCard) {
         # Series S (including Intel Series S) must keep amd_fidelityfx_loader_xbox.dll hooked
-        # via FSR; forcing XIAOHU_UPSCALER=off skips the hook and guarantees a black screen.
-        # Clear any conflicting VICTORY_UPSCALER (e.g. stale VICTORY_UPSCALER=dlss paired with
-        # VICTORY_MENU_DLSS=off) so both env vars agree on the active upscaler.
-        $settings['XIAOHU_UPSCALER'] = 'fsr'
-        if ($settings.Contains('VICTORY_UPSCALER') -and $settings['VICTORY_UPSCALER'] -ne 'fsr') {
+        # via XeSS (on Intel when libxess.dll is present) or FSR; forcing XIAOHU_UPSCALER=off
+        # skips the hook and guarantees a black screen. Clear any conflicting VICTORY_UPSCALER
+        # (e.g. stale VICTORY_UPSCALER=dlss paired with VICTORY_MENU_DLSS=off).
+        if (-not $hasIntelXess) {
+            $settings['XIAOHU_UPSCALER'] = 'fsr'
+            if ($settings.Contains('VICTORY_UPSCALER') -and $settings['VICTORY_UPSCALER'] -ne 'fsr') {
+                $settings.Remove('VICTORY_UPSCALER')
+            }
+        } elseif ($settings.Contains('VICTORY_UPSCALER') -and $settings['VICTORY_UPSCALER'] -in 'off', 'dlss') {
             $settings.Remove('VICTORY_UPSCALER')
         }
     } else {
@@ -1513,6 +1547,7 @@ if ($menu.Contains('VICTORY_MENU_DLSS') -and "$($menu['VICTORY_MENU_DLSS'])".Tri
 }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 if ($menuRestart) { $env:VICTORY_MENU_RESTART = $menuRestart }
+$env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
 
 $log = $null
 $writer = $null
@@ -1764,6 +1799,7 @@ if ($NoCard8GB) { $runArgs += '--no-card-8gb' } elseif ($card8On) { $runArgs += 
 if ($NoCard12GB) { $runArgs += '--no-card-12gb' } elseif ($Card12GB) { $runArgs += '--card-12gb' }
 Push-Location $repo
 try {
+    $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
     & $victory @runArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog $line; $line }
     $code = $LASTEXITCODE
     if ($reportDetails) { Write-RunLog "# xiaohu exit code: $code" }

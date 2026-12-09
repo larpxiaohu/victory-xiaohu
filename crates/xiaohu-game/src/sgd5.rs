@@ -27,6 +27,12 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
+    /// Expected unpacked byte length of this container.
+    #[inline]
+    pub fn unpacked_size(&self) -> usize {
+        self.unpacked_size
+    }
+
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         let mut state = zlib_rs::Inflate::new(false, 15);

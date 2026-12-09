@@ -42,6 +42,7 @@ $Exe = (Resolve-Path $Exe).Path
 if (-not $env:XIAOHU_GAME_DIR) { $env:XIAOHU_GAME_DIR = Split-Path -Parent $Exe }
 if (-not $env:XIAOHU_DATA_DIR -and $env:LOCALAPPDATA) { $env:XIAOHU_DATA_DIR = Join-Path $env:LOCALAPPDATA 'victory\data' }
 if (-not $env:XIAOHU_CACHE_DIR -and $env:LOCALAPPDATA) { $env:XIAOHU_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'victory\cache' }
+$env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
 Push-Location (Join-Path $PSScriptRoot '..')
 try { & $victory run --execute $Exe } finally { Pop-Location }
 exit $LASTEXITCODE

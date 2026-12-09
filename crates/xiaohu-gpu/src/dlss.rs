@@ -111,10 +111,11 @@ mod wanted_tests {
     }
 }
 
-/// The upscalers: the title's own (TAA2), DLSS, FSR.
+/// The upscalers: the title's own (TAA2), DLSS, FSR, Intel XeSS.
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
+pub const XESS: u32 = 3;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -129,8 +130,8 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
-/// Why DLSS and FSR, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 2] = [const { OnceLock::new() }; 2];
+/// Why DLSS, FSR, and XeSS, by their number less one, cannot answer in this run.
+static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -154,6 +155,7 @@ fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(),
+        XESS => crate::xess::ready(),
         _ => true,
     }
 }
@@ -162,8 +164,44 @@ fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS => "DLSS",
         FSR => "FSR",
+        XESS => "XeSS",
         _ => "the title's own",
     }
+}
+
+/// Default upscaler preference order for a GPU vendor:
+/// - Intel (`0x8086`): XeSS when `xess\libxess.dll` is ready, else FSR.
+/// - All other vendors: DLSS where ready, else FSR (unchanged).
+fn default_order_for(vendor_id: u32) -> [u32; 2] {
+    if vendor_id == crate::xess::PCI_VENDOR_INTEL {
+        [XESS, FSR]
+    } else {
+        [DLSS, FSR]
+    }
+}
+
+/// Fallback order when XeSS is missing or refuses the device: the upscaler the
+/// card would have had without XeSS (FSR on Intel/AMD, DLSS else FSR on NVIDIA).
+fn fallback_without_xess(is_ready: impl Fn(u32) -> bool) -> u32 {
+    [DLSS, FSR].into_iter().find(|&u| is_ready(u)).unwrap_or(OWN)
+}
+
+/// Pure upscaler selection policy given what was asked, the GPU vendor ID,
+/// and which backends are ready.
+fn resolve_upscaler(asked: u32, vendor_id: u32, is_ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
+        DEFAULT => default_order_for(vendor_id).into_iter().find(|&u| is_ready(u)).unwrap_or(OWN),
+        XESS if is_ready(XESS) => XESS,
+        XESS => fallback_without_xess(is_ready),
+        u if is_ready(u) => u,
+        _ => OWN,
+    }
+}
+
+fn active_vendor_id() -> u32 {
+    crate::host::host()
+        .and_then(|h| h.adapter_vendor_id())
+        .unwrap_or_else(crate::device::adapter_vendor_id)
 }
 
 /// The upscaler of what is asked or taken.
@@ -171,35 +209,54 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// The upscaler asked for, as it can answer: on Intel (`0x8086`) the default is
+/// XeSS where ready, else FSR; on all other cards DLSS where ready, else FSR.
+/// If XeSS was explicitly requested but is missing or refused the device, logs
+/// once and falls back cleanly to the upscaler the card would have had.
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
-        _ => OWN,
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    let chosen = resolve_upscaler(asked, active_vendor_id(), ready);
+    if asked == XESS && chosen != XESS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let why = MISSING[XESS as usize - 1]
+                .get()
+                .map(String::as_str)
+                .unwrap_or("libxess.dll missing or device refused");
+            tracing::warn!(
+                reason = why,
+                fallback = name(chosen),
+                "XeSS: unavailable ({why}); falling back to {}",
+                name(chosen)
+            );
+        }
     }
+    chosen
 }
 
 fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
-/// number) for the default. From any thread, taken at the title's frame
+/// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`] or [`XESS`]; `None` (or any
+/// other number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
-/// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
-/// [`status`].
+/// `upscaler` ([`DLSS`], [`FSR`] or [`XESS`]) cannot answer in this run: why,
+/// for [`status`].
 pub fn missing(upscaler: u32, why: &str) {
     if let Some(slot) = upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)) {
         let _ = slot.set(why.to_owned());
     }
+}
+
+/// Why `upscaler` cannot answer in this run, where [`missing`] was told.
+pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
+    MISSING.get(upscaler.checked_sub(1)? as usize)?.get().map(String::as_str)
 }
 
 /// Asks for a render size of `scale` of the output size (to the title's
@@ -240,7 +297,7 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR) && !ready(asked) {
+    if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -257,6 +314,10 @@ pub fn status() -> String {
             FSR => said.push(match crate::fsr::version() {
                 Some(v) => xiaohu_core::i18n::format("status.fsr_version_answers", &[&v]),
                 None => xiaohu_core::i18n::text("status.fsr_answers").to_owned(),
+            }),
+            XESS => said.push(match crate::xess::version() {
+                Some(v) => xiaohu_core::i18n::format("status.xess_version_answers", &[&v]),
+                None => xiaohu_core::i18n::text("status.xess_answers").to_owned(),
             }),
             _ => {}
         },
@@ -291,9 +352,9 @@ pub fn render_frame_begins() {
 }
 
 /// The upscaler that answers as the title was last told, or as asked
-/// before it was told anything (for the settings menu): [`OWN`], [`DLSS`]
-/// or [`FSR`].
-pub(crate) fn upscaler() -> u32 {
+/// before it was told anything (for the settings menu): [`OWN`], [`DLSS`],
+/// [`FSR`] or [`XESS`].
+pub fn upscaler() -> u32 {
     upscaler_of(match TAKEN.load(Relaxed) {
         NOT_TAKEN => asked_for(),
         taken => taken,
@@ -1665,8 +1726,10 @@ struct Context {
     /// and output size, auto exposure, preset): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
-    /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
+    /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS or XeSS.
     fsr: Option<crate::fsr::Context>,
+    /// Made for Intel XeSS-SR ([`crate::xess`]); none, for DLSS or FSR.
+    xess: Option<crate::xess::Context>,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1777,16 +1840,38 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
-    let upscaler = match upscaler_of(taken()) {
-        OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+    let mut upscaler = match upscaler_of(taken()) {
+        OWN => default_order_for(active_vendor_id())
+            .into_iter()
+            .find(|&u| ready(u))
+            .unwrap_or(DLSS),
         u => u,
     };
-    let (fsr, code) = match upscaler {
+    let (fsr, xess, code) = match upscaler {
         FSR => {
             let (fsr, code) = crate::fsr::create(desc);
-            (Some(fsr), code)
+            (Some(fsr), None, code)
         }
-        _ => (None, FFX_OK),
+        XESS => match crate::xess::create(desc) {
+            Some(xess) => (None, Some(xess), FFX_OK),
+            None => {
+                let fallback = fallback_without_xess(ready);
+                tracing::warn!(
+                    fallback = name(fallback),
+                    "XeSS: context creation failed; falling back to {}",
+                    name(fallback)
+                );
+                upscaler = fallback;
+                match fallback {
+                    FSR => {
+                        let (fsr, code) = crate::fsr::create(desc);
+                        (Some(fsr), None, code)
+                    }
+                    _ => (None, None, FFX_OK),
+                }
+            }
+        },
+        _ => (None, None, FFX_OK),
     };
     let ctx = Context {
         flags: read(desc, 0x10),
@@ -1796,6 +1881,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
         fsr,
+        xess,
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -2126,8 +2212,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     );
     // `FfxApiResource::state` lies at +0x28 inside each 0x30-byte entry.
     let reactive_state: u32 = read(desc, 0xD8 + 0x28);
+    let is_dlss = ctx.fsr.is_none() && ctx.xess.is_none();
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if is_dlss && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -2137,7 +2224,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
-    if dispatch_flags != 0 && ctx.fsr.is_none() {
+    if dispatch_flags != 0 && is_dlss {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
@@ -2166,7 +2253,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 exposure_given = !exposure.is_null(),
                 reactive_given = !reactive.is_null(),
                 reactive_used = reactive_enabled() && !reactive.is_null(),
-                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+                upscaler = if ctx.fsr.is_some() {
+                    "FSR"
+                } else if ctx.xess.is_some() {
+                    "XeSS"
+                } else {
+                    "DLSS"
+                },
                 "upscaler: the title's first upscaler dispatch"
             );
         }
@@ -2184,6 +2277,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     );
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+    }
+    if let Some(xess) = &ctx.xess {
+        return crate::xess::dispatch(xess, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
@@ -2212,6 +2308,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        list.leave_mesh();
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
@@ -2510,7 +2607,7 @@ mod history_tests {
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready() {
+    if NGX.get().is_none() && !crate::fsr::ready() && !crate::xess::ready() {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
@@ -2520,9 +2617,10 @@ pub(crate) fn report(frames: f64) {
     let pre = PRE_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let pre = pre.map_or("none".to_owned(), |(p, bad)| format!("{}..{}, {bad} not finite", p[0], p[1]));
     let fsr = crate::fsr::report(frames);
+    let xess = crate::xess::report(frames);
     tracing::debug!(
         "  upscaler (XIAOHU_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
-         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
+         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; {xess}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
          with FidelityFX",
@@ -2811,5 +2909,32 @@ mod tests {
         ];
         let found = discover_model_paths_from(&explicit, None, None, None);
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn upscaler_default_prefers_xess_on_intel_and_falls_back_cleanly() {
+        const INTEL: u32 = crate::xess::PCI_VENDOR_INTEL;
+        const AMD: u32 = 0x1002;
+        const NVIDIA: u32 = PCI_VENDOR_NVIDIA;
+
+        // Intel card: XeSS is default when ready, else FSR.
+        assert_eq!(resolve_upscaler(DEFAULT, INTEL, |u| matches!(u, XESS | FSR)), XESS);
+        assert_eq!(resolve_upscaler(DEFAULT, INTEL, |u| u == FSR), FSR);
+        assert_eq!(resolve_upscaler(DEFAULT, INTEL, |_| false), OWN);
+
+        // NVIDIA and AMD cards: default order is unchanged even when XeSS is ready.
+        assert_eq!(resolve_upscaler(DEFAULT, NVIDIA, |u| matches!(u, DLSS | FSR | XESS)), DLSS);
+        assert_eq!(resolve_upscaler(DEFAULT, AMD, |u| matches!(u, FSR | XESS)), FSR);
+
+        // Explicit XeSS uses XeSS when ready on any card.
+        assert_eq!(resolve_upscaler(XESS, NVIDIA, |u| matches!(u, DLSS | FSR | XESS)), XESS);
+        assert_eq!(resolve_upscaler(XESS, AMD, |u| matches!(u, FSR | XESS)), XESS);
+
+        // Explicit XeSS when missing/refused falls back to the upscaler the card would have had.
+        assert_eq!(resolve_upscaler(XESS, INTEL, |u| u == FSR), FSR);
+        assert_eq!(resolve_upscaler(XESS, AMD, |u| u == FSR), FSR);
+        assert_eq!(resolve_upscaler(XESS, NVIDIA, |u| matches!(u, DLSS | FSR)), DLSS);
+        assert_eq!(resolve_upscaler(XESS, NVIDIA, |u| u == FSR), FSR);
+        assert_eq!(resolve_upscaler(XESS, INTEL, |_| false), OWN);
     }
 }

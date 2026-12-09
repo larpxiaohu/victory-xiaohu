@@ -593,6 +593,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
     use crate::settings as menu;
     let (held, pad_buttons, raw_vks) = menu_poll_state(&pads, &keys);
     if menu::input_with_state(held, pad_buttons, &raw_vks) {
+        mouse::clear_key_latch();
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -685,6 +686,7 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
 /// pipeline. The layer's own menu and keys are served before this.
 fn held_at_menu((pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     if xiaohu_gpu::pipeline::holding_input() {
+        mouse::clear_key_latch();
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -1124,7 +1126,9 @@ impl State {
         } else {
             keys
         };
-        let capture = !muted && mouse::mnk_enabled() && mouse::mouse_captured();
+        let capture = !muted
+            && mouse::mnk_enabled()
+            && (mouse::mouse_captured() || mouse::foreground_is_ours());
         if one_pad {
             let typed_tapped = self.taps[FALLBACK].poll(typed, capture, now);
             for slot in 0..PADS {
@@ -1164,7 +1168,8 @@ impl State {
         {
             return false;
         }
-        let capture = mouse::mnk_enabled() && mouse::mouse_captured();
+        let capture =
+            mouse::mnk_enabled() && (mouse::mouse_captured() || mouse::foreground_is_ours());
         let fb = self.taps[FALLBACK].poll(sample_fb(), capture, ts);
         let pad = if one_pad {
             self.last_pads.into_iter().flatten().fold(fb, merged)

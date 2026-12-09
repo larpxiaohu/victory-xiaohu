@@ -1765,4 +1765,42 @@ fn intel_wave_lane_count_min_emits_wave_size_32_for_lds_and_wave_ops() {
         assert_eq!((min_w, max_w), (0, u32::MAX));
         validate_dxil(&mut l.dxil);
     }
+
+    // 4. Console Wave64 CS with group > 64 + LDS (e.g. 128x1x1 and 16x16x1) and
+    //    console Wave64 CS with `v_readfirstlane_b32` (no LDS): on a 32..32 host
+    //    (NVIDIA) they stay unpinned (`None`), while on a 16..32 host (Intel Arc)
+    //    they MUST pin `[WaveSize(32)]` so the driver never executes them in SIMD16.
+    {
+        let _min = HostMinWave::set(32);
+        let mut l_lds = lower_native(&cs_native(&w_lds, true, [128, 1, 1], 512), Vec::new())
+            .expect("Wave64 LDS CS lowers on min=32");
+        assert_eq!(l_lds.wave_size, None);
+        let (min_w, max_w, threads) = psv0_info(&l_lds.dxil);
+        assert_eq!((min_w, max_w, threads), (0, u32::MAX, [128, 1, 1]));
+        validate_dxil(&mut l_lds.dxil);
+
+        let mut l_rfl = lower_native(&cs_native(&w_wave, true, [64, 1, 1], 0), Vec::new())
+            .expect("Wave64 readfirstlane CS lowers on min=32");
+        assert_eq!(l_rfl.wave_size, None);
+        validate_dxil(&mut l_rfl.dxil);
+    }
+    {
+        let _min = HostMinWave::set(16);
+        for (dims, expected_threads) in [([128, 1, 1], [128, 1, 1]), ([16, 16, 1], [256, 1, 1])] {
+            let mut l = lower_native(&cs_native(&w_lds, true, dims, 512), Vec::new())
+                .expect("Wave64 LDS CS lowers on min=16");
+            assert_eq!(l.wave_size, Some(32), "dims={dims:?}");
+            let (min_w, max_w, threads) = psv0_info(&l.dxil);
+            assert_eq!((min_w, max_w, threads), (32, 32, expected_threads));
+            validate_dxil(&mut l.dxil);
+        }
+        for (dims, expected_threads) in [([64, 1, 1], [64, 1, 1]), ([8, 8, 1], [64, 1, 1]), ([1, 1, 1], [1, 1, 1])] {
+            let mut l = lower_native(&cs_native(&w_wave, true, dims, 0), Vec::new())
+                .expect("Wave64 readfirstlane CS lowers on min=16");
+            assert_eq!(l.wave_size, Some(32), "dims={dims:?}");
+            let (min_w, max_w, threads) = psv0_info(&l.dxil);
+            assert_eq!((min_w, max_w, threads), (32, 32, expected_threads));
+            validate_dxil(&mut l.dxil);
+        }
+    }
 }

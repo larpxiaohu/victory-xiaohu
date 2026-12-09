@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -266,6 +266,54 @@ pub fn export_common_pipelines(
     Ok((sorted_g.len(), sorted_q.len(), body.len()))
 }
 
+/// Built-in opening-gameplay pipeline keys (menu through first world area).
+fn builtin_early_keys() -> &'static HashSet<String> {
+    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys = HashSet::with_capacity(2048);
+        parse_early_keys(BUILTIN_EARLY_KEYS, &mut keys);
+        keys
+    })
+}
+
+fn is_builtin_early_key(key: &str) -> bool {
+    builtin_early_keys().contains(key)
+}
+
+fn parse_seen_compute_only(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Opt-in switch (`XIAOHU_PRELOAD_SEEN_COMPUTE_ONLY=1` /
+/// `VICTORY_PRELOAD_SEEN_COMPUTE_ONLY=1`, default OFF): limits Tier-1 /
+/// `preload --used` compute pipelines to those recorded in gameplay history
+/// (`early_keys()`), skipping ~1,489 never-seen compute permutations.
+///
+/// Risk (why OFF by default): compute pipelines are `lasting()` and are never
+/// compile-dropped; if a session dispatches a previously unseen compute
+/// pipeline (for example after toggling ray tracing or entering an uncovered
+/// effect), the title thread compiles it synchronously on first dispatch
+/// (a one-time 0.5-3s hitch), after which it is cached on disk and learned into
+/// `early-pipelines.txt`.
+fn seen_compute_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_PRELOAD_SEEN_COMPUTE_ONLY")
+            .or_else(|_| std::env::var("VICTORY_PRELOAD_SEEN_COMPUTE_ONLY"))
+            .ok();
+        let on = parse_seen_compute_only(raw.as_deref());
+        if on {
+            tracing::info!(
+                "pipelines: XIAOHU_PRELOAD_SEEN_COMPUTE_ONLY=1 active (unseen compute pipelines deferred to first dispatch)"
+            );
+        }
+        on
+    })
+}
+
 /// Set of early gameplay graphics/mesh pipeline keys kept resident in RAM during
 /// menu warmup so Boat/Prison world entry hits `p.made` directly (0 ns).
 /// Unions the player's own learned history with the shipped common-pipelines
@@ -282,7 +330,7 @@ fn early_keys() -> &'static HashSet<String> {
                 parse_early_keys(&text, &mut keys);
             }
         }
-        parse_early_keys(BUILTIN_EARLY_KEYS, &mut keys);
+        keys.extend(builtin_early_keys().iter().cloned());
         keys.extend(common_lists().graphics.iter().cloned());
         keys
     })
@@ -821,6 +869,16 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared container (never freed), and the low bit for a quad mask
+    /// variant's pixel stage, which is a program of its own.
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -1431,6 +1489,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
         } else if !p.computes() && !p.early {
+            note_early(&p.key);
+        } else if p.computes() && seen_compute_only() && !is_early_key(&p.key) {
             note_early(&p.key);
         }
     }
@@ -2922,8 +2982,17 @@ fn maybe_start_tier2_trickle() {
 /// early gameplay graphics, or decoration-bake shaders) BEFORE resolving its
 /// shader containers from `created-shaders.bin` into permanent `SHADERS`.
 fn listed_is_tier1(item: &super::created::Listed<'_>, has_graphics: bool, key: &str) -> bool {
+    listed_is_tier1_with(item, has_graphics, key, seen_compute_only())
+}
+
+fn listed_is_tier1_with(
+    item: &super::created::Listed<'_>,
+    has_graphics: bool,
+    key: &str,
+    only_seen_compute: bool,
+) -> bool {
     if matches!(item.shaders(), [(stage, _)] if *stage == "compute") {
-        return true;
+        return !only_seen_compute || is_early_key(key);
     }
     if has_graphics && (is_early_key(key) || keep_drawn_pipeline(key)) {
         return true;
@@ -3740,10 +3809,22 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
+/// whose new shaders no other worker is compiling: a material's variants
+/// run to more than 64 in the world's load (a model of the queue over its
+/// 22,882 pipelines left 441 such starts at 64, 4 at 256).
+const GRAPHICS_SCAN: usize = 256;
+
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     compute_queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+    /// first pipeline with one has the driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and
+    /// by which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
 }
 
 impl Queue {
@@ -3752,7 +3833,14 @@ impl Queue {
             queued: VecDeque::new(),
             compute_queued: VecDeque::new(),
             requested: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last (or leaves).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -3776,32 +3864,74 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop_requested(&mut self) -> Option<Arc<Pending>> {
+    fn record_compiling(&mut self, worker: usize, p: &Pending) {
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
+    }
+
+    fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let p = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        self.record_compiling(worker, &p);
         p.queue_state.store(MAKING, Ordering::Release);
         Some(p)
     }
 
-    fn pop_queued(&mut self) -> Option<Arc<Pending>> {
+    fn pop_queued(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
         // Pop order: `compute_queued` ahead of graphics `queued`.
         // A queued entry can have been asked for since, and claimed.
-        let p = std::iter::from_fn(|| {
-            self.compute_queued
-                .pop_front()
-                .or_else(|| self.queued.pop_front())
-        })
-        .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
+        let p = std::iter::from_fn(|| self.compute_queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            .or_else(|| self.pop_graphics())?;
+        self.record_compiling(worker, &p);
         p.queue_state.store(MAKING, Ordering::Release);
         Some(p)
     }
 
-    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
-        if let Some(p) = self.pop_requested() {
+    fn pop(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
+        if let Some(p) = self.pop_requested(worker) {
             return Some((p, true));
         }
-        self.pop_queued().map(|p| (p, false))
+        self.pop_queued(worker).map(|p| (p, false))
+    }
+
+    /// The first queued graphics pipeline none of whose shaders another
+    /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
+    /// the front; else the front one. The host driver compiles each new
+    /// shader at the pipeline it first comes with and reuses it whatever
+    /// the partner or state (NVIDIA, cold cache: 5.0 s for a pipeline with
+    /// a new mesh and pixel shader, 37 ms with both compiled), and the title
+    /// creates a material's variants one after another. Taken in order, 12
+    /// workers started 5,943 of the world load's 22,882 pipelines while one
+    /// of their shaders was being compiled elsewhere, and the driver compiled
+    /// it again: 8,354 s of process time; 7 such starts and 7,164 s (-14 %)
+    /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
+    /// Only the order changes, never what is made.
+    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 
@@ -3857,14 +3987,19 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next_urgent() -> (Arc<Pending>, bool) {
+/// Non-overlapping worker IDs for urgent and replacement workers in
+/// [`Queue::compiling`] (background workers use `0..while_held`).
+const URGENT_WORKER_BASE: usize = 1 << 16;
+const REPLACEMENT_BG_BASE: usize = 2 << 16;
+
+fn next_urgent(worker: usize) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop_requested() {
+        if let Some(p) = queue.pop_requested(worker) {
             return (p, true);
         }
         if (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed))
-            && let Some(p) = queue.pop_queued()
+            && let Some(p) = queue.pop_queued(worker)
         {
             return (p, false);
         }
@@ -3876,6 +4011,7 @@ fn next_for(index: usize, steady: usize) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if leaves(index, steady, holding_input() || AT_PHASES.load(Ordering::Relaxed)) {
+            queue.done(index);
             return None;
         }
         // During active gameplay, leave `REQUESTED` PSOs to the dedicated
@@ -3885,9 +4021,9 @@ fn next_for(index: usize, steady: usize) -> Option<(Arc<Pending>, bool)> {
             && !HOLD.load(Ordering::Relaxed)
             && !AT_PHASES.load(Ordering::Relaxed);
         let popped = if use_urgent_only {
-            queue.pop_queued().map(|p| (p, false))
+            queue.pop_queued(index).map(|p| (p, false))
         } else {
-            queue.pop()
+            queue.pop(index)
         };
         if let Some((p, is_requested)) = popped {
             p.maker.store(worker_id(index), Ordering::SeqCst);
@@ -3952,7 +4088,7 @@ pub(crate) fn pipelines_serialized() -> bool {
     if INTEL_SERIALIZED.load(Ordering::Acquire) {
         return true;
     }
-    if crate::device::is_intel_adapter() && !intel_parallel_pso_override() {
+    if crate::intelgen::is_intel_host() && !intel_parallel_pso_override() {
         return true;
     }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -4047,7 +4183,7 @@ fn worker_count() -> usize {
         let ram_cap = ram_worker_cap(total_phys);
         let (mut workers, clamped_from) =
             resolve_worker_count_for(logical, env_val.as_deref(), total_phys, force);
-        if crate::device::is_intel_adapter() && !intel_parallel_pso_override() {
+        if crate::intelgen::is_intel_host() && !intel_parallel_pso_override() {
             tracing::info!(
                 requested_workers = workers,
                 workers = 1,
@@ -4082,33 +4218,27 @@ fn worker_count() -> usize {
     })
 }
 
-/// Polite default worker count for offline `preload`: leaves 2 logical threads
-/// free on >=8-thread CPUs (1 free on 3-7 thread CPUs) so the desktop stays
-/// responsive while shaders build, and respects physical-RAM caps.
+/// Default worker count for offline `preload`: uses every logical CPU (up to 32)
+/// on `>= 24 GiB` RAM hosts (offline preload already runs at `BELOW_NORMAL`
+/// process and thread priority so Windows preempts it immediately for interactive
+/// apps), scales conservatively on `20..24 GiB`, and respects physical-RAM caps
+/// on `< 20 GiB` low-RAM hosts.
 fn default_preload_workers(logical: usize, total_phys: Option<u64>) -> usize {
-    let polite = if logical >= 8 {
-        logical - 2
-    } else if logical >= 3 {
-        logical - 1
-    } else {
-        1
-    };
     let ram_cap = ram_worker_cap(total_phys);
     let low_ram = total_phys.is_some_and(|total| total > 0 && total < (20 << 30));
     if low_ram {
-        (logical / 2).clamp(1, ram_cap.max(2)).min(polite).max(1)
+        (logical / 2).clamp(1, ram_cap.max(2))
     } else if total_phys.is_some_and(|total| total >= (24 << 30)) {
-        polite.clamp(1, 30)
+        logical.clamp(1, 32)
     } else {
-        (logical * 3 / 4).clamp(1, 24).min(polite).max(1)
+        (logical * 3 / 4).clamp(1, 24)
     }
 }
 
 /// Worker count for offline `preload`: honors explicit worker env vars
-/// identically to [`worker_count`], otherwise leaves 1-2 logical cores free
-/// ([`default_preload_workers`]) so the PC stays usable, caps `<20 GiB` low-RAM
-/// hosts by [`ram_worker_cap`] unless forced, and serializes to `1` on Intel
-/// adapters unless explicitly overridden.
+/// identically to [`worker_count`], otherwise uses [`default_preload_workers`],
+/// caps `<20 GiB` low-RAM hosts by [`ram_worker_cap`] unless forced, and
+/// serializes to `1` on Intel adapters unless explicitly overridden.
 fn preload_worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let total_phys = host_memory_status().map(|(total, _, _)| total);
@@ -4119,7 +4249,7 @@ fn preload_worker_count() -> usize {
     if is_low_ram_host() && !worker_count_forced() {
         workers = workers.min(ram_cap).max(1);
     }
-    if crate::device::is_intel_adapter() && !intel_parallel_pso_override() {
+    if crate::intelgen::is_intel_host() && !intel_parallel_pso_override() {
         tracing::info!(
             requested_workers = workers,
             workers = 1,
@@ -4219,7 +4349,7 @@ fn workers() -> bool {
         let mut running = false;
         let requested_bg = worker_count();
         let explicit = explicit_worker_priority();
-        let is_intel = crate::device::is_intel_adapter();
+        let is_intel = crate::intelgen::is_intel_host();
         let allow_intel_parallel = intel_parallel_pso_override();
         let (workers, urgent_count, intel_serialized) =
             resolve_worker_pool(requested_bg, is_low_ram_host(), is_intel, allow_intel_parallel);
@@ -4257,7 +4387,7 @@ fn workers() -> bool {
                     }
                     loop {
                         let asked = Instant::now();
-                        let (p, is_requested) = next_urgent();
+                        let (p, is_requested) = next_urgent(URGENT_WORKER_BASE + i);
                         if !is_requested && !super::blobs::warm_map_hit(&p.key) {
                             pace_worker_compile();
                         }
@@ -5151,7 +5281,7 @@ mod amd_guard {
                 }
                 loop {
                     let asked = Instant::now();
-                    let (p, is_requested) = next_urgent();
+                    let (p, is_requested) = next_urgent(URGENT_WORKER_BASE + 1024 + id);
                     if !is_requested && !super::super::blobs::warm_map_hit(&p.key) {
                         pace_worker_compile();
                     }
@@ -5179,7 +5309,7 @@ mod amd_guard {
                 }
                 loop {
                     let asked = Instant::now();
-                    let Some((p, is_requested)) = next_for(0, usize::MAX) else {
+                    let Some((p, is_requested)) = next_for(REPLACEMENT_BG_BASE + id, usize::MAX) else {
                         WORKERS.fetch_sub(1, Ordering::Relaxed);
                         return;
                     };
@@ -5337,8 +5467,59 @@ mod amd_guard {
     }
 }
 
+/// Priority tier for offline `preload` scheduling (lower runs first):
+/// - `0`: menu + opening world (`BUILTIN_EARLY_KEYS`, `drawn-pipelines.txt`,
+///   `BAKE_PIXEL_SHADERS`, and compute pipelines seen in gameplay history).
+/// - `1`: remaining Tier-1 / common / startup-hold pipelines.
+/// - `2`: remaining Tier-2 world permutations (`preload --all`).
+const PRELOAD_TIER_OPENING: u8 = 0;
+const PRELOAD_TIER_COMMON: u8 = 1;
+const PRELOAD_TIER_WORLD: u8 = 2;
+
+fn preload_priority_tier(
+    is_compute: bool,
+    is_builtin_early: bool,
+    is_drawn: bool,
+    is_bake: bool,
+    is_early_or_common: bool,
+    is_tier1: bool,
+) -> u8 {
+    if is_builtin_early || is_drawn || is_bake || (is_compute && is_early_or_common) {
+        PRELOAD_TIER_OPENING
+    } else if is_tier1 {
+        PRELOAD_TIER_COMMON
+    } else {
+        PRELOAD_TIER_WORLD
+    }
+}
+
+/// Whether `XIAOHU_LAUNCHER_EARLY_START` / `VICTORY_LAUNCHER_EARLY_START` is
+/// enabled (default OFF). Only when enabled does `preload --all` split work
+/// into two priority-tiered stages (`Stage 1: Tier 0/1 -> tier1_ready ->
+/// Stage 2: Tier 2`) so the launcher can auto-start as soon as common shaders
+/// are ready. By default, `preload --all` runs a single unified
+/// `PreloadScheduler` in compute-first LPT order so shared-stage live-PSO pins
+/// and worker utilization stay at peak throughput.
+fn parse_preload_early_start(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+fn preload_early_start() -> bool {
+    let raw = std::env::var("XIAOHU_LAUNCHER_EARLY_START")
+        .or_else(|_| std::env::var("VICTORY_LAUNCHER_EARLY_START"))
+        .ok();
+    parse_preload_early_start(raw.as_deref())
+}
+
+/// Callback invoked once Stage 1 (menu + opening world + common / Tier-1) is
+/// flushed to disk during `preload --all`, before Stage 2 begins.
+pub type Tier1ReadyCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
+
 /// Options for offline pipeline preloading (`victory preload`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct PreloadOptions {
     /// Explicit worker thread count (defaults to [`preload_worker_count`]).
     pub jobs: Option<usize>,
@@ -5354,6 +5535,21 @@ pub struct PreloadOptions {
     pub cancel_file: Option<std::path::PathBuf>,
     /// Optional in-process cooperative cancel flag (e.g. Ctrl+C handler).
     pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Optional checkpoint hook called once Tier-1 is flushed during `--all`.
+    pub on_tier1_ready: Option<Tier1ReadyCallback>,
+}
+
+impl std::fmt::Debug for PreloadOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreloadOptions")
+            .field("jobs", &self.jobs)
+            .field("force", &self.force)
+            .field("used_only", &self.used_only)
+            .field("cancel_file", &self.cancel_file)
+            .field("has_cancel_flag", &self.cancel_flag.is_some())
+            .field("has_on_tier1_ready", &self.on_tier1_ready.is_some())
+            .finish()
+    }
 }
 
 /// Summary returned by [`preload`].
@@ -5363,6 +5559,8 @@ pub struct PreloadReport {
     pub cached: usize,
     pub compiled: usize,
     pub failed: usize,
+    pub dedup_skipped: usize,
+    pub tier1_ready: bool,
     pub elapsed_s: f64,
     pub cancelled: bool,
 }
@@ -5382,16 +5580,711 @@ impl Drop for PreloadPriorityGuard {
     }
 }
 
+/// Immutable `ID3D12PipelineState` kept alive inside [`PreloadScheduler`] so
+/// the host driver's in-memory compiled-shader cache stays hot across sibling
+/// state permutations and cross-tuple shared stages.
+///
+/// Per D3D12 specification, `ID3D12PipelineState` is immutable and free-threaded
+/// after creation; all instances are dropped before [`preload`] returns.
+struct PinnedPso(#[allow(dead_code)] windows::Win32::Graphics::Direct3D12::ID3D12PipelineState);
+// SAFETY: `ID3D12PipelineState` is an immutable COM interface with thread-safe AddRef/Release.
+unsafe impl Send for PinnedPso {}
+// SAFETY: as above.
+unsafe impl Sync for PinnedPso {}
+
+/// One deduplicated pipeline item for offline `preload`: compiles `pending` once
+/// and fans out `warm-map.bin` / `PASSED_OVER` accounting to any `aliases` that
+/// produced the exact same 16-byte `blob_key`.
+struct PreloadItem {
+    pending: Arc<Pending>,
+    tier: u8,
+    blob_key: Option<[u8; 16]>,
+    aliases: Vec<(String, bool)>,
+    weight: u64,
+}
+
+struct DedupPreloadItems {
+    items: Vec<(PreloadItem, [usize; 2], u8)>,
+    skipped_already_built: usize,
+    skipped_on_disk: usize,
+    dedup_aliases: usize,
+    skipped_unusable: usize,
+    /// `(pending_key, blob_key, run_own)` for pipelines skipped via `already_built` or `on_disk`.
+    preexisting_warm_notes: Vec<(String, [u8; 16], bool)>,
+}
+
+/// Deduplicates pre-planned pipelines by compact 16-byte `blob_key`, promoting
+/// the highest-priority (lowest `tier`) across aliases, skipping any `blob_key`
+/// already built in an earlier stage (even under `--again` / driver updates) or
+/// already on disk when `can_preskip` is true, and leaving `blob_key == None`
+/// items (e.g. `RECTANGLES` fallback) unmerged.
+fn dedup_preload_items(
+    planned: Vec<(Arc<Pending>, u8, Option<super::host::PreloadMeta>)>,
+    already_built: &HashSet<[u8; 16]>,
+    can_preskip: bool,
+    mut on_disk_check: impl FnMut(&[u8; 16]) -> bool,
+) -> DedupPreloadItems {
+    let n_work = planned.len();
+    let mut items: Vec<(PreloadItem, [usize; 2], u8)> = Vec::with_capacity(n_work);
+    let mut by_blob_key: HashMap<[u8; 16], usize> = HashMap::with_capacity(n_work);
+    let mut skipped_already_built = 0usize;
+    let mut skipped_on_disk = 0usize;
+    let mut dedup_aliases = 0usize;
+    let mut skipped_unusable = 0usize;
+    let mut preexisting_warm_notes: Vec<(String, [u8; 16], bool)> = Vec::new();
+
+    for (p, tier, meta) in planned {
+        let Some(m) = meta else {
+            skipped_unusable += 1;
+            continue;
+        };
+        let p_weight = (pipeline_weight(&p) as u64).max(1);
+        if let Some(bk) = m.blob_key {
+            if already_built.contains(&bk) {
+                skipped_already_built += 1;
+                preexisting_warm_notes.push((p.key.clone(), bk, m.run_own));
+                continue;
+            }
+            if can_preskip && on_disk_check(&bk) {
+                skipped_on_disk += 1;
+                preexisting_warm_notes.push((p.key.clone(), bk, m.run_own));
+                continue;
+            }
+            if let Some(&canon_idx) = by_blob_key.get(&bk) {
+                let canon = &mut items[canon_idx].0;
+                if tier < canon.tier {
+                    canon.tier = tier;
+                }
+                canon.aliases.push((p.key.clone(), m.run_own));
+                canon.weight = canon.weight.saturating_add(p_weight);
+                dedup_aliases += 1;
+                continue;
+            }
+            let idx = items.len();
+            by_blob_key.insert(bk, idx);
+            items.push((
+                PreloadItem {
+                    pending: p,
+                    tier,
+                    blob_key: Some(bk),
+                    aliases: Vec::new(),
+                    weight: p_weight,
+                },
+                m.stage_ids,
+                m.stage_count,
+            ));
+        } else {
+            items.push((
+                PreloadItem {
+                    pending: p,
+                    tier,
+                    blob_key: None,
+                    aliases: Vec::new(),
+                    weight: p_weight,
+                },
+                m.stage_ids,
+                m.stage_count,
+            ));
+        }
+    }
+
+    DedupPreloadItems {
+        items,
+        skipped_already_built,
+        skipped_on_disk,
+        dedup_aliases,
+        skipped_unusable,
+        preexisting_warm_notes,
+    }
+}
+
+/// All deduplicated state permutations sharing one translated shader tuple.
+struct PreloadTupleGroup<T> {
+    items: Vec<T>,
+    tier: u8,
+    is_compute: bool,
+    weight: usize,
+    tie_key: String,
+    stage_ids: [usize; 2],
+    stage_count: u8,
+}
+
+#[derive(Clone, Copy)]
+struct SharedStages {
+    ids: [usize; 2],
+    count: u8,
+}
+
+impl SharedStages {
+    fn as_slice(&self) -> &[usize] {
+        &self.ids[..usize::from(self.count)]
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+struct PreloadSchedState<T, P> {
+    groups: Vec<Option<PreloadTupleGroup<T>>>,
+    group_shared: Vec<SharedStages>,
+    taken: Vec<bool>,
+    next_scan: usize,
+    priority_ready: VecDeque<usize>,
+    deferred: VecDeque<usize>,
+    in_flight_stages: HashSet<usize>,
+    compiled_stages: HashSet<usize>,
+    remaining_tuples: HashMap<usize, usize>,
+    stage_consumers: HashMap<usize, Vec<usize>>,
+    pins: HashMap<usize, Arc<P>>,
+    pin_lru: VecDeque<usize>,
+    max_pins: usize,
+    active_workers: usize,
+}
+
+/// Conflict-free shared-stage work scheduler with a bounded reference-counted
+/// live-PSO pin cache for offline `preload`.
+///
+/// By default (`tiered == false`), orders groups compute-first then LPT
+/// descending so heavy compute shaders start immediately and shared-stage
+/// live-PSO pins stay intact across the full catalog. When `tiered == true`
+/// (opt-in `XIAOHU_LAUNCHER_EARLY_START=1`), orders groups by priority
+/// `tier ASC` (opening -> common -> world) before LPT. Prevents multiple
+/// workers from compiling the same uncompiled shared shader stage
+/// simultaneously, pins one live representative PSO per active shared stage
+/// until its last consumer tuple completes (within `max_pins`), and prioritizes
+/// consumers of freshly pinned stages so pins drain quickly.
+struct PreloadScheduler<T, P> {
+    state: Mutex<PreloadSchedState<T, P>>,
+    cv: Condvar,
+}
+
+impl<T, P> PreloadScheduler<T, P> {
+    fn new(mut groups: Vec<PreloadTupleGroup<T>>, max_pins: usize, tiered: bool) -> Self {
+        groups.sort_unstable_by(|a, b| {
+            let tier_ord = if tiered {
+                a.tier.cmp(&b.tier)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            tier_ord
+                .then_with(|| b.is_compute.cmp(&a.is_compute))
+                .then_with(|| b.weight.cmp(&a.weight))
+                .then_with(|| b.items.len().cmp(&a.items.len()))
+                .then_with(|| a.tie_key.cmp(&b.tie_key))
+        });
+
+        let mut stage_counts: HashMap<usize, usize> = HashMap::new();
+        for g in &groups {
+            if g.is_compute {
+                continue;
+            }
+            let n = usize::from(g.stage_count).min(2);
+            for i in 0..n {
+                let sid = g.stage_ids[i];
+                if sid != 0 && (i == 0 || g.stage_ids[0] != sid) {
+                    *stage_counts.entry(sid).or_default() += 1;
+                }
+            }
+        }
+
+        let mut remaining_tuples: HashMap<usize, usize> = HashMap::new();
+        let mut stage_consumers: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut group_shared: Vec<SharedStages> = Vec::with_capacity(groups.len());
+        for (gi, g) in groups.iter().enumerate() {
+            let mut sh = SharedStages { ids: [0; 2], count: 0 };
+            if !g.is_compute {
+                let n = usize::from(g.stage_count).min(2);
+                for i in 0..n {
+                    let sid = g.stage_ids[i];
+                    if sid != 0
+                        && (i == 0 || g.stage_ids[0] != sid)
+                        && stage_counts.get(&sid).copied().unwrap_or(0) > 1
+                    {
+                        sh.ids[usize::from(sh.count)] = sid;
+                        sh.count += 1;
+                        *remaining_tuples.entry(sid).or_default() += 1;
+                        stage_consumers.entry(sid).or_default().push(gi);
+                    }
+                }
+            }
+            group_shared.push(sh);
+        }
+
+        let len = groups.len();
+        Self {
+            state: Mutex::new(PreloadSchedState {
+                groups: groups.into_iter().map(Some).collect(),
+                group_shared,
+                taken: vec![false; len],
+                next_scan: 0,
+                priority_ready: VecDeque::new(),
+                deferred: VecDeque::new(),
+                in_flight_stages: HashSet::new(),
+                compiled_stages: HashSet::new(),
+                remaining_tuples,
+                stage_consumers,
+                pins: HashMap::new(),
+                pin_lru: VecDeque::new(),
+                max_pins: max_pins.max(1),
+                active_workers: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn conflicts(state: &PreloadSchedState<T, P>, idx: usize) -> bool {
+        state.group_shared[idx]
+            .as_slice()
+            .iter()
+            .any(|sid| state.in_flight_stages.contains(sid))
+    }
+
+    fn claim(state: &mut PreloadSchedState<T, P>, idx: usize) -> (PreloadTupleGroup<T>, SharedStages) {
+        state.taken[idx] = true;
+        let shared = state.group_shared[idx];
+        for &sid in shared.as_slice() {
+            if !state.compiled_stages.contains(&sid) {
+                state.in_flight_stages.insert(sid);
+            }
+        }
+        state.active_workers += 1;
+        let group = state.groups[idx].take().expect("unclaimed preload group");
+        (group, shared)
+    }
+
+    fn pop(&self, is_cancelled: &dyn Fn() -> bool) -> Option<(PreloadTupleGroup<T>, SharedStages)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if is_cancelled() {
+                return None;
+            }
+            while let Some(idx) = state.priority_ready.pop_front() {
+                if state.taken[idx] {
+                    continue;
+                }
+                if Self::conflicts(&state, idx) {
+                    state.deferred.push_back(idx);
+                    continue;
+                }
+                return Some(Self::claim(&mut state, idx));
+            }
+
+            let deferred_len = state.deferred.len();
+            for _ in 0..deferred_len {
+                let Some(idx) = state.deferred.pop_front() else {
+                    break;
+                };
+                if state.taken[idx] {
+                    continue;
+                }
+                if Self::conflicts(&state, idx) {
+                    state.deferred.push_back(idx);
+                } else {
+                    return Some(Self::claim(&mut state, idx));
+                }
+            }
+
+            while state.next_scan < state.groups.len() {
+                let idx = state.next_scan;
+                state.next_scan += 1;
+                if state.taken[idx] {
+                    continue;
+                }
+                if Self::conflicts(&state, idx) {
+                    state.deferred.push_back(idx);
+                    continue;
+                }
+                return Some(Self::claim(&mut state, idx));
+            }
+
+            if state.deferred.is_empty() {
+                return None;
+            }
+            if state.active_workers == 0 {
+                // Defensive recovery: no worker is active, so no stage can be in flight.
+                state.in_flight_stages.clear();
+                continue;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
+    }
+
+    fn finish(&self, shared: SharedStages, pin: Option<Arc<P>>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_workers = state.active_workers.saturating_sub(1);
+        for &sid in shared.as_slice() {
+            state.in_flight_stages.remove(&sid);
+            if pin.is_some() {
+                state.compiled_stages.insert(sid);
+            }
+            let done_stage = match state.remaining_tuples.get_mut(&sid) {
+                Some(rem) => {
+                    *rem = rem.saturating_sub(1);
+                    *rem == 0
+                }
+                None => true,
+            };
+            if done_stage {
+                state.remaining_tuples.remove(&sid);
+                state.pins.remove(&sid);
+                state.stage_consumers.remove(&sid);
+            } else if let Some(ref p) = pin {
+                if !state.pins.contains_key(&sid) {
+                    while state.pins.len() >= state.max_pins {
+                        let Some(oldest) = state.pin_lru.pop_front() else {
+                            break;
+                        };
+                        if state.pins.remove(&oldest).is_some() {
+                            break;
+                        }
+                    }
+                    state.pins.insert(sid, Arc::clone(p));
+                    state.pin_lru.push_back(sid);
+                }
+                if let Some(consumers) = state.stage_consumers.remove(&sid) {
+                    for cidx in consumers {
+                        if !state.taken[cidx] {
+                            state.priority_ready.push_back(cidx);
+                        }
+                    }
+                }
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn active_pin_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pins.len()
+    }
+}
+
+/// RAII guard ensuring `PreloadScheduler::finish` runs even on early exit or panic.
+struct ActivePreloadGroup<'a, T, P> {
+    sched: &'a PreloadScheduler<T, P>,
+    shared: SharedStages,
+    pin: Option<Arc<P>>,
+    finished: bool,
+}
+
+impl<'a, T, P> ActivePreloadGroup<'a, T, P> {
+    fn new(sched: &'a PreloadScheduler<T, P>, shared: SharedStages) -> Self {
+        Self { sched, shared, pin: None, finished: false }
+    }
+
+    fn set_pin(&mut self, pin: Arc<P>) {
+        if self.pin.is_none() {
+            self.pin = Some(pin);
+        }
+    }
+
+    fn finish(mut self) {
+        self.finished = true;
+        self.sched.finish(self.shared, self.pin.take());
+    }
+}
+
+impl<T, P> Drop for ActivePreloadGroup<'_, T, P> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.sched.finish(self.shared, self.pin.take());
+        }
+    }
+}
+
+struct PreparedPreloadStage {
+    scheduler: Arc<PreloadScheduler<PreloadItem, PinnedPso>>,
+    group_count: usize,
+    total_weight: u64,
+}
+
+/// Prepares one preload stage: Phase 1 unique-shader translation -> parallel
+/// `HostPipeline::preload_meta` -> compact 16-byte `blob_key` deduplication ->
+/// full-tuple `PreloadScheduler`. Returns `(scheduler_opt, dedup_skipped,
+/// skipped_unusable)`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_preload_stage(
+    stage_work: Vec<(Arc<Pending>, u8)>,
+    prep_workers: usize,
+    force: bool,
+    tiered: bool,
+    built_blob_keys: &HashSet<[u8; 16]>,
+    done_count: &AtomicUsize,
+    failed_count: &AtomicUsize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> (Option<PreparedPreloadStage>, usize, usize) {
+    if stage_work.is_empty() || is_cancelled() {
+        return (None, 0, 0);
+    }
+
+    let prep_workers = prep_workers.clamp(1, 32);
+
+    // Phase 1: pre-translate unique shaders in parallel (LPT by container size).
+    let phase1_began = Instant::now();
+    let pendings: Vec<Arc<Pending>> = stage_work.iter().map(|(p, _)| Arc::clone(p)).collect();
+    let (pretranslated, unique_total) = pretranslate_unique_shaders_cancellable(
+        &pendings,
+        prep_workers,
+        |_| false,
+        is_cancelled,
+        true,
+    );
+    drop(pendings);
+    if pretranslated > 0 {
+        println!(
+            "[preload] pre-translated {pretranslated} / {unique_total} unique shaders in {:.1}s",
+            phase1_began.elapsed().as_secs_f64()
+        );
+    }
+    if is_cancelled() {
+        return (None, 0, 0);
+    }
+
+    // Pre-Phase-2: resolve cached root signatures and 16-byte blob keys in
+    // parallel to pre-skip already-on-disk / already-built blobs, deduplicate
+    // duplicate blob keys (eliminating cross-worker `Flight::Wait` stalls),
+    // and collect translated stage identities for live-PSO pinning.
+    let n_work = stage_work.len();
+    let mut metas: Vec<Option<super::host::PreloadMeta>> = (0..n_work).map(|_| None).collect();
+    let meta_threads = prep_workers.min(n_work).max(1);
+    if meta_threads <= 1 {
+        for ((p, _), slot) in stage_work.iter().zip(metas.iter_mut()) {
+            *slot = match &p.base {
+                None => HostPipeline::preload_meta(&p.shaders, p.graphics.as_deref(), false),
+                Some(base) => HostPipeline::preload_meta(&p.shaders, base.graphics.as_deref(), true),
+            };
+        }
+    } else {
+        let meta_chunk = n_work.div_ceil(meta_threads);
+        std::thread::scope(|s| {
+            for (work_slice, meta_slice) in
+                stage_work.chunks(meta_chunk).zip(metas.chunks_mut(meta_chunk))
+            {
+                s.spawn(move || {
+                    xiaohu_core::threads::hint_background();
+                    set_current_thread_priority(-1);
+                    for ((p, _), slot) in work_slice.iter().zip(meta_slice.iter_mut()) {
+                        *slot = match &p.base {
+                            None => HostPipeline::preload_meta(
+                                &p.shaders,
+                                p.graphics.as_deref(),
+                                false,
+                            ),
+                            Some(base) => HostPipeline::preload_meta(
+                                &p.shaders,
+                                base.graphics.as_deref(),
+                                true,
+                            ),
+                        };
+                    }
+                });
+            }
+        });
+    }
+
+    let planned: Vec<(Arc<Pending>, u8, Option<super::host::PreloadMeta>)> = stage_work
+        .into_iter()
+        .zip(metas)
+        .map(|((p, tier), meta)| (p, tier, meta))
+        .collect();
+    let can_preskip = !force && !super::blobs::driver_changed();
+    let dedup = dedup_preload_items(
+        planned,
+        built_blob_keys,
+        can_preskip,
+        super::blobs::on_disk_key_now,
+    );
+
+    if dedup.skipped_unusable > 0 {
+        failed_count.fetch_add(dedup.skipped_unusable, Ordering::Relaxed);
+        done_count.fetch_add(dedup.skipped_unusable, Ordering::Relaxed);
+    }
+    let pre_skipped = dedup.skipped_already_built + dedup.skipped_on_disk;
+    if pre_skipped > 0 {
+        for (pk, bk, run_own) in &dedup.preexisting_warm_notes {
+            if *run_own {
+                super::blobs::forget_warm_map(pk);
+            } else {
+                super::blobs::note_warm_map_key(pk, *bk);
+            }
+        }
+        super::blobs::record_passed_over(pre_skipped as u64);
+        done_count.fetch_add(pre_skipped, Ordering::Relaxed);
+    }
+    let dedup_skipped = dedup.dedup_aliases + dedup.skipped_already_built;
+    if dedup.dedup_aliases > 0 {
+        println!(
+            "[preload] dedup: skipped {} duplicate pipelines ({} unique blobs to compile)",
+            dedup.dedup_aliases,
+            dedup.items.len()
+        );
+    }
+    if dedup.items.is_empty() || is_cancelled() {
+        return (None, dedup_skipped, dedup.skipped_unusable);
+    }
+
+    // Group deduplicated items by translated shader tuple and build the tiered
+    // conflict-free shared-stage scheduler with bounded live-PSO pinning.
+    let total_weight: u64 = dedup.items.iter().map(|(it, _, _)| it.weight).sum();
+    #[derive(Hash, PartialEq, Eq)]
+    enum PreloadGroupKey {
+        Translated(bool, [usize; 2], u8),
+        Fallback(ShaderTupleKey),
+    }
+    let mut grouped: HashMap<PreloadGroupKey, (Vec<PreloadItem>, [usize; 2], u8)> = HashMap::new();
+    for (item, stage_ids, stage_count) in dedup.items {
+        let is_compute = item.pending.computes();
+        let key = if !is_compute && stage_count > 0 {
+            PreloadGroupKey::Translated(item.pending.base.is_some(), stage_ids, stage_count)
+        } else {
+            PreloadGroupKey::Fallback(shader_tuple_key(&item.pending))
+        };
+        grouped
+            .entry(key)
+            .or_insert_with(|| (Vec::new(), stage_ids, stage_count))
+            .0
+            .push(item);
+    }
+    let tuple_groups: Vec<PreloadTupleGroup<PreloadItem>> = grouped
+        .into_values()
+        .map(|(mut items, stage_ids, stage_count)| {
+            if tiered {
+                items.sort_by_key(|it| it.tier);
+            }
+            let tier = items[0].tier;
+            let rep = &items[0].pending;
+            PreloadTupleGroup {
+                tier,
+                is_compute: rep.computes(),
+                weight: pipeline_weight(rep),
+                tie_key: rep.key.clone(),
+                stage_ids,
+                stage_count,
+                items,
+            }
+        })
+        .collect();
+    let group_count = tuple_groups.len();
+    let max_pins = if is_low_ram_host() { 64 } else { 256 };
+    let scheduler = Arc::new(PreloadScheduler::new(tuple_groups, max_pins, tiered));
+    (
+        Some(PreparedPreloadStage { scheduler, group_count, total_weight }),
+        dedup_skipped,
+        dedup.skipped_unusable,
+    )
+}
+
+/// Compiles all items in one claimed [`PreloadTupleGroup`] while keeping one
+/// representative live `ID3D12PipelineState` pinned across siblings and shared
+/// stages. Returns `(failed_in_group, succeeded_blob_keys)`.
+#[allow(clippy::too_many_arguments)]
+fn execute_preload_group(
+    scheduler: &PreloadScheduler<PreloadItem, PinnedPso>,
+    group: PreloadTupleGroup<PreloadItem>,
+    shared: SharedStages,
+    force: bool,
+    record_built: bool,
+    done_weight: &AtomicU64,
+    done_count: &AtomicUsize,
+    failed_count: &AtomicUsize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> (usize, Vec<[u8; 16]>) {
+    let mut active = ActivePreloadGroup::new(scheduler, shared);
+    let want_group_pin = group.items.len() > 1 || !shared.is_empty();
+    let mut tuple_pin: Option<Arc<PinnedPso>> = None;
+    let mut group_failed = 0usize;
+    let mut local_built = Vec::new();
+    for item in group.items {
+        if is_cancelled() {
+            break;
+        }
+        let p = &item.pending;
+        pace_worker_compile();
+        BUSY.fetch_add(1, Ordering::Relaxed);
+        let keep_this = want_group_pin && tuple_pin.is_none();
+        let ((ok, pso_opt), passed) =
+            super::blobs::unless_on_disk_all(!force, true, || match &p.base {
+                None => HostPipeline::preload_one_pinned(
+                    &p.shaders,
+                    p.graphics.as_deref(),
+                    false,
+                    p.key(),
+                    keep_this,
+                ),
+                Some(base) => HostPipeline::preload_one_pinned(
+                    &p.shaders,
+                    base.graphics.as_deref(),
+                    true,
+                    p.key(),
+                    keep_this,
+                ),
+            });
+        BUSY.fetch_sub(1, Ordering::Relaxed);
+        if let Some(pso) = pso_opt {
+            let pinned = Arc::new(PinnedPso(pso));
+            if !shared.is_empty() {
+                active.set_pin(Arc::clone(&pinned));
+            }
+            tuple_pin = Some(pinned);
+        }
+        let succeeded = passed || ok;
+        if !succeeded {
+            let n_fail = 1 + item.aliases.len();
+            group_failed += n_fail;
+            failed_count.fetch_add(n_fail, Ordering::Relaxed);
+        } else {
+            if let Some(bk) = item.blob_key {
+                if record_built {
+                    local_built.push(bk);
+                }
+                if !item.aliases.is_empty() {
+                    for (alias_key, run_own) in &item.aliases {
+                        if *run_own {
+                            super::blobs::forget_warm_map(alias_key);
+                        } else {
+                            super::blobs::note_warm_map_key(alias_key, bk);
+                        }
+                    }
+                    super::blobs::record_passed_over(item.aliases.len() as u64);
+                }
+            } else if !item.aliases.is_empty() {
+                super::blobs::record_passed_over(item.aliases.len() as u64);
+            }
+        }
+        done_weight.fetch_add(item.weight, Ordering::Relaxed);
+        done_count.fetch_add(1 + item.aliases.len(), Ordering::Relaxed);
+    }
+    drop(tuple_pin);
+    active.finish();
+    (group_failed, local_built)
+}
+
+enum Stage2Slot {
+    Pending(Option<Vec<(Arc<Pending>, u8)>>),
+    Preparing,
+    Ready(Option<Arc<PreloadScheduler<PreloadItem, PinnedPso>>>),
+}
+
 /// Standalone offline pipeline preloader (`victory preload`): opens the stock
 /// D3D12 host device, reads `created-pipelines.bin` + `created-shaders.bin` +
-/// `quad-pipelines.txt`, and compiles/caches missing blobs via two-phase
-/// unique-shader pre-translation + grouped LPT unique-tuple scheduling.
+/// `quad-pipelines.txt`, and compiles/caches missing blobs in two priority
+/// stages (Stage 1: menu + opening world -> remaining Tier-1/common; Stage 2:
+/// remaining Tier-2 world permutations, pipelined onto idle workers as soon as
+/// all Stage-1 groups are claimed so long-tail compute compiles never stall the
+/// pool) with compact 16-byte `blob_key` deduplication and shared-stage
+/// live-PSO scheduling.
 pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let began = Instant::now();
     let _prio_guard = PreloadPriorityGuard::enter();
-    if crate::host::host().is_none() {
+    let Some(host) = crate::host::host() else {
         return Err("could not initialize Direct3D 12 host device for shader preload".to_owned());
-    }
+    };
+    let host_mesh_shaders = host.mesh_shaders();
     crate::descriptor::host::probe_view_limit();
 
     let workers = opts
@@ -5417,7 +6310,16 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         false
     };
 
-    let _ = early_keys();
+    let use_tiered = !opts.used_only && preload_early_start();
+    let only_seen_compute = if opts.used_only || use_tiered {
+        let _ = early_keys();
+        if use_tiered {
+            let _ = builtin_early_keys();
+        }
+        seen_compute_only()
+    } else {
+        false
+    };
     let mut with_variant = super::created::quads();
     with_variant.extend(common_lists().quads.iter().cloned());
     let bytes = super::created::container_bytes();
@@ -5426,8 +6328,9 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let list_bytes = super::created::list_bytes();
     let mut states = super::created::GraphicsStates::default();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut work: Vec<Arc<Pending>> = Vec::new();
+    let mut work: Vec<(Arc<Pending>, u8)> = Vec::new();
     let mut all_total = 0usize;
+    let mut skipped_unsupported = 0usize;
     super::created::visit_listed(&list_bytes, |item| {
         let has_graphics = item.has_graphics();
         let (graphics, described) = item.graphics_cached(&mut states);
@@ -5435,13 +6338,36 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         let has_quad = has_graphics
             && (with_variant.contains(&key)
                 || (quad_prewarm() && graphics.as_deref().is_some_and(|g| g.takes_quad_mask())));
-        let base_wanted = !opts.used_only
-            || listed_is_tier1(&item, has_graphics, &key)
-            || (has_graphics && drawn_before(&key));
-        if !base_wanted && !has_quad {
-            all_total += 1;
-            return;
-        }
+        let (base_wanted, base_tier) = if opts.used_only || use_tiered {
+            let is_tier1 = listed_is_tier1_with(&item, has_graphics, &key, only_seen_compute)
+                || (has_graphics && drawn_before(&key));
+            let wanted = !opts.used_only || is_tier1;
+            if !wanted && !has_quad {
+                all_total += 1;
+                return;
+            }
+            let tier = if use_tiered {
+                let is_compute = matches!(item.shaders(), [(stage, _)] if *stage == "compute");
+                let is_bake = item.shaders().iter().any(|&(_, hash)| {
+                    let hex = super::created::hex_u64(hash);
+                    std::str::from_utf8(&hex)
+                        .is_ok_and(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s))
+                });
+                preload_priority_tier(
+                    is_compute,
+                    is_builtin_early_key(&key),
+                    has_graphics && drawn_before(&key),
+                    is_bake,
+                    is_early_key(&key),
+                    is_tier1,
+                )
+            } else {
+                PRELOAD_TIER_COMMON
+            };
+            (wanted, tier)
+        } else {
+            (true, PRELOAD_TIER_WORLD)
+        };
         let shaders: Option<Vec<Arc<Shader>>> = item
             .shaders()
             .iter()
@@ -5454,14 +6380,41 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         if seen.insert(p.key.clone()) {
             all_total += 1;
             if base_wanted {
-                work.push(p.clone());
+                if super::host::host_supports_pipeline(
+                    &p.shaders,
+                    p.graphics.is_some(),
+                    false,
+                    host_mesh_shaders,
+                ) {
+                    work.push((p.clone(), base_tier));
+                } else {
+                    skipped_unsupported += 1;
+                }
             }
         }
         if has_quad {
             let quad = Arc::new(Pending::quad_of(&p));
             if seen.insert(quad.key.clone()) {
                 all_total += 1;
-                work.push(quad);
+                let quad_tier = if use_tiered {
+                    if base_tier == PRELOAD_TIER_OPENING {
+                        PRELOAD_TIER_OPENING
+                    } else {
+                        PRELOAD_TIER_COMMON
+                    }
+                } else {
+                    PRELOAD_TIER_WORLD
+                };
+                if super::host::host_supports_pipeline(
+                    &quad.shaders,
+                    p.graphics.is_some(),
+                    true,
+                    host_mesh_shaders,
+                ) {
+                    work.push((quad, quad_tier));
+                } else {
+                    skipped_unsupported += 1;
+                }
             }
         }
     });
@@ -5471,6 +6424,11 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     drop(bytes);
 
     let total = work.len();
+    if skipped_unsupported > 0 {
+        println!(
+            "[preload] skipped {skipped_unsupported} pipelines unsupported by this GPU (e.g. mesh shaders unavailable)"
+        );
+    }
     if opts.used_only {
         println!(
             "Preloading {total} Tier-1 + common pipelines (of {all_total} recorded) with {workers} worker threads (below-normal priority)..."
@@ -5487,6 +6445,8 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
             cached: 0,
             compiled: 0,
             failed: 0,
+            dedup_skipped: 0,
+            tier1_ready: true,
             elapsed_s: began.elapsed().as_secs_f64(),
             cancelled: false,
         });
@@ -5498,10 +6458,19 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
 
     // Partition out left-out/skipped pipelines and (when `!opts.force`) instant
     // `warm_map_hit` cached pipelines WITHOUT touching `shaders/` or `HostPipeline`.
+    // By default (`!use_tiered`), all remaining work stays in one unified stage
+    // so `PreloadScheduler` keeps full-catalog sibling/shared-stage pinning and
+    // worker utilization intact. Only when `XIAOHU_LAUNCHER_EARLY_START=1` is
+    // asked for do we split into Stage 1 (Tier 0/1) -> `tier1_ready` -> Stage 2.
     let mut warm_hits = 0usize;
     let mut skipped_left_out = 0usize;
-    let mut compile_work: Vec<Arc<Pending>> = Vec::with_capacity(total);
-    for p in work {
+    let mut stage1_total = 0usize;
+    let mut stage1_work: Vec<(Arc<Pending>, u8)> = Vec::new();
+    let mut stage2_work: Vec<(Arc<Pending>, u8)> = Vec::new();
+    for (p, tier) in work {
+        if use_tiered && tier <= PRELOAD_TIER_COMMON {
+            stage1_total += 1;
+        }
         if left_out(&p.shaders).is_some()
             || super::skipped_shader(&p.shaders).is_some()
             || p.shaders.is_empty()
@@ -5509,180 +6478,340 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
             skipped_left_out += 1;
         } else if !opts.force && super::blobs::warm_map_hit(p.key()) {
             warm_hits += 1;
+        } else if !use_tiered || tier <= PRELOAD_TIER_COMMON {
+            stage1_work.push((p, tier));
         } else {
-            compile_work.push(p);
+            stage2_work.push((p, tier));
         }
     }
     if warm_hits > 0 {
         super::blobs::PASSED_OVER.fetch_add(warm_hits as u64, Ordering::Relaxed);
         println!(
             "[preload] resuming: {warm_hits} / {total} already cached on disk ({} remaining)",
-            compile_work.len()
+            stage1_work.len() + stage2_work.len()
         );
     }
 
     let failed_count = AtomicUsize::new(0);
-    let initial_done = warm_hits + skipped_left_out;
+    let done_count = AtomicUsize::new(warm_hits + skipped_left_out);
+    let dedup_skipped = AtomicUsize::new(0);
+    let tier1_ready_flag = AtomicBool::new(false);
+    let has_stage2 = !stage2_work.is_empty();
 
-    if !compile_work.is_empty() && !is_cancelled() {
-        // Phase 1: pre-translate unique shaders in parallel (LPT by container size).
-        let phase1_began = Instant::now();
-        let (pretranslated, unique_total) = pretranslate_unique_shaders_cancellable(
-            &compile_work,
-            workers,
-            |_| false,
-            &is_cancelled,
-            true,
-        );
-        if pretranslated > 0 {
+    let stage1_built_keys: Mutex<HashSet<[u8; 16]>> = Mutex::new(HashSet::new());
+    let (stage1_opt, s1_dedup, s1_unusable) = prepare_preload_stage(
+        stage1_work,
+        workers,
+        opts.force,
+        use_tiered,
+        &HashSet::new(),
+        &done_count,
+        &failed_count,
+        &is_cancelled,
+    );
+    dedup_skipped.fetch_add(s1_dedup, Ordering::Relaxed);
+    let stage1_failed = AtomicUsize::new(s1_unusable);
+
+    let emit_tier1_ready = || {
+        tier1_ready_flag.store(true, Ordering::Release);
+        if use_tiered && !opts.used_only && has_stage2 {
+            super::blobs::flush_writers_barrier();
+            let done = done_count.load(Ordering::Relaxed);
+            let cached = (super::blobs::LOADED.load(Ordering::Relaxed) as usize)
+                .saturating_sub(base_loaded)
+                + (super::blobs::PASSED_OVER.load(Ordering::Relaxed) as usize)
+                    .saturating_sub(base_passed);
+            let compiled =
+                (super::blobs::MADE.load(Ordering::Relaxed) as usize).saturating_sub(base_made);
+            let failed = failed_count.load(Ordering::Relaxed);
+            let s1_failed = stage1_failed.load(Ordering::Relaxed);
+            if let Some(ref cb) = opts.on_tier1_ready {
+                cb(stage1_total.saturating_sub(s1_failed), stage1_total);
+            }
             println!(
-                "[preload] pre-translated {pretranslated} / {unique_total} unique shaders in {:.1}s",
-                phase1_began.elapsed().as_secs_f64()
+                "[preload] milestone=tier1_ready done={done} / {total} | cached: {cached} | compiled: {compiled} | failed: {failed} | {:.0}s",
+                began.elapsed().as_secs_f64()
             );
         }
+    };
 
-        if !is_cancelled() {
-            // Phase 2: grouped unique-tuple LPT compilation.
-            // Track cumulative LPT weight so the live ETA stays honest even though
-            // LPT places the heaviest pipelines first (~88% of build time in first 20% of count).
-            let total_weight: u64 = compile_work
-                .iter()
-                .map(|p| (pipeline_weight(p) as u64).max(1))
-                .sum();
-            let chunks = build_grouped_lpt_chunks(compile_work, LPT_GROUP_CHUNK_MAX);
-            let next_chunk = AtomicUsize::new(0);
-            let done_count = AtomicUsize::new(initial_done);
-            let done_weight = AtomicU64::new(0);
-            let progress_done = (Mutex::new(false), Condvar::new());
-            let phase2_began = Instant::now();
+    if stage1_opt.is_none() && !is_cancelled() {
+        emit_tier1_ready();
+    }
 
-            std::thread::scope(|s| {
-                let progress_handle = s.spawn(|| {
-                    let mut last_done = initial_done;
-                    let mut ticks = 0u32;
-                    let mut done_guard = progress_done.0.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*done_guard {
-                        let (guard, _) = progress_done
-                            .1
-                            .wait_timeout(done_guard, Duration::from_secs(2))
-                            .unwrap_or_else(|e| e.into_inner());
-                        done_guard = guard;
-                        if *done_guard {
-                            break;
+    let (initial_stage, pending_stage2): (
+        Option<(PreparedPreloadStage, bool)>,
+        Option<Vec<(Arc<Pending>, u8)>>,
+    ) = match stage1_opt {
+        Some(s1) => (
+            Some((s1, has_stage2)),
+            if has_stage2 { Some(stage2_work) } else { None },
+        ),
+        None if has_stage2 && !is_cancelled() => {
+            let built_snap = stage1_built_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let (s2_opt, s2_dedup, _) = prepare_preload_stage(
+                stage2_work,
+                workers,
+                opts.force,
+                use_tiered,
+                &built_snap,
+                &done_count,
+                &failed_count,
+                &is_cancelled,
+            );
+            dedup_skipped.fetch_add(s2_dedup, Ordering::Relaxed);
+            (s2_opt.map(|s2| (s2, false)), None)
+        }
+        None => (None, None),
+    };
+
+    if let Some((first_stage, first_is_stage1)) = initial_stage
+        && !is_cancelled()
+    {
+        struct Stage2PrepGuard<'a>(&'a (Mutex<Stage2Slot>, Condvar), bool);
+        impl Drop for Stage2PrepGuard<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let mut st = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *st = Stage2Slot::Ready(None);
+                    self.0.1.notify_all();
+                }
+            }
+        }
+
+        let stage1_groups_left = AtomicUsize::new(if first_is_stage1 {
+            first_stage.group_count
+        } else {
+            0
+        });
+        let stage2_slot: (Mutex<Stage2Slot>, Condvar) = (
+            Mutex::new(match pending_stage2 {
+                Some(work) => Stage2Slot::Pending(Some(work)),
+                None => Stage2Slot::Ready(None),
+            }),
+            Condvar::new(),
+        );
+        let stage_initial_done = done_count.load(Ordering::Relaxed);
+        let total_weight = AtomicU64::new(first_stage.total_weight);
+        let done_weight = AtomicU64::new(0);
+        let progress_done = (Mutex::new(false), Condvar::new());
+        let phase2_began = Instant::now();
+
+        std::thread::scope(|s| {
+            let progress_handle = s.spawn(|| {
+                let mut last_done = stage_initial_done;
+                let mut ticks = 0u32;
+                let mut done_guard = progress_done.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done_guard {
+                    let (guard, _) = progress_done
+                        .1
+                        .wait_timeout(done_guard, Duration::from_secs(2))
+                        .unwrap_or_else(|e| e.into_inner());
+                    done_guard = guard;
+                    if *done_guard {
+                        break;
+                    }
+                    let _ = is_cancelled();
+                    ticks = ticks.wrapping_add(1);
+                    if ticks.is_multiple_of(5) {
+                        super::blobs::save_warm_map();
+                    }
+                    let done = done_count.load(Ordering::Relaxed);
+                    let dw = done_weight.load(Ordering::Relaxed);
+                    let tw = total_weight.load(Ordering::Relaxed);
+                    let cached = (super::blobs::LOADED.load(Ordering::Relaxed) as usize)
+                        .saturating_sub(base_loaded)
+                        + (super::blobs::PASSED_OVER.load(Ordering::Relaxed) as usize)
+                            .saturating_sub(base_passed);
+                    let compiled = (super::blobs::MADE.load(Ordering::Relaxed) as usize)
+                        .saturating_sub(base_made);
+                    let failed = failed_count.load(Ordering::Relaxed);
+                    let pct = if total == 0 {
+                        100.0
+                    } else {
+                        (done as f64 / total as f64) * 100.0
+                    };
+                    let elapsed = began.elapsed().as_secs_f64().max(0.001);
+                    let phase2_s = phase2_began.elapsed().as_secs_f64().max(0.001);
+                    let inst_rate = (done.saturating_sub(last_done)) as f64 / 2.0;
+                    let avg_rate = (done.saturating_sub(stage_initial_done)) as f64 / phase2_s;
+                    let eta_s = if phase2_s >= 3.5 && dw > 0 && tw > 0 {
+                        let rem_w = tw.saturating_sub(dw);
+                        let w_rate = dw as f64 / phase2_s;
+                        Some((rem_w as f64 / w_rate).round() as u64)
+                    } else {
+                        None
+                    };
+                    last_done = done;
+                    if let Some(eta) = eta_s {
+                        println!(
+                            "[preload] {done} / {total} ({pct:.1}%) | cached: {cached} | compiled: {compiled} | failed: {failed} | {avg_rate:.1}/s | {elapsed:.0}s | eta: {eta}s"
+                        );
+                    } else {
+                        println!(
+                            "[preload] {done} / {total} ({pct:.1}%) | cached: {cached} | compiled: {compiled} | failed: {failed} | {inst_rate:.1}/s | {elapsed:.0}s"
+                        );
+                    }
+                }
+            });
+
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let first_sched = &first_stage.scheduler;
+                let stage1_groups_left = &stage1_groups_left;
+                let stage1_failed = &stage1_failed;
+                let stage1_built_keys = &stage1_built_keys;
+                let stage2_slot = &stage2_slot;
+                let total_weight = &total_weight;
+                let done_weight = &done_weight;
+                let done_count = &done_count;
+                let failed_count = &failed_count;
+                let dedup_skipped = &dedup_skipped;
+                let emit_tier1_ready = &emit_tier1_ready;
+                let is_cancelled = &is_cancelled;
+                handles.push(s.spawn(move || {
+                    xiaohu_core::threads::hint_background();
+                    set_current_thread_priority(-1);
+
+                    // Drain Stage 1 (or sole Stage 2 when Stage 1 was pre-skipped).
+                    while let Some((group, shared)) = first_sched.pop(is_cancelled) {
+                        let (g_fail, local_built) = execute_preload_group(
+                            first_sched,
+                            group,
+                            shared,
+                            opts.force,
+                            first_is_stage1 && has_stage2,
+                            done_weight,
+                            done_count,
+                            failed_count,
+                            is_cancelled,
+                        );
+                        if first_is_stage1 {
+                            if g_fail > 0 {
+                                stage1_failed.fetch_add(g_fail, Ordering::Relaxed);
+                            }
+                            if !local_built.is_empty() {
+                                stage1_built_keys
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .extend(local_built);
+                            }
+                            if stage1_groups_left.fetch_sub(1, Ordering::AcqRel) == 1
+                                && !is_cancelled()
+                            {
+                                emit_tier1_ready();
+                            }
                         }
-                        let _ = is_cancelled();
-                        ticks = ticks.wrapping_add(1);
-                        if ticks.is_multiple_of(5) {
-                            super::blobs::save_warm_map();
+                    }
+
+                    if !first_is_stage1 || is_cancelled() {
+                        return;
+                    }
+
+                    // Pipeline Stage 2 onto idle workers as soon as all Stage-1
+                    // groups have been claimed so long-tail Stage-1 computes
+                    // overlap with Stage-2 translation and compilation.
+                    let s2_sched = loop {
+                        if is_cancelled() {
+                            return;
                         }
-                        let done = done_count.load(Ordering::Relaxed);
-                        let dw = done_weight.load(Ordering::Relaxed);
-                        let cached = (super::blobs::LOADED.load(Ordering::Relaxed) as usize)
-                            .saturating_sub(base_loaded)
-                            + (super::blobs::PASSED_OVER.load(Ordering::Relaxed) as usize)
-                                .saturating_sub(base_passed);
-                        let compiled = (super::blobs::MADE.load(Ordering::Relaxed) as usize)
-                            .saturating_sub(base_made);
-                        let failed = failed_count.load(Ordering::Relaxed);
-                        let pct = if total == 0 {
-                            100.0
-                        } else {
-                            (done as f64 / total as f64) * 100.0
-                        };
-                        let elapsed = began.elapsed().as_secs_f64().max(0.001);
-                        let phase2_s = phase2_began.elapsed().as_secs_f64().max(0.001);
-                        let inst_rate = (done.saturating_sub(last_done)) as f64 / 2.0;
-                        let avg_rate = (done.saturating_sub(initial_done)) as f64 / phase2_s;
-                        let eta_s = if phase2_s >= 3.5 && dw > 0 && total_weight > 0 {
-                            let rem_w = total_weight.saturating_sub(dw);
-                            let w_rate = dw as f64 / phase2_s;
-                            Some((rem_w as f64 / w_rate).round() as u64)
-                        } else {
-                            None
-                        };
-                        last_done = done;
-                        if let Some(eta) = eta_s {
-                            println!(
-                                "[preload] {done} / {total} ({pct:.1}%) | cached: {cached} | compiled: {compiled} | failed: {failed} | {avg_rate:.1}/s | {elapsed:.0}s | eta: {eta}s"
-                            );
-                        } else {
-                            println!(
-                                "[preload] {done} / {total} ({pct:.1}%) | cached: {cached} | compiled: {compiled} | failed: {failed} | {inst_rate:.1}/s | {elapsed:.0}s"
+                        let mut slot = stage2_slot.0.lock().unwrap_or_else(|e| e.into_inner());
+                        match &mut *slot {
+                            Stage2Slot::Ready(opt) => break opt.clone(),
+                            Stage2Slot::Pending(work_opt) => {
+                                let work = work_opt.take().unwrap_or_default();
+                                *slot = Stage2Slot::Preparing;
+                                drop(slot);
+
+                                let mut guard = Stage2PrepGuard(stage2_slot, false);
+                                let built_snap = stage1_built_keys
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                let (s2_opt, s2_dedup, _) = prepare_preload_stage(
+                                    work,
+                                    workers,
+                                    opts.force,
+                                    use_tiered,
+                                    &built_snap,
+                                    done_count,
+                                    failed_count,
+                                    is_cancelled,
+                                );
+                                dedup_skipped.fetch_add(s2_dedup, Ordering::Relaxed);
+                                let sched_opt = s2_opt.map(|s2| {
+                                    total_weight.fetch_add(s2.total_weight, Ordering::Relaxed);
+                                    s2.scheduler
+                                });
+                                let mut st = stage2_slot.0.lock().unwrap_or_else(|e| e.into_inner());
+                                *st = Stage2Slot::Ready(sched_opt.clone());
+                                guard.1 = true;
+                                stage2_slot.1.notify_all();
+                                break sched_opt;
+                            }
+                            Stage2Slot::Preparing => {
+                                let (g, _) = stage2_slot
+                                    .1
+                                    .wait_timeout(slot, Duration::from_millis(50))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                drop(g);
+                            }
+                        }
+                    };
+
+                    if let Some(s2_sched) = s2_sched {
+                        while let Some((group, shared)) = s2_sched.pop(is_cancelled) {
+                            let _ = execute_preload_group(
+                                &s2_sched,
+                                group,
+                                shared,
+                                opts.force,
+                                false,
+                                done_weight,
+                                done_count,
+                                failed_count,
+                                is_cancelled,
                             );
                         }
                     }
-                });
-
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(s.spawn(|| {
-                        xiaohu_core::threads::hint_background();
-                        set_current_thread_priority(-1);
-                        loop {
-                            if is_cancelled() {
-                                break;
-                            }
-                            let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
-                            let Some(chunk) = chunks.get(ci) else { break };
-                            for p in chunk {
-                                if is_cancelled() {
-                                    break;
-                                }
-                                let p_weight = (pipeline_weight(p) as u64).max(1);
-                                pace_worker_compile();
-                                BUSY.fetch_add(1, Ordering::Relaxed);
-                                let (ok, passed) =
-                                    super::blobs::unless_on_disk_all(!opts.force, true, || {
-                                        match &p.base {
-                                            None => HostPipeline::preload_one(
-                                                &p.shaders,
-                                                p.graphics.as_deref(),
-                                                false,
-                                                p.key(),
-                                            ),
-                                            Some(base) => HostPipeline::preload_one(
-                                                &p.shaders,
-                                                base.graphics.as_deref(),
-                                                true,
-                                                p.key(),
-                                            ),
-                                        }
-                                    });
-                                BUSY.fetch_sub(1, Ordering::Relaxed);
-                                if !passed && !ok {
-                                    failed_count.fetch_add(1, Ordering::Relaxed);
-                                }
-                                done_weight.fetch_add(p_weight, Ordering::Relaxed);
-                                done_count.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }));
-                }
-                for h in handles {
-                    let _ = h.join();
-                }
-                *progress_done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                progress_done.1.notify_all();
-                let _ = progress_handle.join();
-            });
-        }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            *progress_done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            progress_done.1.notify_all();
+            let _ = progress_handle.join();
+        });
+        drop(stage2_slot);
+        drop(first_stage);
     }
 
     let cancelled = is_cancelled();
-    super::blobs::wait_for_writer_idle();
-    let flush_limit = preload_flush_limit();
-    let drain_began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), drain_began.elapsed(), flush_limit) {
-        std::thread::sleep(Duration::from_millis(50));
+    if cancelled {
+        super::blobs::flush_writers_barrier();
+    } else {
+        super::blobs::wait_for_writer_idle();
+        if super::blobs::queued_writes() > 0 {
+            let flush_limit = preload_flush_limit();
+            let drain_began = Instant::now();
+            while !flushed(super::blobs::queued_writes(), drain_began.elapsed(), flush_limit) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if super::blobs::queued_writes() > 0 {
+                tracing::warn!(
+                    remaining = super::blobs::queued_writes(),
+                    limit_s = flush_limit.as_secs(),
+                    "preload: timed out waiting for .pak blob writer queue to drain"
+                );
+            }
+            super::blobs::save_warm_map();
+            super::blobs::commit_driver_stamp();
+        }
     }
-    if super::blobs::queued_writes() > 0 {
-        tracing::warn!(
-            remaining = super::blobs::queued_writes(),
-            limit_s = flush_limit.as_secs(),
-            "preload: timed out waiting for .pak blob writer queue to drain"
-        );
-    }
-    super::blobs::commit_driver_stamp();
     let cached = (super::blobs::LOADED.load(Ordering::Relaxed) as usize)
         .saturating_sub(base_loaded)
         + (super::blobs::PASSED_OVER.load(Ordering::Relaxed) as usize)
@@ -5694,6 +6823,8 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         cached,
         compiled,
         failed: failed_count.load(Ordering::Relaxed),
+        dedup_skipped: dedup_skipped.load(Ordering::Relaxed),
+        tier1_ready: tier1_ready_flag.load(Ordering::Acquire) || !cancelled,
         elapsed_s: began.elapsed().as_secs_f64(),
         cancelled,
     })
@@ -6091,31 +7222,31 @@ mod tests {
         // Upgrade already-queued `gfx2` to `REQUESTED` — should pop ahead of compute and not duplicate.
         assert_eq!(q.push(&gfx2, REQUESTED), Some(false));
 
-        let (p0, req0) = q.pop().expect("first requested");
+        let (p0, req0) = q.pop(0).expect("first requested");
         assert!(req0);
         assert_eq!(p0.key(), gfx_req.key());
 
-        let (p1, req1) = q.pop().expect("upgraded requested");
+        let (p1, req1) = q.pop(0).expect("upgraded requested");
         assert!(req1);
         assert_eq!(p1.key(), gfx2.key());
 
-        let (p2, req2) = q.pop().expect("compute 1 ahead of graphics");
+        let (p2, req2) = q.pop(0).expect("compute 1 ahead of graphics");
         assert!(!req2);
         assert!(p2.computes());
         assert_eq!(p2.key(), comp1.key());
 
-        let (p3, req3) = q.pop().expect("compute 2 ahead of graphics");
+        let (p3, req3) = q.pop(0).expect("compute 2 ahead of graphics");
         assert!(!req3);
         assert!(p3.computes());
         assert_eq!(p3.key(), comp2.key());
 
-        let (p4, req4) = q.pop().expect("remaining graphics");
+        let (p4, req4) = q.pop(0).expect("remaining graphics");
         assert!(!req4);
         assert!(!p4.computes());
         assert_eq!(p4.key(), gfx1.key());
 
         // Upgraded `gfx2` entry left in `queued` must be skipped cleanly.
-        assert!(q.pop().is_none());
+        assert!(q.pop(0).is_none());
     }
 
     #[test]
@@ -6174,6 +7305,50 @@ mod tests {
         assert_eq!(trickle_yield_duration(Some(32 * gib), 8), Duration::from_millis(50));
         assert_eq!(trickle_yield_duration(Some(32 * gib), 16), Duration::from_millis(25));
         assert_eq!(trickle_yield_duration(None, 12), Duration::from_millis(25));
+    }
+
+    fn dedup_shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        super::super::shader(stage, format!("dedup-test-{stage}-{name}").as_bytes())
+    }
+
+    /// What worker `worker` pops.
+    fn took(queue: &mut Queue, worker: usize) -> Arc<Pending> {
+        queue.pop(worker).expect("a pipeline queued").0
+    }
+
+    #[test]
+    fn graphics_lane_passes_over_a_shader_another_worker_compiles_first() {
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| dedup_shader("mesh", n));
+        let [pa, pb, pc, pd, pe, pf, pg] =
+            ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| dedup_shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
+        for p in [&a1, &a2, &b1, &c1] {
+            queue.push(p, QUEUED);
+        }
+        assert!(Arc::ptr_eq(&took(&mut queue, 0), &a1));
+        // m1 is being compiled by worker 0: a2 waits, not compiled twice.
+        assert!(Arc::ptr_eq(&took(&mut queue, 1), &b1));
+        // One asked for by a draw goes first all the same.
+        let asked = of(&m1, &pe);
+        queue.push(&asked, REQUESTED);
+        assert!(Arc::ptr_eq(&took(&mut queue, 2), &asked));
+        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
+        assert!(Arc::ptr_eq(&took(&mut queue, 0), &a2));
+        assert!(Arc::ptr_eq(&took(&mut queue, 1), &c1));
+        // With none to pass to, the front one is made anyway.
+        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
+        queue.push(&e1, QUEUED);
+        queue.push(&e2, QUEUED);
+        assert!(Arc::ptr_eq(&took(&mut queue, 0), &e1));
+        assert!(Arc::ptr_eq(&took(&mut queue, 1), &e2));
+        assert!(queue.pop(2).is_none());
+        // A quad mask variant shares its base's mesh program, not its pixel one.
+        let quad = Pending::quad_of(&a1);
+        let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
+        assert_eq!(base[0], variant[0]);
+        assert_ne!(base[1], variant[1]);
     }
 
     #[test]
@@ -6633,17 +7808,161 @@ quad short
     }
 
     #[test]
-    fn default_preload_workers_leaves_cores_free_for_responsiveness() {
+    fn default_preload_workers_scales_by_cpu_and_ram() {
         use super::default_preload_workers;
         let ram32 = Some(32u64 << 30);
+        let ram22 = Some(22u64 << 30);
         let ram16 = Some(16u64 << 30);
-        assert_eq!(default_preload_workers(16, ram32), 14);
-        assert_eq!(default_preload_workers(12, ram32), 10);
-        assert_eq!(default_preload_workers(8, ram32), 6);
-        assert_eq!(default_preload_workers(6, ram32), 5);
-        assert_eq!(default_preload_workers(4, ram32), 3);
-        assert_eq!(default_preload_workers(2, ram32), 1);
+        assert_eq!(default_preload_workers(16, ram32), 16);
+        assert_eq!(default_preload_workers(12, ram32), 12);
+        assert_eq!(default_preload_workers(8, ram32), 8);
+        assert_eq!(default_preload_workers(6, ram32), 6);
+        assert_eq!(default_preload_workers(4, ram32), 4);
+        assert_eq!(default_preload_workers(2, ram32), 2);
+        assert_eq!(default_preload_workers(64, ram32), 32);
+        assert_eq!(default_preload_workers(16, ram22), 12);
         assert!(default_preload_workers(16, ram16) <= 8);
+    }
+
+    #[test]
+    fn preload_scheduler_avoids_shared_stage_collisions_and_evicts_pins() {
+        use super::{ActivePreloadGroup, PreloadScheduler, PreloadTupleGroup};
+
+        // 3 tuples sharing pixel stage 100 (with distinct mesh stages 1, 2, 3),
+        // plus 1 unrelated tuple (mesh 4, pixel 200).
+        let mk = |id: usize, w: usize, s0: usize, s1: usize| PreloadTupleGroup {
+            items: vec![id],
+            tier: 0,
+            is_compute: false,
+            weight: w,
+            tie_key: format!("{id:04}"),
+            stage_ids: [s0, s1],
+            stage_count: 2,
+        };
+        let sched: PreloadScheduler<usize, usize> = PreloadScheduler::new(
+            vec![
+                mk(1, 500, 1, 100),
+                mk(2, 490, 2, 100),
+                mk(3, 480, 3, 100),
+                mk(4, 100, 4, 200),
+            ],
+            2,
+            false,
+        );
+        let never = || false;
+
+        // First pop claims heaviest tuple 1 (stage 100 now in-flight).
+        let (g1, sh1) = sched.pop(&never).expect("first group");
+        assert_eq!(g1.items, vec![1]);
+        let mut a1 = ActivePreloadGroup::new(&sched, sh1);
+
+        // Second pop must skip tuples 2 & 3 (conflict on in-flight stage 100) and
+        // return unrelated tuple 4 immediately.
+        let (g4, sh4) = sched.pop(&never).expect("non-conflicting group");
+        assert_eq!(g4.items, vec![4]);
+        ActivePreloadGroup::new(&sched, sh4).finish();
+
+        // Completing tuple 1 pins stage 100 and unlocks tuples 2 & 3 in priority order.
+        a1.set_pin(std::sync::Arc::new(100));
+        a1.finish();
+        assert_eq!(sched.active_pin_count(), 1);
+
+        // Now tuples 2 and 3 can both be claimed concurrently against the live pin!
+        let (g2, sh2) = sched.pop(&never).expect("consumer 2");
+        let (g3, sh3) = sched.pop(&never).expect("consumer 3");
+        assert_eq!(g2.items, vec![2]);
+        assert_eq!(g3.items, vec![3]);
+        ActivePreloadGroup::new(&sched, sh2).finish();
+        assert_eq!(sched.active_pin_count(), 1, "still 1 remaining consumer");
+        ActivePreloadGroup::new(&sched, sh3).finish();
+        assert_eq!(sched.active_pin_count(), 0, "pin dropped once last consumer finishes");
+        assert!(sched.pop(&never).is_none());
+    }
+
+    #[test]
+    fn preload_scheduler_caps_pins_and_recovers_on_seed_failure() {
+        use super::{ActivePreloadGroup, PreloadScheduler, PreloadTupleGroup};
+
+        let mk = |id: usize, w: usize, s0: usize, s1: usize| PreloadTupleGroup {
+            items: vec![id],
+            tier: 0,
+            is_compute: false,
+            weight: w,
+            tie_key: format!("{id:04}"),
+            stage_ids: [s0, s1],
+            stage_count: 2,
+        };
+        // Two shared stages (10, 20), max_pins = 1.
+        let sched: PreloadScheduler<usize, usize> = PreloadScheduler::new(
+            vec![
+                mk(1, 300, 1, 10),
+                mk(2, 290, 2, 10),
+                mk(3, 280, 3, 20),
+                mk(4, 270, 4, 20),
+            ],
+            1,
+            false,
+        );
+        let never = || false;
+
+        // Seed 1 fails (no pin set): must still unlock consumer 2 without hanging,
+        // so consumer 2 becomes the new seed for stage 10 (heavier than tuple 3).
+        let (g1, sh1) = sched.pop(&never).unwrap();
+        assert_eq!(g1.items, vec![1]);
+        ActivePreloadGroup::new(&sched, sh1).finish();
+        assert_eq!(sched.active_pin_count(), 0);
+
+        // Consumer 2 now runs as seed for stage 10; once done (last tuple for
+        // stage 10), stage 10 has 0 remaining consumers so its pin is dropped.
+        let (g2, sh2) = sched.pop(&never).unwrap();
+        assert_eq!(g2.items, vec![2]);
+        let mut a2 = ActivePreloadGroup::new(&sched, sh2);
+        a2.set_pin(std::sync::Arc::new(10));
+        a2.finish();
+        assert_eq!(sched.active_pin_count(), 0);
+
+        // Seed 3 succeeds and pins stage 20 (cap = 1).
+        let (g3, sh3) = sched.pop(&never).unwrap();
+        assert_eq!(g3.items, vec![3]);
+        let mut a3 = ActivePreloadGroup::new(&sched, sh3);
+        a3.set_pin(std::sync::Arc::new(20));
+        a3.finish();
+        assert_eq!(sched.active_pin_count(), 1);
+
+        // Drain consumer 4 and verify pin drops cleanly.
+        let (g4, sh4) = sched.pop(&never).unwrap();
+        assert_eq!(g4.items, vec![4]);
+        ActivePreloadGroup::new(&sched, sh4).finish();
+        assert_eq!(sched.active_pin_count(), 0);
+        assert!(sched.pop(&never).is_none());
+
+        // Verify LRU eviction when max_pins = 1 with two active shared stages.
+        let sched2: PreloadScheduler<usize, usize> = PreloadScheduler::new(
+            vec![
+                mk(1, 300, 1, 10),
+                mk(2, 290, 2, 10),
+                mk(3, 280, 3, 20),
+                mk(4, 270, 4, 20),
+            ],
+            1,
+            false,
+        );
+        let (x1, sx1) = sched2.pop(&never).unwrap();
+        let (x3, sx3) = sched2.pop(&never).unwrap();
+        assert_eq!(x1.items, vec![1]);
+        assert_eq!(x3.items, vec![3]);
+        let mut ax1 = ActivePreloadGroup::new(&sched2, sx1);
+        ax1.set_pin(std::sync::Arc::new(10));
+        ax1.finish();
+        assert_eq!(sched2.active_pin_count(), 1);
+        let mut ax3 = ActivePreloadGroup::new(&sched2, sx3);
+        ax3.set_pin(std::sync::Arc::new(20));
+        ax3.finish();
+        assert_eq!(sched2.active_pin_count(), 1, "max_pins=1 evicts oldest pin");
+        while let Some((_, sh)) = sched2.pop(&never) {
+            ActivePreloadGroup::new(&sched2, sh).finish();
+        }
+        assert_eq!(sched2.active_pin_count(), 0);
     }
 
     #[test]
@@ -6690,5 +8009,305 @@ quad short
         assert!(!should_warm_mesh(true, true, false, false, false));
         assert!(!should_warm_mesh(true, true, true, true, false));
         assert!(!should_warm_mesh(true, true, true, false, true));
+    }
+
+    #[test]
+    fn host_supports_pipeline_filters_impossible_stages_and_mesh_support() {
+        use super::super::host::host_supports_pipeline;
+        use super::super::shader;
+
+        let cs = vec![shader("compute", b"cs-support-1")];
+        let vs_ps = vec![shader("vertex", b"vs-support-1"), shader("pixel", b"ps-support-1")];
+        let ms_ps = vec![shader("mesh", b"ms-support-1"), shader("pixel", b"ps-support-2")];
+        let gs = vec![
+            shader("vertex", b"vs-support-2"),
+            shader("geometry", b"gs-support-1"),
+            shader("pixel", b"ps-support-3"),
+        ];
+        let ps_only = vec![shader("pixel", b"ps-support-4")];
+
+        assert!(host_supports_pipeline(&cs, false, false, false));
+        assert!(!host_supports_pipeline(&cs, false, true, true));
+        assert!(host_supports_pipeline(&vs_ps, true, false, false));
+        assert!(!host_supports_pipeline(&vs_ps, false, false, true));
+        assert!(host_supports_pipeline(&ms_ps, true, false, true));
+        assert!(!host_supports_pipeline(&ms_ps, true, false, false));
+        assert!(!host_supports_pipeline(&gs, true, false, true));
+        assert!(!host_supports_pipeline(&ps_only, true, false, true));
+    }
+
+    #[test]
+    fn seen_compute_only_switch_defaults_off() {
+        use super::parse_seen_compute_only;
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("junk")] {
+            assert!(!parse_seen_compute_only(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("on"), Some("TRUE"), Some("yes")] {
+            assert!(parse_seen_compute_only(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn preload_priority_tier_places_opening_before_common_before_world() {
+        use super::{
+            PRELOAD_TIER_COMMON, PRELOAD_TIER_OPENING, PRELOAD_TIER_WORLD, preload_priority_tier,
+        };
+        // Opening / menu / drawn / bake / seen compute -> Tier 0
+        assert_eq!(preload_priority_tier(false, true, false, false, true, true), PRELOAD_TIER_OPENING);
+        assert_eq!(preload_priority_tier(false, false, true, false, false, true), PRELOAD_TIER_OPENING);
+        assert_eq!(preload_priority_tier(false, false, false, true, false, true), PRELOAD_TIER_OPENING);
+        assert_eq!(preload_priority_tier(true, false, false, false, true, true), PRELOAD_TIER_OPENING);
+        // Unseen compute or remaining common -> Tier 1
+        assert_eq!(preload_priority_tier(true, false, false, false, false, true), PRELOAD_TIER_COMMON);
+        assert_eq!(preload_priority_tier(false, false, false, false, true, true), PRELOAD_TIER_COMMON);
+        // Remaining world permutations -> Tier 2
+        assert_eq!(preload_priority_tier(false, false, false, false, false, false), PRELOAD_TIER_WORLD);
+    }
+
+    #[test]
+    fn dedup_preload_items_merges_aliases_promotes_tier_and_respects_flags() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use super::super::host::PreloadMeta;
+        use super::super::shader;
+        use super::{
+            PRELOAD_TIER_COMMON, PRELOAD_TIER_OPENING, PRELOAD_TIER_WORLD, Pending,
+            dedup_preload_items,
+        };
+
+        let p1 = Arc::new(Pending::new_with_key(
+            vec![shader("compute", b"dedup-cs-1")],
+            None,
+            "00000000000000000000000000000001".to_owned(),
+        ));
+        let p2 = Arc::new(Pending::new_with_key(
+            vec![shader("compute", b"dedup-cs-2")],
+            None,
+            "00000000000000000000000000000002".to_owned(),
+        ));
+        let p3 = Arc::new(Pending::new_with_key(
+            vec![shader("compute", b"dedup-cs-3")],
+            None,
+            "00000000000000000000000000000003".to_owned(),
+        ));
+        let p4 = Arc::new(Pending::new_with_key(
+            vec![shader("compute", b"dedup-cs-4")],
+            None,
+            "00000000000000000000000000000004".to_owned(),
+        ));
+        let p5 = Arc::new(Pending::new_with_key(
+            vec![shader("compute", b"dedup-cs-5")],
+            None,
+            "00000000000000000000000000000005".to_owned(),
+        ));
+        let p6 = Arc::new(Pending::new_with_key(
+            vec![shader("compute", b"dedup-cs-6")],
+            None,
+            "00000000000000000000000000000006".to_owned(),
+        ));
+        let p7 = Arc::new(Pending::new_with_key(
+            vec![shader("compute", b"dedup-cs-7")],
+            None,
+            "00000000000000000000000000000007".to_owned(),
+        ));
+
+        let bk_a = [0xAAu8; 16];
+        let bk_b = [0xBBu8; 16];
+        let bk_d = [0xDDu8; 16];
+        let mut already_built = HashSet::new();
+        already_built.insert(bk_a);
+
+        let planned = vec![
+            // Duplicate pair sharing bk_b: p1 is Tier 2, p2 is Tier 0 -> merged item promoted to Tier 0.
+            (
+                p1.clone(),
+                PRELOAD_TIER_WORLD,
+                Some(PreloadMeta {
+                    blob_key: Some(bk_b),
+                    run_own: false,
+                    stage_ids: [0, 0],
+                    stage_count: 0,
+                }),
+            ),
+            (
+                p2.clone(),
+                PRELOAD_TIER_OPENING,
+                Some(PreloadMeta {
+                    blob_key: Some(bk_b),
+                    run_own: true,
+                    stage_ids: [0, 0],
+                    stage_count: 0,
+                }),
+            ),
+            // Already built in Stage 1 -> skipped even when can_preskip is false (--again / driver update),
+            // preserving warm-map alias note.
+            (
+                p3.clone(),
+                PRELOAD_TIER_WORLD,
+                Some(PreloadMeta {
+                    blob_key: Some(bk_a),
+                    run_own: false,
+                    stage_ids: [0, 0],
+                    stage_count: 0,
+                }),
+            ),
+            // On disk when can_preskip == false -> MUST NOT be skipped under --again / driver update.
+            (
+                p7.clone(),
+                PRELOAD_TIER_COMMON,
+                Some(PreloadMeta {
+                    blob_key: Some(bk_d),
+                    run_own: false,
+                    stage_ids: [0, 0],
+                    stage_count: 0,
+                }),
+            ),
+            // Non-dedup-eligible (blob_key == None, e.g. RECTANGLES fallback): never merged.
+            (
+                p4.clone(),
+                PRELOAD_TIER_COMMON,
+                Some(PreloadMeta {
+                    blob_key: None,
+                    run_own: false,
+                    stage_ids: [10, 20],
+                    stage_count: 2,
+                }),
+            ),
+            (
+                p5.clone(),
+                PRELOAD_TIER_COMMON,
+                Some(PreloadMeta {
+                    blob_key: None,
+                    run_own: false,
+                    stage_ids: [10, 20],
+                    stage_count: 2,
+                }),
+            ),
+            // Unusable / untranslatable -> counted as skipped_unusable.
+            (p6.clone(), PRELOAD_TIER_COMMON, None),
+        ];
+
+        let res = dedup_preload_items(planned, &already_built, false, |k| *k == bk_d);
+        assert_eq!(res.dedup_aliases, 1);
+        assert_eq!(res.skipped_already_built, 1);
+        assert_eq!(res.skipped_on_disk, 0);
+        assert_eq!(res.skipped_unusable, 1);
+        assert_eq!(
+            res.preexisting_warm_notes,
+            vec![(p3.key.clone(), bk_a, false)]
+        );
+        assert_eq!(res.items.len(), 4);
+        assert_eq!(res.items[0].0.pending.key, p1.key);
+        assert_eq!(res.items[0].0.tier, PRELOAD_TIER_OPENING);
+        assert_eq!(res.items[0].0.aliases, vec![(p2.key.clone(), true)]);
+        assert_eq!(res.items[1].0.pending.key, p7.key);
+        assert_eq!(res.items[2].0.pending.key, p4.key);
+        assert_eq!(res.items[3].0.pending.key, p5.key);
+
+        // When can_preskip == true, on-disk blob bk_d IS pre-skipped and warm-mapped.
+        let res_warm = dedup_preload_items(
+            vec![(
+                p7.clone(),
+                PRELOAD_TIER_COMMON,
+                Some(PreloadMeta {
+                    blob_key: Some(bk_d),
+                    run_own: false,
+                    stage_ids: [0, 0],
+                    stage_count: 0,
+                }),
+            )],
+            &HashSet::new(),
+            true,
+            |k| *k == bk_d,
+        );
+        assert_eq!(res_warm.skipped_on_disk, 1);
+        assert_eq!(res_warm.skipped_already_built, 0);
+        assert_eq!(res_warm.items.len(), 0);
+        assert_eq!(
+            res_warm.preexisting_warm_notes,
+            vec![(p7.key.clone(), bk_d, false)]
+        );
+    }
+
+    #[test]
+    fn preload_early_start_switch_defaults_off() {
+        use super::parse_preload_early_start;
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("junk")] {
+            assert!(!parse_preload_early_start(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("on"), Some("TRUE"), Some("yes")] {
+            assert!(parse_preload_early_start(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn preload_scheduler_orders_tiers_strictly_while_keeping_full_tuples() {
+        use super::{
+            ActivePreloadGroup, PRELOAD_TIER_COMMON, PRELOAD_TIER_OPENING, PRELOAD_TIER_WORLD,
+            PreloadScheduler, PreloadTupleGroup,
+        };
+
+        let mk = |items: Vec<usize>, tier: u8, is_compute: bool, weight: usize, s0: usize, s1: usize| {
+            PreloadTupleGroup {
+                tie_key: format!("{:04}", items[0]),
+                items,
+                tier,
+                is_compute,
+                weight,
+                stage_ids: [s0, s1],
+                stage_count: if is_compute { 0 } else { 2 },
+            }
+        };
+
+        // When tiered == true (XIAOHU_LAUNCHER_EARLY_START=1), tiers dispatch
+        // strictly Opening -> Common -> World, keeping full tuples intact.
+        let sched_tiered: PreloadScheduler<usize, usize> = PreloadScheduler::new(
+            vec![
+                mk(vec![10, 11], PRELOAD_TIER_WORLD, false, 900, 10, 110),
+                mk(vec![20], PRELOAD_TIER_COMMON, true, 700, 0, 0),
+                mk(vec![1, 2, 3, 4], PRELOAD_TIER_OPENING, false, 100, 1, 101),
+            ],
+            4,
+            true,
+        );
+        let never = || false;
+        let mut order: Vec<(u8, Vec<usize>)> = Vec::new();
+        while let Some((g, sh)) = sched_tiered.pop(&never) {
+            order.push((g.tier, g.items));
+            ActivePreloadGroup::new(&sched_tiered, sh).finish();
+        }
+        assert_eq!(
+            order,
+            vec![
+                (PRELOAD_TIER_OPENING, vec![1, 2, 3, 4]),
+                (PRELOAD_TIER_COMMON, vec![20]),
+                (PRELOAD_TIER_WORLD, vec![10, 11]),
+            ]
+        );
+
+        // When tiered == false (default path), compute runs first, then LPT
+        // descending regardless of tier, keeping full tuples intact.
+        let sched_default: PreloadScheduler<usize, usize> = PreloadScheduler::new(
+            vec![
+                mk(vec![10, 11], PRELOAD_TIER_WORLD, false, 900, 10, 110),
+                mk(vec![20], PRELOAD_TIER_COMMON, true, 700, 0, 0),
+                mk(vec![1, 2, 3, 4], PRELOAD_TIER_OPENING, false, 100, 1, 101),
+            ],
+            4,
+            false,
+        );
+        let mut default_order: Vec<(u8, Vec<usize>)> = Vec::new();
+        while let Some((g, sh)) = sched_default.pop(&never) {
+            default_order.push((g.tier, g.items));
+            ActivePreloadGroup::new(&sched_default, sh).finish();
+        }
+        assert_eq!(
+            default_order,
+            vec![
+                (PRELOAD_TIER_COMMON, vec![20]),
+                (PRELOAD_TIER_WORLD, vec![10, 11]),
+                (PRELOAD_TIER_OPENING, vec![1, 2, 3, 4]),
+            ]
+        );
     }
 }

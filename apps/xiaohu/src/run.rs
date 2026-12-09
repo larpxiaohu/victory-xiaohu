@@ -222,11 +222,22 @@ pub fn run(
                 xiaohu_game::prompts::use_bound_keys(keys);
             }
             
+            // The outcome also goes to the log file, so a player's report shows why
+            // the title kept its own Xbox icons (an unknown game build said nothing before).
             if let Some(b) = build {
                 match unsafe { xiaohu_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => crate::outln!("prompts        {label}: hook placed"),
-                    Err(refused) => crate::outln!("prompts        {label}: {refused}"),
+                    Ok(()) => {
+                        crate::outln!("prompts        {label}: hook placed");
+                        tracing::info!(style = label, build = b.label, "prompts: icon hook placed");
+                    }
+                    Err(refused) => {
+                        crate::outln!("prompts        {label}: {refused}");
+                        tracing::warn!(style = label, build = b.label, reason = %refused, "prompts: icon hook refused; the title keeps its Xbox icons");
+                    }
                 }
+            } else {
+                crate::outln!("prompts        {label}: unknown game build, the title keeps its Xbox icons");
+                tracing::warn!(style = label, "prompts: unknown game build, no icon hook; the title keeps its Xbox icons");
             }
         }
         xiaohu_hle::modules::gameinput::install_dualsense_triggers();
@@ -533,9 +544,13 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
         not_used(&format!("no import {missing}"));
         return Ok(());
     }
-    // Each upscaler readied by itself: one missing leaves the other.
+    // Each upscaler readied by itself: one missing leaves the others.
     let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", xiaohu_hle::fsr::prepare())] {
+    for (upscaler, name, prepared) in [
+        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::FSR, "FSR", xiaohu_hle::fsr::prepare()),
+        (dlss::XESS, "XeSS", xiaohu_hle::xess::prepare()),
+    ] {
         match prepared {
             Ok(line) => {
                 crate::outln!("dlss           {name}: {line}");
@@ -548,7 +563,13 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS nor FSR is there");
+        not_used("neither DLSS, FSR nor XeSS is there");
+        // Frame generation goes by the layer's upscaler, and the menu still
+        // takes it; say so here along with a hint when no runtime folder is found.
+        crate::outln!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
+        if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
+            crate::outln!("dlss           {hint}");
+        }
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -568,6 +589,52 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn has_runtime_folder(dir: &Path) -> bool {
+    ["fsr", "dlss", "amd-sdk", "fidelityfx", "nvidia-sdk"]
+        .iter()
+        .any(|name| dir.join(name).is_dir())
+}
+
+/// What to say where none of the runtime folders (`fsr`, `amd-sdk`,
+/// `fidelityfx`, `dlss`, `nvidia-sdk`) is in `exe_dir` (`victory.exe`'s
+/// folder, or the install root two parents up when running from
+/// `target\release\`): without them neither the layer's upscaler nor its
+/// frame generation can run.
+fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
+    let in_exe = has_runtime_folder(exe_dir);
+    let in_root = exe_dir
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")))
+        .and_then(Path::parent)
+        .is_some_and(has_runtime_folder);
+    (!in_exe && !in_root).then_some(
+        "neither an fsr/amd-sdk nor a dlss/nvidia-sdk folder is beside victory.exe: place the DLSS or FSR runtime folder there (or set XIAOHU_DLSS_PATH / XIAOHU_FSR_PATH)",
+    )
+}
+
+#[cfg(test)]
+mod runtimes_hint_tests {
+    #[test]
+    fn the_hint_is_given_only_where_runtime_folders_are_missing() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-runtimes-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::runtimes_hint(&dir).is_some());
+        std::fs::create_dir_all(dir.join("fsr")).unwrap();
+        assert!(super::runtimes_hint(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir2 = std::env::temp_dir().join(format!("xiaohu-runtimes-hint-sdk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let release_dir = dir2.join("target").join("release");
+        std::fs::create_dir_all(&release_dir).unwrap();
+        assert!(super::runtimes_hint(&release_dir).is_some());
+        std::fs::create_dir_all(dir2.join("nvidia-sdk")).unwrap();
+        assert!(super::runtimes_hint(&release_dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.

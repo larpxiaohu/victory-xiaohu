@@ -194,8 +194,11 @@ pub(super) fn sample(keys: &[KeyState]) -> PadState {
         .unwrap_or_else(|e| e.into_inner());
     if !super::mouse::foreground_is_ours() || crate::settings::is_open() {
         *m = Motion::default();
+        super::mouse::clear_key_latch();
         return PadState::default();
     }
+    let keys = super::mouse::poll_keys_with_latch(keys);
+    let keys = keys.as_ref();
     let on_map = crate::mapmouse::is_map_active();
     let _ = crate::mousehook::refresh_radial_wheel_cache();
     let now = Instant::now();
@@ -278,5 +281,30 @@ mod tests {
         assert_eq!(mouse_smooth_seconds(false, false), 0.025);
         assert_eq!(mouse_smooth_seconds(true, true), 0.008);
         assert_eq!(mouse_smooth_seconds(false, true), 0.012);
+    }
+
+    #[test]
+    fn key_latch_short_tap_registers_once_in_foxhound_backend() {
+        let _guard = super::super::mouse::KEY_LATCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::super::mouse::clear_key_latch();
+        let c = Controls::default();
+        // FoxHound binds `ls` to [F, 0x10 (Shift)]. Latching LShift (0xA0)
+        // must register LEFT_STICK once when host::keys() is empty, then clear.
+        super::super::mouse::latch_key_down_for_test(0xA0);
+        let p1 = super::super::mouse::poll_keys_with_latch(&[]);
+        assert_eq!(
+            sampled_pad(&c, &p1, (0.0, 0.0), |_| false).buttons,
+            LEFT_STICK
+        );
+        let p2 = super::super::mouse::poll_keys_with_latch(&[]);
+        assert_eq!(sampled_pad(&c, &p2, (0.0, 0.0), |_| false).buttons, 0);
+
+        // Focus loss / menu open clear drops unread latched taps.
+        super::super::mouse::latch_key_down_for_test(0x0D);
+        super::super::mouse::clear_key_latch();
+        let p3 = super::super::mouse::poll_keys_with_latch(&[]);
+        assert_eq!(sampled_pad(&c, &p3, (0.0, 0.0), |_| false).buttons, 0);
     }
 }

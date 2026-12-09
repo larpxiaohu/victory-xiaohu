@@ -194,6 +194,12 @@ if (-not $gpuName) {
     if (-not $pickedGpu) {
         $pickedGpu = $gpus | Where-Object { $_.Name -match 'Radeon|\bAMD\b' } | Select-Object -First 1
     }
+    if (-not $pickedGpu) {
+        $pickedGpu = $gpus | Where-Object { $_.Name -match '\bArc(?:\(TM\))?\s+(?:Pro\b|Mobile\b|[AB]\d{2,3}M?\b)' } | Select-Object -First 1
+    }
+    if (-not $pickedGpu) {
+        $pickedGpu = $gpus | Where-Object { $_.Name -match '\bIntel\b' } | Select-Object -First 1
+    }
     if ($pickedGpu) {
         $gpuName = [string]$pickedGpu.Name
         if (-not $gpuDriver) { $gpuDriver = [string]$pickedGpu.DriverVersion }
@@ -204,7 +210,12 @@ $driverAdvice = if ($checks -and (Get-Command Get-NvidiaDriverAdvice -ErrorActio
 } else { $null }
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
 $amdFsr4 = $checks -and (Test-AmdFsr4Card $gpuName)
-if ($noDlss -and -not $amdFsr4) { $what = 'Series S, PC FSR upscaling, no frame generation' }
+$intelCard = if ($checks -and (Get-Command Test-IntelCard -ErrorAction SilentlyContinue)) { Test-IntelCard $gpuName } else { [bool]($gpuName -and ($gpuName -match '\bIntel\b')) }
+$xessDir = if ($env:XIAOHU_XESS_PATH) { $env:XIAOHU_XESS_PATH } elseif ($env:VICTORY_XESS_PATH) { $env:VICTORY_XESS_PATH } else { Join-Path $repo 'xess' }
+$hasIntelXess = $intelCard -and (Test-Path -LiteralPath (Join-Path $xessDir 'libxess.dll') -PathType Leaf)
+if ($hasIntelXess) { $what = "$what (Intel XeSS)" }
+elseif ($intelCard) { $what = "$what (AMD FSR 3.1)" }
+elseif ($noDlss -and -not $amdFsr4) { $what = 'Series S, PC FSR upscaling, no frame generation' }
 elseif ($amdFsr4) { $what = "$what (AMD FSR 3.1/4)" }
 $hags = if ($checks) { Get-HagsState } else { '' }
 $hagsText = switch ($hags) {
@@ -224,7 +235,7 @@ if ($Check) {
     Write-Host "repo:    $repo"
     Write-Host "game:    $gameExe"
     Write-Host "mode:    $(if ($Ram16) { '16gb' } else { $Mode }) ($what)"
-    $upscalerKind = if ($amdFsr4) { 'AMD FSR 3.1/4' } elseif ($noDlss) { 'PC FSR' } else { 'DLSS' }
+    $upscalerKind = if ($amdFsr4) { 'AMD FSR 3.1/4' } elseif ($hasIntelXess) { 'Intel XeSS' } elseif ($intelCard) { 'AMD FSR 3.1' } elseif ($noDlss) { 'PC FSR' } else { 'DLSS' }
     $scaleEnvNote = if ($savedScaleOverride) {
         "overridden by victory-settings.txt ($savedScaleOverride)"
     } else {
@@ -245,6 +256,9 @@ if ($Check) {
     if ($amdFsr4) {
         $fsrState = if (Test-PcFsrFiles (Get-FsrDir $repo -IncludeUpscaler)) { 'present' } else { 'downloaded on first start (~85 MB)' }
         Write-Host "AMD FSR: PC FidelityFX FSR 3.1 / FSR 4 upscaler and frame generation files $fsrState."
+    } elseif ($intelCard) {
+        $fsrState = if (Test-PcFsrFiles (Get-FsrDir $repo -IncludeUpscaler)) { 'present' } else { 'downloaded on first start (~85 MB)' }
+        Write-Host "AMD FSR: PC FidelityFX FSR 3.1 upscaler and FSR 3 frame generation files $fsrState (DLSS and Reflex off on Intel)."
     } elseif ($noDlss) {
         $fsrState = if (Test-FsrFiles (Get-FsrDir $repo)) { 'present' } else { 'downloaded on first start' }
         Write-Host "FSR 3:   files $fsrState. Frame generation needs DLSS and stays off on this card."
@@ -358,6 +372,7 @@ Write-Host "Starting GTA VI on ${xiaohuBrand}: $what; Render scale: $($scaleInfo
 Write-Host 'In the game: F1 / F10 settings menu, F3 stats panel. Keep this window open while playing.'
 $env:VICTORY_GAME_DIR = $GameDir
 $env:XIAOHU_GAME_DIR = $GameDir
+$env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
 $ErrorActionPreference = 'Continue'
 # foxhound reads these but play-foxhound.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
 # (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. GTA6_NO_TUNE=1: leave them out.
@@ -395,6 +410,9 @@ if (Test-Path -LiteralPath $menuFile) {
 if ($opts.FrameGen -and $amdFsr4) {
     $opts.FrameGenX = 2
     Write-Host ('GPU: {0}; AMD FSR 4 / FSR 3 frame generation 2x (FSR: 2X MAX)' -f $gpuName)
+} elseif ($opts.FrameGen -and $intelCard) {
+    $opts.FrameGenX = 2
+    Write-Host ('GPU: {0}; AMD FSR 3 frame generation 2x (FSR: 2X MAX)' -f $gpuName)
 } elseif ($opts.FrameGen -and -not $noDlss) {
     if ($menuFgType -in 'fsr', 'fsr4') {
         $opts.FrameGenX = 2

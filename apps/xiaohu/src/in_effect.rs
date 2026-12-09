@@ -564,15 +564,27 @@ pub fn log_startup(
             "DLSS"
         } else if up_val.eq_ignore_ascii_case("fsr") {
             "FSR"
+        } else if up_val.eq_ignore_ascii_case("xess") {
+            match xiaohu_gpu::dlss::upscaler() {
+                xiaohu_gpu::dlss::XESS => "XeSS",
+                xiaohu_gpu::dlss::FSR => "FSR",
+                xiaohu_gpu::dlss::DLSS => "DLSS",
+                _ => "XeSS",
+            }
         } else {
-            "auto"
+            match xiaohu_gpu::dlss::upscaler() {
+                xiaohu_gpu::dlss::XESS => "XeSS",
+                xiaohu_gpu::dlss::FSR => "FSR",
+                xiaohu_gpu::dlss::DLSS => "DLSS",
+                _ => "auto",
+            }
         };
         let quality = if up_mode_val != "default" {
             up_mode_val.clone()
         } else {
             scale_label(scale).to_owned()
         };
-        if kind == "FSR" {
+        if kind == "FSR" || kind == "XeSS" {
             format!("{kind} {quality}")
         } else {
             let p_label = if preset_val.eq_ignore_ascii_case("auto") {

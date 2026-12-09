@@ -1478,6 +1478,7 @@ float4 ps(V v) : SV_Target {
                 rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
                 rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
                 rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+                let _igc = crate::intelgen::igc_lock();
                 let pso: ID3D12PipelineState = host.device.CreateGraphicsPipelineState(&desc)?;
 
                 let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {

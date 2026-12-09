@@ -10,7 +10,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 |---|---|---|---|
 | **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `victory.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Xiaohu\cache`. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Both known crashes of AMD's shader compiler are already worked around in this program (nothing to download). Delete the shader cache folder `%LOCALAPPDATA%\victory\cache` and start again; if it still happens, run `REPORT.cmd` and send us its output (see 2.B). |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Xiaohu\bin\victory.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Xiaohu\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
@@ -41,15 +41,15 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   3. If it crashes again, run **`REPORT.cmd`** (in the program's folder) right after the crash. It names the module that crashed and where. Open an issue on this project's GitHub page with that output, your card and your driver version: a crash of `amdxc64.dll` in a place we do not know yet needs exactly that to be worked around.
   4. For a test, one shader can be left out by its hash: `XIAOHU_LEAVE_OUT=<16-character hash>` in `victory-settings.txt` (the log names the shader that was being compiled).
 
-### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
-- **Cause:** `xiaohu` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
-- **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
-  - Windows routed `victory.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU!
-  - Go to **Windows Settings > System > Display > Graphics**, click **Add desktop app**, browse to `Xiaohu\bin\victory.exe`, and set it to **High Performance**.
-- **Fix 2 (Tight VRAM on 6–8 GB GPUs):**
-  - Use **`series-s.cmd`** (not `series-x.cmd`).
-  - Edit `Xiaohu\options.ini` and set `stream_budget = 2000` (or `2500`).
-  - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+### C. `exit -1073740791` (`(WaterTarget): no host copy of the texture; stopping`)
+- **First check host-device initialization.** The final `WaterTarget` message means the CPU readback path has no usable host copy; by itself it does **not** prove VRAM exhaustion. Inspect the earlier startup lines in `play.log`:
+  - `host device: no D3D12 device; command lists will not run` marks host-device initialization failure. Use the attached `error` field and the preceding adapter lines to distinguish missing enhanced-barrier support or interfaces (`D3D12_OPTIONS12.EnhancedBarriersSupported`, `ID3D12Device10`, or `ID3D12GraphicsCommandList7`), a failed `D3D12CreateDevice` call (the default-adapter fallback can report an earlier candidate's error), and command-queue or fence creation failing after adapter selection. If the error points to missing capabilities, verify that your GPU meets the D3D12 requirements and update its driver.
+  - `Xiaohu host device: skipping adapter without enhanced barriers` or `Xiaohu host device: skipping adapter (D3D12CreateDevice failed)` only means that candidate adapter was rejected; check whether `Xiaohu host device: created on high-performance adapter` or `Xiaohu host device: created on default D3D12 adapter` appears afterward. `host device: no D3D12 device; command lists will not run` is the definitive host-initialization failure line.
+- **If a host device was created successfully**, investigate why the texture/readback copy could not be made:
+  - Scroll up above the final `ERROR` in `play.log` for a `WARN` line saying `no host texture`, which includes the creation error, resource description, and layout; include that line in bug reports.
+  - **Laptops & desktop CPUs with an iGPU:** set `Xiaohu\bin\victory.exe` to **High Performance** in **Windows Settings > System > Display > Graphics** so Windows does not route it to integrated graphics.
+  - **Tight VRAM on 6–8 GB GPUs:** use **`series-s.cmd`** (not `series-x.cmd`), keep `stream_budget = default` (on cards with less than 10 GiB of dedicated VRAM, automatic sizing picks one-third of the smaller of dedicated VRAM and the process's current card budget) or set `stream_budget = 2500` for 8–12 GB cards in `Xiaohu\options.ini` (consistent with section 2A; avoid pinning overly low manual values unless testing 6 GB cards), and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+  - **Windows commit pressure:** press `Win+R`, run `SystemPropertiesPerformance.exe`, then open **Advanced > Virtual memory** and choose **System managed size** on an SSD with free space.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `victory.exe` outside the Xiaohu runtime folder (or compiled from source and ran `target\release\victory.exe` directly without `XIAOHU_SHADER_REPLACE`).

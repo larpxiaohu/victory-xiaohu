@@ -70,6 +70,9 @@ unsafe impl Send for Made {}
 
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+/// True once [`prime`] succeeded for every entry in [`TITLE`], enabling the
+/// lock-free fast path in [`places`].
+static PRIMED_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
@@ -92,6 +95,23 @@ pub(crate) fn prime(device: &ID3D12Device) {
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
     let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    PRIMED_ALL.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Lock-free lookup against the fixed [`TITLE`] table; returns `None` if any
+/// sampler is unlisted (falling back to the mutex-protected dynamic table).
+fn places_title_fast(samplers: &[StaticSampler]) -> Option<Vec<u8>> {
+    if samplers.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(14 + samplers.len() * 4);
+    out.extend_from_slice(b"sampler places");
+    for s in samplers {
+        let w = words(s);
+        let place = TITLE.iter().position(|m| *m == w)?;
+        out.extend_from_slice(&(place as u32).to_le_bytes());
+    }
+    Some(out)
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -103,6 +123,11 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };
+    if PRIMED_ALL.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(fast) = places_title_fast(samplers)
+    {
+        return fast;
+    }
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
     let Made { samplers: list, _roots: roots } = &mut *made;
     places_in(
@@ -409,5 +434,18 @@ mod tests {
         assert!(!take_run_own());
         // Samplers made past the list leave the identity as it was.
         assert_eq!(identity(), b"title places");
+    }
+
+    #[test]
+    fn title_fast_path_matches_places_in_byte_for_byte() {
+        let mut made = TITLE.to_vec();
+        let listed = [sampler(&TITLE[0]), sampler(&TITLE[7]), sampler(&TITLE[TITLE.len() - 1])];
+        let expected = places_in(&mut made, &listed, || 42, |_| panic!("listed sampler"));
+        assert_eq!(places_title_fast(&listed).as_deref(), Some(expected.as_slice()));
+        assert_eq!(places_title_fast(&[]).as_deref(), Some(&[][..]));
+
+        let mut unlisted = TITLE[0];
+        unlisted[4] = 0.25f32.to_bits();
+        assert!(places_title_fast(&[sampler(&TITLE[0]), sampler(&unlisted)]).is_none());
     }
 }

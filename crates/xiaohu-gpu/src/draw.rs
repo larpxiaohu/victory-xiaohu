@@ -705,6 +705,10 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
+    /// The host list's [`HostList::rests`] when this state last synced: a rest
+    /// pipeline since replaced the pipeline and graphics root signature
+    /// (`crate::mesh_rest`).
+    host_rests: u64,
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -3633,6 +3637,33 @@ mod constant_span_tests {
     }
 
     #[test]
+    fn mesh_rest_invalidates_pipeline_and_graphics_root_cache_only() {
+        let mut state = State::default();
+        let a = [1, 2, 3, 4];
+        state.host_pipeline = 0x1234;
+        state.bind_root_if_changed(false, 0xaa, || {});
+        state.bind_root_if_changed(true, 0xbb, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
+        assert_eq!(state.sent.update_constants(true, 0, &a), 0..4);
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..0);
+        assert_eq!(state.sent.update_constants(true, 0, &a), 0..0);
+
+        // Rest replaces the pipeline and graphics root signature only.
+        state.invalidate_after_rest(1);
+        assert_eq!(state.host_rests, 1);
+        assert_eq!(state.host_pipeline, 0);
+        assert_eq!(state.host_roots, [0, 0xbb]);
+        // Graphics root signature must re-bind and all graphics constants must re-send.
+        let mut rebound_gfx = false;
+        state.bind_root_if_changed(false, 0xaa, || rebound_gfx = true);
+        assert!(rebound_gfx);
+        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
+        // Compute root signature and cached compute constants stay valid.
+        state.bind_root_if_changed(true, 0xbb, || panic!("compute root should stay cached"));
+        assert_eq!(state.sent.update_constants(true, 0, &a), 0..0);
+    }
+
+    #[test]
     fn root_invalidation_and_constant_span() {
         let a = [1, 2, 3, 4, 5, 6];
         let b = [1, 7, 3, 8, 5, 6];
@@ -3739,6 +3770,7 @@ impl State {
             host_roots,
             sent: _,
             host_heaps,
+            host_rests,
             heap_tables,
             heap_tables_epoch,
             dynamic,
@@ -3808,6 +3840,7 @@ impl State {
         if *host_pipeline != 0 { return Some("host_pipeline"); }
         if *host_roots != [0; 2] { return Some("host_roots"); }
         if *host_heaps != [0; 2] { return Some("host_heaps"); }
+        if *host_rests != 0 { return Some("host_rests"); }
         if *heap_tables != [(0, [0; 2], 0); 2] { return Some("heap_tables"); }
         if *heap_tables_epoch != 0 { return Some("heap_tables_epoch"); }
         if !dynamic.is_empty() { return Some("dynamic"); }
@@ -3925,6 +3958,7 @@ impl State {
             host_roots,
             sent: _,
             host_heaps,
+            host_rests,
             heap_tables,
             heap_tables_epoch,
             dynamic,
@@ -3999,6 +4033,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
+        *host_rests = 0;
         *heap_tables = [(0, [0; 2], 0); 2];
         *heap_tables_epoch = 0;
         dynamic.reuse();
@@ -4555,6 +4590,9 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.host_rests = list.rests();
+        self.sent.begin(false);
+        self.sent.begin(true);
         self.last_stage = Default::default();
         self.input_vertex = None;
         self.input_index = None;
@@ -4775,7 +4813,11 @@ impl State {
         if !self.input_buffers(list, p.slots, indexed) {
             return None;
         }
+        let rests_before_targets = list.rests();
         self.targets_used(list);
+        if list.rests() != rests_before_targets && !self.bind(list, p, false) {
+            return None;
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -4964,6 +5006,29 @@ impl State {
         }
     }
 
+    /// Synchronizes cached host pipeline, graphics root signature, graphics
+    /// root arguments, and (in `Mode::Draw`) IA primitive topology if the rest
+    /// pipeline was bound on `list` since this state last synced
+    /// (`crate::mesh_rest`).
+    fn rested(&mut self, list: &HostList) {
+        let rests = list.rests();
+        if self.host_rests == rests {
+            return;
+        }
+        self.invalidate_after_rest(rests);
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
+            emit_topology(list, self.topology);
+        }
+    }
+
+    /// Invalidates cached pipeline and graphics root state after a mesh rest.
+    fn invalidate_after_rest(&mut self, rests: u64) {
+        self.host_rests = rests;
+        self.host_pipeline = 0;
+        self.host_roots[0] = 0;
+        self.sent.begin(false);
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -5084,6 +5149,82 @@ impl State {
         true
     }
 
+    fn bind_pso(&mut self, list: &HostList, p: &HostPipeline, root: usize, setup_mode: crate::perf_flags::OptMode) {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
+            bindstat::add(bindstat::B::PsoSent, 1);
+            {
+                let _z = xiaohu_tracy::zone_fine!("bind: host SetPipelineState");
+                let first_mesh_bind = p.mesh
+                    && p.first_mesh_bind_pending.load(Ordering::Relaxed)
+                    && p.first_mesh_bind_pending.swap(false, Ordering::Relaxed);
+                if first_mesh_bind {
+                    let t0 = std::time::Instant::now();
+                    // SAFETY: an open list and a live pipeline.
+                    unsafe { list.list.SetPipelineState(&p.pso) };
+                    crate::pipeline::note_first_mesh_bind(t0.elapsed().as_nanos() as u64);
+                } else {
+                    // SAFETY: an open list and a live pipeline.
+                    unsafe { list.list.SetPipelineState(&p.pso) };
+                }
+            }
+            self.host_pipeline = pso_raw;
+            if p.mesh {
+                list.mesh_bound();
+            }
+            if setup_mode.active() {
+                let list_id = list.id();
+                if self.kept_list_id != list_id {
+                    self.kept_list_id = list_id;
+                    self.kept_psos.clear();
+                    self.kept_roots.clear();
+                }
+                if setup_mode.is_on() {
+                    if self.kept_psos.insert(pso_raw) {
+                        list.used_pipeline(&p.name);
+                        list.keep(&p.pso);
+                    }
+                    if self.kept_roots.insert(root) {
+                        list.keep(&p.root);
+                    }
+                } else {
+                    if self.kept_psos.contains(&pso_raw) {
+                        if list.kept_id_checked(pso_raw) {
+                            bindverify::ok(bindverify::V::SetupFast);
+                        } else {
+                            bindverify::diff(
+                                bindverify::V::SetupFast,
+                                format_args!("kept_psos hit for {pso_raw:#x} not held on list {list_id}"),
+                            );
+                        }
+                    }
+                    if self.kept_roots.contains(&root) {
+                        if list.kept_id_checked(root) {
+                            bindverify::ok(bindverify::V::SetupFast);
+                        } else {
+                            bindverify::diff(
+                                bindverify::V::SetupFast,
+                                format_args!("kept_roots hit for {root:#x} not held on list {list_id}"),
+                            );
+                        }
+                    }
+                    list.used_pipeline(&p.name);
+                    list.keep(&p.pso);
+                    list.keep(&p.root);
+                    self.kept_psos.insert(pso_raw);
+                    self.kept_roots.insert(root);
+                }
+            } else {
+                list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
+        } else {
+            bindstat::add(bindstat::B::PsoSame, 1);
+        }
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = xiaohu_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         bindstat::on_bind();
@@ -5096,134 +5237,94 @@ impl State {
             .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
         let l = &list.list;
         let root = p.root.as_raw() as usize;
+        // The pass that gave a depth plane what shaders wrote to its twin
+        // (`HostList::twin_out`) left the list with state of its own.
+        if list.pass_state_left() {
+            self.set_again(list);
+        }
+        // A mesh pipeline is never left bound under a pipeline of another kind
+        // (`crate::mesh_rest`).
+        let bind_op = if compute {
+            crate::mesh_rest::RecordOp::ComputeDispatch
+        } else if p.mesh {
+            crate::mesh_rest::RecordOp::MeshWork
+        } else {
+            crate::mesh_rest::RecordOp::VertexDraw
+        };
+        if list.is_mesh_bound()
+            && crate::mesh_rest::needs_rest(
+                crate::mesh_rest::mode(),
+                crate::mesh_rest::BoundPipeline::Mesh,
+                bind_op,
+            )
         {
-            let _z_setup = xiaohu_tracy::zone_fine!("bind: pso/root/heaps");
-            // The pass that gave a depth plane what shaders wrote to its twin
-            // (`HostList::twin_out`) left the list with state of its own.
-            if list.pass_state_left() {
-                self.set_again(list);
-            }
-            if compute || crate::cardzones::draws_by_pipeline() {
-                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
-            } else {
-                crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
-            }
-            if setup_mode.is_on() {
-                if CAST_USE_DIRTY.replace(false) {
-                    CAST_USE.with_borrow_mut(CastUse::clear);
-                }
-            } else {
-                if setup_mode.is_verify() && !CAST_USE_DIRTY.get() {
-                    let clean = CAST_USE.with_borrow(|c| c.written.is_empty());
-                    if clean {
-                        bindverify::ok(bindverify::V::SetupFast);
-                    } else {
-                        bindverify::diff(
-                            bindverify::V::SetupFast,
-                            format_args!("CAST_USE_DIRTY was false while CAST_USE.written was non-empty"),
-                        );
-                    }
-                }
-                CAST_USE_DIRTY.set(false);
-                CAST_USE.with_borrow_mut(CastUse::clear);
-            }
-            #[cfg(feature = "diagnostics")]
-            self.watch_picks(p, compute);
-            // Heaps first: a root signature with directly indexed heaps must be
-            // set after them.
-            self.ensure_heaps(list);
-            let mut root_sent = false;
-            self.bind_root_if_changed(compute, root, || {
-                root_sent = true;
-                let _z = xiaohu_tracy::zone_fine!("bind: host SetRootSignature");
-                // SAFETY: an open list and a live root signature.
-                unsafe {
-                    if compute {
-                        l.SetComputeRootSignature(&p.root);
-                    } else {
-                        l.SetGraphicsRootSignature(&p.root);
-                    }
-                }
-            });
-            bindstat::add(
-                if root_sent { bindstat::B::RootSigSent } else { bindstat::B::RootSigSame },
-                1,
-            );
-            // By host object: a title pipeline released and another made at its
-            // address is another host pipeline (the list keeps the old one).
-            let pso_raw = p.pso.as_raw() as usize;
-            if self.host_pipeline != pso_raw {
-                bindstat::add(bindstat::B::PsoSent, 1);
-                {
-                    let _z = xiaohu_tracy::zone_fine!("bind: host SetPipelineState");
-                    let first_mesh_bind = p.mesh
-                        && p.first_mesh_bind_pending.load(Ordering::Relaxed)
-                        && p.first_mesh_bind_pending.swap(false, Ordering::Relaxed);
-                    if first_mesh_bind {
-                        let t0 = std::time::Instant::now();
-                        // SAFETY: an open list and a live pipeline.
-                        unsafe { l.SetPipelineState(&p.pso) };
-                        crate::pipeline::note_first_mesh_bind(t0.elapsed().as_nanos() as u64);
-                    } else {
-                        // SAFETY: an open list and a live pipeline.
-                        unsafe { l.SetPipelineState(&p.pso) };
-                    }
-                }
-                self.host_pipeline = pso_raw;
-                if setup_mode.active() {
-                    let list_id = list.id();
-                    if self.kept_list_id != list_id {
-                        self.kept_list_id = list_id;
-                        self.kept_psos.clear();
-                        self.kept_roots.clear();
-                    }
-                    if setup_mode.is_on() {
-                        if self.kept_psos.insert(pso_raw) {
-                            list.used_pipeline(&p.name);
-                            list.keep(&p.pso);
-                        }
-                        if self.kept_roots.insert(root) {
-                            list.keep(&p.root);
-                        }
-                    } else {
-                        if self.kept_psos.contains(&pso_raw) {
-                            if list.kept_id_checked(pso_raw) {
-                                bindverify::ok(bindverify::V::SetupFast);
-                            } else {
-                                bindverify::diff(
-                                    bindverify::V::SetupFast,
-                                    format_args!("kept_psos hit for {pso_raw:#x} not held on list {list_id}"),
-                                );
-                            }
-                        }
-                        if self.kept_roots.contains(&root) {
-                            if list.kept_id_checked(root) {
-                                bindverify::ok(bindverify::V::SetupFast);
-                            } else {
-                                bindverify::diff(
-                                    bindverify::V::SetupFast,
-                                    format_args!("kept_roots hit for {root:#x} not held on list {list_id}"),
-                                );
-                            }
-                        }
-                        list.used_pipeline(&p.name);
-                        list.keep(&p.pso);
-                        list.keep(&p.root);
-                        self.kept_psos.insert(pso_raw);
-                        self.kept_roots.insert(root);
+            list.leave_mesh();
+        }
+        if compute || crate::cardzones::draws_by_pipeline() {
+            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+        } else {
+            crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+        }
+        let mesh_rest_on = crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off;
+        let bp = usize::from(compute);
+        let mut retried = false;
+        'bind: loop {
+            self.rested(list);
+            let rests_before = list.rests();
+            // When mesh rest is active and no mesh pipeline is currently bound,
+            // bind a mesh PSO after stage setup so any copy/barrier recorded by
+            // `table_lists` or `root_view` runs before the mesh PSO is bound.
+            let defer_mesh_pso = mesh_rest_on && p.mesh && !list.is_mesh_bound();
+            {
+                let _z_setup = xiaohu_tracy::zone_fine!("bind: pso/root/heaps");
+                if setup_mode.is_on() {
+                    if CAST_USE_DIRTY.replace(false) {
+                        CAST_USE.with_borrow_mut(CastUse::clear);
                     }
                 } else {
-                    list.used_pipeline(&p.name);
-                    // The title may release the pipeline before it submits the list.
-                    list.keep(&p.pso);
-                    list.keep(&p.root);
+                    if setup_mode.is_verify() && !CAST_USE_DIRTY.get() {
+                        let clean = CAST_USE.with_borrow(|c| c.written.is_empty());
+                        if clean {
+                            bindverify::ok(bindverify::V::SetupFast);
+                        } else {
+                            bindverify::diff(
+                                bindverify::V::SetupFast,
+                                format_args!("CAST_USE_DIRTY was false while CAST_USE.written was non-empty"),
+                            );
+                        }
+                    }
+                    CAST_USE_DIRTY.set(false);
+                    CAST_USE.with_borrow_mut(CastUse::clear);
                 }
-            } else {
-                bindstat::add(bindstat::B::PsoSame, 1);
+                #[cfg(feature = "diagnostics")]
+                self.watch_picks(p, compute);
+                // Heaps first: a root signature with directly indexed heaps must be
+                // set after them.
+                self.ensure_heaps(list);
+                let mut root_sent = false;
+                self.bind_root_if_changed(compute, root, || {
+                    root_sent = true;
+                    let _z = xiaohu_tracy::zone_fine!("bind: host SetRootSignature");
+                    // SAFETY: an open list and a live root signature.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootSignature(&p.root);
+                        } else {
+                            l.SetGraphicsRootSignature(&p.root);
+                        }
+                    }
+                });
+                bindstat::add(
+                    if root_sent { bindstat::B::RootSigSent } else { bindstat::B::RootSigSame },
+                    1,
+                );
+                // By host object: a title pipeline released and another made at its
+                // address is another host pipeline (the list keeps the old one).
+                if !defer_mesh_pso {
+                    self.bind_pso(list, p, root, setup_mode);
+                }
             }
-        }
-        let bp = usize::from(compute);
-        for (stage_idx, stage) in p.stages.iter().enumerate() {
+            for (stage_idx, stage) in p.stages.iter().enumerate() {
             let _z_stage = xiaohu_tracy::zone_fine!("bind: stage");
             bindstat::add(bindstat::B::Stages, 1);
             let mut verify_skip_emitted: Option<u64> = None;
@@ -5311,6 +5412,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
+            if mesh_rest_on && list.rests() != rests_before && !retried {
+                self.scratch.made = made;
+                retried = true;
+                continue 'bind;
+            }
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!(
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
@@ -5497,6 +5603,10 @@ impl State {
                         }) else {
                             continue;
                         };
+                        if mesh_rest_on && list.rests() != rests_before && !retried {
+                            retried = true;
+                            continue 'bind;
+                        }
                         // SAFETY: an open list; the address is in live memory.
                         unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                     }
@@ -5595,6 +5705,11 @@ impl State {
                     None
                 };
             }
+            }
+            if defer_mesh_pso {
+                self.bind_pso(list, p, root, setup_mode);
+            }
+            break;
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -11507,6 +11622,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             code.GetBufferPointer().cast::<u8>(),
             code.GetBufferSize(),
         );
+        let _igc = crate::intelgen::igc_lock();
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -11571,6 +11687,7 @@ fn sanitize_mesh_indirect(
         None => (src_gpu, 0u32, 0u32),
     };
     let constants = [stride / 4, max, args_word_offset, has_count, count_word_offset];
+    list.leave_mesh();
     // SAFETY: an open direct command list; our cached compute root signature
     // and PSO; live source, optional count, and list-owned scratch buffers.
     unsafe {
@@ -11924,10 +12041,20 @@ fn find_indirect_shadow_fast(
 fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
-    }
+    let unlock_around_create = crate::intelgen::intel_cmd_sig_unlock();
+    let mut made = if unlock_around_create {
+        let guard = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, s)) = guard.iter().find(|(k, _)| *k == (kind, stride)) {
+            return Some(s.clone());
+        }
+        None
+    } else {
+        let guard = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, s)) = guard.iter().find(|(k, _)| *k == (kind, stride)) {
+            return Some(s.clone());
+        }
+        Some(guard)
+    };
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
         ..Default::default()
@@ -11954,7 +12081,17 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     let signature = signature?;
     #[cfg(feature = "diagnostics")]
     crate::passes::signature(&signature, kind);
-    made.push(((kind, stride), signature.clone()));
+    let mut guard = match made.take() {
+        Some(g) => g,
+        None => {
+            let g = MADE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, existing)) = g.iter().find(|(k, _)| *k == (kind, stride)) {
+                return Some(existing.clone());
+            }
+            g
+        }
+    };
+    guard.push(((kind, stride), signature.clone()));
     Some(signature)
 }
 

@@ -285,6 +285,7 @@ impl Pass {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             };
+            let _igc = crate::intelgen::igc_lock();
             device.CreateGraphicsPipelineState(&desc)
         }
     }

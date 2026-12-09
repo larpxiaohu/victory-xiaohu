@@ -362,7 +362,7 @@ function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [strin
     $rs = Resolve-RenderScale $RenderScale
     $rsVal = Get-RenderScaleValue $rs
     $fc = Resolve-FlipCover $FlipCover
-    $envMap = @{ GTA6_RENDER_SCALE = $rsVal }
+    $envMap = @{ GTA6_RENDER_SCALE = $rsVal; XIAOHU_LAUNCHED_BY = 'xiaohu-launcher' }
     if ($fc -eq 'off') { $envMap['XIAOHU_FLIP_COVER'] = '0' }
     return @{ File = $file; Path = $path; Arguments = "/c `"$inner`""; RenderScale = $rs; ScaleValue = $rsVal; FlipCover = $fc; Env = $envMap }
 }
@@ -661,11 +661,15 @@ function Get-F1SettingCurrentValue($SettingSpec, $KeyMap, [hashtable]$LegacyIni 
 }
 
 # Builds the structured settings model from the JSON schema, victory-settings.txt entries, locale catalog, and launcher.ini.
-function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}) {
+function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '') {
     $msgs = $LocaleInfo.Messages
     $keyMap = Get-EntriesKeyMap $Entries
     $managed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($mk in @($Schema.managed_keys)) { [void]$managed.Add([string]$mk) }
+    $isIntelGpu = [bool]($GpuName -and (
+        ((Get-Command Test-IntelCard -ErrorAction SilentlyContinue) -and (Test-IntelCard $GpuName)) -or
+        ($GpuName -notmatch 'NVIDIA|GeForce|Quadro|TITAN|Tesla|Radeon|\bAMD\b' -and $GpuName -match '\bIntel\b|\bArc\b')
+    ))
 
     $itemsById = @{}
     $allItems = New-Object System.Collections.ArrayList
@@ -683,13 +687,25 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
         $flatItems = New-Object System.Collections.ArrayList
 
         foreach ($s in $pageSettings) {
+            $sid = [string]$s.id
+            if ($isIntelGpu -and $sid -in @('reflex', 'dlss_preset', 'antilag2')) { continue }
             $curInfo = Get-F1SettingCurrentValue $s $keyMap $LegacyIni
             $choices = New-Object System.Collections.ArrayList
             foreach ($v in @($s.values)) {
+                $vid = [string]$v.id
+                if ($isIntelGpu) {
+                    if ($sid -eq 'upscaler' -and $vid -ieq 'dlss') { continue }
+                    if ($sid -eq 'fg_type' -and $vid -in @('dlss', 'vfg')) { continue }
+                    if ($sid -eq 'frame_generation' -and $vid -match '^[3-6]x$') { continue }
+                }
+                $lbl = Format-F1ChoiceLabel $msgs $v
+                if ($isIntelGpu -and $sid -eq 'upscaler' -and $vid -ieq 'default') {
+                    $lbl = $lbl -replace 'DLSS\s*/\s*FSR', 'XeSS / FSR'
+                }
                 [void]$choices.Add([pscustomobject]@{
-                        Id    = [string]$v.id
+                        Id    = $vid
                         Value = [string]$v.value
-                        Label = (Format-F1ChoiceLabel $msgs $v)
+                        Label = $lbl
                         Spec  = $v
                     })
             }
@@ -1595,6 +1611,10 @@ function Invoke-SelfTestHeadless {
         & $check ($model0.ItemsById['ray_tracing'].Kind -eq 'toggle' -and $model0.ItemsById['ray_tracing'].CurrentId -eq 'off' -and $model0.ItemsById['ray_tracing'].RestartNeeded) 'ray_tracing: toggle, default off, restart_needed=true'
         & $check ($model0.ItemsById['fps_pill'].Kind -eq 'toggle' -and $model0.ItemsById['fps_pill'].CurrentId -eq 'on' -and (-not $model0.ItemsById['fps_pill'].RestartNeeded)) 'fps_pill: toggle, default on, restart_needed=false'
         & $check ($model0.ItemsById['reflex'].Kind -eq 'choice' -and $model0.ItemsById['antilag2'].Kind -eq 'toggle' -and $model0.ItemsById['antilag2'].CurrentId -eq 'off' -and (-not $model0.ItemsById['antilag2'].RestartNeeded) -and $model0.ItemsById['antilag2'].Label -eq 'Radeon Anti-Lag 2') 'antilag2: toggle beside reflex, default off, restart_needed=false, localized label'
+        $modelIntel = New-F1SettingsModel $schema $entries0 $locEn @{} 'Intel(R) Arc(TM) B580 Graphics'
+        $intelUpIds = @($modelIntel.ItemsById['upscaler'].Choices | ForEach-Object { $_.Id })
+        $intelFgIds = @($modelIntel.ItemsById['frame_generation'].Choices | ForEach-Object { $_.Id })
+        & $check ((-not $modelIntel.ItemsById.ContainsKey('reflex')) -and (-not $modelIntel.ItemsById.ContainsKey('antilag2')) -and ($intelUpIds -notcontains 'dlss') -and ($intelUpIds -contains 'fsr') -and ($intelFgIds -notcontains '4x') -and ($intelFgIds -contains '2x')) 'Intel Arc F1 model hides NVIDIA Reflex, DLSS, 4x FG, and AMD Anti-Lag 2 while keeping FSR and 2x'
         & $check ($model0.ItemsById['display_mode'].Label -eq 'Window mode' -and $model0.ItemsById['display_mode'].Choices[1].Label -eq 'Full screen') 'display_mode uses locales\en.json labels (Window mode / Full screen)'
         & $check ($model0.ItemsById['vsync'].Kind -eq 'toggle' -and $model0.ItemsById['vsync'].CurrentId -eq 'off' -and $model0.ItemsById['vsync'].RestartNeeded -and $model0.ItemsById['vsync'].Label -eq 'V-Sync (no tearing)') 'vsync: toggle, default off, restart_needed=true, localized label V-Sync (no tearing)'
 
@@ -1699,6 +1719,7 @@ function Invoke-SelfTestHeadless {
         & $check ($c3.RenderScale -eq 'medium' -and $c3.ScaleValue -eq '0.5' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.5') 'Get-PlayCommand defaults render scale to Medium (0.5)'
         & $check ($c3Med.ScaleValue -eq '0.5' -and $c3Med.Env['GTA6_RENDER_SCALE'] -eq '0.5' -and $c3High.RenderScale -eq 'high' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75' -and $c16High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.5 for Medium and 0.75 for High'
         & $check ($cBad.RenderScale -eq 'medium' -and $cBad.ScaleValue -eq '0.5' -and $cBad.Env['GTA6_RENDER_SCALE'] -eq '0.5') 'Get-PlayCommand falls back to Medium (0.5) for unknown render scale'
+        & $check ($c3.Env['XIAOHU_LAUNCHED_BY'] -eq 'xiaohu-launcher' -and $c16.Env['XIAOHU_LAUNCHED_BY'] -eq 'xiaohu-launcher') 'Get-PlayCommand passes XIAOHU_LAUNCHED_BY=xiaohu-launcher launch token'
 
         $rsIniDir = Join-Path $tmp 'render-scale-ini'
         New-Item -ItemType Directory -Force $rsIniDir | Out-Null
@@ -1879,7 +1900,13 @@ function Invoke-SelfTestHeadless {
 
         $pLine = ConvertFrom-PreloadProgressLine '[preload] 12450 / 83604 (14.9%) | cached: 1000 | compiled: 11450 | failed: 0 | 185.4/s | 67s | eta: 365s'
         $pTr   = ConvertFrom-PreloadProgressLine '[preload] phase=translate 1200 / 4332 (27.7%) | 85.0/s | 14s'
-        & $check ($pLine.Kind -eq 'compile' -and $pLine.Done -eq 12450 -and $pLine.EtaSec -eq 365 -and $pTr.Kind -eq 'translate' -and $pTr.Done -eq 1200) 'preload progress parser extracts count, rate, and ETA for translate and compile phases'
+        $pMil  = ConvertFrom-PreloadProgressLine '[preload] milestone=tier1_ready done=6582 / 88668 | cached: 900 | compiled: 5648 | failed: 34 | 42s'
+        & $check ($pLine.Kind -eq 'compile' -and $pLine.Done -eq 12450 -and $pLine.EtaSec -eq 365 -and $pTr.Kind -eq 'translate' -and $pTr.Done -eq 1200 -and $pMil.Kind -eq 'milestone' -and $pMil.Name -eq 'tier1_ready' -and $pMil.Done -eq 6582 -and $pMil.Total -eq 88668) 'preload progress parser extracts count, rate, ETA, and tier1_ready milestone'
+
+        $barStage2Tr = Get-PrebuildBarState $pTr $true 44.5 $true
+        & $check ($barStage2Tr.Value -eq 44.5 -and $barStage2Tr.Count -eq '44.5% (step 2 of 2)' -and $barStage2Tr.Detail -like 'Menu and common shaders ready*') 'stage-2 translate keeps bar monotonic and does not regress step label after tier1_ready'
+
+        & $check ((-not (Test-LauncherEarlyStart '')) -and (-not (Test-LauncherEarlyStart '0')) -and (-not (Test-LauncherEarlyStart 'off')) -and (Test-LauncherEarlyStart '1') -and (Test-LauncherEarlyStart 'ON') -and (Test-LauncherEarlyStart 'true')) 'XIAOHU_LAUNCHER_EARLY_START helper defaults off and accepts 1/on/true/yes'
 
         # One bar for both steps: it never moves back, and the percent in the text is the bar's value.
         $barShown = 0.0; $barOk = $true; $barSeen = $false
@@ -2356,7 +2383,7 @@ try {
 $ReadPc = {
     param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [string]$ExplicitExe = '', [int]$OverrideWinBuild = 0, [string]$OverrideDriver = '', [string]$OverrideCard = '')
     $ErrorActionPreference = 'Continue'
-    $o = @{ Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card8BelowMB = 10000; NoDlss = $false; RamMB = [int64]0; CommitMB = [int64]0
+    $o = @{ Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card8BelowMB = 10000; NoDlss = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
         Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; TomlGame = ''; Dlss = $false; Fsr = $false; NeedsFsr = $false; D3d12 = $false
         Built = ''; BuiltPath = ''; BuiltFullPath = ''; Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
@@ -2399,8 +2426,11 @@ $ReadPc = {
     if ($OverrideDriver) { $o.DriverVersion = $OverrideDriver }
     if ($o.Checks -and $o.GpuName) {
         $o.NoDlss = [bool](Test-CardWithoutDlss $o.GpuName)
+        $o.IsIntel = [bool]((Get-Command Test-IntelCard -ErrorAction SilentlyContinue) -and (Test-IntelCard $o.GpuName))
         $o.VfgAuto = [bool](Test-VfgAutoCard $o.GpuName)
     }
+    $xessDir = if ($env:XIAOHU_XESS_PATH) { $env:XIAOHU_XESS_PATH } elseif ($env:VICTORY_XESS_PATH) { $env:VICTORY_XESS_PATH } else { Join-Path $Repo 'xess' }
+    $o.HasXess = Test-Path -LiteralPath (Join-Path $xessDir 'libxess.dll') -PathType Leaf
 
     # The game folder, as play-gta6-framegen.ps1 finds it: game_dir.txt, then near this folder, then two levels of
     # every drive.
@@ -3772,7 +3802,10 @@ $Xaml = @'
                 <Grid Margin="0,6,0,0">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <TextBlock Text="Cancel keeps everything already built. The next start continues where this stopped." Style="{StaticResource Muted}" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,14,0"/>
-                  <Button x:Name="PbProgCancelBtn" Grid.Column="1" Content="Cancel (keep progress)" Padding="16,9"/>
+                  <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button x:Name="PbProgPlayBtn" Content="Play now (common ready)" Padding="16,9" Margin="0,0,8,0" Visibility="Collapsed"/>
+                    <Button x:Name="PbProgCancelBtn" Content="Cancel (keep progress)" Padding="16,9"/>
+                  </StackPanel>
                 </Grid>
               </StackPanel>
             </Grid>
@@ -4507,7 +4540,10 @@ function Show-Readings($r, $err) {
         $gpuSub += "$(Format-GB $r.CardMB) of its own memory"
         if ($r.CardMB -lt $limit) { $gpuSub += 'under 10 GB: the 8 GB profile turns itself on'; $gpuState = 'warn' }
     } else { $gpuSub += 'its own memory not read' }
-    if ($r.NoDlss) { $gpuSub += "no DLSS on this card: every mode runs as Series S with the game's upscaling"; $gpuState = 'warn' }
+    if ($r.IsIntel) {
+        $gpuSub += if ($r.HasXess) { "Intel card: runs as Series S with Intel XeSS (DLSS and Reflex off)" } else { "Intel card: runs as Series S with AMD FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS and Reflex off)" }
+    }
+    elseif ($r.NoDlss) { $gpuSub += "no DLSS on this card: every mode runs as Series S with the game's upscaling"; $gpuState = 'warn' }
     if ($r.GpuName) { Set-Row 'Gpu' $gpuState $r.GpuName ($gpuSub -join '; ') } else { Set-Row 'Gpu' 'none' 'not read' ($gpuSub -join '; ') }
     # NVIDIA Shader Heap
     Show-NvidiaHeapStatus $r.NvHeap ([bool]$r.Built)
@@ -4586,7 +4622,9 @@ function Show-Readings($r, $err) {
     Show-DriverAdvice $r.DriverAdvice
     # Recommendation: always recommend Mode 3 across all PCs for the best all-around smoothness and FPS.
     $script:Recommended = '3'
-    $title = 'Mode 3: Series S 1080p + frame gen (Recommended)'
+    $title = if ($r.IsIntel) {
+        if ($r.HasXess) { 'Mode 3: Series S 1080p + Intel XeSS + frame gen (Recommended)' } else { 'Mode 3: Series S 1080p + AMD FSR 3.1 + frame gen (Recommended)' }
+    } else { 'Mode 3: Series S 1080p + frame gen (Recommended)' }
     $why = @('Recommended across all PCs for the best all-around smoothness and FPS (Mode 1 is optional for Series X 1440p).')
     if ($r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
         $why += "This card has $(Format-GB $r.CardMB) of VRAM (under 10 GB): the 8 GB profile turns on automatically, and Mode 7 (LOW SPEC) is also available."
@@ -4594,7 +4632,10 @@ function Show-Readings($r, $err) {
     if ($r.RamMB -gt 0 -and $r.RamMB -lt 20480) {
         $why += "Windows sees $(Format-GB $r.RamMB) of RAM (under 20 GB): automatic 16 GB RAM savings turn on, and the 16 GB RAM profile (PLAY_16GB.cmd) is available for a strict memory budget (keep a 40 GB page file on an SSD)."
     }
-    if ($r.NoDlss) { $why += 'This card has no DLSS: every mode runs as Series S with the game''s own upscaling.' }
+    if ($r.IsIntel) {
+        $why += if ($r.HasXess) { 'This Intel card uses Series S with Intel XeSS (falls back to AMD FidelityFX FSR 3.1; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' } else { 'This Intel card uses Series S with AMD FidelityFX FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' }
+    }
+    elseif ($r.NoDlss) { $why += 'This card has no DLSS: every mode runs as Series S with the game''s own upscaling.' }
     if ($r.VfgAuto -and $r.Vfg) {
         $why += 'Optional NVIDIA VFG files are installed (selectable in F1 > Frame Gen Type).'
     }
@@ -4606,6 +4647,7 @@ function Show-Readings($r, $err) {
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
     Show-ShaderStatus $r.ShaderStatus
     if ($null -eq $script:F1Schema -and $r.BuiltFullPath -and $r.BuiltFullPath -ne $script:F1SchemaTriedExe) { Start-F1SchemaLoad }
+    elseif ($null -ne $script:F1Schema) { Build-F1SettingsUi (Read-SettingsFile (Get-SettingsPath)) }
     $errs = @($r.Errors)
     Set-Status $(if ($errs.Count) { "This PC read, with gaps: $($errs -join '; ')" } else { 'This PC read.' })
 }
@@ -4846,7 +4888,8 @@ function Build-F1SettingsUi($Entries) {
     $loc = Read-LocaleCatalog $repo $langReq
     $script:F1LocaleTag = $loc.Tag
     $ini = Read-LauncherIni $script:SettingsDir
-    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini
+    $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
+    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi
 
     # One-time migration of any F1 setting previously stored in launcher.ini (never in read-only snapshot mode).
     if (-not $script:ReadOnlyMode -and $model.LegacyMigrations -and $model.LegacyMigrations.Count -gt 0) {
@@ -4854,7 +4897,7 @@ function Build-F1SettingsUi($Entries) {
             $moved = Invoke-LegacyIniMigration $script:SettingsDir $model $Entries
             if ($moved -gt 0) {
                 $Entries = Read-SettingsFile (Get-SettingsPath)
-                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir)
+                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir) $gpuNameForUi
                 $ui.SetStatus.Text = "Moved $moved setting(s) from launcher.ini into victory-settings.txt."
             }
         } catch { }
@@ -5220,11 +5263,13 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $prevAdviceShown = $env:VICTORY_DRIVER_ADVICE_SHOWN
     $prevRenderScale = $env:GTA6_RENDER_SCALE
     $prevFlipCover = $env:XIAOHU_FLIP_COVER
+    $prevLaunchedBy = $env:XIAOHU_LAUNCHED_BY
     try {
         if ($PrebuildHandled) { $env:VICTORY_PREBUILD_HANDLED = '1' } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($PrebuildMode) { $env:VICTORY_PREBUILD_MODE = $PrebuildMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         $env:VICTORY_DRIVER_ADVICE_SHOWN = '1'
         $env:GTA6_RENDER_SCALE = $c.ScaleValue
+        $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
         if ($c.Env.ContainsKey('XIAOHU_FLIP_COVER')) { $env:XIAOHU_FLIP_COVER = $c.Env['XIAOHU_FLIP_COVER'] }
         $script:GameCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
     } catch {
@@ -5236,6 +5281,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
         if ($null -ne $prevAdviceShown) { $env:VICTORY_DRIVER_ADVICE_SHOWN = $prevAdviceShown } else { Remove-Item Env:VICTORY_DRIVER_ADVICE_SHOWN -ErrorAction SilentlyContinue }
         if ($null -ne $prevRenderScale) { $env:GTA6_RENDER_SCALE = $prevRenderScale } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
         if ($null -ne $prevFlipCover) { $env:XIAOHU_FLIP_COVER = $prevFlipCover } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
+        if ($null -ne $prevLaunchedBy) { $env:XIAOHU_LAUNCHED_BY = $prevLaunchedBy } else { Remove-Item Env:XIAOHU_LAUNCHED_BY -ErrorAction SilentlyContinue }
     }
     $script:GameSeen = $false; $script:IdleSince = $null
     Set-LaunchButtonsEnabled $false
@@ -5263,6 +5309,8 @@ function Start-PrebuildOverlay([string]$Choice) {
     $wantAll = ($Choice -eq 'all')
     $script:PbPendingChoice = $Choice
     $script:PbCancelSent = $false
+    $script:PbTier1Ready = $false
+    $script:PbLaunchOnCancel = $false
     $script:PbStartedAt = Get-Date
     $script:PbLastTotal = 0
     $script:PbLastDone = 0
@@ -5331,6 +5379,9 @@ function Start-PrebuildOverlay([string]$Choice) {
     $ui.PbProgDetail.Text = 'Loading recorded pipeline list...'
     $ui.PbProgWarnBox.Visibility = 'Collapsed'
     $ui.PbProgWarnText.Text = ''
+    $ui.PbProgPlayBtn.Content = 'Play now (common ready)'
+    $ui.PbProgPlayBtn.IsEnabled = $false
+    $ui.PbProgPlayBtn.Visibility = 'Collapsed'
     $ui.PbProgCancelBtn.Content = 'Cancel (keep progress)'
     $ui.PbProgCancelBtn.IsEnabled = $true
     $ui.PrebuildChoicePanel.Visibility = 'Collapsed'
@@ -5372,10 +5423,30 @@ $PbTimer.Add_Tick({
                     'resuming' {
                         $ui.PbProgDetail.Text = "Resuming: $($parsed.Cached.ToString('N0')) / $($parsed.Total.ToString('N0')) already built on disk."
                     }
+                    'milestone' {
+                        if ($parsed.Name -eq 'tier1_ready') {
+                            $script:PbTier1Ready = $true
+                            $ui.PbProgPlayBtn.Visibility = 'Visible'
+                            $ui.PbProgPlayBtn.IsEnabled = $true
+                            $ui.PbProgSub.Text = 'Menu and common shaders are ready. Click Play now to start immediately, or wait for the remaining world shaders.'
+                            $earlyRaw = if ($env:XIAOHU_LAUNCHER_EARLY_START) { $env:XIAOHU_LAUNCHER_EARLY_START } elseif ($env:VICTORY_LAUNCHER_EARLY_START) { $env:VICTORY_LAUNCHER_EARLY_START } else { '' }
+                            if ((Test-LauncherEarlyStart $earlyRaw) -and -not $script:PbCancelSent) {
+                                $script:PbLaunchOnCancel = $true
+                                $script:PbCancelSent = $true
+                                $ui.PbProgPlayBtn.IsEnabled = $false
+                                $ui.PbProgPlayBtn.Content = 'Starting game...'
+                                $ui.PbProgCancelBtn.IsEnabled = $false
+                                $ui.PbProgDetail.Text = 'Menu and common shaders ready; finishing flush and starting the game...'
+                                if ($script:PbCancelFile) {
+                                    try { [IO.File]::WriteAllText($script:PbCancelFile, "cancel`r`n") } catch { }
+                                }
+                            }
+                        }
+                    }
                     'translate' {
                         # One bar for both steps; the percent shown is the bar's own value (Get-PrebuildBarState).
                         $script:PbTranslateSeen = $true
-                        $bar = Get-PrebuildBarState $parsed $true ([double]$ui.PbProgBar.Value)
+                        $bar = Get-PrebuildBarState $parsed $true ([double]$ui.PbProgBar.Value) ([bool]$script:PbTier1Ready)
                         $ui.PbProgBar.Value = $bar.Value
                         $ui.PbProgCount.Text = $bar.Count
                         $ui.PbProgRate.Text = ("{0:N1} /s" -f $parsed.Rate)
@@ -5387,7 +5458,7 @@ $PbTimer.Add_Tick({
                         $script:PbLastTotal = $parsed.Total
                         $script:PbLastRate = $parsed.Rate
                         $script:PbLastEtaSec = $parsed.EtaSec
-                        $bar = Get-PrebuildBarState $parsed ([bool]$script:PbTranslateSeen) ([double]$ui.PbProgBar.Value)
+                        $bar = Get-PrebuildBarState $parsed ([bool]$script:PbTranslateSeen) ([double]$ui.PbProgBar.Value) ([bool]$script:PbTier1Ready)
                         $ui.PbProgBar.Value = $bar.Value
                         $ui.PbProgCount.Text = $bar.Count
                         $ui.PbProgRate.Text = ("{0:N1} /s" -f $parsed.Rate)
@@ -5424,6 +5495,12 @@ $PbTimer.Add_Tick({
 
             if ($script:PbCancelSent -or $rc -eq 130) {
                 Hide-PrebuildOverlay
+                if ($script:PbLaunchOnCancel) {
+                    $script:PbLaunchOnCancel = $false
+                    Set-Status 'Menu and common shaders ready. Starting the game...'
+                    Start-GameNow -PrebuildHandled -PrebuildMode 'common'
+                    return
+                }
                 Set-LaunchButtonsEnabled $true
                 Set-GameState 'none' 'Game not running'
                 Start-ShaderStatusRefresh
@@ -5615,9 +5692,23 @@ $ui.PbContinueBtn.Add_Click({
             Start-PrebuildOverlay $picked
         }
     })
+$ui.PbProgPlayBtn.Add_Click({
+        if (-not $script:PbCancelSent -and $script:PbTier1Ready) {
+            $script:PbLaunchOnCancel = $true
+            $script:PbCancelSent = $true
+            $ui.PbProgPlayBtn.IsEnabled = $false
+            $ui.PbProgPlayBtn.Content = 'Starting game...'
+            $ui.PbProgCancelBtn.IsEnabled = $false
+            $ui.PbProgDetail.Text = 'Saving progress and starting the game with menu and common shaders ready...'
+            if ($script:PbCancelFile) {
+                try { [IO.File]::WriteAllText($script:PbCancelFile, "cancel`r`n") } catch { }
+            }
+        }
+    })
 $ui.PbProgCancelBtn.Add_Click({
         if (-not $script:PbCancelSent) {
             $script:PbCancelSent = $true
+            $ui.PbProgPlayBtn.IsEnabled = $false
             $ui.PbProgCancelBtn.IsEnabled = $false
             $ui.PbProgCancelBtn.Content = 'Saving progress...'
             $ui.PbProgDetail.Text = 'Canceling and flushing shaders already built to disk...'

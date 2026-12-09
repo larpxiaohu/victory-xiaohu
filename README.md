@@ -92,7 +92,8 @@ loading screen. Run once from an **Administrator PowerShell** (using
 | **NVIDIA GeForce RTX 20 / 30** | **NVIDIA DLSS** | **AMD FSR 3 FG (2x)** or optional **MFG Unlocker** (`VICTORY_MFG_UNLOCKER=1` / `XIAOHU_MFG_UNLOCKER=1`) | Run `Get-NVIDIA-DLSS.cmd` and `Get-AMD-FSR.cmd`. |
 | **AMD Radeon RDNA 4** (RX 9060 XT / 9070 / 9070 XT) | **AMD FidelityFX FSR 4 / 3.1** | **FSR 4 / FSR 3 FG (2x max)** | Run `Get-AMD-FSR.cmd` once (~85 MB). |
 | **AMD Radeon RDNA 2 / 3 / 3.5** (RX 6000 / 7000, 8060S / 890M) | **AMD FidelityFX FSR 3.1** | **FSR 3 FG (2x max)** | Run `Get-AMD-FSR.cmd` once (~85 MB). |
-| **Other GPUs (GTX / Intel)** | Title Series S upscaler | Off | Runs automatically in Series S mode. |
+| **Intel Arc** (A-series / B-series) | **AMD FidelityFX FSR 3.1** (Series S) | **AMD FSR 3 FG (2x max)** or MVFG (DLSS and Reflex off) | Run `Get-AMD-FSR.cmd` once (~85 MB). |
+| **Other GPUs (GTX)** | Title Series S upscaler | Off | Runs automatically in Series S mode. |
 
 ### Low Latency (NVIDIA Reflex & AMD Radeon Anti-Lag 2)
 

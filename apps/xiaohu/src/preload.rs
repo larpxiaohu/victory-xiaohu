@@ -597,11 +597,8 @@ pub fn run(
 
     #[cfg(windows)]
     {
-        let own = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "victory.exe".to_owned());
-        if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own)
+        if let Some((heap_mb, true)) =
+            crate::nvprofile::startup_heap(crate::nvprofile::own_path())
             && heap_mb.is_none_or(|mb| mb <= 512)
         {
             let mb = heap_mb.unwrap_or(512);
@@ -637,6 +634,32 @@ pub fn run(
     #[cfg(windows)]
     install_ctrl_c_handler(Arc::clone(&cancel_flag));
 
+    let settings_file = std::env::var_os("VICTORY_MENU_FILE")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let checkpoint_settings = settings_file.clone();
+    let checkpoint_dir = pipelines_dir.clone();
+    let on_tier1_ready: Option<Arc<dyn Fn(usize, usize) + Send + Sync>> = if !used_only {
+        Some(Arc::new(move |stage1_built: usize, stage1_total: usize| {
+            let checkpoint_key = compute_shader_key(checkpoint_settings.as_deref());
+            let _ = append_preloaded_key(&checkpoint_dir, &checkpoint_key);
+            let probe = xiaohu_hle::modules::d3d12x::probe_cache(&checkpoint_dir);
+            let _ = write_prebuild_state(
+                &checkpoint_dir,
+                &PrebuildState {
+                    shader_key: checkpoint_key,
+                    driver_stamp: probe.driver_stamp_hex,
+                    scope: "used".to_owned(),
+                    total: stage1_total,
+                    built: stage1_built,
+                    exe_version: env!("CARGO_PKG_VERSION").to_owned(),
+                },
+            );
+        }))
+    } else {
+        None
+    };
+
     let report = xiaohu_hle::modules::d3d12x::preload_pipelines(
         xiaohu_hle::modules::d3d12x::PreloadOptions {
             jobs,
@@ -644,6 +667,7 @@ pub fn run(
             used_only,
             cancel_file,
             cancel_flag: Some(cancel_flag),
+            on_tier1_ready,
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -668,15 +692,18 @@ pub fn run(
         "Preload complete in {:.1}s: {} total ({} cached, {} compiled, {} failed).",
         report.elapsed_s, report.total, report.cached, report.compiled, report.failed
     );
+    if report.dedup_skipped > 0 {
+        println!(
+            "[preload] skipped {} duplicate pipelines sharing an identical driver blob.",
+            report.dedup_skipped
+        );
+    }
     if report.compiled == 0 && report.cached > 0 && !again {
         println!(
             "All listed pipelines are already cached on disk (pass --again after a GPU driver update to re-verify blobs)."
         );
     }
 
-    let settings_file = std::env::var_os("VICTORY_MENU_FILE")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
     let key = compute_shader_key(settings_file.as_deref());
     let _ = append_preloaded_key(&pipelines_dir, &key);
     let probe = xiaohu_hle::modules::d3d12x::probe_cache(&pipelines_dir);

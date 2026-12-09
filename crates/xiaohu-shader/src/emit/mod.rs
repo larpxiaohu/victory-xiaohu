@@ -128,7 +128,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_nvidia, host_uses_wave32, nvidia_user_zero, nvidia_user_zero_override,
+    host_float_bits, host_nvidia, host_uses_wave32, nvidia_user_zero, nvidia_user_zero_override,
     parse_nvidia_user_zero_override, set_host_max_wave, set_host_nvidia, set_wave_lane_count_min,
     wave_lane_count_min,
 };
@@ -204,6 +204,59 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("XIAOHU_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether the CFG simplification pass (`bitcode::opt::CFG_SIMPLIFY`) is
+/// enabled: opt-in via `XIAOHU_SHADER_CFG_SIMPLIFY=1` /
+/// `VICTORY_SHADER_CFG_SIMPLIFY=1`, OFF by default so translated DXIL stays
+/// byte-identical until explicitly enabled. Part of the shader cache key.
+pub fn shader_cfg_simplify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("XIAOHU_SHADER_CFG_SIMPLIFY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_SHADER_CFG_SIMPLIFY")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                v == "1"
+                    || v.eq_ignore_ascii_case("on")
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+            })
+    })
+}
+
+/// Whether the float-bitcast phi retyping and select folding pass
+/// (`bitcode::opt::FLOAT_BITCAST_OPT`) is enabled: opt-in via
+/// `XIAOHU_SHADER_FLOAT_BITCAST_OPT=1` / `VICTORY_SHADER_FLOAT_BITCAST_OPT=1`,
+/// OFF by default so translated DXIL stays byte-identical until explicitly
+/// enabled. Part of the shader cache key.
+pub fn shader_float_bitcast_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("XIAOHU_SHADER_FLOAT_BITCAST_OPT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_SHADER_FLOAT_BITCAST_OPT")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                v == "1"
+                    || v.eq_ignore_ascii_case("on")
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+            })
+    })
+}
+
 /// `XIAOHU_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
@@ -269,12 +322,25 @@ pub fn host_on_wine() -> bool {
 /// cards (for testing); explicit `0`/`false`/`off`/`no` disables it even on
 /// AMD; unset follows `host_is_amd()` (and `!host_on_wine()` when
 /// `windows_only` is true).
-pub(crate) fn parse_amd_bool(value: Option<&str>, windows_only: bool) -> bool {
+/// Parses an optional explicit boolean override (`Some(true/false)`), or `None`
+/// when unset/unrecognised so the caller can fall back to live host flags.
+fn parse_bool_override(value: Option<&str>) -> Option<bool> {
     match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "true" | "on" | "yes") => true,
-        Some("0" | "false" | "off" | "no") => false,
-        _ => host_is_amd() && (!windows_only || !host_on_wine()),
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
     }
+}
+
+/// Resolves a cached env-var override against live `host_is_amd()` / `host_on_wine()`.
+#[inline]
+fn resolve_amd_bool(override_val: Option<bool>, windows_only: bool) -> bool {
+    override_val.unwrap_or_else(|| host_is_amd() && (!windows_only || !host_on_wine()))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_amd_bool(value: Option<&str>, windows_only: bool) -> bool {
+    resolve_amd_bool(parse_bool_override(value), windows_only)
 }
 
 /// Keeps the SSA index of a non-uniform `createHandleFromHeap` call (such as
@@ -293,8 +359,12 @@ pub fn amd_heap_index_split() -> bool {
     if let Some(v) = TEST_AMD_HEAP_INDEX_SPLIT.get() {
         return v;
     }
-    let raw = env_var_os("XIAOHU_AMD_HEAP_INDEX_SPLIT", "VICTORY_AMD_HEAP_INDEX_SPLIT");
-    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_HEAP_INDEX_SPLIT", "VICTORY_AMD_HEAP_INDEX_SPLIT");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    resolve_amd_bool(ovr, false)
 }
 
 /// Default pixel shaders translated without live-quad helper continuation on
@@ -407,15 +477,23 @@ pub fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
     NoLiveQuads::Named(hashes)
 }
 
+/// Cached `XIAOHU_AMD_NO_LIVE_QUADS` selection.
+fn amd_no_live_quads_cached() -> &'static NoLiveQuads {
+    static SEL: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
+    SEL.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_NO_LIVE_QUADS", "VICTORY_AMD_NO_LIVE_QUADS");
+        parse_no_live_quads(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    })
+}
+
 /// Active `XIAOHU_AMD_NO_LIVE_QUADS` selection.
 pub fn amd_no_live_quads() -> NoLiveQuads {
-    let raw = env_var_os("XIAOHU_AMD_NO_LIVE_QUADS", "VICTORY_AMD_NO_LIVE_QUADS");
-    parse_no_live_quads(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    amd_no_live_quads_cached().clone()
 }
 
 /// Canonical cache key for `XIAOHU_AMD_NO_LIVE_QUADS` on the active host.
 pub fn amd_no_live_quads_key() -> Option<String> {
-    amd_no_live_quads().cache_key(host_is_amd() && !host_on_wine())
+    amd_no_live_quads_cached().cache_key(host_is_amd() && !host_on_wine())
 }
 
 /// Whether pixel-shader `heap_handle` calls without `NonUniformResourceIndex`
@@ -427,8 +505,12 @@ pub fn amd_heap_first_lane() -> bool {
     if let Some(v) = TEST_AMD_HEAP_FIRST_LANE.get() {
         return v;
     }
-    let raw = env_var_os("XIAOHU_AMD_HEAP_FIRST_LANE", "VICTORY_AMD_HEAP_FIRST_LANE");
-    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), true)
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_HEAP_FIRST_LANE", "VICTORY_AMD_HEAP_FIRST_LANE");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    resolve_amd_bool(ovr, true)
 }
 
 /// Whether compute shaders that write UAVs, read views, and execute `s_barrier`
@@ -440,8 +522,12 @@ pub fn amd_coherent_views() -> bool {
     if let Some(v) = TEST_AMD_COHERENT_VIEWS.get() {
         return v;
     }
-    let raw = env_var_os("XIAOHU_AMD_COHERENT_VIEWS", "VICTORY_AMD_COHERENT_VIEWS");
-    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_COHERENT_VIEWS", "VICTORY_AMD_COHERENT_VIEWS");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    resolve_amd_bool(ovr, false)
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
@@ -452,8 +538,12 @@ pub fn amd_bvh_fences() -> bool {
     if let Some(v) = TEST_AMD_BVH_FENCES.get() {
         return v;
     }
-    let raw = env_var_os("XIAOHU_AMD_BVH_FENCES", "VICTORY_AMD_BVH_FENCES");
-    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_BVH_FENCES", "VICTORY_AMD_BVH_FENCES");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    resolve_amd_bool(ovr, false)
 }
 
 /// Whether wave64 compute shaders that fail to translate for 64-lane hosts on
@@ -464,8 +554,12 @@ pub fn amd_wave32_fallback() -> bool {
     if let Some(v) = TEST_AMD_WAVE32_FALLBACK.get() {
         return v;
     }
-    let raw = env_var_os("XIAOHU_AMD_WAVE32_FALLBACK", "VICTORY_AMD_WAVE32_FALLBACK");
-    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), false)
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_WAVE32_FALLBACK", "VICTORY_AMD_WAVE32_FALLBACK");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    resolve_amd_bool(ovr, false)
 }
 
 /// Whether wave32 pixel/vertex shaders mask `v_mbcnt_*` all-lanes lane indices
@@ -477,15 +571,18 @@ pub fn amd_wave32_lane_mask() -> bool {
     if let Some(v) = TEST_AMD_WAVE32_LANE_MASK.get() {
         return v;
     }
-    let raw = env_var_os("XIAOHU_AMD_WAVE32_LANE_MASK", "VICTORY_AMD_WAVE32_LANE_MASK");
-    !matches!(
-        raw.as_deref()
-            .and_then(std::ffi::OsStr::to_str)
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("0" | "false" | "off" | "no")
-    )
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_WAVE32_LANE_MASK", "VICTORY_AMD_WAVE32_LANE_MASK");
+        !matches!(
+            raw.as_deref()
+                .and_then(std::ffi::OsStr::to_str)
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
 }
 
 /// Whether a counted loop whose back edge is a latch block of its own folds
@@ -498,8 +595,12 @@ pub fn amd_loop_exit() -> bool {
     if let Some(v) = TEST_AMD_LOOP_EXIT.get() {
         return v;
     }
-    let raw = env_var_os("XIAOHU_AMD_LOOP_EXIT", "VICTORY_AMD_LOOP_EXIT");
-    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), true)
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_LOOP_EXIT", "VICTORY_AMD_LOOP_EXIT");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    resolve_amd_bool(ovr, true)
 }
 
 /// Whether empty forward edge blocks are removed before `single_latches` so
@@ -511,8 +612,12 @@ pub fn amd_join_edges() -> bool {
     if let Some(v) = TEST_AMD_JOIN_EDGES.get() {
         return v;
     }
-    let raw = env_var_os("XIAOHU_AMD_JOIN_EDGES", "VICTORY_AMD_JOIN_EDGES");
-    parse_amd_bool(raw.as_deref().and_then(std::ffi::OsStr::to_str), true)
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ovr = *OVR.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_AMD_JOIN_EDGES", "VICTORY_AMD_JOIN_EDGES");
+        parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
+    });
+    resolve_amd_bool(ovr, true)
 }
 
 #[cfg(test)]
@@ -596,7 +701,12 @@ pub fn hw_rt() -> bool {
     match HW_RT_CONFIGURED.load(std::sync::atomic::Ordering::Acquire) {
         2 => true,
         1 => false,
-        _ => env_var_os("XIAOHU_HW_RT", "VICTORY_HW_RT").is_some_and(|v| v == "1"),
+        _ => {
+            static ENV_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENV_ON.get_or_init(|| {
+                env_var_os("XIAOHU_HW_RT", "VICTORY_HW_RT").is_some_and(|v| v == "1")
+            })
+        }
     }
 }
 
@@ -934,7 +1044,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if amd_no_live_quads().takes(host_is_amd() && !host_on_wine(), by_hash::hash(c))
+    if amd_no_live_quads_cached().takes(host_is_amd() && !host_on_wine(), by_hash::hash(c))
         && !structure::live_quad_sources(p).is_empty()
     {
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -1025,18 +1135,24 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     let _zone = xiaohu_tracy::zone!("shader: emit");
     let _occlusion = lower::intersect::with_program(c.raw);
-    let run = || match emit_forms(c, native, p, st, io, res) {
-        // A descriptor only measured: once more with eight-dword loads taken for 2D
-        // images ([`lower::with_measured_descriptors`]).
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-            lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+    let run = || {
+        let try_mask = || match emit_forms(c, native, p, st, io, res) {
+            // A scalar bit operation on a joined mask/number read as data: once more
+            // evaluating the bit operation on the numbers ([`lower::with_mask_ops_on_numbers`]).
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+                lower::with_mask_ops_on_numbers(|| emit_forms(c, native, p, st, io, res))
+            }
+            r => r,
+        };
+        match try_mask() {
+            // A descriptor only measured (or an RT-off heap structure view): once more with
+            // measured descriptors enabled ([`lower::with_measured_descriptors`]), chaining
+            // `with_mask_ops_on_numbers` if the retried pass then hits `MASK_ELSEWHERE`.
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                lower::with_measured_descriptors(try_mask)
+            }
+            r => r,
         }
-        // A scalar bit operation on a joined mask/number read as data: once more
-        // evaluating the bit operation on the numbers ([`lower::with_mask_ops_on_numbers`]).
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
-            lower::with_mask_ops_on_numbers(|| emit_forms(c, native, p, st, io, res))
-        }
-        r => r,
     };
     // Programs named in `by_hash::STRIPPED_GONE` run directly with `with_gone(true)`
     // so stripped early-outs / skips keep their marks and never walk scalar code or

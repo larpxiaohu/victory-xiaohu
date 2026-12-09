@@ -343,6 +343,8 @@
     "status.fg_next_present": "{0}: применится на следующем кадре.",
     "status.fsr_answers": "FSR активен.",
     "status.fsr_version_answers": "FSR {0} активен.",
+    "status.xess_answers": "XeSS активен.",
+    "status.xess_version_answers": "XeSS {0} активен.",
     "status.not_readied": "не готово",
     "status.not_there": "Не найдено: {0}.",
     "status.reflex_next_frame": "Передано драйверу на следующем кадре.",

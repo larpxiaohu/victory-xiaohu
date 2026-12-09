@@ -182,6 +182,24 @@ pub fn run(
     if let Some(n) = host_max_wave_from_env(std::env::var("XIAOHU_HOST_MAX_WAVE").ok().as_deref()) {
         xiaohu_shader::emit::set_host_max_wave(n);
     }
+    let nvidia = std::env::var("XIAOHU_HOST_NVIDIA")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("VICTORY_HOST_NVIDIA")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+        });
+    xiaohu_shader::emit::set_host_nvidia(nvidia);
+    // `XIAOHU_HOST_MIN_WAVE=16`: translate as for a host whose narrowest
+    // wave is under 32 lanes (e.g. Intel Arc/Xe SIMD16, wave lanes 16..32).
+    if let Some(n) = host_min_wave_from_env(std::env::var("XIAOHU_HOST_MIN_WAVE").ok().as_deref()) {
+        xiaohu_shader::emit::set_wave_lane_count_min(n);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -209,7 +227,10 @@ pub fn run(
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
+            let mut jobs = sources(&data);
+            // Longest-processing-time (LPT) order: dispatch largest containers
+            // first so multi-second compute shaders never form a late tail.
+            jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.size_hint()));
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
             std::thread::scope(|s| {
@@ -834,9 +855,14 @@ fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
 }
 
+/// Parses the `XIAOHU_HOST_MIN_WAVE` override (positive integer lane count).
+fn host_min_wave_from_env(value: Option<&str>) -> Option<u32> {
+    host_max_wave_from_env(value).filter(|&n| n > 0)
+}
+
 #[cfg(test)]
 mod host_max_wave_tests {
-    use super::host_max_wave_from_env;
+    use super::{host_max_wave_from_env, host_min_wave_from_env};
 
     #[test]
     fn host_max_wave_accepts_shell_whitespace() {
@@ -849,6 +875,15 @@ mod host_max_wave_tests {
     fn host_max_wave_ignores_missing_or_invalid_values() {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn host_min_wave_parses_positive_lane_counts() {
+        assert_eq!(host_min_wave_from_env(Some("16")), Some(16));
+        assert_eq!(host_min_wave_from_env(Some(" 32\r\n")), Some(32));
+        for value in [None, Some(""), Some("0"), Some("abc")] {
+            assert_eq!(host_min_wave_from_env(value), None, "{value:?}");
         }
     }
 }

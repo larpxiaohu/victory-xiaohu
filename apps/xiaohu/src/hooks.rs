@@ -1137,7 +1137,9 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     xiaohu_hle::reflex::tick_begin();
     xiaohu_hle::antilag2::tick_begin();
+    xiaohu_hle::xell::tick_begin();
     let result = original(state);
+    xiaohu_hle::xell::tick_end();
     xiaohu_hle::reflex::tick_end();
     result
 }
@@ -1154,6 +1156,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     xiaohu_hle::reflex::frame_posted(token);
+    xiaohu_hle::xell::frame_posted(token);
     xiaohu_hle::dlss::render_frame_begins();
     original(token)
 }

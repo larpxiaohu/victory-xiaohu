@@ -222,10 +222,12 @@ A view declared with `positions` adds to the interface:
   geometry g at `4 (G + 2) + 36 (first[g] + p)`: its three vertices' `float3` in the order of the triangle's
   indices, after the geometry's Transform3x4 (the bottom level's space, as `ObjectToWorld3x4` takes it). The
   vertices are decoded as D3D12 reads the build's format (a two-component format's z 0);
-- `u244 space1`, the counters: the replacement may add to the 16 dwords from byte 34000
+- `u244 space1`, the counters: in diagnostic counter builds (`-DXIAOHU_RT_COUNTERS=1`, shipped in `rt-counters/`
+  and selected at runtime by `XIAOHU_RT_COUNTERS=1`), the replacement adds to the 16 dwords from byte 34000
   (`crate::rt::POSITION_COUNTS_AT`): per block b (0 to 3) at dword 3b lanes at its position test, 3b + 1 lanes
-  with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
-  diagnostics report prints them per frame.
+  with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. Normal
+  builds compile the counter body out (`rt_count` is a no-op) to avoid global atomic contention, and the
+  diagnostics report notes that counters are off.
 
 All three are root UAVs (`RWByteAddressBuffer`), read only but the counters: the pool is written on one list
 and read on others, on both queues, so it stays in unordered access. Root views have no bounds: read an

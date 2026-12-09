@@ -12,6 +12,7 @@ mod hooks;
 mod host_name;
 mod in_effect;
 mod inspect;
+mod launch_gate;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -217,6 +218,9 @@ enum Command {
         /// Disable the automatic 12 GB Series X VRAM profile (overrides --card-12gb).
         #[arg(long = "no-card-12gb")]
         no_card_12gb: bool,
+        /// Skip the launcher-token check and start the title directly (advanced / tooling).
+        #[arg(long)]
+        direct: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -281,6 +285,9 @@ enum Command {
         /// Disable the automatic 12 GB Series X VRAM profile (overrides --card-12gb).
         #[arg(long = "no-card-12gb")]
         no_card_12gb: bool,
+        /// Skip the launcher-token check and start the title directly (advanced / tooling).
+        #[arg(long)]
+        direct: bool,
         /// Arguments for the title, after `--`.
         #[arg(last = true)]
         title_args: Vec<String>,
@@ -316,10 +323,26 @@ enum Command {
         /// Remove the shader-heap driver profile (requires Administrator).
         #[arg(long, conflicts_with_all = ["mb", "exes"])]
         remove: bool,
-        /// Extra executable names to include alongside `xiaohu.exe` / `victory.exe`.
+        /// Extra executables to check by name or full path; --mb installs by basename.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+}
+
+impl Command {
+    /// Returns `Some(direct)` if this subcommand starts the title (`run --execute`
+    /// or `play`), or `None` for all non-game / dry-run subcommands.
+    fn launch_gate_request(&self) -> Option<bool> {
+        match self {
+            Self::Run {
+                execute: true,
+                direct,
+                ..
+            }
+            | Self::Play { direct, .. } => Some(*direct),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -926,6 +949,11 @@ fn main() -> Result<()> {
 
     agility::choose();
     xiaohu_core::logging::init();
+    if let Some(direct) = cli.command.launch_gate_request() {
+        if !launch_gate::check(true, direct, &settings_report).is_allowed() {
+            launch_gate::refuse_and_exit();
+        }
+    }
     xiaohu_tracy::thread_name("xiaohu-main");
     xiaohu_tracy::wait_for_profiler();
     xiaohu_core::i18n::initialize(cli.lang.as_deref());
@@ -1006,21 +1034,21 @@ fn main() -> Result<()> {
             title_args,
             ..
         } => {
-            // Save the real profile name, then apply the mod alias before
+            // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside the executable as its own dependency.
             // A proxy or mod reads the process' name once, in its `DllMain`, so
             // `XIAOHU_HOST_NAME` (see `host_name::apply`) has to be in place by
             // then, or a patch gated on that name stays off.
             #[cfg(windows)]
-            let own = nvprofile::own_name();
+            let own = nvprofile::own_path();
             let host = execute.then(host_name::apply);
             let (effective_stream_budget, effective_card_budget) = if let Some(host) = host {
                 #[cfg(windows)]
-                let heap = nvprofile::query_heap_mb(&own);
+                let read = nvprofile::startup_heap(own);
                 #[cfg(not(windows))]
-                let heap = None;
-                advisor::check(heap);
+                let read: Option<(Option<u32>, bool)> = None;
+                advisor::check(read);
                 mods::load_all(host);
                 (resolve_stream_budget(stream_budget), resolve_card_budget(card_budget))
             } else {
@@ -1051,18 +1079,18 @@ fn main() -> Result<()> {
             title_args,
             ..
         } => {
-            // Save the real profile name, then apply the mod alias before
+            // Save the real executable path, then apply the mod alias before
             // querying the driver (see `host_name::apply`).
             #[cfg(windows)]
-            let own = nvprofile::own_name();
+            let own = nvprofile::own_path();
             let host = host_name::apply();
             #[cfg(windows)]
-            let heap = nvprofile::query_heap_mb(&own);
+            let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
-            let heap = None;
+            let read: Option<(Option<u32>, bool)> = None;
             let exe = resolve_play_exe(exe)?;
             let console = resolve_play_console(console, series_s);
-            advisor::check(heap);
+            advisor::check(read);
             mods::load_all(host);
             let effective_stream_budget = resolve_stream_budget(stream_budget);
             let effective_card_budget = resolve_card_budget(card_budget);
@@ -1089,20 +1117,20 @@ fn main() -> Result<()> {
         } => save_import::run(&path, data_dir.as_deref(), &title_id),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
-            let own = nvprofile::own_name();
-            let mut extra = exes;
-            for alias in ["xiaohu.exe", "victory.exe"] {
-                if !extra.iter().any(|e| e.eq_ignore_ascii_case(alias)) {
-                    extra.push(alias.to_owned());
-                }
-            }
-            let names = nvprofile::exe_names(Some(&own), &extra);
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
+                let own = nvprofile::own_name();
+                let mut extra = exes;
+                for alias in ["xiaohu.exe", "victory.exe"] {
+                    if !extra.iter().any(|e| e.eq_ignore_ascii_case(alias)) {
+                        extra.push(alias.to_owned());
+                    }
+                }
+                let names = nvprofile::exe_names(Some(&own), &extra);
                 nvprofile::install(mb, &names)
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&exes)
             }
         }
     };
@@ -1748,5 +1776,60 @@ mod budget_tests {
         );
         let schema = xiaohu_hle::settings::menu_schema_json();
         assert!(schema.contains(&format!("# Saved by {brand} F1 settings menu")));
+    }
+
+    #[test]
+    fn launch_gate_applies_only_to_run_execute_and_play_and_parses_direct() {
+        let run_exec = Cli::try_parse_from(["xiaohu", "run", "game.exe", "--execute"]).unwrap();
+        assert_eq!(run_exec.command.launch_gate_request(), Some(false));
+
+        let run_exec_direct =
+            Cli::try_parse_from(["xiaohu", "run", "game.exe", "--execute", "--direct"]).unwrap();
+        assert_eq!(run_exec_direct.command.launch_gate_request(), Some(true));
+
+        let run_dry = Cli::try_parse_from(["xiaohu", "run", "game.exe"]).unwrap();
+        assert_eq!(run_dry.command.launch_gate_request(), None);
+
+        let play = Cli::try_parse_from(["xiaohu", "play"]).unwrap();
+        assert_eq!(play.command.launch_gate_request(), Some(false));
+
+        let play_direct = Cli::try_parse_from(["xiaohu", "play", "--direct"]).unwrap();
+        assert_eq!(play_direct.command.launch_gate_request(), Some(true));
+
+        let non_game_cmds: &[&[&str]] = &[
+            &["xiaohu", "translate"],
+            &["xiaohu", "preload", "--used"],
+            &["xiaohu", "shader-key"],
+            &["xiaohu", "inspect", "foo.exe"],
+            &["xiaohu", "census"],
+            &["xiaohu", "lib-exports", "foo.lib"],
+            &["xiaohu", "shader-info"],
+            &["xiaohu", "export-common", "--out", "common.txt"],
+            &["xiaohu", "config"],
+            &["xiaohu", "settings-schema"],
+            &["xiaohu", "zip-logs"],
+            &["xiaohu", "import-save", "backup.zip"],
+            #[cfg(windows)]
+            &["xiaohu", "nv-profile"],
+        ];
+        for args in non_game_cmds {
+            let parsed = Cli::try_parse_from(*args).unwrap_or_else(|e| panic!("failed {args:?}: {e}"));
+            assert_eq!(
+                parsed.command.launch_gate_request(),
+                None,
+                "non-game subcommand {args:?} must not be gated"
+            );
+            assert_eq!(
+                crate::launch_gate::decide(
+                    parsed.command.launch_gate_request().is_some(),
+                    false,
+                    None,
+                    None,
+                    None,
+                ),
+                crate::launch_gate::LaunchGateDecision::NotGameCommand,
+                "non-game subcommand {args:?} must remain unaffected"
+            );
+        }
     }
 }

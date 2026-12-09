@@ -313,7 +313,7 @@ const DRIVER_STAMP_LEN: usize = 32;
 /// 0 = unchecked, 1 = unchanged (warm-skip allowed), 2 = changed (re-verify blobs).
 static DRIVER_STATE: AtomicU8 = AtomicU8::new(0);
 
-fn driver_changed() -> bool {
+pub(crate) fn driver_changed() -> bool {
     match DRIVER_STATE.load(Acquire) {
         1 => return false,
         2 => return true,
@@ -607,6 +607,7 @@ pub(crate) fn warm_map_hit(pending_key: &str) -> bool {
 
 /// Records `pending_key -> blob_name` in the warm-skip manifest so subsequent
 /// warm starts and preloads can skip shader loading and DXIL hashing.
+#[allow(dead_code)]
 pub(crate) fn note_warm_map(pending_key: &str, blob_name: &str) {
     if !warm_manifest_on() {
         return;
@@ -615,6 +616,31 @@ pub(crate) fn note_warm_map(pending_key: &str, blob_name: &str) {
         return;
     };
     wm.note(pk, bk);
+}
+
+/// Like [`note_warm_map`], taking the compact 16-byte `blob_key` directly to
+/// avoid hex formatting and re-parsing on the preload/compile hot path.
+pub(crate) fn note_warm_map_key(pending_key: &str, blob_key: [u8; 16]) {
+    if !warm_manifest_on() {
+        return;
+    }
+    let (Some(pk), Some(wm)) = (parse_hex16(pending_key), warm_map()) else {
+        return;
+    };
+    wm.note(pk, blob_key);
+}
+
+/// Whether `key` is already queued or persisted on disk (for offline preload
+/// pre-skip without re-entering D3D12 creation).
+pub(crate) fn on_disk_key_now(key: &[u8; 16]) -> bool {
+    on_disk_key(key)
+}
+
+/// Records `count` duplicate or pre-skipped pipelines as passed over.
+pub(crate) fn record_passed_over(count: u64) {
+    if count > 0 {
+        PASSED_OVER.fetch_add(count, Relaxed);
+    }
 }
 
 /// Drops `pending_key` from the warm-skip manifest (for pipelines whose static
@@ -773,15 +799,39 @@ pub(crate) fn removal_note() -> String {
 // Blob naming, record framing, and hex helpers
 // ---------------------------------------------------------------------------
 
-/// A pipeline's name on disk: the hash of what its host
-/// description holds.
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+/// Computes the reusable BLAKE3 prefix for `(kind, root, code...)` so state
+/// permutations sharing identical shader stages and root signature only hash
+/// their `state` description ([`finish_name_key`]).
+pub(crate) fn name_prefix(kind: &str, root: &[u8], code: &[&[u8]]) -> blake3::Hasher {
     let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
+    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize().to_hex()[..32].to_owned()
+    h
+}
+
+/// Completes a [`name_prefix`] with `state` to produce the exact 16-byte
+/// compact blob key matching [`name`].
+pub(crate) fn finish_name_key(mut prefix: blake3::Hasher, state: &str) -> [u8; 16] {
+    let part = state.as_bytes();
+    prefix.update(&(part.len() as u64).to_le_bytes());
+    prefix.update(part);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&prefix.finalize().as_bytes()[..16]);
+    out
+}
+
+/// A pipeline's name on disk: the hash of what its host
+/// description holds.
+#[allow(dead_code)]
+pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    format_hex16(&finish_name_key(name_prefix(kind, root, code), state))
+}
+
+/// Compact 16-byte blob key for `(kind, root, code..., state)`.
+pub(crate) fn name_key(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> [u8; 16] {
+    finish_name_key(name_prefix(kind, root, code), state)
 }
 
 /// The legacy loose file path for the pipeline named `name` (32 hex digits).
@@ -804,13 +854,13 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
 }
 
 /// Builds a single `[HEADER | blob_bytes]` buffer in one allocation at
-/// `GetCachedBlob()` time so neither `queued_map` nor writers copy it again.
-fn build_record(blob: &[u8]) -> Arc<[u8]> {
+/// `GetCachedBlob()` time (moved into `Arc<Vec<u8>>` with zero second copy).
+fn build_record(blob: &[u8]) -> Arc<Vec<u8>> {
     let hdr = header(blob);
     let mut buf = Vec::with_capacity(HEADER + blob.len());
     buf.extend_from_slice(&hdr);
     buf.extend_from_slice(blob);
-    Arc::from(buf)
+    Arc::new(buf)
 }
 
 fn validate_record(bytes: &[u8], expected_blob_len: Option<u64>) -> bool {
@@ -849,7 +899,7 @@ fn parse_hex16(name: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn format_hex16(key: &[u8; 16]) -> String {
+pub(crate) fn format_hex16(key: &[u8; 16]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = [0u8; 32];
     for (i, &b) in key.iter().enumerate() {
@@ -1298,7 +1348,7 @@ impl PackStore {
 
     /// Reads `key` from its pack file (via overlapped `ReadFile`), falling back
     /// to legacy loose files if not in `pack_index`.
-    fn read_disk(&self, key: &[u8; 16], name: &str) -> Found {
+    fn read_disk_opt(&self, key: &[u8; 16], name: Option<&str>) -> Found {
         if let Some(loc) = self.get_pack_loc(key) {
             let _zone = xiaohu_tracy::zone!("pipeline blob: read");
             let began = Instant::now();
@@ -1326,6 +1376,14 @@ impl PackStore {
         }
         let _zone = xiaohu_tracy::zone!("pipeline blob: read");
         let began = Instant::now();
+        let owned_name;
+        let name = match name {
+            Some(s) => s,
+            None => {
+                owned_name = format_hex16(key);
+                &owned_name
+            }
+        };
         let found = match std::fs::read(path_of(&self.dir, name)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
             Err(_) => Found::Damaged,
@@ -1343,6 +1401,11 @@ impl PackStore {
         COUNTS.read.add(began.elapsed());
         found
     }
+
+    #[cfg(test)]
+    fn read_disk(&self, key: &[u8; 16], name: &str) -> Found {
+        self.read_disk_opt(key, Some(name))
+    }
 }
 
 fn store() -> Option<&'static PackStore> {
@@ -1356,7 +1419,7 @@ fn store() -> Option<&'static PackStore> {
 
 struct PendingEntry {
     key: [u8; 16],
-    record: Arc<[u8]>,
+    record: Arc<Vec<u8>>,
     replace: bool,
 }
 
@@ -1600,17 +1663,17 @@ pub(crate) fn passed_over() -> bool {
 /// buckets by `[u8; 16]` key. Each value stores `(full_record, refcount)` where
 /// `full_record` is `[HEADER | blob_bytes]` and `refcount` prevents an earlier
 /// flush from evicting a newer replacement still queued for the same key.
-fn queued_shards() -> &'static [RwLock<HashMap<[u8; 16], (Arc<[u8]>, u32)>>; INDEX_SHARDS] {
-    static QUEUED: OnceLock<[RwLock<HashMap<[u8; 16], (Arc<[u8]>, u32)>>; INDEX_SHARDS]> = OnceLock::new();
+fn queued_shards() -> &'static [RwLock<HashMap<[u8; 16], (Arc<Vec<u8>>, u32)>>; INDEX_SHARDS] {
+    static QUEUED: OnceLock<[RwLock<HashMap<[u8; 16], (Arc<Vec<u8>>, u32)>>; INDEX_SHARDS]> = OnceLock::new();
     QUEUED.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())))
 }
 
 #[inline]
-fn queued_shard(key: &[u8; 16]) -> &'static RwLock<HashMap<[u8; 16], (Arc<[u8]>, u32)>> {
+fn queued_shard(key: &[u8; 16]) -> &'static RwLock<HashMap<[u8; 16], (Arc<Vec<u8>>, u32)>> {
     &queued_shards()[index_shard(key)]
 }
 
-fn read_queued(key: &[u8; 16]) -> Option<Arc<[u8]>> {
+fn read_queued(key: &[u8; 16]) -> Option<Arc<Vec<u8>>> {
     queued_shard(key)
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1630,11 +1693,6 @@ fn on_disk_key(key: &[u8; 16]) -> bool {
         return true;
     }
     store().is_some_and(|s| s.contains(key))
-}
-
-/// Whether the entry named `name` is queued for the writer or on disk.
-fn on_disk(name: &str) -> bool {
-    parse_hex16(name).is_some_and(|key| on_disk_key(&key))
 }
 
 /// Runs `f` counting the pipelines it creates as in play: made by a title
@@ -1669,7 +1727,7 @@ fn note_in_play(from_blob: bool, driver: Duration) {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// `[HEADER | blob_bytes]` from the in-memory writer queue.
-    Queued(Arc<[u8]>),
+    Queued(Arc<Vec<u8>>),
     /// `[HEADER | blob_bytes]` read from a `.pak` file or legacy loose file.
     Disk(Vec<u8>),
     /// No entry.
@@ -1690,7 +1748,7 @@ impl Found {
 
 /// The entry for `key`/`name`: still in the writer's queue, in a pack file, or
 /// in a legacy loose file. No lock is ever held across disk I/O.
-fn read_key(key: &[u8; 16], name: &str) -> Found {
+fn read_key(key: &[u8; 16], name: Option<&str>) -> Found {
     if !blobs_on() {
         return Found::Absent;
     }
@@ -1700,7 +1758,7 @@ fn read_key(key: &[u8; 16], name: &str) -> Found {
     let Some(s) = store() else {
         return Found::Absent;
     };
-    s.read_disk(key, name)
+    s.read_disk_opt(key, name)
 }
 
 // ---------------------------------------------------------------------------
@@ -1843,20 +1901,39 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writers. Returned at once in every case.
+#[allow(dead_code)]
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    pipeline_inner(parse_hex16(name), Some(name), kind, create)
+}
+
+/// Like [`pipeline`], taking the compact 16-byte `key` directly without hex
+/// formatting or parsing on the hot path.
+pub(crate) fn pipeline_key(
+    key: [u8; 16],
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    pipeline_inner(Some(key), None, kind, create)
+}
+
+fn pipeline_inner(
+    key_opt: Option<[u8; 16]>,
+    name: Option<&str>,
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
     let mode = WARMING.get();
     let skip_kind = mode.skip_compute || kind != "compute";
-    if mode.active && skip_kind && !driver_changed() && on_disk(name) {
+    if mode.active && skip_kind && !driver_changed() && key_opt.is_some_and(|k| on_disk_key(&k)) {
         WARMING.set(WarmMode { passed: true, ..mode });
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
 
-    let key_opt = parse_hex16(name);
     let call_key = key_opt.unwrap_or([0u8; 16]);
     let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
@@ -1868,9 +1945,15 @@ pub(crate) fn pipeline(
     }
 
     let (miss_kind, replace) = {
-        let entry = match key_opt {
-            Some(ref key) => read_key(key, name),
-            None => Found::Absent,
+        let entry = if mode.active && skip_kind && !driver_changed() {
+            // `on_disk_key` above just confirmed `key` is neither in
+            // `queued_shard` nor in `store`, so avoid a redundant second lookup.
+            Found::Absent
+        } else {
+            match key_opt {
+                Some(ref key) => read_key(key, name),
+                None => Found::Absent,
+            }
         };
         if let Some(blob) = entry.blob_slice() {
             let created = Instant::now();
@@ -2156,7 +2239,7 @@ enum Job {
     /// A pre-framed `[HEADER | blob_bytes]` record ready to append sequentially.
     Entry {
         key: [u8; 16],
-        record: Arc<[u8]>,
+        record: Arc<Vec<u8>>,
         replace: bool,
     },
     /// The list of the title's creations, and the counts' line after it (shard 0 only).
@@ -2171,7 +2254,7 @@ static WRITERS: OnceLock<[Option<SyncSender<Job>>; WRITER_SHARDS]> = OnceLock::n
 
 /// Inserts `record` into `queued_map` and hands it to its bounded writer shard
 /// when a scoped disk folder is active (otherwise retains it in-process only).
-fn queue(key: [u8; 16], record: Arc<[u8]>, replace: bool) {
+fn queue(key: [u8; 16], record: Arc<Vec<u8>>, replace: bool) {
     {
         let mut map = queued_shard(&key).write().unwrap_or_else(|e| e.into_inner());
         map.entry(key)
@@ -2564,11 +2647,7 @@ pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
 }
 
-/// Waits until all sharded blob writers have flushed every queued blob to disk
-/// (up to 60 s), then persists the warm-skip manifest, commits the GPU driver
-/// stamp, and flushes the background shader cache writer.
-pub(crate) fn wait_for_writer_idle() {
-    let deadline = Instant::now() + Duration::from_secs(60);
+fn flush_writer_shards(deadline: Instant) {
     if let Some(shards) = WRITERS.get() {
         let mut barriers = Vec::with_capacity(WRITER_SHARDS);
         for sender in shards.iter().flatten() {
@@ -2595,6 +2674,27 @@ pub(crate) fn wait_for_writer_idle() {
             }
         }
     }
+}
+
+/// Sends a FIFO flush barrier to every sharded blob writer and waits (up to
+/// 60 s) until all blobs queued *before* this call are written to disk, then
+/// persists `warm-map.bin` and flushes the background shader cache writer.
+/// Does not spin on concurrent writes enqueued afterwards and does not commit
+/// `driver-stamp.bin` (safe for mid-preload `tier1_ready` checkpoints and
+/// cancelled preloads).
+pub(crate) fn flush_writers_barrier() {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    flush_writer_shards(deadline);
+    save_warm_map();
+    crate::shader_cache::flush_writer();
+}
+
+/// Waits until all sharded blob writers have flushed every queued blob to disk
+/// (up to 60 s), then persists the warm-skip manifest, commits the GPU driver
+/// stamp, and flushes the background shader cache writer.
+pub(crate) fn wait_for_writer_idle() {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    flush_writer_shards(deadline);
     while COUNTS.queue.load(Relaxed) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -3060,5 +3160,28 @@ mod tests {
         note_in_play(true, Duration::from_millis(5));
         note_in_play(false, Duration::from_millis(5));
         assert_eq!(in_play_counts(), (from_blob, compiled));
+    }
+
+    #[test]
+    fn name_prefix_and_finish_name_key_match_name_identically() {
+        let root = b"serialized-root-signature-bytes";
+        let vs = b"dxil-vertex-bytecode-payload-0123456789";
+        let ps = b"dxil-pixel-bytecode-payload-abcdef";
+        let gs = b"dxil-rect-gs-payload";
+        for (kind, code, states) in [
+            ("compute", vec![vs.as_slice()], vec![""]),
+            ("graphics", vec![vs.as_slice(), ps.as_slice()], vec!["state-a", "state-b", "state-b quad mask"]),
+            ("mesh triangles", vec![vs.as_slice(), ps.as_slice()], vec!["mesh-state-1", "mesh-state-2"]),
+            ("graphics rectangles", vec![vs.as_slice(), ps.as_slice(), gs.as_slice()], vec!["rect-state"]),
+        ] {
+            let prefix = name_prefix(kind, root, &code);
+            for state in states {
+                let expected = name(kind, root, &code, state);
+                let fast_key = finish_name_key(prefix.clone(), state);
+                assert_eq!(format_hex16(&fast_key), expected);
+                assert_eq!(parse_hex16(&expected), Some(fast_key));
+                assert_eq!(name_key(kind, root, &code, state), fast_key);
+            }
+        }
     }
 }

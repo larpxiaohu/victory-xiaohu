@@ -382,6 +382,9 @@ impl Context {
                 format: ffx::surface_format(format),
             };
             let mut handle: ffx::Context = std::ptr::null_mut();
+            // Serialize FidelityFX compute PSO creation with `igc_lock()` on Intel Arc
+            // so it cannot race with background pipeline workers inside `igc-default64.dll`.
+            let _igc = crate::intelgen::igc_lock();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
             let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };

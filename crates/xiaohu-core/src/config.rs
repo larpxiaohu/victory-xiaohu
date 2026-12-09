@@ -498,6 +498,7 @@ pub fn resolve_settings_updates(
         ("VICTORY_HOST_NAME", "XIAOHU_HOST_NAME"),
         ("VICTORY_NO_ADVISOR", "XIAOHU_NO_ADVISOR"),
         ("VICTORY_NO_MODS", "XIAOHU_NO_MODS"),
+        ("VICTORY_ALLOW_DIRECT_START", "XIAOHU_ALLOW_DIRECT_START"),
         ("VICTORY_MFG_UNLOCKER", "XIAOHU_MFG_UNLOCKER"),
         ("VICTORY_MFG_UNLOCKER_DLL", "XIAOHU_MFG_UNLOCKER_DLL"),
         ("VICTORY_HW_RT", "XIAOHU_HW_RT"),
@@ -529,6 +530,15 @@ pub fn resolve_settings_updates(
         ("VICTORY_AMD_SAMPLER_GUARD", "XIAOHU_AMD_SAMPLER_GUARD"),
         ("VICTORY_AMD_COMPARE_SPLIT", "XIAOHU_AMD_COMPARE_SPLIT"),
         ("VICTORY_AMD_LEAVE_OUT", "XIAOHU_AMD_LEAVE_OUT"),
+        ("VICTORY_INTEL_NO_BACKGROUND_WORK", "XIAOHU_INTEL_NO_BACKGROUND_WORK"),
+        ("VICTORY_INTEL_IGC_LOCK", "XIAOHU_INTEL_IGC_LOCK"),
+        ("VICTORY_INTEL_MAX_CS_DXIL_KB", "XIAOHU_INTEL_MAX_CS_DXIL_KB"),
+        ("VICTORY_INTEL_SINGLE_SUBMIT", "XIAOHU_INTEL_SINGLE_SUBMIT"),
+        ("VICTORY_INTEL_COPY_GUARD", "XIAOHU_INTEL_COPY_GUARD"),
+        ("VICTORY_INTEL_CMD_SIG_UNLOCK", "XIAOHU_INTEL_CMD_SIG_UNLOCK"),
+        ("VICTORY_INTEL_MESH_REST", "XIAOHU_INTEL_MESH_REST"),
+        ("VICTORY_MESH_REST", "XIAOHU_INTEL_MESH_REST"),
+        ("VICTORY_TEST_VENDOR", "XIAOHU_TEST_VENDOR"),
         ("VICTORY_PIPELINE_TRACE", "XIAOHU_PIPELINE_TRACE"),
         ("VICTORY_NVIDIA_SHADOW_REPLACE", "XIAOHU_NVIDIA_SHADOW_REPLACE"),
         ("VICTORY_FORCE_191ECAED", "XIAOHU_FORCE_191ECAED"),
@@ -1414,5 +1424,16 @@ mod pipeline_dir_tests {
         env_both.insert("VICTORY_VSYNC".to_owned(), "0".to_owned());
         let u3 = resolve_settings_updates(&env_both, &[]);
         assert_eq!(u3.get("XIAOHU_VSYNC").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn launch_gate_victory_allow_direct_start_maps_to_xiaohu_alias() {
+        let mut proc_env = BTreeMap::new();
+        proc_env.insert("VICTORY_ALLOW_DIRECT_START".to_owned(), "1".to_owned());
+        let u = resolve_settings_updates(&proc_env, &[]);
+        assert_eq!(
+            u.get("XIAOHU_ALLOW_DIRECT_START").map(String::as_str),
+            Some("1")
+        );
     }
 }

@@ -256,24 +256,24 @@ fn query_primary_gpu() -> Option<(String, u64)> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn nvidia_shader_heap_line(read: Option<Option<u32>>) -> Option<String> {
     Some(match read? {
-        None => "shader heap: 512 MiB, the driver's default (`victory.exe nv-profile` raises it)".to_owned(),
+        None => "shader heap: 512 MiB, the driver's default".to_owned(),
         Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
     })
 }
 
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
+pub fn check(read: Option<(Option<u32>, bool)>) {
     let silenced = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
     if silenced("XIAOHU_NO_ADVISOR") || silenced("VICTORY_NO_ADVISOR") {
         return;
     }
 
     // 1. NVIDIA shader heap check
-    if let Some(line) = nvidia_shader_heap_line(heap) {
+    if let Some(line) = nvidia_shader_heap_line(read.map(|(mb, _)| mb)) {
         crate::outln!("nvidia         {line}");
         tracing::info!("nvidia: {line}");
     }
-    if let Some(heap_mb) = heap
+    if let Some((heap_mb, true)) = read
         && heap_mb.is_none_or(|mb| mb < 1024)
     {
         eprintln!("[Xiaohu advisor] {}", xiaohu_core::i18n::text("advisor.nv_heap_warn"));
@@ -300,7 +300,7 @@ pub fn check(heap: Option<Option<u32>>) {
 }
 
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+pub fn check(_read: Option<(Option<u32>, bool)>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(nvidia_shader_heap_line(None), None);
         assert_eq!(
             nvidia_shader_heap_line(Some(None)).as_deref(),
-            Some("shader heap: 512 MiB, the driver's default (`victory.exe nv-profile` raises it)")
+            Some("shader heap: 512 MiB, the driver's default")
         );
         assert_eq!(
             nvidia_shader_heap_line(Some(Some(2048))).as_deref(),

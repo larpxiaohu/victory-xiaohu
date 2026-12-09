@@ -19,6 +19,15 @@ pub(crate) enum Source<'a> {
 }
 
 impl Source<'_> {
+    /// Expected container byte length for longest-processing-time (LPT) scheduling.
+    #[inline]
+    pub(crate) fn size_hint(&self) -> usize {
+        match self {
+            Source::Raw { data, .. } => data.len(),
+            Source::Packed(r) => r.unpacked_size(),
+        }
+    }
+
     /// The container bytes; `None` if a packed record is corrupt.
     pub(crate) fn bytes(&self) -> Option<Cow<'_, [u8]>> {
         match self {

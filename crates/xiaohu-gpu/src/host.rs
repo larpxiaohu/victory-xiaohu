@@ -66,8 +66,9 @@ thread_local! {
 
 pub(crate) struct Host {
     /// Dropped BEFORE `device` (declaration order) so `IAmdExtAntiLagApi::Release`
-    /// always runs before `ID3D12Device` is released.
+    /// and `xellDestroyContext` always run before `ID3D12Device` is released.
     _antilag2: crate::antilag2::DeviceGuard,
+    _xell: crate::xell::DeviceGuard,
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
@@ -3274,12 +3275,24 @@ fn create() -> windows::core::Result<Host> {
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
+        // On Intel Arc (or when forced via `XIAOHU_INTEL_NO_BACKGROUND_WORK=1`),
+        // disable D3D12's background shader recompilation threads so they cannot
+        // race inside `igc-default64.dll` during live pipeline creation and
+        // world entry. Left untouched on NVIDIA/AMD.
+        if crate::intelgen::intel_no_background_work()
+            && let Ok(device6) = device.cast::<ID3D12Device6>()
+        {
+            let set = device6.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            );
+            tracing::info!(
+                ok = set.is_ok(),
+                "host device: D3D12 background shader work switched off (XIAOHU_INTEL_NO_BACKGROUND_WORK=1)"
+            );
+        }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -3331,10 +3344,17 @@ fn create() -> windows::core::Result<Host> {
             });
         let is_amd = vendor_id == crate::antilag2::PCI_VENDOR_AMD;
         let is_nvidia = vendor_id == crate::hwrt_policy::NVIDIA_VENDOR_ID;
+        let is_intel = vendor_id == crate::intelgen::PCI_VENDOR_INTEL;
         xiaohu_shader::emit::set_host_is_amd(is_amd);
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`xiaohu_shader::emit::USER_ZERO`), whichever way the device was chosen.
         xiaohu_shader::emit::set_host_nvidia(is_nvidia);
+        if is_nvidia && xiaohu_shader::emit::host_float_bits() != 0 {
+            tracing::info!(
+                bits = xiaohu_shader::emit::host_float_bits(),
+                "NVIDIA float forms enabled (XIAOHU_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+            );
+        }
         let user_zero_on = xiaohu_shader::emit::nvidia_user_zero();
         let user_zero_source = match xiaohu_shader::emit::nvidia_user_zero_override() {
             Some(true) => "forced on (XIAOHU_NVIDIA_USER_ZERO)",
@@ -3352,13 +3372,17 @@ fn create() -> windows::core::Result<Host> {
         xiaohu_shader::emit::set_host_on_wine(on_wine());
         crate::amdgen::set_host_device_id(device_id);
         crate::amdgen::log_amd_switches(is_amd, device_id);
+        crate::intelgen::log_intel_switches(is_intel, device_id);
+        crate::mesh_rest::log_startup();
         let antilag2 = crate::antilag2::on_device_created(&device, vendor_id, is_software);
+        let xell = crate::xell::on_device_created(&device, vendor_id, is_software);
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             _antilag2: antilag2,
+            _xell: xell,
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
@@ -3494,6 +3518,14 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// A mesh pipeline is currently bound on this host list
+    /// ([`HostList::mesh_bound`], [`HostList::leave_mesh`]).
+    mesh_bound: std::sync::atomic::AtomicBool,
+    /// Number of times the rest pipeline replaced a mesh pipeline on this list
+    /// since its last reset ([`crate::mesh_rest`]): a draw state that saw a
+    /// different count re-binds its pipeline, graphics root signature, and root
+    /// arguments (and topology in `Mode::Draw`).
+    rests: std::sync::atomic::AtomicU64,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -3863,6 +3895,7 @@ impl PlanePass {
                 },
                 ..Default::default()
             };
+            let _igc = crate::intelgen::igc_lock();
             let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
             Ok((root, pipeline))
         }
@@ -8176,6 +8209,8 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                rests: std::sync::atomic::AtomicU64::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -9323,6 +9358,7 @@ impl Host {
         // SAFETY: the blob's own bytes.
         unsafe {
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let _igc = crate::intelgen::igc_lock();
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
@@ -9385,6 +9421,7 @@ impl Host {
             // SAFETY: the blob's own bytes.
             unsafe {
                 let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let _igc = crate::intelgen::igc_lock();
                 let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE {
@@ -10659,8 +10696,18 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::ExecuteCommandLists);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            let now_ms = now_us() / 1000;
+            if crate::intelgen::single_submit_active(lists.len(), now_ms) {
+                let t0 = std::time::Instant::now();
+                for i in 0..lists.len() {
+                    // SAFETY: closed lists and our queue.
+                    unsafe { self.queues[queue].ExecuteCommandLists(&lists[i..=i]) };
+                }
+                crate::intelgen::note_submit_elapsed_ms(t0.elapsed().as_millis() as u64, now_ms);
+            } else {
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10694,8 +10741,19 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            let slice = &lists[start..end];
+            let now_ms = now_us() / 1000;
+            if crate::intelgen::single_submit_active(slice.len(), now_ms) {
+                let t0 = std::time::Instant::now();
+                for i in 0..slice.len() {
+                    // SAFETY: closed lists and our queue.
+                    unsafe { self.queues[queue].ExecuteCommandLists(&slice[i..=i]) };
+                }
+                crate::intelgen::note_submit_elapsed_ms(t0.elapsed().as_millis() as u64, now_ms);
+            } else {
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(slice) };
+            }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -12344,6 +12402,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.leave_mesh();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12494,6 +12553,8 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.mesh_bound.store(false, Ordering::Relaxed);
+        self.rests.store(0, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -12722,6 +12783,7 @@ impl HostList {
             }
             from
         };
+        self.leave_mesh();
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -12787,6 +12849,7 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
+        self.leave_mesh();
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
@@ -12848,6 +12911,40 @@ impl HostList {
     /// with the title's.
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    /// Notes that a mesh pipeline was just bound on this host list
+    /// (`crate::mesh_rest`).
+    pub(crate) fn mesh_bound(&self) {
+        crate::mesh_rest::note_mesh_bind();
+        if crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off {
+            self.mesh_bound.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a mesh pipeline is currently tracked as bound on this host list.
+    pub(crate) fn is_mesh_bound(&self) -> bool {
+        self.mesh_bound.load(Ordering::Relaxed)
+    }
+
+    /// If a mesh pipeline is currently bound on this host list, binds the
+    /// plain vertex rest pipeline in its place before non-mesh work is
+    /// recorded (`crate::mesh_rest`).
+    pub(crate) fn leave_mesh(&self) {
+        if !self.mesh_bound.load(Ordering::Relaxed)
+            || !self.mesh_bound.swap(false, Ordering::Relaxed)
+        {
+            return;
+        }
+        if crate::mesh_rest::record(&self.list) {
+            self.rests.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Number of times the rest pipeline replaced a mesh pipeline on this list
+    /// since its last reset.
+    pub(crate) fn rests(&self) -> u64 {
+        self.rests.load(Ordering::Relaxed)
     }
 
     /// At submission: the list that runs just before this one with the
@@ -13193,6 +13290,7 @@ impl HostList {
         let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        self.leave_mesh();
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -13711,6 +13809,7 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
+        self.leave_mesh();
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -16704,6 +16803,8 @@ impl Meter {
                 }
                 crate::reflex::line();
                 crate::antilag2::line();
+                crate::mesh_rest::line(line_frames);
+                crate::xell::line();
                 crate::cardzones::report();
                 crate::shadow::memory_line();
                 crate::descriptor::fill_line();
@@ -19035,6 +19136,7 @@ impl Host {
                     presented(p.swap_chain.Present(0, present_flags()));
                 }
                 FIRST_FRAME_PRESENTED.store(true, Ordering::Relaxed);
+                crate::intelgen::note_frame_presented();
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -19378,25 +19480,94 @@ pub(crate) fn monitor_pixels() -> Option<(u32, u32)> {
     Some(size)
 }
 
+/// Candidate visible top-level window of this process inspected by [`title_window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TitleWindowCandidate {
+    hwnd: usize,
+    ex_style: u32,
+    has_owner: bool,
+    is_console: bool,
+    client_size: [u32; 2],
+}
+
+/// Extended window styles that mark non-game system overlays (such as Windows'
+/// `UAC_InputIndicatorOverlayWnd`, `UAC Input Indicator`, IME bars, and
+/// tooltips) which sit above the game window in Z-order (`WS_EX_TOPMOST`) and
+/// must never be chosen as the presentation window.
+const NON_PRESENT_EX_STYLES: u32 = WS_EX_NOACTIVATE.0
+    | WS_EX_TOOLWINDOW.0
+    | WS_EX_TRANSPARENT.0
+    | WS_EX_NOREDIRECTIONBITMAP.0;
+
+/// Picks the presentation window among visible top-level windows of this
+/// process, ignoring system overlays, owned popups, and the console window,
+/// and preferring the largest client area (first in Z-order on ties).
+fn pick_title_window(candidates: &[TitleWindowCandidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.hwnd != 0
+                && !c.is_console
+                && !c.has_owner
+                && (c.ex_style & NON_PRESENT_EX_STYLES) == 0
+        })
+        .max_by_key(|(idx, c)| {
+            (
+                u64::from(c.client_size[0]) * u64::from(c.client_size[1]),
+                std::cmp::Reverse(*idx),
+            )
+        })
+        .map(|(_, c)| c.hwnd)
+}
+
 fn title_window() -> Option<HWND> {
-    extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    struct Collect {
+        pid: u32,
+        console: *mut std::ffi::c_void,
+        candidates: Vec<TitleWindowCandidate>,
+    }
+    extern "system" fn visit(hwnd: HWND, state: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
-        // SAFETY: a window handle from the enumeration; `found` is ours.
+        // SAFETY: a window handle from the enumeration; `state` points to our `Collect`.
         unsafe {
+            let collect = &mut *(state.0 as *mut Collect);
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
-            {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+            if process == collect.pid && IsWindowVisible(hwnd).as_bool() {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null());
+                let mut rc = RECT::default();
+                let client_size = if GetClientRect(hwnd, &mut rc).is_ok() {
+                    [
+                        (rc.right - rc.left).max(0) as u32,
+                        (rc.bottom - rc.top).max(0) as u32,
+                    ]
+                } else {
+                    [0, 0]
+                };
+                collect.candidates.push(TitleWindowCandidate {
+                    hwnd: hwnd.0 as usize,
+                    ex_style,
+                    has_owner,
+                    is_console: !collect.console.is_null() && hwnd.0 == collect.console,
+                    client_size,
+                });
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
-    // SAFETY: the callback only writes `found`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    // SAFETY: plain process/console queries and synchronous `EnumWindows` over our stack `Collect`.
+    let mut collect = Collect {
+        pid: unsafe { windows::Win32::System::Threading::GetCurrentProcessId() },
+        console: unsafe { GetConsoleWindow() },
+        candidates: Vec::new(),
+    };
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut collect as isize)) };
+    pick_title_window(&collect.candidates).map(|h| HWND(h as *mut _))
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
@@ -19460,6 +19631,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::overlay::perf::presented();
     if crate::dxgi::is_device_removed_hr(result) {
         crate::antilag2::on_device_lost();
+        crate::xell::on_device_lost();
     }
     crate::dxgi::check_present_hr_or_fail(result, crate::frame::current());
     if result.0 == 0 {
@@ -19560,6 +19732,15 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// PCI vendor ID of the host GPU adapter (`GetDesc1().VendorId`), if known.
+    pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
+        // SAFETY: plain query on the host's live DXGI adapter.
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| d.VendorId)
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
@@ -21048,6 +21229,92 @@ mod presenter_window_proc_tests {
         assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
         assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
+
+    #[test]
+    fn pick_title_window_skips_system_overlays_and_picks_game_window() {
+        use super::{
+            TitleWindowCandidate, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE,
+            pick_title_window,
+        };
+
+        // Matches the live Z-order when Windows places 50x50 topmost UAC/IME
+        // input-indicator overlays above the title's 1904x1041 window.
+        let candidates = [
+            TitleWindowCandidate {
+                hwnd: 0x146_10a2,
+                ex_style: WS_EX_NOACTIVATE.0 | WS_EX_NOREDIRECTIONBITMAP.0 | WS_EX_TOPMOST.0,
+                has_owner: false,
+                is_console: false,
+                client_size: [50, 50],
+            },
+            TitleWindowCandidate {
+                hwnd: 0x07e_0ccc,
+                ex_style: WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOPMOST.0,
+                has_owner: false,
+                is_console: false,
+                client_size: [50, 50],
+            },
+            TitleWindowCandidate {
+                hwnd: 0x063_0b62,
+                ex_style: WS_EX_WINDOWEDGE.0,
+                has_owner: false,
+                is_console: false,
+                client_size: [1904, 1041],
+            },
+        ];
+        assert_eq!(pick_title_window(&candidates), Some(0x063_0b62));
+
+        // Console, owned popups, and tool windows are skipped; largest eligible wins.
+        let mixed = [
+            TitleWindowCandidate {
+                hwnd: 0x1001,
+                ex_style: 0,
+                has_owner: false,
+                is_console: true,
+                client_size: [960, 480],
+            },
+            TitleWindowCandidate {
+                hwnd: 0x1002,
+                ex_style: WS_EX_TOOLWINDOW.0,
+                has_owner: false,
+                is_console: false,
+                client_size: [400, 400],
+            },
+            TitleWindowCandidate {
+                hwnd: 0x1003,
+                ex_style: 0,
+                has_owner: true,
+                is_console: false,
+                client_size: [1920, 1080],
+            },
+            TitleWindowCandidate {
+                hwnd: 0x1004,
+                ex_style: 0,
+                has_owner: false,
+                is_console: false,
+                client_size: [640, 360],
+            },
+            TitleWindowCandidate {
+                hwnd: 0x1005,
+                ex_style: 0,
+                has_owner: false,
+                is_console: false,
+                client_size: [1904, 1041],
+            },
+        ];
+        assert_eq!(pick_title_window(&mixed), Some(0x1005));
+
+        // Equal area keeps first in Z-order.
+        let tied = [
+            TitleWindowCandidate { hwnd: 0x2001, ex_style: 0, has_owner: false, is_console: false, client_size: [1280, 720] },
+            TitleWindowCandidate { hwnd: 0x2002, ex_style: 0, has_owner: false, is_console: false, client_size: [1280, 720] },
+        ];
+        assert_eq!(pick_title_window(&tied), Some(0x2001));
+
+        // Only system overlays present -> None so Host falls back to make_window.
+        assert_eq!(pick_title_window(&candidates[..2]), None);
+    }
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
@@ -21826,6 +22093,8 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+            mesh_bound: std::sync::atomic::AtomicBool::new(false),
+            rests: std::sync::atomic::AtomicU64::new(0),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),

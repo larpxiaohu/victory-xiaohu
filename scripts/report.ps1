@@ -939,6 +939,8 @@ function Read-RunLog([string]$Path) {
         FpsCapEffective = ''; FpsCapSource = ''; TitleFrameRateCap = ''; FrameIntervalMs = $null; FrameIntervalTitleMs = $null; FrameIntervalOverridden = $false; LowFpsCapWarning = ''
         # Audio endpoint / WASAPI stall detection
         AudioEndpoint = ''; AudioStalled = $false; AudioFallback = $false
+        # Button icons: what the start picked and why the title may keep its Xbox icons
+        Prompts = ''; PromptsWarn = ''
         FgSkippedGenTotal = 0; FgSilentDrops = 0; FgShortfallFrames = 0; FgPresentsOn = 0; FgFramesShown = 0
         FsrOn = 0; FsrOff = 0; FsrFailed = 0; FsrNote = ''; VfgNote = ''; VfgGenerated = $false
         XiaohuFgMode = ''; XiaohuFgGenRate = 0.0; XiaohuFgPresRate = 0.0; XiaohuFgTitleRate = 0.0; XiaohuFgFailRate = 0.0; XiaohuFgNoCamRate = 0.0; XiaohuFgNoInputsRate = 0.0; XiaohuFgVramGuardedRate = 0.0; FgVramGuardedWarnCount = 0
@@ -963,6 +965,7 @@ function Read-RunLog([string]$Path) {
         # Device removed / DRED
         DeviceRemoved = ''; DredState = ''; DredFault = ''; DredBreadcrumb = ''; LastSubmission = ''
         AmdSwitches = [ordered]@{}
+        IntelSwitches = [ordered]@{}
         # Structured `in effect:` startup block, runtime updates, live changes, Anti-Lag 2, and legacy inference
         InEffectMode = $null; InEffectDisplay = $null; InEffectTitleDefaults = $null
         InEffectRt = $null; InEffectPictureSwitches = $null; InEffectMemory = $null; InEffectCardMapped = ''
@@ -1223,6 +1226,11 @@ function Read-RunLog([string]$Path) {
             elseif ($nt -eq 'victory_gpu::amdgen' -and $msg -match 'amd switches: effective settings') {
                 foreach ($am in [regex]::Matches($msg, '\b(heap_index_split|heap_first_lane|no_live_quads|coherent_views|bvh_fences|wave32_fallback|wave32_lane_mask|loop_exit|join_edges|worker_cap|compiler_guard|sampler_guard|compare_split|leave_out|glass_prepass)=([A-Za-z0-9_,]+)')) {
                     $r.AmdSwitches[$am.Groups[1].Value] = $am.Groups[2].Value
+                }
+            }
+            elseif ($nt -eq 'victory_gpu::intelgen' -and $msg -match 'intel switches: effective settings') {
+                foreach ($im in [regex]::Matches($msg, '\b(no_background_work|igc_lock|max_cs_dxil_kb|single_submit|copy_guard|cmd_sig_unlock|mesh_rest)=([A-Za-z0-9_,]+)')) {
+                    $r.IntelSwitches[$im.Groups[1].Value] = $im.Groups[2].Value
                 }
             }
         }
@@ -1529,6 +1537,11 @@ function Read-RunLog([string]$Path) {
             if ($msg -match 'card memory: budget (\d+) MB' -and $r.VramBudgetMB -eq 0) { $r.VramBudgetMB = [int]$Matches[1] }
             continue
         }
+        if ($msg -match 'prompts: auto picked button style controls="?(\w+)"? style="?([^"]+?)"?\s*$') {
+            $r.Prompts = "controls $($Matches[1]), icons $($Matches[2])"
+        } elseif ($msg -match 'prompts: (unknown game build, no icon hook|icon hook refused)') {
+            $r.PromptsWarn = $Matches[1]
+        }
         if ($nt -eq 'victory_hle::modules::wasapi') {
             $audioName = ''
             if ($msg -match '\bname="([^"]+)"') { $audioName = $Matches[1].Trim() }
@@ -1647,6 +1660,20 @@ function Read-RunLog([string]$Path) {
                 $r.UpscalerNote = "FSR ($runs)"
             } elseif ($msg -match 'FSR: the title''s upscaler context was not made:\s*([^;]+)') {
                 if (-not $r.FsrNote) { $r.FsrNote = $Matches[1].Trim() }
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::xess') {
+            if ($msg -match 'XeSS: upscaler context initialized') {
+                $ver = if ($msg -match 'sdk_version=(\S+)') { $Matches[1].Trim('"') } else { '' }
+                $qual = if ($msg -match 'quality="([^"]+)"') { $Matches[1] } elseif ($msg -match 'quality=(\S+)') { $Matches[1].Trim('"') } else { '' }
+                $ren = if ($msg -match 'render=(\d+x\d+)') { $Matches[1] } else { '' }
+                $outRes = if ($msg -match 'output=(\d+x\d+)') { $Matches[1] } else { '' }
+                $uParts = @('XeSS')
+                if ($ver) { $uParts += $ver }
+                if ($qual) { $uParts += $qual }
+                if ($ren -and $outRes) { $uParts += "$ren->$outRes" }
+                $r.UpscalerNote = ($uParts -join ' ')
             }
             continue
         }
@@ -2288,6 +2315,47 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         }
         if ($switches[$key] -match '[\\/]') { $switches[$key] = '<path>' }
     }
+    $intelMap = [ordered]@{
+        'XIAOHU_INTEL_NO_BACKGROUND_WORK' = 'no_background_work'
+        'XIAOHU_INTEL_IGC_LOCK'           = 'igc_lock'
+        'XIAOHU_INTEL_MAX_CS_DXIL_KB'     = 'max_cs_dxil_kb'
+        'XIAOHU_INTEL_SINGLE_SUBMIT'      = 'single_submit'
+        'XIAOHU_INTEL_COPY_GUARD'         = 'copy_guard'
+        'XIAOHU_INTEL_CMD_SIG_UNLOCK'     = 'cmd_sig_unlock'
+        'XIAOHU_INTEL_MESH_REST'          = 'mesh_rest'
+    }
+    $showIntelSwitches = ($Run.IntelSwitches -and $Run.IntelSwitches.Count -gt 0) -or
+        ($Run.HostCard -and $Run.HostCard -match 'Intel|\bArc\b') -or
+        ($hdrSw.Contains('XIAOHU_TEST_VENDOR') -or $hdrSw.Contains('VICTORY_TEST_VENDOR')) -or
+        $hdrSw.Contains('VICTORY_MESH_REST')
+    if (-not $showIntelSwitches) {
+        foreach ($ik in $intelMap.Keys) {
+            if ($hdrSw.Contains($ik) -or $hdrSw.Contains(($ik -replace '^XIAOHU_', 'VICTORY_'))) { $showIntelSwitches = $true; break }
+        }
+    }
+    if ($showIntelSwitches) {
+        foreach ($entry in $intelMap.GetEnumerator()) {
+            $key = $entry.Key; $field = $entry.Value
+            $vKey = $key -replace '^XIAOHU_', 'VICTORY_'
+            if ($Run.IntelSwitches -and $Run.IntelSwitches.Contains($field)) {
+                $rawVal = $Run.IntelSwitches[$field]
+                if ($field -eq 'max_cs_dxil_kb') {
+                    $switches[$key] = if ($rawVal -eq '0') { 'off' } else { $rawVal }
+                } else {
+                    $switches[$key] = if ($rawVal -eq '1') { 'on' } elseif ($rawVal -eq '0') { 'off' } else { $rawVal }
+                }
+            } elseif ($hdrSw.Contains($key)) {
+                $switches[$key] = $hdrSw[$key]
+            } elseif ($hdrSw.Contains($vKey)) {
+                $switches[$key] = $hdrSw[$vKey]
+            } elseif ($field -eq 'mesh_rest' -and $hdrSw.Contains('VICTORY_MESH_REST')) {
+                $switches[$key] = $hdrSw['VICTORY_MESH_REST']
+            } else {
+                $switches[$key] = 'unset'
+            }
+            if ($switches[$key] -match '[\\/]') { $switches[$key] = '<path>' }
+        }
+    }
     foreach ($name in 'DLSS','FRAMEGEN') {
         $key = 'VICTORY_' + $name
         $switches[$key] = if ($hdrSw.Contains($key)) { $hdrSw[$key] } else { 'unset' }
@@ -2855,6 +2923,9 @@ function Get-VerdictHints($Run, $FolderFlags, [string[]]$Overlays, $ProgFree, $C
         }
         if ($Run.LowFpsCapWarning) {
             $hints.Add("very low frame-rate cap in force ($($Run.LowFpsCapWarning))")
+        }
+        if ($Run.PromptsWarn) {
+            $hints.Add("keyboard / PlayStation button icons not shown ($($Run.PromptsWarn)): the game keeps its Xbox icons")
         }
         if ($Run.AudioStalled) {
             $hints.Add('Windows default audio device stalled: pick active speakers or headphones')
@@ -3843,6 +3914,21 @@ function Invoke-SelfTest {
             if ($traceLines -notcontains $wantLast) { throw "Last creation line mismatch: $($traceLines -join ' | ')" }
             if (($traceLines -join ' ') -match 'Private Example|bad\.dxil') { throw 'private path leaked via Last creation line' }
 
+            # Intel effective switches reported cleanly in Switches: line.
+            $intelSwRows = @(
+                $header,
+                "$(& $st 1)  INFO xiaohu_gpu::device: Xiaohu host device: created on high-performance adapter (VICTORY_ADAPTER / XIAOHU_ADAPTER overrides) adapter=Intel(R) Arc(TM) B580 Graphics vendor=0x8086 device=0xe20b own_memory_mb=12288",
+                "$(& $st 1)  INFO xiaohu_gpu::intelgen: is_intel=true real_intel=true test_vendor=false device_id=0xe20b intel_gen=`"Xe2`" no_background_work=1 igc_lock=1 max_cs_dxil_kb=1536 single_submit=auto copy_guard=1 cmd_sig_unlock=1 mesh_rest=bind intel switches: effective settings",
+                '# victory exit code: -1073740791'
+            )
+            [IO.File]::WriteAllLines($logPath, $intelSwRows)
+            $intelSwRun = Read-RunLog $logPath
+            $intelSwLines = @(Get-FailureLines $intelSwRun $none 'release' '' | ForEach-Object { Protect-Text $_ $ctx })
+            $intelSwLine = $intelSwLines | Where-Object { $_.StartsWith('Switches: ') } | Select-Object -First 1
+            if ($intelSwLine -notlike '*XIAOHU_INTEL_NO_BACKGROUND_WORK=on*XIAOHU_INTEL_IGC_LOCK=on*XIAOHU_INTEL_MAX_CS_DXIL_KB=1536*XIAOHU_INTEL_SINGLE_SUBMIT=auto*XIAOHU_INTEL_COPY_GUARD=on*XIAOHU_INTEL_CMD_SIG_UNLOCK=on*XIAOHU_INTEL_MESH_REST=bind*') {
+                throw "Intel Switches line mismatch: $intelSwLine"
+            }
+
             # Root signature as last creation before abrupt termination (no exit code line).
             $traceRsRows = @(
                 $header,
@@ -4334,6 +4420,18 @@ function Invoke-SelfTest {
         & $assertEq 'in-effect CPU fast' (Format-CpuFastLine $ieRun) 'on (default)'
         & $assertEq 'in-effect Switches' (Format-RunSwitchesLine $ieRun) 'XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>; unknown settings.ini keys: ray_traceing, bad_opt'
         & $assertEq 'in-effect Changed' (Format-ChangedLine $ieRun) '+42s upscaler dlss->fsr (F1 menu); +1m15s ray_tracing off->on (restart)'
+        # XeSS upscaler reporting in Settings and Picture lines.
+        $xessLog = Join-Path $dir 'xiaohu-v3-xess.log'
+        $xessRows = @(
+            "# xiaohu=v3.0 exe=victory.exe console=series-s build=release switches: XIAOHU_UPSCALER=xess",
+            "$(& $st 0)  INFO xiaohu::in_effect: in effect: mode: console=Series S (launcher / CLI); output=1920x1080 (environment / launcher); render=960x544 (scale 0.50); upscaler=XeSS performance (environment / launcher); fg=off (default); fps_cap=uncapped (environment / launcher); sync_interval=0 (default); tearing=on; window=windowed; hdr=off",
+            "$(& $st 1)  INFO xiaohu_gpu::xess: sdk_version=2.1.0 backend=`"Intel XeFX 2.1.0`" quality=`"performance`" render=960x544 output=1920x1080 XeSS: upscaler context initialized",
+            '# xiaohu exit code: 0'
+        )
+        [IO.File]::WriteAllLines($xessLog, $xessRows, (New-Object Text.UTF8Encoding($false)))
+        $xessRun = Read-RunLog $xessLog
+        & $assertEq 'XeSS UpscalerNote' $xessRun.UpscalerNote 'XeSS 2.1.0 performance 960x544->1920x1080'
+        & $assertEq 'XeSS in-effect Picture' (Format-PictureLine $xessRun) 'output 1920x1080 (environment / launcher); render 960x544 (scale 0.50); XeSS performance (environment / launcher); HDR off'
         & $assertEq 'in-effect Title' (Format-TitleLine $ieRun) 'build 1.0.23.45, image b99f876b74d4a77f, id 7952987A'
         $ieHints = Get-VerdictHints $ieRun @{ ProgramFiles = $false; OneDrive = $false; Desktop = $false; Network = $false } @('RTSS') @{ Drive = 'E:'; FreeGB = 200.0 } @{ Drive = 'C:'; FreeGB = 40.0 }
         & $assertEq 'Verdict hints (max 3 cap & priority)' $ieHints 'a settings line was ignored (unknown key ray_traceing, bad_opt); ray tracing was asked for but is not in effect (GPU lacks DXR 1.1); the game window was not in front: generated frames stop'

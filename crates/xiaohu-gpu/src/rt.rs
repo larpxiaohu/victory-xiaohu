@@ -2313,6 +2313,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         l.noted_barrier();
+        l.leave_mesh();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
@@ -2935,6 +2936,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
+        l.leave_mesh();
         let passes = record_jobs(ready, l, jobs, rehydrate);
         if passes {
             // Our passes set the compute root signature and pipeline.
@@ -3826,6 +3828,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
     let root = crate::host::root_signature_from_params(device, &params).ok()?;
     // SAFETY: the blob's own bytes; the root signature outlives the call.
+    let _igc = crate::intelgen::igc_lock();
     let pso = unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -4733,20 +4736,14 @@ fn intersect(o: [f64; 3], d: [f64; 3], v: [[f64; 3]; 3]) -> Option<(f64, f64, f6
 
 // ---- the report ----
 
-/// The positions' line of the report: the pool, the copies and arrays in
-/// it, what was written, and what a replacement that reads positions counted
-/// ([`POSITION_COUNTS_AT`], `delta` the counts buffer's dwords since the last report).
-#[cfg(feature = "diagnostics")]
-fn positions_report(frames: f64, delta: &[u32]) {
-    let x: Vec<u64> = POS.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
-    let per = |i: usize| x[i] as f64 / frames;
-    let mb = |b: u64| b as f64 / (1 << 20) as f64;
-    let Some((size, used, most, copies, copy_bytes, triangles, arrays, array_bytes)) = ranges()
-        .as_ref()
-        .map(|p| (p.size, p.used, p.most, p.copies, p.copy_bytes, p.triangles, p.arrays, p.array_bytes))
-    else {
-        return;
-    };
+/// Formats the replacement-counter tail of [`positions_report`]. When RT
+/// replacement counters are compiled out / not enabled, says so explicitly
+/// rather than printing zeros as if measured.
+#[cfg(any(feature = "diagnostics", test))]
+fn format_position_counters(frames: f64, delta: &[u32], counters_active: bool) -> String {
+    if !counters_active {
+        return "read by replacements: counters off (XIAOHU_RT_COUNTERS=1 to enable)".to_owned();
+    }
     let d = |i: u32| delta.get((POSITION_COUNTS_AT + i) as usize).copied().unwrap_or(0);
     let blocks: Vec<String> = ["site 1", "sites 2 and 5", "site 3", "sites 4 and 6"]
         .iter()
@@ -4761,13 +4758,40 @@ fn positions_report(frames: f64, delta: &[u32]) {
             )
         })
         .collect();
+    format!(
+        "read by replacements, lanes per frame: {}; at the facing test {:.0}, passing it {:.0}",
+        blocks.join("; "),
+        f64::from(d(12)) / frames,
+        f64::from(d(13)) / frames,
+    )
+}
+
+/// The positions' line of the report: the pool, the copies and arrays in
+/// it, what was written, and what a replacement that reads positions counted
+/// ([`POSITION_COUNTS_AT`], `delta` the counts buffer's dwords since the last report).
+#[cfg(feature = "diagnostics")]
+fn positions_report(frames: f64, delta: &[u32]) {
+    let x: Vec<u64> = POS.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+    let per = |i: usize| x[i] as f64 / frames;
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let Some((size, used, most, copies, copy_bytes, triangles, arrays, array_bytes)) = ranges()
+        .as_ref()
+        .map(|p| (p.size, p.used, p.most, p.copies, p.copy_bytes, p.triangles, p.arrays, p.array_bytes))
+    else {
+        return;
+    };
+    let read_summary = format_position_counters(
+        frames,
+        delta,
+        crate::shader_replace::rt_counters_active(),
+    );
     tracing::debug!(
         "  host ray tracing, vertex positions: pool {:.0} MB, {:.1} MB in use, at most {:.1} \
          MB; copies alive {copies} ({:.1} MB, {triangles} triangles), instance arrays alive {arrays} ({:.2} MB); per \
          frame: copies written {:.2} (in their own range again {:.2}) with {:.0} triangles, copies of a copy {:.2}, \
          copies refused (no room) {:.2}, instance arrays written {:.2}, arrays refused (no room: no host top level) \
          {:.2}, arrays made anew at another place for a top level that had one {:.2} (must be 0); instances whose bottom level has a copy {:.1}, whose bottom level has a host structure without one \
-         {:.1}; read by replacements, lanes per frame: {}; at the facing test {:.0}, passing it {:.0}",
+         {:.1}; {}",
         mb(size),
         mb(used),
         mb(most),
@@ -4783,9 +4807,7 @@ fn positions_report(frames: f64, delta: &[u32]) {
         per(X_ARRAYS_MOVED),
         per(X_WITH),
         per(X_WITHOUT),
-        blocks.join("; "),
-        f64::from(d(12)) / frames,
-        f64::from(d(13)) / frames,
+        read_summary,
     );
 }
 
@@ -5244,5 +5266,22 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn position_counters_report_says_counters_off_when_disabled() {
+        let delta = vec![0u32; (super::POSITION_COUNTS_AT + 16) as usize];
+        let off = super::format_position_counters(10.0, &delta, false);
+        assert!(off.contains("counters off"), "unexpected off report: {off}");
+        assert!(!off.contains("lanes 0"), "must not print zeros as if measured: {off}");
+
+        let mut active_delta = vec![0u32; (super::POSITION_COUNTS_AT + 16) as usize];
+        active_delta[super::POSITION_COUNTS_AT as usize] = 1000;
+        active_delta[(super::POSITION_COUNTS_AT + 1) as usize] = 800;
+        active_delta[(super::POSITION_COUNTS_AT + 12) as usize] = 500;
+        active_delta[(super::POSITION_COUNTS_AT + 13) as usize] = 400;
+        let on = super::format_position_counters(10.0, &active_delta, true);
+        assert!(on.contains("site 1: lanes 100, with positions 80, normals of length 0 0"), "unexpected on report: {on}");
+        assert!(on.contains("at the facing test 50, passing it 40"), "unexpected on report: {on}");
     }
 }

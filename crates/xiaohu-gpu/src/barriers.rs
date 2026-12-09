@@ -1114,6 +1114,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    list.leave_mesh();
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1373,6 +1374,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            list.leave_mesh();
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1414,6 +1416,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.leave_mesh();
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -1425,6 +1428,7 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// reads or writes without emitting legacy `ResourceBarrier` calls on
 /// enhanced-barrier title textures.
 pub(crate) fn uav_wait(list: &HostList) {
+    list.leave_mesh();
     record(&list.list7, &[UAV_WAIT], &[]);
 }
 

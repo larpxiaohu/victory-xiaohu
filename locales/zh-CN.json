@@ -344,6 +344,8 @@
     "status.fg_next_present": "{0}：将在游戏下一帧生效。",
     "status.fsr_answers": "FSR 运行中。",
     "status.fsr_version_answers": "FSR {0} 运行中。",
+    "status.xess_answers": "XeSS 运行中。",
+    "status.xess_version_answers": "XeSS {0} 运行中。",
     "status.not_readied": "尚未就绪",
     "status.not_there": "不可用：{0}。",
     "status.reflex_next_frame": "将在游戏下一帧提交给驱动。",

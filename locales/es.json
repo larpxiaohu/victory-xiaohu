@@ -340,6 +340,8 @@
     "status.fg_next_present": "{0}: se toma en el próximo present del título.",
     "status.fsr_answers": "FSR responde.",
     "status.fsr_version_answers": "FSR {0} responde.",
+    "status.xess_answers": "XeSS responde.",
+    "status.xess_version_answers": "XeSS {0} responde.",
     "status.not_readied": "sin preparar",
     "status.not_there": "No está: {0}.",
     "status.reflex_next_frame": "Se entrega al driver en el próximo frame del título.",

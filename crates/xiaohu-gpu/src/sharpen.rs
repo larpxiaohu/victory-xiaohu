@@ -376,6 +376,7 @@ impl Pass {
         let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
+        let _igc = crate::intelgen::igc_lock();
         unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&self.root),
@@ -511,6 +512,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    list.leave_mesh();
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
     let l = &list.list;
@@ -546,7 +548,7 @@ pub fn status() -> String {
         return xiaohu_core::i18n::format("status.sharpen_nis_failed", &[why]);
     }
     match crate::dlss::upscaler() {
-        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
+        crate::dlss::DLSS | crate::dlss::XESS if LAST_DLSS.load(Relaxed) != 0 => {
             let mode = if HDR.load(Relaxed) {
                 xiaohu_core::i18n::text("status.sharpen_mode_hdr")
             } else {
@@ -554,7 +556,7 @@ pub fn status() -> String {
             };
             xiaohu_core::i18n::format("status.sharpen_nis_mode", &[&mode])
         }
-        crate::dlss::DLSS => xiaohu_core::i18n::text("status.sharpen_nis").to_owned(),
+        crate::dlss::DLSS | crate::dlss::XESS => xiaohu_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => xiaohu_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => xiaohu_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }

@@ -328,6 +328,7 @@ fn make_compute(device: &ID3D12Device) -> windows::core::Result<ComputePass> {
                 },
                 ..Default::default()
             };
+            let _igc = crate::intelgen::igc_lock();
             device.CreateComputePipelineState(&desc)
         };
         Ok(ComputePass {
@@ -496,6 +497,7 @@ impl FastPass {
         mip_slice: u32,
         in_heap_gpu: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     ) -> ClearEffect {
+        list.leave_mesh();
         let clear = [0.0f32; 4];
         if let Some(gpu) = in_heap_gpu {
             let cpu = self.bind_cpu_uav(device, tex, format, mip_slice);
@@ -545,6 +547,7 @@ impl FastPass {
         let Some(cp) = self.compute(device) else {
             return self.record_zero_clear(device, list, tex, format, mip_slice, in_heap_gpu);
         };
+        list.leave_mesh();
         let (gpu, effect) = if let Some(gpu) = in_heap_gpu {
             (gpu, ClearEffect::ComputeState)
         } else {
@@ -584,6 +587,7 @@ impl FastPass {
         let Some(cp) = self.compute(device) else {
             return ClearEffect::None;
         };
+        list.leave_mesh();
         let (gpu, effect) = if let Some(gpu) = in_heap_gpu {
             (gpu, ClearEffect::ComputeState)
         } else {
