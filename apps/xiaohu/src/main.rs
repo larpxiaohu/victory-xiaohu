@@ -408,8 +408,11 @@ impl HardwareSummary {
     }
 }
 
-/// Safe default `--stream-budget` (MB) for 6 GB GPUs (`<= 6500 MB` VRAM).
-const STREAM_BUDGET_6GB_MB: &str = "1500";
+/// Default `--stream-budget` (MB) for 6 GB GPUs (`<= 6500 MB` VRAM). It was 1500 until v3.1.2: below
+/// what the title keeps loaded and cannot unload (about 2.1 to 2.2 GB in the Series S modes), so its
+/// streaming pool sat full from the start and the title stopped itself at its first blocking load
+/// (the breakpoint at image+0x2279daa, reported from two 6 GB laptop cards).
+const STREAM_BUDGET_6GB_MB: &str = "2500";
 /// Safe default `--stream-budget` (MB) for 8 GB GPUs (`VramTier::Card8Gb`).
 const STREAM_BUDGET_8GB_MB: &str = "2500";
 /// Upper VRAM bound (inclusive, in MiB) for classifying a 6 GB GPU.
@@ -1403,7 +1406,7 @@ mod tests {
         assert!(ram16.contains(&("XIAOHU_DSTORAGE_WORKERS".to_owned(), "6".to_owned())));
         assert!(!ram16.iter().any(|(k, _)| k == "XIAOHU_STREAM_BUDGET"));
 
-        // 6 GB VRAM (<= 6500 MB): sets safe 1500 MB stream budget default.
+        // 6 GB VRAM (<= 6500 MB): the stream budget default is 2500 MB (1500 starved the title).
         let card6 = compute_hardware_safe_env(
             false,
             VramTier::Card8Gb,

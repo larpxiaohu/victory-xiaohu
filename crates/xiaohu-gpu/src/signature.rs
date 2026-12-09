@@ -33,6 +33,10 @@ struct Signature {
     object: Object,
     stride: u32,
     arguments: Vec<[u32; 4]>,
+    /// Pre-normalized kind for one-argument signatures (`105` -> `2`), else `None`.
+    single_kind: Option<u32>,
+    /// Cached host `ID3D12CommandSignature` for one-argument signatures (`XIAOHU_FAST_INDIRECT`).
+    host_sig: std::sync::OnceLock<Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandSignature>>,
 }
 
 /// Device method.
@@ -56,11 +60,21 @@ pub(crate) extern "system" fn create(
         // SAFETY: the title passes `count` argument descriptions.
         unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }.to_vec()
     };
+    let single_kind = match arguments.as_slice() {
+        [[kind, ..]] => {
+            const DISPATCH: u32 = 2;
+            const DISPATCH_SINGLE: u32 = 105;
+            Some(if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind })
+        }
+        _ => None,
+    };
     tracing::debug!(stride = desc.stride, ?arguments, "command signature: created");
     let signature = Box::new(Signature {
         object: Object::new(&FUNCTIONS),
         stride: desc.stride,
         arguments,
+        single_kind,
+        host_sig: std::sync::OnceLock::new(),
     });
     object::hand_out(COMMAND_SIGNATURE, signature, iid, &SIGNATURE_IIDS, out)
 }
@@ -74,6 +88,25 @@ pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
     // SAFETY: the title passes one of our signatures.
     let s = unsafe { &*this.cast::<Signature>() };
     Some((s.stride, &s.arguments))
+}
+
+/// Fast one-argument signature metadata + cached host command-signature slot
+/// (`XIAOHU_FAST_INDIRECT`).
+#[inline]
+pub(crate) fn cached_single<'a>(
+    this: This,
+) -> Option<(
+    u32,
+    u32,
+    &'a std::sync::OnceLock<Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandSignature>>,
+)> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our signatures.
+    let s = unsafe { &*this.cast::<Signature>() };
+    let kind = s.single_kind?;
+    Some((kind, s.stride, &s.host_sig))
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

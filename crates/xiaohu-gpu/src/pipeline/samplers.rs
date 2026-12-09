@@ -104,22 +104,57 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         return Vec::new();
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let mut name = b"sampler places".to_vec();
+    let Made { samplers: list, _roots: roots } = &mut *made;
+    places_in(
+        list,
+        samplers,
+        || {
+            RUN_OWN.set(true);
+            run()
+        },
+        |w| match root_with(device, w) {
+            Ok(root) => roots.push(root),
+            Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
+        },
+    )
+}
+
+/// [`places`] without the device: looks each sampler up in `made` (the
+/// samplers made, by place), appends one not there and calls `unlisted` with
+/// it to make it, and gives the bytes of [`encode`]. `run` is asked only for
+/// a sampler whose place is not its index in [`TITLE`].
+fn places_in(
+    made: &mut Vec<Words>,
+    samplers: &[StaticSampler],
+    run: impl Fn() -> u128,
+    mut unlisted: impl FnMut(&Words),
+) -> Vec<u8> {
+    let mut places = Vec::with_capacity(samplers.len());
     for s in samplers {
         let w = words(s);
-        let place = made.samplers.iter().position(|m| *m == w).unwrap_or_else(|| {
+        let place = made.iter().position(|m| *m == w).unwrap_or_else(|| {
             tracing::warn!(sampler = ?w, "static samplers: one not in the list, its pipelines are compiled at every start");
-            match root_with(device, &w) {
-                Ok(root) => made._roots.push(root),
-                Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
-            }
-            made.samplers.push(w);
-            made.samplers.len() - 1
+            unlisted(&w);
+            made.push(w);
+            made.len() - 1
         });
-        name.extend((place as u32).to_le_bytes());
-        if TITLE.get(place) != Some(&w) {
-            name.extend(run().to_le_bytes());
-            RUN_OWN.set(true);
+        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
+    }
+    encode(&places)
+}
+
+/// The bytes [`places`] gives: the `"sampler places"` tag, then each place,
+/// followed by this run's number for one not in [`TITLE`]. Nothing for no
+/// places.
+fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
+    if places.is_empty() {
+        return Vec::new();
+    }
+    let mut name = b"sampler places".to_vec();
+    for &(place, run) in places {
+        name.extend(place.to_le_bytes());
+        if let Some(run) = run {
+            name.extend(run.to_le_bytes());
         }
     }
     name
@@ -256,6 +291,91 @@ mod tests {
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
+    }
+
+    /// A blob written before static-sampler ordering had only the serialized
+    /// root signature with no `"sampler places"` tag. With [`encode`], every
+    /// pipeline with static samplers names another blob, while a pipeline
+    /// with no static samplers keeps its name, and an unlisted sampler gets a
+    /// per-run number that differs across runs.
+    #[test]
+    fn places_tag_passes_over_pre_order_blobs() {
+        let root = b"a serialized root signature".as_slice();
+        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        let pre_order = super::super::blobs::name("compute", root, &[b"code"], "");
+        for place in [0u32, 1, 7, 24] {
+            let now = encode(&[(place, None)]);
+            assert_eq!(now, [b"sampler places".as_slice(), &place.to_le_bytes()].concat());
+            assert_ne!(named(&now), pre_order);
+        }
+        let two = encode(&[(3, None), (5, None)]);
+        assert_eq!(two, [b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat());
+        assert_ne!(named(&two), pre_order);
+        let run_a = encode(&[(3, Some(9))]);
+        let run_b = encode(&[(3, Some(10))]);
+        assert_eq!(run_a.len(), 14 + 4 + 16);
+        assert_ne!(named(&run_a), named(&encode(&[(3, None)])));
+        assert_ne!(named(&run_a), named(&run_b));
+        assert!(encode(&[]).is_empty());
+        assert_eq!(named(&encode(&[])), pre_order);
+    }
+
+    /// [`places`] without a device, on the list [`prime`] makes: every
+    /// listed sampler gets its index after `"sampler places"` (named apart
+    /// from pre-order blobs); one not listed is made once, appended, and
+    /// named with this run's number on both first and repeated lookup; no
+    /// samplers gives no bytes.
+    #[test]
+    fn places_lookup_encodes_title_and_unlisted() {
+        use std::cell::Cell;
+        let root = b"a serialized root signature".as_slice();
+        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        let pre_order = super::super::blobs::name("compute", root, &[b"code"], "");
+        let tag = |places: &[u32]| {
+            let mut bytes = b"sampler places".to_vec();
+            places.iter().for_each(|p| bytes.extend(p.to_le_bytes()));
+            bytes
+        };
+        let run_id = 0x0123_4567_89ab_cdef_0011_2233_4455_6677u128;
+        let runs = Cell::new(0);
+        let run = || {
+            runs.set(runs.get() + 1);
+            run_id
+        };
+        let made_now = Cell::new(0);
+        let mut made = TITLE.to_vec();
+
+        for (i, w) in TITLE.iter().enumerate() {
+            let now = places_in(&mut made, &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
+            assert_eq!(now, tag(&[i as u32]));
+            assert_ne!(named(&now), pre_order);
+        }
+        let two = places_in(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
+        assert_eq!(two, tag(&[3, 5]));
+        assert_ne!(named(&two), pre_order);
+        assert_eq!((runs.get(), made_now.get(), made.len()), (0, 0, TITLE.len()));
+
+        let mut other = TITLE[0];
+        other[4] = 0.25f32.to_bits();
+        let first = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
+            assert_eq!(*w, other);
+            made_now.set(made_now.get() + 1);
+        });
+        let mut own = tag(&[2, TITLE.len() as u32]);
+        own.extend(run_id.to_le_bytes());
+        assert_eq!(first, own);
+        assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
+        let again = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |_| unreachable!());
+        assert_eq!(again, first);
+        assert_eq!((runs.get(), made.len()), (2, TITLE.len() + 1));
+        let next_run = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], || run_id ^ 1, |_| unreachable!());
+        assert_ne!(next_run, first);
+        assert_ne!(named(&next_run), named(&first));
+
+        let none = places_in(&mut made, &[], run, |_| unreachable!());
+        assert!(none.is_empty());
+        assert_eq!(runs.get(), 2);
+        assert_eq!(named(&none), pre_order);
     }
 
     /// Needs an NVIDIA card on native Windows, where [`prime`] makes the

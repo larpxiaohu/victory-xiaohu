@@ -4,15 +4,21 @@
 #   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A) and checks every file by SHA-256
 #   3. gets NVIDIA's DLSS files once (scripts\get-nvidia-sdks.ps1, from github.com/NVIDIA-RTX/Streamline)
 #   4. starts scripts\play-foxhound.ps1, which locates victory.exe / victory.exe (building release if needed)
-# Modes: 1 Series X 1440p + DLSS Quality + frame generation 2x
-#        2 same without frame generation
-#        3 Series S 1080p + DLSS/FSR Performance + frame generation 2x (Recommended, default)
-#        4 Series X 1440p + DLSS Performance + frame generation 2x
-#        7 LOW SPEC (8 GB cards): Series S + DLSS Performance + frame generation 2x + the 8 GB profile
+# Modes: 1 Series X 1440p + frame generation 2x
+#        2 Series X 1440p, no frame generation
+#        3 Series S 1080p + frame generation 2x (Recommended, default)
+#        4 Series X 1440p + frame generation 2x (same as mode 1)
+#        5 EXTREME: Series S 1080p + frame generation 2x + uncapped FPS + big pools + High priority
+#        6 EXTREME: Series X 1440p + frame generation 2x + uncapped FPS + big pools + High priority
+#        7 LOW SPEC (8 GB cards): Series S 1080p + frame generation 2x + the 8 GB profile
 #          (less texture memory, a little softer; it turns itself on anyway on a card under 10 GB)
+# Render scale (DLSS and FSR): -RenderScale medium|high (or GTA6_RENDER_SCALE=medium|high|0.33..1.0).
+#   medium = 0.5 (Recommended, default); high = 0.75 (sharper, slower with ray tracing on).
 param(
     [ValidateSet('1', '2', '3', '4', '5', '6', '7')][string]$Mode = '3',
     [string]$GameDir = '',
+    # Render scale for DLSS and FSR: medium (0.5, Recommended) or high (0.75), or 0.33..1.0. Reads GTA6_RENDER_SCALE if empty.
+    [string]$RenderScale = '',
     [switch]$Check,
     [switch]$PreloadOnly,
     [switch]$NoBackup,
@@ -108,18 +114,43 @@ if (-not (Test-GameDir $GameDir)) {
 }
 $gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
 
+function Resolve-StartRenderScale([string]$ParamVal, [string]$EnvVal) {
+    $raw = if ($ParamVal -and $ParamVal.Trim()) { $ParamVal.Trim() } elseif ($EnvVal -and $EnvVal.Trim()) { $EnvVal.Trim() } else { '' }
+    $t = $raw.ToLowerInvariant()
+    if (-not $t -or $t -eq 'medium') {
+        return @{ Choice = 'medium'; Value = '0.5'; Label = 'Medium (0.5, Recommended)'; Fallback = $false }
+    }
+    if ($t -eq 'high') {
+        return @{ Choice = 'high'; Value = '0.75'; Label = 'High (0.75)'; Fallback = $false }
+    }
+    $num = 0.0
+    if ([double]::TryParse($t, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$num) -and $num -ge 0.33 -and $num -le 1.0) {
+        if ([math]::Abs($num - 0.5) -lt 0.0001) {
+            return @{ Choice = 'medium'; Value = '0.5'; Label = 'Medium (0.5, Recommended)'; Fallback = $false }
+        }
+        if ([math]::Abs($num - 0.75) -lt 0.0001) {
+            return @{ Choice = 'high'; Value = '0.75'; Label = 'High (0.75)'; Fallback = $false }
+        }
+        $fmt = $num.ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+        return @{ Choice = 'custom'; Value = $fmt; Label = "Custom ($fmt)"; Fallback = $false }
+    }
+    return @{ Choice = 'medium'; Value = '0.5'; Label = 'Medium (0.5, Recommended)'; Fallback = $true; Raw = $raw }
+}
+$scaleInfo = Resolve-StartRenderScale $RenderScale $env:GTA6_RENDER_SCALE
+$dlssPreset = if ($scaleInfo.Choice -eq 'high') { 'quality' } else { 'performance' }
+
 if ($Ram16) {
-    $opts = @{ SeriesS = $true; Res = '1080'; Ram16 = $true }
-    $what = '16 GB RAM profile: Series S 1080p, DLSS Quality, no frame generation, lower texture/worker/staging memory'
+    $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; Ram16 = $true }
+    $what = '16 GB RAM profile: Series S 1080p, no frame generation, lower texture/worker/staging memory'
 } else {
     switch ($Mode) {
-        '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
-        '2' { $opts = @{}; $what = 'Series X 2560x1440, DLSS Quality, no frame generation' }
-        '3' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = 'performance'; FrameGen = $true }; $what = 'Series S 1080p, DLSS/FSR Performance, frame generation 2x (Recommended, default)' }
-        '4' { $opts = @{ Dlss = 'performance'; FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Performance, frame generation 2x' }
-        '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
-        '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
-        '7' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = 'performance'; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S 1080p, DLSS Performance, frame generation 2x, the 8 GB profile (less texture memory)' }
+        '1' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 2560x1440, frame generation 2x' }
+        '2' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value }; $what = 'Series X 2560x1440, no frame generation' }
+        '3' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series S 1080p, frame generation 2x (Recommended, default)' }
+        '4' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 2560x1440, frame generation 2x (same as mode 1)' }
+        '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, frame generation 2x, no cap, big pools, High priority' }
+        '6' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, frame generation 2x, no cap, big pools, High priority' }
+        '7' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S 1080p, frame generation 2x, the 8 GB profile (less texture memory)' }
     }
 }
 $slDefault = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
@@ -137,11 +168,16 @@ if (-not $victory) {
 if (-not $slCustom -and $checks -and (Get-Command Get-DlssDir -ErrorAction SilentlyContinue)) { $sl = Get-DlssDir $repo }
 $adapter = $env:VICTORY_ADAPTER
 $savedFgType = ''
+$savedScaleOverride = ''
 $menuFile = Join-Path $repo 'victory-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue) {
         if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
         elseif ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $savedFgType = $Matches[1].Trim() }
+        elseif ($line -match '^\s*(VICTORY_MENU_DLSS|XIAOHU_UPSCALER_SCALE|VICTORY_UPSCALER_SCALE)\s*=(.+)$') {
+            $sv = $Matches[2].Trim()
+            if ($sv) { $savedScaleOverride = "$($Matches[1])=$sv" }
+        }
         elseif ($line -match '^\s*VICTORY_STREAMLINE_DIR\s*=(.*)$') {
             $v = $Matches[1].Trim()
             if ($v) { $sl = $v; $slCustom = $true }
@@ -168,8 +204,8 @@ $driverAdvice = if ($checks -and (Get-Command Get-NvidiaDriverAdvice -ErrorActio
 } else { $null }
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
 $amdFsr4 = $checks -and (Test-AmdFsr4Card $gpuName)
-if ($noDlss -and -not $amdFsr4) { $what = 'Series S, game upscaling, no frame generation' }
-elseif ($amdFsr4) { $what = $what -replace 'DLSS', 'AMD FSR 3.1/4' }
+if ($noDlss -and -not $amdFsr4) { $what = 'Series S, PC FSR upscaling, no frame generation' }
+elseif ($amdFsr4) { $what = "$what (AMD FSR 3.1/4)" }
 $hags = if ($checks) { Get-HagsState } else { '' }
 $hagsText = switch ($hags) {
     'on' { 'on' }
@@ -188,6 +224,13 @@ if ($Check) {
     Write-Host "repo:    $repo"
     Write-Host "game:    $gameExe"
     Write-Host "mode:    $(if ($Ram16) { '16gb' } else { $Mode }) ($what)"
+    $upscalerKind = if ($amdFsr4) { 'AMD FSR 3.1/4' } elseif ($noDlss) { 'PC FSR' } else { 'DLSS' }
+    $scaleEnvNote = if ($savedScaleOverride) {
+        "overridden by victory-settings.txt ($savedScaleOverride)"
+    } else {
+        "XIAOHU_UPSCALER_SCALE=$($scaleInfo.Value) ($upscalerKind$(if (-not $noDlss -or $amdFsr4) { "; VICTORY_DLSS_MODE=$($opts.Dlss)" }))"
+    }
+    Write-Host "scale:   $($scaleInfo.Label) -> $scaleEnvNote"
     Write-Host "DLSS:    $(if ($noDlss) { 'unavailable on this card' } elseif ($hasDlss) { 'present' } else { 'not yet (downloaded at first start)' })"
     if ($amdFsr4) {
         $fsrState = if (Test-PcFsrFiles (Get-FsrDir $repo -IncludeUpscaler)) { 'present' } else { 'downloaded on first start (~85 MB)' }
@@ -301,7 +344,7 @@ if (-not $noDlss -and -not $slCustom -and -not $hasDlssFiles) {
 # 4. Start (play-foxhound.ps1 locates target\release\victory.exe or target\release\victory.exe, building the first time).
 $xiaohuBrand = if ($checks -and (Get-Command Get-XiaohuBrand -ErrorAction SilentlyContinue)) { Get-XiaohuBrand $repo } else { 'Xiaohu' }
 if (-not $victory -or -not (Test-Path -LiteralPath $victory)) { Write-Host "First start: building $xiaohuBrand, a few minutes ..." }
-Write-Host "Starting GTA VI on ${xiaohuBrand}: $what"
+Write-Host "Starting GTA VI on ${xiaohuBrand}: $what; Render scale: $($scaleInfo.Label)"
 Write-Host 'In the game: F1 / F10 settings menu, F3 stats panel. Keep this window open while playing.'
 $env:VICTORY_GAME_DIR = $GameDir
 $env:XIAOHU_GAME_DIR = $GameDir

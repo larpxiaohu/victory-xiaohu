@@ -186,6 +186,10 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(xiaohu_shader::emit::host_uses_wave32())]);
+        // And whether graphics stages add the host zero dword to user-data rows
+        // (`xiaohu_shader::emit::USER_ZERO`: default on on NVIDIA, overridable via
+        // `XIAOHU_NVIDIA_USER_ZERO` / `VICTORY_NVIDIA_USER_ZERO`).
+        hash.update(&[u8::from(xiaohu_shader::emit::nvidia_user_zero())]);
         // Normalized boolean switches so unset and explicit defaults share entries.
         let norm: &[(&str, u8)] = &[
             ("hw_rt", u8::from(xiaohu_shader::emit::hw_rt())),
@@ -258,6 +262,8 @@ fn build() -> &'static [u8; 32] {
             "VICTORY_AMD_WAVE32_FALLBACK",
             "XIAOHU_AMD_WAVE32_LANE_MASK",
             "VICTORY_AMD_WAVE32_LANE_MASK",
+            "XIAOHU_NVIDIA_USER_ZERO",
+            "VICTORY_NVIDIA_USER_ZERO",
         ];
         // Remaining switches a translation reads.
         for name in xiaohu_shader::SWITCHES {

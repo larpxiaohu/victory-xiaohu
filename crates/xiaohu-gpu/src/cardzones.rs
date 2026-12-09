@@ -221,8 +221,8 @@ pub(crate) struct OnList {
 }
 
 impl OnList {
-    fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
-        self.marks.lock().unwrap_or_else(|e| e.into_inner())
+    fn marks(&self) -> crate::lockzone::Held<'_, Marks> {
+        crate::lockzone::lock_zone!(&self.marks, "wait: cardzones marks", "hold: cardzones marks")
     }
 
     /// For a list taken into use again.
@@ -313,6 +313,7 @@ fn marked(
     if m.marks.is_empty() {
         m.on = times() || xiaohu_tracy::connected();
         if m.on && m.stamps.is_none() {
+            let _z = xiaohu_tracy::zone!("cardzones: create stamps");
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
         }
@@ -326,6 +327,7 @@ fn marked(
     }
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
+        let _z = xiaohu_tracy::zone!("cardzones: EndQuery");
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }

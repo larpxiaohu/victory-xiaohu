@@ -330,6 +330,36 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
+/// Computes an exact 1:1 centred viewport inside a monitor-sized back buffer
+/// `buf` (`[buf_w, buf_h]`) for a smaller picture `pic` (`[pic_w, pic_h]`)
+/// (`XIAOHU_FLIP_COVER=1`). Returns `None` when `pic` already fills or exceeds
+/// `buf` (no bars needed).
+pub(crate) fn centred_viewport_for(buf: [u32; 2], pic: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if buf[0] == 0 || buf[1] == 0 || pic[0] == 0 || pic[1] == 0 {
+        return None;
+    }
+    if pic[0] >= buf[0] && pic[1] >= buf[1] {
+        return None;
+    }
+    let w = pic[0].min(buf[0]);
+    let h = pic[1].min(buf[1]);
+    let x = (buf[0] - w) / 2;
+    let y = (buf[1] - h) / 2;
+    Some(D3D12_VIEWPORT {
+        TopLeftX: x as f32,
+        TopLeftY: y as f32,
+        Width: w as f32,
+        Height: h as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    })
+}
+
+pub(crate) fn picture_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    let pic = crate::host::picture_size()?;
+    centred_viewport_for(buf, pic)
+}
+
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
     if *STRETCH.get_or_init(|| std::env::var("XIAOHU_STRETCH").is_ok_and(|v| v.trim() == "1")) {
@@ -337,6 +367,13 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     }
     let win = crate::host::shown_client_size()?;
     aspect_viewport_for(buf, win)
+}
+
+/// Active sub-buffer viewport for presenting into `buf`: explicit centred
+/// monitor-cover picture (`XIAOHU_FLIP_COVER`) if active, else the window
+/// aspect-ratio letterbox/pillarbox viewport.
+pub(crate) fn present_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    picture_viewport(buf).or_else(|| aspect_viewport(buf))
 }
 
 pub(crate) fn record(
@@ -384,7 +421,7 @@ pub(crate) fn record(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
+        let window_viewport = present_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -405,9 +442,19 @@ pub(crate) fn record(
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
+        let scissor = if window_viewport.is_some() {
+            RECT {
+                left: (vp.TopLeftX.round() as i32).clamp(0, size[0] as i32),
+                top: (vp.TopLeftY.round() as i32).clamp(0, size[1] as i32),
+                right: ((vp.TopLeftX + vp.Width).round() as i32).clamp(0, size[0] as i32),
+                bottom: ((vp.TopLeftY + vp.Height).round() as i32).clamp(0, size[1] as i32),
+            }
+        } else {
+            RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }
+        };
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[vp]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.RSSetScissorRects(&[scissor]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
@@ -431,5 +478,27 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn centred_viewport_places_picture_one_to_one_with_black_bars() {
+        // 2560x1440 picture centred inside 3440x1440 monitor-covering swap chain: 440 px bars left & right.
+        let vp = centred_viewport_for([3440, 1440], [2560, 1440]).unwrap();
+        assert_eq!(vp.TopLeftX, 440.0);
+        assert_eq!(vp.TopLeftY, 0.0);
+        assert_eq!(vp.Width, 2560.0);
+        assert_eq!(vp.Height, 1440.0);
+
+        // 1920x1080 exact picture inside 3440x1440: 760 px left/right, 180 px top/bottom.
+        let exact = centred_viewport_for([3440, 1440], [1920, 1080]).unwrap();
+        assert_eq!(exact.TopLeftX, 760.0);
+        assert_eq!(exact.TopLeftY, 180.0);
+        assert_eq!(exact.Width, 1920.0);
+        assert_eq!(exact.Height, 1080.0);
+
+        // Native 16:9 match or larger picture needs no bars.
+        assert!(centred_viewport_for([2560, 1440], [2560, 1440]).is_none());
+        assert!(centred_viewport_for([2560, 1440], [3840, 2160]).is_none());
+        assert!(centred_viewport_for([0, 1440], [2560, 1440]).is_none());
     }
 }

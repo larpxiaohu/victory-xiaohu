@@ -155,6 +155,84 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
+/// Default safe minimum for `XIAOHU_STREAM_BUDGET_FLOOR=1` (MiB): keeps the
+/// title's streaming pool and proportional category budgets above Series S's
+/// non-evictable working set (~2,133-2,180 MiB steady state, ~2,464 MiB at
+/// world entry) so `xmem_stream_pressure_frame_update_q` (`+0x2279daa`) does
+/// not deadlock and assert on 6 GB cards whose profile injects 1,500 MiB.
+const STREAM_BUDGET_FLOOR_DEFAULT_MB: u64 = 2500;
+const STREAM_BUDGET_FLOOR_MAX_MB: u64 = 1_048_576;
+
+/// Parses `XIAOHU_STREAM_BUDGET_FLOOR` / `VICTORY_STREAM_BUDGET_FLOOR`:
+/// - `None`, empty, `0`, `off`, `false`, `no`: `Ok(None)` (disabled, default).
+/// - `1`, `on`, `true`, `yes`: `Ok(Some(STREAM_BUDGET_FLOOR_DEFAULT_MB << 20))`.
+/// - Positive integer in MiB (`2..=1_048_576`): `Ok(Some(mb << 20))`.
+fn parse_stream_budget_floor(value: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "off" | "false" | "no" => Ok(None),
+        "1" | "on" | "true" | "yes" => Ok(Some(STREAM_BUDGET_FLOOR_DEFAULT_MB << 20)),
+        _ => match lower.parse::<u64>() {
+            Ok(mb) if (2..=STREAM_BUDGET_FLOOR_MAX_MB).contains(&mb) => Ok(Some((mb << 20) & !0xFFFF)),
+            _ => Err(raw.to_owned()),
+        },
+    }
+}
+
+/// Configured stream-budget floor in bytes, read once at startup (default off).
+static STREAM_BUDGET_FLOOR: OnceLock<Option<u64>> = OnceLock::new();
+
+fn stream_budget_floor_bytes() -> Option<u64> {
+    *STREAM_BUDGET_FLOOR.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_STREAM_BUDGET_FLOOR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_STREAM_BUDGET_FLOOR")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        match parse_stream_budget_floor(raw.as_deref()) {
+            Ok(Some(bytes)) => {
+                tracing::info!(
+                    "streamed memory: stream budget floor {} MB (XIAOHU_STREAM_BUDGET_FLOOR / VICTORY_STREAM_BUDGET_FLOOR)",
+                    bytes >> 20
+                );
+                Some(bytes)
+            }
+            Ok(None) => {
+                tracing::info!(
+                    "streamed memory: stream budget floor off (XIAOHU_STREAM_BUDGET_FLOOR / VICTORY_STREAM_BUDGET_FLOOR)"
+                );
+                None
+            }
+            Err(bad) => {
+                tracing::warn!(
+                    value = %bad,
+                    "streamed memory: ignoring invalid XIAOHU_STREAM_BUDGET_FLOOR / VICTORY_STREAM_BUDGET_FLOOR (expected 0/off, 1/on, or MiB 2..={STREAM_BUDGET_FLOOR_MAX_MB}); floor stays off"
+                );
+                None
+            }
+        }
+    })
+}
+
+/// Applies an optional stream-budget floor (in bytes, 64 KiB aligned) to an
+/// asked-for lowered budget (`asked > 0`). Never alters `asked == 0` (title's
+/// own budget) and returns `(effective_asked, raised)`.
+fn apply_stream_budget_floor(asked: u64, floor: Option<u64>) -> (u64, bool) {
+    if asked == 0 {
+        return (0, false);
+    }
+    match floor.map(|f| f & !0xFFFF) {
+        Some(f) if f > asked => (f, true),
+        _ => (asked, false),
+    }
+}
+
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in
@@ -163,6 +241,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
     ASKED.store(budget.unwrap_or(0), Relaxed);
+    let _ = stream_budget_floor_bytes();
 }
 
 /// The pool budget to lower the title's to: the launch's own where it asked
@@ -264,6 +343,14 @@ fn lower_budget() {
     };
     if asked == 0 {
         return;
+    }
+    let (asked, raised) = apply_stream_budget_floor(asked, stream_budget_floor_bytes());
+    if raised {
+        tracing::info!(
+            "streamed memory: asked budget raised to floor {} MB ({}; XIAOHU_STREAM_BUDGET_FLOOR)",
+            asked >> 20,
+            source
+        );
     }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
@@ -1322,6 +1409,49 @@ mod tests {
         assert!(auto_stream_budget_enabled_from(Some("1")));
         assert!(auto_stream_budget_enabled_from(Some(" on ")));
         assert!(auto_stream_budget_enabled_from(Some("true")));
+    }
+
+    #[test]
+    fn stream_budget_floor_switch_defaults_off_and_clamps_low_budgets() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(parse_stream_budget_floor(None), Ok(None));
+        assert_eq!(parse_stream_budget_floor(Some("")), Ok(None));
+        assert_eq!(parse_stream_budget_floor(Some("0")), Ok(None));
+        assert_eq!(parse_stream_budget_floor(Some("off")), Ok(None));
+        assert_eq!(parse_stream_budget_floor(Some("false")), Ok(None));
+        assert_eq!(parse_stream_budget_floor(Some("no")), Ok(None));
+        assert_eq!(
+            parse_stream_budget_floor(Some("1")),
+            Ok(Some(STREAM_BUDGET_FLOOR_DEFAULT_MB * MIB))
+        );
+        assert_eq!(
+            parse_stream_budget_floor(Some(" on ")),
+            Ok(Some(STREAM_BUDGET_FLOOR_DEFAULT_MB * MIB))
+        );
+        assert_eq!(parse_stream_budget_floor(Some("2304")), Ok(Some(2304 * MIB)));
+        assert!(parse_stream_budget_floor(Some("bogus")).is_err());
+        assert!(parse_stream_budget_floor(Some("1048577")).is_err());
+
+        let floor = Some(STREAM_BUDGET_FLOOR_DEFAULT_MB * MIB);
+        assert_eq!(apply_stream_budget_floor(1500 * MIB, None), (1500 * MIB, false));
+        assert_eq!(apply_stream_budget_floor(0, floor), (0, false));
+        assert_eq!(
+            apply_stream_budget_floor(1500 * MIB, floor),
+            (2500 * MIB, true)
+        );
+        assert_eq!(
+            apply_stream_budget_floor(2500 * MIB, floor),
+            (2500 * MIB, false)
+        );
+        assert_eq!(
+            apply_stream_budget_floor(3000 * MIB, floor),
+            (3000 * MIB, false)
+        );
+        // 64 KiB alignment preserved on odd byte floors.
+        assert_eq!(
+            apply_stream_budget_floor(1500 * MIB, Some((2300 * MIB) + 123)),
+            (2300 * MIB, true)
+        );
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

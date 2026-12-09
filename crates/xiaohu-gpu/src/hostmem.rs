@@ -372,13 +372,72 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 const EVERY: Duration = Duration::from_secs(30);
 /// Minimum interval between VRAM budget breach warnings while remaining over budget.
 const WARN_EVERY: Duration = Duration::from_secs(5);
+/// Minimum interval between automatic high-memory INFO breakdown lines.
+const HIGH_INFO_EVERY: Duration = Duration::from_secs(60);
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static WARNED: AtomicU64 = AtomicU64::new(0);
+static HIGH_INFO_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
+
+/// Why the automatic high-memory INFO breakdown fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HighMemReason {
+    PassedBudget,
+    PassedReal90,
+    PassedBoth,
+}
+
+impl HighMemReason {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::PassedBudget => ", as the card's use passes its budget",
+            Self::PassedReal90 => ", as the card's use passes 90% of the card's real memory",
+            Self::PassedBoth => ", as the card's use passes its budget and 90% of the card's real memory",
+        }
+    }
+}
+
+/// Pure trigger for the rate-limited INFO memory breakdown (at most once per
+/// [`HIGH_INFO_EVERY`]): fires when `own_used` passes `own_budget` or passes
+/// 90% of the card's dedicated physical memory (`real_bytes`).
+fn high_mem_trigger(
+    own_used: u64,
+    own_budget: u64,
+    real_bytes: u64,
+    now_ms: u64,
+    last_written_ms: u64,
+) -> Option<HighMemReason> {
+    let over_budget = own_budget > 0 && own_used > own_budget;
+    let over_real90 = real_bytes > 0 && u128::from(own_used) * 10 >= u128::from(real_bytes) * 9;
+    let reason = match (over_budget, over_real90) {
+        (true, true) => HighMemReason::PassedBoth,
+        (true, false) => HighMemReason::PassedBudget,
+        (false, true) => HighMemReason::PassedReal90,
+        (false, false) => return None,
+    };
+    if last_written_ms != 0
+        && now_ms.saturating_sub(last_written_ms) < HIGH_INFO_EVERY.as_millis() as u64
+    {
+        return None;
+    }
+    Some(reason)
+}
+
+fn cached_adapter_memory(host: &crate::host::Host) -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    if let Some(&b) = BYTES.get() {
+        return b;
+    }
+    let b = host.adapter_memory();
+    if b > 0 {
+        let _ = BYTES.set(b);
+    }
+    b
+}
 
 /// Opt-in (`XIAOHU_HOSTMEM_LOG=1`): write the periodic per-pool VRAM/RAM
 /// breakdown line at `INFO` level even in release builds.
@@ -392,13 +451,16 @@ fn log_at_info() -> bool {
 }
 
 /// Once a second (the frame line's): always checks for VRAM budget overflow
-/// (logging rate-limited `WARN` lines), and writes the detailed account line
-/// every [`EVERY`] (and at once when the card's use first passes its budget)
-/// when `DEBUG` logging or `XIAOHU_HOSTMEM_LOG=1` is enabled.
+/// (logging rate-limited `WARN` lines), logs ONE rate-limited `INFO` breakdown
+/// (at most once a minute) whenever the card's own memory in use passes its
+/// budget or 90% of the card's real memory, and writes the periodic breakdown
+/// every [`EVERY`] when `DEBUG` logging or `XIAOHU_HOSTMEM_LOG=1` is enabled.
 pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
+    let host = crate::host::host_if_initialized();
+    let groups = host.and_then(|h| h.video_memory_groups());
+    let real_bytes = host.map_or(0, cached_adapter_memory);
     let over = groups.is_some_and(|[own, _]| own[0] > 0 && own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
@@ -420,6 +482,25 @@ pub(crate) fn second() {
             }
         }
     }
+    if let Some([own, _]) = groups {
+        let effective_budget = match crate::cardmem::asked_budget_mb() {
+            Some(mb) if own[0] > 0 => own[0].min(mb << 20),
+            Some(mb) => mb << 20,
+            None => own[0],
+        };
+        if let Some(reason) = high_mem_trigger(
+            own[1],
+            effective_budget,
+            real_bytes,
+            now,
+            HIGH_INFO_WRITTEN.load(Ordering::Relaxed),
+        ) {
+            HIGH_INFO_WRITTEN.store(now.max(1), Ordering::Relaxed);
+            WRITTEN.store(now, Ordering::Relaxed);
+            line(groups, passed, Some(reason), true);
+            return;
+        }
+    }
     let at_info = log_at_info();
     if !at_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
@@ -428,16 +509,23 @@ pub(crate) fn second() {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed, at_info);
+    line(groups, passed, None, at_info);
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, at_info: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, reason: Option<HighMemReason>, at_info: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
+    let (alias_pools, alias_heaps, alias_bytes) = crate::poolheap::alive();
+    let retired_slots = if alias_pools > 1 {
+        let active = crate::poolheap::active_pool_ids();
+        crate::descriptor::count_retired_pool_slots(&active)
+    } else {
+        0
+    };
     let list = |place: Place| {
         a.largest(place)
             .iter()
@@ -467,10 +555,25 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, at_info: bool) {
             )
         },
     );
+    let alias_summary = if retired_slots > 0 {
+        format!(
+            "; alias pools alive: {alias_pools} ({} MB in {alias_heaps} heap(s), {retired_slots} kept descriptor slots in retired pools)",
+            mb(alias_bytes)
+        )
+    } else {
+        format!(
+            "; alias pools alive: {alias_pools} ({} MB in {alias_heaps} heap(s))",
+            mb(alias_bytes)
+        )
+    };
+    let why = match reason {
+        Some(r) => r.tag(),
+        None if passed => ", as the card's use passes its budget",
+        None => "",
+    };
     let msg = format!(
-        "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
-        if passed { ", as the card's use passes its budget" } else { "" },
+        "the layer's memory on the host device, MB{why}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {system}{alias_summary}{}{}{}",
         mb(card),
         list(Place::Card),
         mb(a.free[0]),
@@ -478,7 +581,6 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, at_info: bool) {
         mb(a.total(Place::Pc)),
         list(Place::Pc),
         mb(a.free[1]),
-        system,
         match title_wc_heap_use() {
             Some([used, size, largest]) if size > 0 => format!(
                 "; the title's write-combined heap: {} of {} handed out, its largest allocation {}{}",
@@ -508,5 +610,51 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, at_info: bool) {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn high_mem_trigger_fires_on_budget_or_90pct_real_and_rate_limits_to_one_minute() {
+        let budget = 11_242 * MIB;
+        let real = 12_010 * MIB;
+
+        // Well below both thresholds -> does not fire.
+        assert_eq!(high_mem_trigger(7_000 * MIB, budget, real, 10_000, 0), None);
+        // Just below 90% of real (10,809 MB) and below budget -> does not fire.
+        assert_eq!(high_mem_trigger(10_808 * MIB, budget, real, 10_000, 0), None);
+
+        // At/above 90% of real memory (10,809 MB) while still under budget -> fires PassedReal90.
+        assert_eq!(
+            high_mem_trigger(10_809 * MIB, budget, real, 10_000, 0),
+            Some(HighMemReason::PassedReal90)
+        );
+        // Rate-limited within 60 seconds.
+        assert_eq!(high_mem_trigger(10_900 * MIB, budget, real, 69_999, 10_000), None);
+        // Fires again after 60 seconds.
+        assert_eq!(
+            high_mem_trigger(10_900 * MIB, budget, real, 70_000, 10_000),
+            Some(HighMemReason::PassedReal90)
+        );
+
+        // Over budget (e.g. capped budget 8,000 MB) while under 90% real -> fires PassedBudget.
+        assert_eq!(
+            high_mem_trigger(8_001 * MIB, 8_000 * MIB, real, 10_000, 0),
+            Some(HighMemReason::PassedBudget)
+        );
+
+        // Over both budget and 90% real -> fires PassedBoth.
+        assert_eq!(
+            high_mem_trigger(11_500 * MIB, budget, real, 10_000, 0),
+            Some(HighMemReason::PassedBoth)
+        );
+
+        // Zero budget / zero real -> never fires spuriously.
+        assert_eq!(high_mem_trigger(10_000 * MIB, 0, 0, 10_000, 0), None);
     }
 }

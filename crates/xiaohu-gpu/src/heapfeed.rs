@@ -502,6 +502,22 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// Single-load check equivalent to `copy_holding(base, width).is_some() && holds(read, bytes)`.
+/// Lock-free: `fill` publishes `FED` and `RANGE[0]` before releasing `RANGE[1]`.
+#[inline]
+pub(crate) fn holds_pair(base: u64, width: u64, read: u64, bytes: u64) -> bool {
+    let end = RANGE[1].load(Ordering::Acquire);
+    if end == 0 {
+        return false;
+    }
+    let start = RANGE[0].load(Ordering::Acquire);
+    base >= start
+        && base.saturating_add(width) <= end
+        && read >= start
+        && read.saturating_add(bytes) <= end
+        && FED.get().is_some()
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made. Lock-free: `fill` initializes [`FED`] and `RANGE[0]` before
 /// releasing `RANGE[1]`.

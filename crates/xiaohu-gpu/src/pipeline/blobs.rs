@@ -550,6 +550,7 @@ fn warm_map_fingerprint() -> [u8; 32] {
             .is_some_and(|id| id.pix);
     h.update(&[
         u8::from(xiaohu_shader::emit::host_uses_wave32()),
+        u8::from(xiaohu_shader::emit::nvidia_user_zero()),
         u8::from(pix),
     ]);
     if let Some(vkd3d) = vkd3d_host() {

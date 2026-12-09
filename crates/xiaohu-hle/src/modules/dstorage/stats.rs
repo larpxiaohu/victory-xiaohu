@@ -299,13 +299,20 @@ mod on {
             served.join("; ")
         );
         let (waiting, running) = super::super::depth_now();
+        let handles = super::super::handle_stats();
         tracing::debug!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
-             running, most waiting after a Submit {}; staging refusals {}",
+             running, most waiting after a Submit {}; staging refusals {}; extra handles live {} (peak {}, reopened {}, \
+             failed {}, files open {})",
             spread(&QUEUE_US),
             spread(&STATUS_US),
             take(&DEPTH),
-            take(&REFUSED)
+            take(&REFUSED),
+            handles.live,
+            handles.peak,
+            handles.opened,
+            handles.failed,
+            handles.files_open,
         );
         store::report();
     }

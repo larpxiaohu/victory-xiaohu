@@ -132,6 +132,8 @@ pub struct MenuView {
     pub footer_change: (String, String),
     /// Optional page-switch hint in the footer (`(keys, label)` e.g. `("LB / RB", "PAGE")`).
     pub footer_page: Option<(String, String)>,
+    /// Optional jump-to-Save-&-Restart shortcut hint in the footer: `(keycap, label, highlight_amber)`.
+    pub footer_restart: Option<(String, String, bool)>,
     pub footer_apply: (String, String, String),
     pub footer_close: (String, String),
     /// Optional one-line legend at the page foot (e.g. `"* takes effect after a restart"`).
@@ -2098,24 +2100,19 @@ fn draw_top_tab_bar(
     }
 }
 
-/// Centered bottom keybind footer bar (`MOVE`, `CHANGE`, optional `PAGE`, `APPLY`, `CLOSE`).
+/// Measures the rendered pixel width of the bottom keybind footer bar at `(f_key, f_cap, gap_item)`.
 #[allow(clippy::too_many_arguments)]
-fn draw_footer_bar(
-    c: &mut Canvas<'_>,
+fn measure_footer_width(
     view: &MenuView,
-    panel_x0: f32,
-    cy: f32,
-    panel_w: f32,
+    f_key: u32,
+    f_cap: u32,
+    gap_sm: f32,
+    gap_item: f32,
+    icon_w: f32,
+    cap_pad: f32,
     s: f32,
     traditional_cjk: bool,
-) {
-    let f_key = (12.0 * s).round().max(8.0) as u32;
-    let f_cap = (11.5 * s).round().max(8.0) as u32;
-    let gap_sm = 6.0 * s;
-    let gap_item = if view.footer_page.is_some() { 22.0 * s } else { 30.0 * s };
-    let icon_w = 13.0 * s;
-    let cap_pad = 7.5 * s;
-
+) -> f32 {
     let (m_k_w, _) = font::measure_proportional(&view.footer_move.0, f_key, Weight::SemiBold, 0, traditional_cjk);
     let (m_l_w, _) = font::measure_proportional(&view.footer_move.1, f_key, Weight::Regular, 0, traditional_cjk);
     let w1 = icon_w + gap_sm + m_k_w as f32 + gap_sm + m_l_w as f32;
@@ -2124,12 +2121,34 @@ fn draw_footer_bar(
     let (c_l_w, _) = font::measure_proportional(&view.footer_change.1, f_key, Weight::Regular, 0, traditional_cjk);
     let w2 = icon_w + gap_sm + c_k_w as f32 + gap_sm + c_l_w as f32;
 
-    let page_dims = view.footer_page.as_ref().map(|(k, l)| {
+    let mut extra_w = 0.0f32;
+    let mut extra_count = 0usize;
+    if let Some((k, l)) = &view.footer_page {
         let (pk_w, _) = font::measure_proportional(k, f_cap, Weight::SemiBold, 0, traditional_cjk);
         let (pl_w, _) = font::measure_proportional(l, f_key, Weight::Regular, 0, traditional_cjk);
         let cap_w = (pk_w as f32 + cap_pad * 2.0).max(28.0 * s);
-        (pk_w, pl_w, cap_w, cap_w + gap_sm + pl_w as f32)
-    });
+        extra_w += cap_w + gap_sm + pl_w as f32;
+        extra_count += 1;
+    }
+    if let Some((k, l, amber)) = &view.footer_restart {
+        let (rk_w, _) = font::measure_proportional(
+            k,
+            f_cap,
+            if *amber { Weight::SemiBold } else { Weight::Regular },
+            0,
+            traditional_cjk,
+        );
+        let (rl_w, _) = font::measure_proportional(
+            l,
+            f_key,
+            if *amber { Weight::SemiBold } else { Weight::Regular },
+            0,
+            traditional_cjk,
+        );
+        let cap_w = (rk_w as f32 + cap_pad * 2.0).max(24.0 * s);
+        extra_w += cap_w + gap_sm + rl_w as f32;
+        extra_count += 1;
+    }
 
     let (a_cap_w, _) = font::measure_proportional(&view.footer_apply.0, f_cap, Weight::Regular, 0, traditional_cjk);
     let (a_k_w, _) = font::measure_proportional(&view.footer_apply.1, f_key, Weight::SemiBold, 0, traditional_cjk);
@@ -2146,12 +2165,91 @@ fn draw_footer_bar(
     let cap2_w = (f_cap_w as f32 + cap_pad * 2.0).max(24.0 * s);
     let w4 = cap2_w + gap_sm + f_l_w as f32;
 
-    let total_w = if let Some((_, _, _, wp)) = page_dims {
-        w1 + w2 + wp + w3 + w4 + gap_item * 4.0
-    } else {
-        w1 + w2 + w3 + w4 + gap_item * 3.0
+    w1 + w2 + extra_w + w3 + w4 + gap_item * (3 + extra_count) as f32
+}
+
+/// Chooses `(f_key, f_cap, gap_sm, gap_item, cap_pad, total_w)` so the footer stays inside `max_w`.
+fn layout_footer_bar(view: &MenuView, max_w: f32, s: f32, traditional_cjk: bool) -> (u32, u32, f32, f32, f32, f32) {
+    let icon_w = 13.0 * s;
+    let base_gap = match (view.footer_page.is_some(), view.footer_restart.is_some()) {
+        (true, true) => 18.0 * s,
+        (true, false) | (false, true) => 22.0 * s,
+        (false, false) => 30.0 * s,
     };
-    let mut x = panel_x0 + (panel_w - total_w) * 0.5;
+    let candidates = [
+        ((12.0 * s).round().max(8.0) as u32, (11.5 * s).round().max(8.0) as u32, 6.0 * s, base_gap, 7.5 * s),
+        ((12.0 * s).round().max(8.0) as u32, (11.5 * s).round().max(8.0) as u32, 5.0 * s, 11.0 * s, 6.0 * s),
+        ((10.5 * s).round().max(8.0) as u32, (10.0 * s).round().max(8.0) as u32, 4.5 * s, 9.0 * s, 5.5 * s),
+        ((9.5 * s).round().max(8.0) as u32, (9.0 * s).round().max(8.0) as u32, 4.0 * s, 7.0 * s, 4.5 * s),
+    ];
+    let mut best = (candidates[0].0, candidates[0].1, candidates[0].2, candidates[0].3, candidates[0].4, 0.0);
+    for (fk, fc, gs, gi, cp) in candidates {
+        let tw = measure_footer_width(view, fk, fc, gs, gi, icon_w, cp, s, traditional_cjk);
+        best = (fk, fc, gs, gi, cp, tw);
+        if tw <= max_w {
+            return best;
+        }
+    }
+    best
+}
+
+/// Centered bottom keybind footer bar (`MOVE`, `CHANGE`, optional `PAGE`, optional `RESTART`, `APPLY`, `CLOSE`).
+#[allow(clippy::too_many_arguments)]
+fn draw_footer_bar(
+    c: &mut Canvas<'_>,
+    view: &MenuView,
+    panel_x0: f32,
+    cy: f32,
+    panel_w: f32,
+    s: f32,
+    traditional_cjk: bool,
+) {
+    let icon_w = 13.0 * s;
+    let max_w = (panel_w - 24.0 * s).max(120.0);
+    let (f_key, f_cap, gap_sm, gap_item, cap_pad, total_w) =
+        layout_footer_bar(view, max_w, s, traditional_cjk);
+
+    let (m_k_w, _) = font::measure_proportional(&view.footer_move.0, f_key, Weight::SemiBold, 0, traditional_cjk);
+    let (m_l_w, _) = font::measure_proportional(&view.footer_move.1, f_key, Weight::Regular, 0, traditional_cjk);
+
+    let (c_k_w, _) = font::measure_proportional(&view.footer_change.0, f_key, Weight::SemiBold, 0, traditional_cjk);
+    let (c_l_w, _) = font::measure_proportional(&view.footer_change.1, f_key, Weight::Regular, 0, traditional_cjk);
+
+    let page_dims = view.footer_page.as_ref().map(|(k, l)| {
+        let (pk_w, _) = font::measure_proportional(k, f_cap, Weight::SemiBold, 0, traditional_cjk);
+        let (pl_w, _) = font::measure_proportional(l, f_key, Weight::Regular, 0, traditional_cjk);
+        let cap_w = (pk_w as f32 + cap_pad * 2.0).max(28.0 * s);
+        (pk_w, pl_w, cap_w)
+    });
+
+    let restart_dims = view.footer_restart.as_ref().map(|(k, l, amber)| {
+        let (rk_w, _) = font::measure_proportional(
+            k,
+            f_cap,
+            if *amber { Weight::SemiBold } else { Weight::Regular },
+            0,
+            traditional_cjk,
+        );
+        let (rl_w, _) = font::measure_proportional(
+            l,
+            f_key,
+            if *amber { Weight::SemiBold } else { Weight::Regular },
+            0,
+            traditional_cjk,
+        );
+        let cap_w = (rk_w as f32 + cap_pad * 2.0).max(24.0 * s);
+        (rk_w, rl_w, cap_w)
+    });
+
+    let (a_cap_w, _) = font::measure_proportional(&view.footer_apply.0, f_cap, Weight::Regular, 0, traditional_cjk);
+    let (a_k_w, _) = font::measure_proportional(&view.footer_apply.1, f_key, Weight::SemiBold, 0, traditional_cjk);
+    let (a_l_w, _) = font::measure_proportional(&view.footer_apply.2, f_key, Weight::Regular, 0, traditional_cjk);
+    let cap1_w = (a_cap_w as f32 + cap_pad * 2.0).max(24.0 * s);
+
+    let (f_cap_w, _) = font::measure_proportional(&view.footer_close.0, f_cap, Weight::Regular, 0, traditional_cjk);
+    let cap2_w = (f_cap_w as f32 + cap_pad * 2.0).max(24.0 * s);
+
+    let mut x = panel_x0 + ((panel_w - total_w) * 0.5).max(12.0 * s);
 
     // 1. ↕ MOVE
     draw_double_arrow_v(c, x + icon_w * 0.5, cy, 5.5 * s, s, [218, 226, 240, 240]);
@@ -2170,7 +2268,7 @@ fn draw_footer_bar(
     x += c_l_w as f32 + gap_item;
 
     // 3. Optional [LB / RB] PAGE
-    if let (Some((pk, pl)), Some((pk_w, pl_w, cap_w, _))) = (&view.footer_page, page_dims) {
+    if let (Some((pk, pl)), Some((pk_w, pl_w, cap_w))) = (&view.footer_page, page_dims) {
         c.round_rect(
             x,
             cy - 10.0 * s,
@@ -2198,7 +2296,55 @@ fn draw_footer_bar(
         x += pl_w as f32 + gap_item;
     }
 
-    // 4. [Enter / A] APPLY
+    // 4. Optional [R / Y / Triangle] SAVE & RESTART (jumps selection only)
+    if let (Some((rk, rl, amber)), Some((rk_w, rl_w, cap_w))) = (&view.footer_restart, restart_dims) {
+        let (fill, border, key_col, key_w, lbl_col, lbl_w) = if *amber {
+            (
+                [62, 42, 14, 236],
+                [236, 178, 58, 245],
+                [255, 222, 118],
+                Weight::SemiBold,
+                [246, 202, 92],
+                Weight::SemiBold,
+            )
+        } else {
+            (
+                [26, 32, 48, 232],
+                [62, 72, 96, 225],
+                [218, 226, 240],
+                Weight::Regular,
+                [144, 156, 178],
+                Weight::Regular,
+            )
+        };
+        c.round_rect(
+            x,
+            cy - 10.0 * s,
+            x + cap_w,
+            cy + 10.0 * s,
+            4.0 * s,
+            fill,
+            (1.0 * s).max(1.0),
+            border,
+        );
+        draw_text_centered_y(
+            c,
+            (x + (cap_w - rk_w as f32) * 0.5).round() as i32,
+            cy,
+            rk,
+            f_cap,
+            key_w,
+            0,
+            traditional_cjk,
+            key_col,
+            None,
+        );
+        x += cap_w + gap_sm;
+        draw_text_centered_y(c, x.round() as i32, cy, rl, f_key, lbl_w, 0, traditional_cjk, lbl_col, None);
+        x += rl_w as f32 + gap_item;
+    }
+
+    // 5. [Enter / A] APPLY
     c.round_rect(
         x,
         cy - 10.0 * s,
@@ -2229,7 +2375,7 @@ fn draw_footer_bar(
     draw_text_centered_y(c, x.round() as i32, cy, &view.footer_apply.2, f_key, Weight::Regular, 0, traditional_cjk, [144, 156, 178], None);
     x += a_l_w as f32 + gap_item;
 
-    // 5. [F1 / B] CLOSE
+    // 6. [F1 / B] CLOSE
     c.round_rect(
         x,
         cy - 10.0 * s,
@@ -2886,6 +3032,7 @@ mod tests {
             footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
             footer_change: ("L/R".to_owned(), "CHANGE".to_owned()),
             footer_page: Some(("LB / RB".to_owned(), "PAGE".to_owned())),
+            footer_restart: Some(("Y".to_owned(), "SAVE & RESTART".to_owned(), true)),
             footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "APPLY".to_owned()),
             footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
             restart_legend: Some("* takes effect after a restart".to_owned()),
@@ -3058,6 +3205,81 @@ mod tests {
                     );
                     assert!(layout.items.first().unwrap().x0 >= -0.5);
                     assert!(layout.items.last().unwrap().x1 <= available_w + 0.5);
+                }
+            }
+        }
+        xiaohu_core::i18n::set_language(Some(prev_lang));
+    }
+
+    #[test]
+    fn footer_with_restart_shortcut_and_top_row_label_fit_all_locales_at_720p_to_4k() {
+        let prev_lang = xiaohu_core::i18n::language();
+        let langs: Vec<&'static str> = xiaohu_core::i18n::languages().map(|(tag, _)| tag).collect();
+        assert_eq!(langs.len(), 11);
+
+        for (back_w, back_h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let s = menu_scale(back_w, back_h);
+            let max_footer_w = PANEL_W * s - 24.0 * s;
+            let label_font = (14.2 * s).round().max(8.0) as u32;
+            let max_label_w = (CTRL_X0_SIDEBAR - 14.0 - ROW_LABEL_X_SIDEBAR) * s;
+
+            for &tag in &langs {
+                xiaohu_core::i18n::set_language(Some(tag));
+                let trad = tag == "zh-TW";
+                let shortcut_lbl = xiaohu_core::i18n::lookup("menu.restart.shortcut")
+                    .unwrap_or("SAVE & RESTART")
+                    .to_owned();
+
+                for (page_k, restart_k, apply_k, close_k) in [
+                    ("PgUp/PgDn/Tab", "R", "Enter", "F1 / Esc"),
+                    ("L1 / R1", "Triangle", "Cross", "Circle"),
+                ] {
+                    let view = MenuView {
+                        brand: "XIAOHU".to_owned(),
+                        title: "SETTINGS".to_owned(),
+                        close_keys: "F1 / ESC".to_owned(),
+                        close_label: "CLOSE".to_owned(),
+                        page_badge: None,
+                        page_tabs: Vec::new(),
+                        prev_page_hint: None,
+                        next_page_hint: None,
+                        next_page_alt_hint: None,
+                        current_index: 1,
+                        total_items: 1,
+                        tabs: Vec::new(),
+                        rows: Vec::new(),
+                        scroll_top: 0,
+                        visible_rows: 19,
+                        total_rows: 1,
+                        info_text: String::new(),
+                        info_amber: false,
+                        footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
+                        footer_change: ("L/R".to_owned(), "CHANGE".to_owned()),
+                        footer_page: Some((page_k.to_owned(), "PAGE".to_owned())),
+                        footer_restart: Some((restart_k.to_owned(), shortcut_lbl.clone(), true)),
+                        footer_apply: (apply_k.to_owned(), String::new(), "APPLY".to_owned()),
+                        footer_close: (close_k.to_owned(), "CLOSE".to_owned()),
+                        restart_legend: Some("* takes effect after a restart".to_owned()),
+                    };
+                    let (_, _, _, _, _, total_w) = layout_footer_bar(&view, max_footer_w, s, trad);
+                    assert!(
+                        total_w <= max_footer_w + 0.5,
+                        "locale {tag} ({restart_k}) at {back_w}x{back_h}: footer width {total_w:.1} > {max_footer_w:.1}"
+                    );
+                }
+
+                // Check top pending Save & Restart row label fits inside the Page 0 label column.
+                for top_lbl in [
+                    xiaohu_core::i18n::lookup("menu.restart.top_one")
+                        .unwrap_or("Save & Restart now (1 change)")
+                        .to_owned(),
+                    xiaohu_core::i18n::format("menu.restart.top_many", &[&8usize]),
+                ] {
+                    let (lw, _) = font::measure_proportional(&top_lbl, label_font, Weight::SemiBold, 0, trad);
+                    assert!(
+                        (lw as f32) <= max_label_w + 0.5,
+                        "locale {tag} at {back_w}x{back_h}: top row label {top_lbl:?} ({lw}px) > {max_label_w:.1}px"
+                    );
                 }
             }
         }

@@ -1369,10 +1369,11 @@ function ConvertFrom-PreloadProgressLine([string]$Line) {
             Cached = [int]$Matches[3]; Compiled = [int]$Matches[4]; Failed = [int]$Matches[5]
         }
     }
-    if ($t -match '^\[preload\]\s+cancelled after\s+([\d.]+)s:\s+kept\s+(\d+)\s+cached\s+\+\s+(\d+)\s+newly compiled') {
+    if ($t -match '^\[preload\]\s+cancelled after\s+([\d.]+)s:\s+kept\s+(\d+)\s+cached\s+\+\s+(\d+)\s+newly compiled(?:\s+pipelines on disk\s+\(of\s+(\d+)\s+total)?') {
         return @{
             Kind = 'cancelled'; ElapsedSec = [double]$Matches[1]
             Cached = [int]$Matches[2]; Compiled = [int]$Matches[3]
+            Total = if ($Matches[4]) { [int]$Matches[4] } else { 0 }
         }
     }
     return $null
@@ -1457,4 +1458,414 @@ function Get-PrebuildOptionTexts($AllEst, $CommonEst) {
         NowTitle    = 'Play now'
         NowDesc     = 'Shortest wait; some things appear late the first time.'
     }
+}
+
+# ---- Logs folder and shader-build log writer (shared by launcher, console preload, and report) -----------------
+
+# Primary folder for game and shader-build logs. Honors VICTORY_HOME / XIAOHU_HOME when set (e.g. tests or
+# portable setups), otherwise %LOCALAPPDATA%\victory\logs, falling back to %TEMP%\victory-logs.
+function Get-XiaohuLogsDir([string]$LocalAppData = '') {
+    try {
+        if ($env:VICTORY_HOME -and "$($env:VICTORY_HOME)".Trim()) {
+            return (Join-Path "$($env:VICTORY_HOME)".Trim() 'logs')
+        }
+        if ($env:XIAOHU_HOME -and "$($env:XIAOHU_HOME)".Trim()) {
+            return (Join-Path "$($env:XIAOHU_HOME)".Trim() 'logs')
+        }
+        $lad = if ("$LocalAppData".Trim()) { "$LocalAppData".Trim() }
+            elseif ($env:LOCALAPPDATA -and "$($env:LOCALAPPDATA)".Trim()) { "$($env:LOCALAPPDATA)".Trim() }
+            else { [Environment]::GetFolderPath('LocalApplicationData') }
+        if ($lad) { return (Join-Path $lad 'victory\logs') }
+        if ($env:TEMP -and "$($env:TEMP)".Trim()) { return (Join-Path "$($env:TEMP)".Trim() 'victory-logs') }
+    } catch { }
+    return ''
+}
+
+# Ordered list of log folders searched by report.ps1 and launcher-gui.ps1.
+function Get-XiaohuLogSearchDirs([string]$LocalAppData = '', [bool]$IncludeHomeEnv = $true) {
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $add = {
+        param([string]$p)
+        $t = "$p".Trim()
+        if ($t -and $seen.Add($t)) { $dirs.Add($t) }
+    }
+    $lad = if ("$LocalAppData".Trim()) { "$LocalAppData".Trim() } else { '' }
+    if ($lad) { & $add (Join-Path $lad 'victory\logs') }
+    if ($IncludeHomeEnv -and $env:VICTORY_HOME -and "$($env:VICTORY_HOME)".Trim()) {
+        & $add (Join-Path "$($env:VICTORY_HOME)".Trim() 'logs')
+    }
+    if ($lad) { & $add (Join-Path $lad 'xiaohu\logs') }
+    if ($IncludeHomeEnv -and $env:XIAOHU_HOME -and "$($env:XIAOHU_HOME)".Trim()) {
+        & $add (Join-Path "$($env:XIAOHU_HOME)".Trim() 'logs')
+    }
+    return @($dirs)
+}
+
+# Lightweight privacy scrubber for shader-build log lines: removes paths, user names, computer names, and
+# e-mail addresses without WMI calls so it is safe to run on the UI dispatcher timer. Never throws.
+function Format-SafeLogText([string]$Text, [string[]]$ExtraNames = @()) {
+    try {
+        if ($null -eq $Text) { return '' }
+        $t = ("$Text" -replace '[\x00-\x1f\x7f-\x9f\u2028\u2029]+', ' ').Trim()
+        if (-not $t) { return '' }
+
+        $folders = New-Object System.Collections.Generic.List[object]
+        $addDir = {
+            param($p, $as)
+            $s = "$p".Trim().Trim('"').TrimEnd('\')
+            if ($s.Length -ge 3) { $folders.Add([pscustomobject]@{ Path = $s; As = $as }) }
+        }
+        & $addDir $env:LOCALAPPDATA '%LOCALAPPDATA%'
+        & $addDir $env:APPDATA '%APPDATA%'
+        & $addDir $env:TEMP '%TEMP%'
+        & $addDir $env:USERPROFILE '%USERPROFILE%'
+        foreach ($f in ($folders | Sort-Object { $_.Path.Length } -Descending)) {
+            $pat = [regex]::Escape($f.Path) -replace '\\\\', '(?:\\{1,2}|/)'
+            $t = [regex]::Replace($t, $pat + '(?=$|[\\/''"),;:\s])', $f.As.Replace('$', '$$'), 'IgnoreCase')
+        }
+
+        $t = [regex]::Replace($t, "(['""])((?:[A-Za-z]:|%[A-Za-z_]+%)[\\/]|\\\\|//)(?!<)[^'""]+\1(?![\w'""])", '$1$2<path>$1')
+        $t = [regex]::Replace($t, "(?<![A-Za-z])([A-Za-z]:|%[A-Za-z_]+%)[\\/](?!<)(?:(?!: ).)*", '$1\<path>')
+        $t = [regex]::Replace($t, "(?<![\w:\\/])(?:\\\\|//)(?!<)(?:(?!: ).)*", '\\<path>')
+        $t = [regex]::Replace($t, "(?<![\w<>%:\\/.])(?:\.{1,2}\\|\\(?=[^\s\\'""<>|:]+\\))(?![<\\])(?:(?!: ).)*", '\<path>')
+        $t = [regex]::Replace($t, '(?i)/(?:Users|home)/[^/\s]+', '/<user>')
+        $t = [regex]::Replace($t, '[\w.+-]+@[\w-]+(?:\.[\w-]+)+', '<e-mail>')
+
+        $names = New-Object System.Collections.Generic.List[string]
+        $addName = {
+            param($n)
+            $s = "$n".Trim()
+            if ($s.Length -ge 2 -and -not $names.Contains($s)) { $names.Add($s) }
+        }
+        foreach ($n in @($env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN, ($env:LOGONSERVER -replace '^\\+', ''))) { & $addName $n }
+        try { & $addName ([Environment]::UserName); & $addName ([Environment]::MachineName) } catch { }
+        try { if ($env:USERPROFILE) { & $addName (Split-Path $env:USERPROFILE -Leaf) } } catch { }
+        foreach ($n in @($ExtraNames)) { & $addName $n }
+        foreach ($n in ($names | Sort-Object Length -Descending)) {
+            $as = if ($n -eq $env:COMPUTERNAME -or $n -eq [Environment]::MachineName) { '<computer>' } else { '<user>' }
+            $t = [regex]::Replace($t, '(?<![A-Za-z0-9])' + [regex]::Escape($n) + '(?![A-Za-z0-9])', $as, 'IgnoreCase')
+        }
+        return $t
+    } catch {
+        return ''
+    }
+}
+
+function Format-ShaderBuildStartLine {
+    param(
+        [datetime]$At,
+        [string]$Scope,
+        [int]$Threads,
+        [string]$Version = '',
+        [bool]$Resumed = $false,
+        [int]$ResumedFrom = 0,
+        [int]$ResumedTotal = 0
+    )
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $ts = $At.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+    $sc = if ("$Scope".Trim().ToLowerInvariant() -eq 'all') { 'all' } else { 'common' }
+    $th = if ($Threads -gt 0) { $Threads } else { [Environment]::ProcessorCount }
+    $verClean = Format-SafeLogText $Version
+    if (-not $verClean) { $verClean = 'unknown' }
+    $resStr = if ($Resumed -and $ResumedFrom -gt 0) {
+        if ($ResumedTotal -gt 0) { "yes (from $ResumedFrom of $ResumedTotal)" } else { "yes (from $ResumedFrom)" }
+    } elseif ($Resumed) {
+        'yes'
+    } else {
+        'no'
+    }
+    return "$ts start: scope=$sc; threads=$th; resumed=$resStr; version=$verClean"
+}
+
+function Format-ShaderBuildProgressLine {
+    param(
+        [datetime]$At,
+        [int]$Step,
+        [int]$Done,
+        [int]$Total,
+        [double]$Rate,
+        [int]$ElapsedSec,
+        [int]$EtaSec = -1
+    )
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $ts = $At.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+    $st = if ($Step -eq 1) { 1 } else { 2 }
+    $rateTxt = ([Math]::Max(0.0, $Rate)).ToString('0.0', $inv)
+    $el = [Math]::Max(0, $ElapsedSec)
+    $etaPart = if ($EtaSec -ge 0) { "; eta=${EtaSec}s" } else { '' }
+    return "$ts progress: step=$st; done=$Done/$Total; rate=$rateTxt/s; elapsed=${el}s$etaPart"
+}
+
+function Format-ShaderBuildAlertLine {
+    param(
+        [datetime]$At,
+        [string]$Level,
+        [string]$Message,
+        [string[]]$ExtraNames = @()
+    )
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $ts = $At.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+    $lvl = if ("$Level".Trim().ToUpperInvariant() -eq 'ERROR') { 'ERROR' } else { 'WARNING' }
+    $msg = Format-SafeLogText $Message $ExtraNames
+    if (-not $msg) { $msg = '(empty)' }
+    return "$ts ${lvl}: $msg"
+}
+
+function Format-ShaderBuildEndLine {
+    param(
+        [datetime]$At,
+        [string]$Outcome,
+        [int]$ExitCode,
+        [int]$Cached,
+        [int]$Built,
+        [int]$Failed,
+        [int]$Total,
+        [double]$ElapsedSec,
+        [double]$AvgRate
+    )
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $ts = $At.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+    $oc = "$Outcome".Trim().ToLowerInvariant()
+    if ($oc -notin @('finished', 'cancelled', 'failed')) { $oc = 'failed' }
+    $elTxt = ([Math]::Max(0.0, $ElapsedSec)).ToString('0.0', $inv)
+    $rateTxt = ([Math]::Max(0.0, $AvgRate)).ToString('0.0', $inv)
+    $totPart = if ($Total -gt 0) { "; total=$Total" } else { '' }
+    return "$ts end: outcome=$oc; exit_code=$ExitCode; cached=$Cached; built=$Built; failed=$Failed$totPart; elapsed=${elTxt}s; avg_rate=$rateTxt/s"
+}
+
+# Returns $true when a progress line may be written: first line always, then at most once every $MinSeconds.
+function Test-ShaderBuildProgressThrottle([object]$LastLoggedAt, [datetime]$Now, [double]$MinSeconds = 30.0) {
+    if ($null -eq $LastLoggedAt) { return $true }
+    try {
+        $prev = [datetime]$LastLoggedAt
+        return (($Now - $prev).TotalSeconds -ge $MinSeconds)
+    } catch {
+        return $true
+    }
+}
+
+# Keeps at most the $Keep newest shader-build-*.log files in $LogsDir; swallows all I/O errors.
+function Remove-OldShaderBuildLogs([string]$LogsDir, [int]$Keep = 10) {
+    try {
+        if (-not $LogsDir -or $Keep -lt 1 -or -not (Test-Path -LiteralPath $LogsDir -PathType Container)) { return 0 }
+        $files = @(Get-ChildItem -LiteralPath $LogsDir -Filter 'shader-build-*.log' -File -ErrorAction SilentlyContinue |
+            Sort-Object @{ Expression = { $_.LastWriteTimeUtc }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $true })
+        if ($files.Count -le $Keep) { return 0 }
+        $removed = 0
+        for ($i = $Keep; $i -lt $files.Count; $i++) {
+            try {
+                Remove-Item -LiteralPath $files[$i].FullName -Force -ErrorAction Stop
+                $removed++
+            } catch { }
+        }
+        return $removed
+    } catch {
+        return 0
+    }
+}
+
+# Appends one line to a shader-build log file, swallowing every error so logging can never break the UI or build.
+function Write-ShaderBuildLogRaw([hashtable]$Logger, [string]$Line) {
+    if (-not $Logger -or -not $Logger.Path -or -not $Line) { return }
+    try {
+        [IO.File]::AppendAllText([string]$Logger.Path, "$Line`r`n", (New-Object Text.UTF8Encoding($false)))
+    } catch { }
+}
+
+# Creates a shader-build logger state object and writes the start line. Safe to call on the UI thread; never throws.
+function New-ShaderBuildLogger {
+    param(
+        [string]$LogsDir,
+        [string]$Scope,
+        [int]$Threads = 0,
+        [string]$Version = '',
+        [bool]$Resumed = $false,
+        [int]$ResumedFrom = 0,
+        [int]$ResumedTotal = 0,
+        [int]$Keep = 10,
+        [double]$ThrottleSec = 30.0,
+        [object]$StartedAt = $null
+    )
+    $now = if ($null -ne $StartedAt) { [datetime]$StartedAt } else { Get-Date }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $sc = if ("$Scope".Trim().ToLowerInvariant() -eq 'all') { 'all' } else { 'common' }
+    $th = if ($Threads -gt 0) { $Threads } else { [Environment]::ProcessorCount }
+    $logPath = ''
+    try {
+        if ($LogsDir) {
+            if (-not (Test-Path -LiteralPath $LogsDir -PathType Container)) {
+                New-Item -ItemType Directory -Force -Path $LogsDir -ErrorAction Stop | Out-Null
+            }
+            $logPath = Join-Path $LogsDir ("shader-build-{0}.log" -f $now.ToString('yyyyMMdd-HHmmss', $inv))
+        }
+    } catch { $logPath = '' }
+
+    $logger = @{
+        LogsDir            = $LogsDir
+        Path               = $logPath
+        Scope              = $sc
+        Threads            = $th
+        Version            = $Version
+        Resumed            = $Resumed
+        ResumedFrom        = $ResumedFrom
+        ResumedTotal       = $ResumedTotal
+        Keep               = $Keep
+        ThrottleSec        = $ThrottleSec
+        StartedAt          = $now
+        LastProgressAt     = $null
+        LastAlertSig       = ''
+        Total              = $ResumedTotal
+        Cached             = $ResumedFrom
+        Compiled           = 0
+        Failed             = 0
+        LastStep           = 0
+        LastDone           = 0
+        LastRate           = 0.0
+        LastEtaSec         = -1
+        SeenComplete       = $false
+        SeenCancelled      = $false
+        CompleteElapsedSec = 0.0
+        Closed             = $false
+    }
+    try {
+        if ($logger.Path) {
+            $startLine = Format-ShaderBuildStartLine -At $now -Scope $sc -Threads $th -Version $Version -Resumed $Resumed -ResumedFrom $ResumedFrom -ResumedTotal $ResumedTotal
+            [IO.File]::WriteAllText($logger.Path, "$startLine`r`n", (New-Object Text.UTF8Encoding($false)))
+            [void](Remove-OldShaderBuildLogs $LogsDir $Keep)
+        }
+    } catch { }
+    return $logger
+}
+
+# Feeds one output line from `victory.exe preload` into the logger. Call only on the UI timer tick or main thread.
+function Write-ShaderBuildLogLine {
+    param(
+        [hashtable]$Logger,
+        [string]$RawLine,
+        [hashtable]$Parsed = $null,
+        [object]$Now = $null
+    )
+    if (-not $Logger -or $Logger.Closed) { return }
+    try {
+        $at = if ($null -ne $Now) { [datetime]$Now } else { Get-Date }
+        $p = if ($null -ne $Parsed) { $Parsed } else { ConvertFrom-PreloadProgressLine $RawLine }
+        if (-not $p) {
+            $t = if ($null -ne $RawLine) { "$RawLine".Trim() } else { '' }
+            if ($t -match '^Preloading\s+(\d+)\s+') {
+                $Logger.Total = [int]$Matches[1]
+            } elseif ($t -match '^(?:\S+Z\s+)?(WARNING|WARN|ERROR):\s*(.+)$') {
+                $lvl = if ($Matches[1].ToUpperInvariant() -eq 'ERROR') { 'ERROR' } else { 'WARNING' }
+                $msg = $Matches[2].Trim()
+                $sig = "$lvl|$msg"
+                if ($msg -and $sig -ne $Logger.LastAlertSig) {
+                    $Logger.LastAlertSig = $sig
+                    Write-ShaderBuildLogRaw $Logger (Format-ShaderBuildAlertLine -At $at -Level $lvl -Message $msg)
+                }
+            }
+            return
+        }
+        switch ($p.Kind) {
+            'resuming' {
+                $Logger.Cached = [int]$p.Cached
+                if ([int]$p.Total -gt 0) { $Logger.Total = [int]$p.Total }
+                if (-not $Logger.Resumed -and [int]$p.Cached -gt 0) {
+                    $Logger.Resumed = $true
+                    $Logger.ResumedFrom = [int]$p.Cached
+                    $inv = [Globalization.CultureInfo]::InvariantCulture
+                    Write-ShaderBuildLogRaw $Logger ("{0} resumed: {1}/{2} already cached" -f $at.ToString('yyyy-MM-dd HH:mm:ss', $inv), [int]$p.Cached, [int]$p.Total)
+                }
+            }
+            'translate' {
+                $Logger.LastStep = 1
+                $Logger.LastDone = [int]$p.Done
+                $Logger.LastRate = [double]$p.Rate
+                $Logger.LastEtaSec = -1
+                if (Test-ShaderBuildProgressThrottle $Logger.LastProgressAt $at $Logger.ThrottleSec) {
+                    $Logger.LastProgressAt = $at
+                    Write-ShaderBuildLogRaw $Logger (Format-ShaderBuildProgressLine -At $at -Step 1 -Done ([int]$p.Done) -Total ([int]$p.Total) -Rate ([double]$p.Rate) -ElapsedSec ([int]$p.ElapsedSec) -EtaSec -1)
+                }
+            }
+            'compile' {
+                $Logger.LastStep = 2
+                $Logger.LastDone = [int]$p.Done
+                if ([int]$p.Total -gt 0) { $Logger.Total = [int]$p.Total }
+                $Logger.Cached = [int]$p.Cached
+                $Logger.Compiled = [int]$p.Compiled
+                $Logger.Failed = [int]$p.Failed
+                $Logger.LastRate = [double]$p.Rate
+                $Logger.LastEtaSec = [int]$p.EtaSec
+                if (Test-ShaderBuildProgressThrottle $Logger.LastProgressAt $at $Logger.ThrottleSec) {
+                    $Logger.LastProgressAt = $at
+                    Write-ShaderBuildLogRaw $Logger (Format-ShaderBuildProgressLine -At $at -Step 2 -Done ([int]$p.Done) -Total ([int]$p.Total) -Rate ([double]$p.Rate) -ElapsedSec ([int]$p.ElapsedSec) -EtaSec ([int]$p.EtaSec))
+                }
+            }
+            'warning' {
+                $msg = [string]$p.Message
+                $sig = "WARNING|$msg"
+                if ($msg -and $sig -ne $Logger.LastAlertSig) {
+                    $Logger.LastAlertSig = $sig
+                    Write-ShaderBuildLogRaw $Logger (Format-ShaderBuildAlertLine -At $at -Level 'WARNING' -Message $msg)
+                }
+            }
+            'error' {
+                $msg = [string]$p.Message
+                $sig = "ERROR|$msg"
+                if ($msg -and $sig -ne $Logger.LastAlertSig) {
+                    $Logger.LastAlertSig = $sig
+                    Write-ShaderBuildLogRaw $Logger (Format-ShaderBuildAlertLine -At $at -Level 'ERROR' -Message $msg)
+                }
+            }
+            'complete' {
+                $Logger.SeenComplete = $true
+                $Logger.CompleteElapsedSec = [double]$p.ElapsedSec
+                if ([int]$p.Total -gt 0) { $Logger.Total = [int]$p.Total }
+                $Logger.Cached = [int]$p.Cached
+                $Logger.Compiled = [int]$p.Compiled
+                $Logger.Failed = [int]$p.Failed
+            }
+            'cancelled' {
+                $Logger.SeenCancelled = $true
+                $Logger.CompleteElapsedSec = [double]$p.ElapsedSec
+                $Logger.Cached = [int]$p.Cached
+                $Logger.Compiled = [int]$p.Compiled
+                if ([int]$p.Total -gt 0) { $Logger.Total = [int]$p.Total }
+            }
+        }
+    } catch { }
+}
+
+# Writes the final end line and enforces keep-N pruning. Idempotent and never throws.
+function Complete-ShaderBuildLog {
+    param(
+        [hashtable]$Logger,
+        [int]$ExitCode,
+        [bool]$CancelRequested = $false,
+        [object]$Now = $null
+    )
+    if (-not $Logger -or $Logger.Closed) { return }
+    $Logger.Closed = $true
+    try {
+        $at = if ($null -ne $Now) { [datetime]$Now } else { Get-Date }
+        $outcome = if ($CancelRequested -or $Logger.SeenCancelled -or $ExitCode -eq 130) {
+            'cancelled'
+        } elseif ($ExitCode -eq 0) {
+            'finished'
+        } else {
+            'failed'
+        }
+        $elapsed = if ([double]$Logger.CompleteElapsedSec -gt 0.0) {
+            [double]$Logger.CompleteElapsedSec
+        } else {
+            [Math]::Max(0.0, ($at - [datetime]$Logger.StartedAt).TotalSeconds)
+        }
+        $avgRate = if ([int]$Logger.Compiled -gt 0 -and $elapsed -gt 0.05) {
+            [double]$Logger.Compiled / $elapsed
+        } else {
+            0.0
+        }
+        $endLine = Format-ShaderBuildEndLine -At $at -Outcome $outcome -ExitCode $ExitCode -Cached ([int]$Logger.Cached) -Built ([int]$Logger.Compiled) -Failed ([int]$Logger.Failed) -Total ([int]$Logger.Total) -ElapsedSec $elapsed -AvgRate $avgRate
+        Write-ShaderBuildLogRaw $Logger $endLine
+        [void](Remove-OldShaderBuildLogs ([string]$Logger.LogsDir) ([int]$Logger.Keep))
+    } catch { }
 }

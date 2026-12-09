@@ -836,6 +836,91 @@ impl Read {
         self.kept.push(g);
     }
 
+    /// Fused `keep` + `widen` + `host_access` for `XIAOHU_FAST_BARRIERS`.
+    fn keep_fused(&mut self, mut g: Global) {
+        self.orders_indirect |= g.orders_indirect();
+        let before = g;
+        if g.sync[1] & SYNC_ALL == 0 && g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+            g.sync[1] |= SYNC_COMPUTE_SHADING;
+        }
+        if g.access[1] != ACCESS_COMMON
+            && g.access[1] != ACCESS_NO_ACCESS
+            && g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0
+        {
+            g.access[1] |= ACCESS_SHADER_RESOURCE;
+        }
+        self.widened += u32::from(g != before);
+        if !g.global_takes() {
+            g.access = [ACCESS_COMMON, ACCESS_COMMON];
+            self.any_access += 1;
+        }
+        self.kept.push(g);
+    }
+
+    /// Fused `take` + `widen` + `host_access` for `XIAOHU_FAST_BARRIERS`.
+    fn take_fused(&mut self, g: Global) {
+        let norm_sync = |s: u32| if s & SYNC_ALL != 0 { SYNC_ALL } else { s };
+        if !g.known() {
+            #[cfg(feature = "diagnostics")]
+            stats::add(stats::UNKNOWN_VALUES, 1);
+            self.keep_fused(FULL);
+        } else if g.sync[0] == SYNC_NONE && g.sync[1] == SYNC_NONE {
+            self.dropped[0] += 1;
+        } else if g.sync[0] == SYNC_NONE {
+            self.keep_fused(Global { sync: [SYNC_ALL, norm_sync(g.sync[1])], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        } else if g.sync[1] == SYNC_NONE {
+            self.keep_fused(Global { sync: [norm_sync(g.sync[0]), SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        } else {
+            self.keep_fused(Global { sync: [norm_sync(g.sync[0]), norm_sync(g.sync[1])], access: g.access });
+        }
+    }
+
+    /// Fast texture entry decode using lock-free `host_side_ref` and fused global take.
+    fn texture_fast(&mut self, r: &TextureRecord) {
+        use windows::core::Interface;
+        let resource = r.resource as crate::object::This;
+        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side_ref(resource)).flatten() else {
+            self.refused += 1;
+            return;
+        };
+        if copy.rest().is_some() {
+            return;
+        }
+        let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
+            Some(at) => at,
+            None => {
+                self.copies.push(copy.clone());
+                self.copies.len() - 1
+            }
+        };
+        if let Some(twin) = twin {
+            self.take_fused(Global { sync: r.sync, access: r.access });
+            let unordered = |layout| {
+                matches!(
+                    layout,
+                    LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+                )
+            };
+            let [from, to] = r.layout;
+            if unordered(to) && !unordered(from) && from != LAYOUT_UNDEFINED {
+                self.twins.push((true, at, twin.clone(), r.sub));
+            } else if unordered(from) && !unordered(to) && to != LAYOUT_UNDEFINED {
+                self.twins.push((false, at, twin.clone(), r.sub));
+            }
+        }
+        self.textures.push(Texture {
+            sync: [before.2, after.2],
+            access: [before.1, after.1],
+            layout: [before.0, after.0],
+            resource: copy.texture.as_raw(),
+            sub: r.sub,
+            flags: r.flags,
+        });
+        self.says.push((at, written_layout(r.layout[1])));
+    }
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
         let norm_sync = |s: u32| if s & SYNC_ALL != 0 { SYNC_ALL } else { s };
@@ -1067,14 +1152,192 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
+/// Fast fused read (single pass over buffer barriers, lock-free `host_side_ref`).
+fn read_fused(count: u32, groups: *const u8, read: &mut Read) {
+    read.kept.clear();
+    read.dropped = [0; 2];
+    read.orders_indirect = false;
+    read.widened = 0;
+    read.any_access = 0;
+    read.textures.clear();
+    read.copies.clear();
+    read.says.clear();
+    read.twins.clear();
+    read.refused = 0;
+    #[cfg(feature = "diagnostics")]
+    {
+        read.told.clear();
+        read.ranged_named.clear();
+    }
+    if groups.is_null() || count > MOST_GROUPS {
+        #[cfg(feature = "diagnostics")]
+        stats::add(stats::UNKNOWN_GROUPS, 1);
+        read.keep_fused(FULL);
+    } else {
+        // SAFETY: the title passes `count` groups.
+        let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        #[cfg(feature = "diagnostics")]
+        let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let pairs = pairs.get_or_insert_with(Default::default);
+        #[cfg(feature = "diagnostics")]
+        let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let objects = objects.get_or_insert_with(Default::default);
+        for group in groups {
+            if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+                #[cfg(feature = "diagnostics")]
+                stats::add(stats::UNKNOWN_GROUPS, 1);
+                read.keep_fused(FULL);
+                continue;
+            }
+            match group.kind {
+                GROUP_BUFFER => {
+                    // SAFETY: the group holds `count` buffer barriers.
+                    let records = unsafe {
+                        std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
+                    for r in records {
+                        let g = Global { sync: r.sync, access: r.access };
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            *pairs.entry(g).or_insert(0) += 1;
+                            *objects.entry(r.resource).or_insert(0) += 1;
+                        }
+                        read.take_fused(g);
+                    }
+                }
+                GROUP_TEXTURE => {
+                    // SAFETY: the group holds `count` texture barriers.
+                    let records = unsafe {
+                        std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
+                    for r in records {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
+                            if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
+                                read.ranged_named.push(r.resource);
+                            } else if let Some(t) = read.told.iter_mut().find(|t| t.0 == r.resource) {
+                                t.1 = r.layout[1];
+                            } else {
+                                read.told.push((r.resource, r.layout[1]));
+                            }
+                        }
+                        read.texture_fast(r);
+                    }
+                }
+                _ => {
+                    #[cfg(feature = "diagnostics")]
+                    stats::add(stats::UNKNOWN_GROUPS, 1);
+                    read.keep_fused(FULL);
+                }
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        stats::add(stats::ANY_ACCESS, u64::from(read.any_access));
+        stats::add(stats::PASSED, read.kept.len() as u64);
+        stats::add(stats::DROPPED_BEFORE, u64::from(read.dropped[0]));
+        stats::add(stats::DROPPED_AFTER, u64::from(read.dropped[1]));
+        stats::add(stats::CALLS, 1);
+        stats::add(stats::TEXTURES_PASSED, read.textures.len() as u64);
+        stats::add(stats::TEXTURES_REFUSED, u64::from(read.refused));
+        if read.kept.is_empty() && read.textures.is_empty() {
+            stats::add(stats::EMPTY_CALLS, 1);
+        }
+        if read.orders_indirect {
+            stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
+        }
+    }
+}
+
+fn verify_reads_equal(old: &Read, fast: &Read) {
+    use crate::indirect_prof::{VerifySwitch, note_diff, note_ok};
+    let tex_eq = old.textures.len() == fast.textures.len()
+        && old.textures.iter().zip(&fast.textures).all(|(a, b)| {
+            a.sync == b.sync
+                && a.access == b.access
+                && a.layout == b.layout
+                && a.resource == b.resource
+                && a.sub == b.sub
+                && a.flags == b.flags
+        });
+    let twins_eq = old.twins.len() == fast.twins.len()
+        && old.twins.iter().zip(&fast.twins).all(|(a, b)| {
+            a.0 == b.0
+                && std::sync::Arc::ptr_eq(&old.copies[a.1], &fast.copies[b.1])
+                && std::sync::Arc::ptr_eq(&a.2, &b.2)
+                && a.3 == b.3
+        });
+    let says_eq = old.says.len() == fast.says.len()
+        && old.says.iter().zip(&fast.says).all(|(&(oa, ow), &(fa, fw))| {
+            ow == fw && std::sync::Arc::ptr_eq(&old.copies[oa], &fast.copies[fa])
+        });
+    if old.kept == fast.kept
+        && tex_eq
+        && twins_eq
+        && says_eq
+        && old.orders_indirect == fast.orders_indirect
+        && old.dropped == fast.dropped
+        && old.refused == fast.refused
+    {
+        note_ok(VerifySwitch::FastBarriers);
+    } else {
+        note_diff(
+            VerifySwitch::FastBarriers,
+            format_args!(
+                "kept_eq={} (old={} fast={}) tex_eq={} (old={} fast={}) twins_eq={} says_eq={} indirect=({},{})",
+                old.kept == fast.kept,
+                old.kept.len(),
+                fast.kept.len(),
+                tex_eq,
+                old.textures.len(),
+                fast.textures.len(),
+                twins_eq,
+                says_eq,
+                old.orders_indirect,
+                fast.orders_indirect,
+            ),
+        );
+    }
+}
+
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    use crate::perf_flags::SwitchMode;
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
+        static READ_VERIFY: std::cell::RefCell<Read> = Default::default();
     }
+    let mode = crate::perf_flags::fast_barriers();
     READ.with_borrow_mut(|read| {
-        self::read(count, groups, read);
-        read.widen();
-        read.host_access();
+        match mode {
+            SwitchMode::Off => {
+                self::read(count, groups, read);
+                read.widen();
+                read.host_access();
+            }
+            SwitchMode::On => {
+                read_fused(count, groups, read);
+            }
+            SwitchMode::Verify => {
+                self::read(count, groups, read);
+                read.widen();
+                read.host_access();
+                READ_VERIFY.with_borrow_mut(|fast| {
+                    read_fused(count, groups, fast);
+                    verify_reads_equal(read, fast);
+                    fast.textures.clear();
+                    fast.copies.clear();
+                    fast.twins.clear();
+                });
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1092,8 +1355,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        if mode == SwitchMode::On {
+            if !read.textures.is_empty() {
+                list.stated_batch(&read.copies, &read.textures, &read.says);
+            }
+        } else {
+            for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
+                list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            }
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1808,5 +2077,51 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn take_fused_matches_take_widen_host_access() {
+        let syncs = [
+            SYNC_NONE,
+            SYNC_ALL,
+            SYNC_COMPUTE_SHADING,
+            SYNC_EXECUTE_INDIRECT,
+            SYNC_COPY,
+            SYNC_ALL | SYNC_EXECUTE_INDIRECT,
+            0x8000_0000, // unknown bit
+        ];
+        let accesses = [
+            ACCESS_COMMON,
+            ACCESS_NO_ACCESS,
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_INDIRECT_ARGUMENT,
+            ACCESS_COPY_DEST,
+            0x4,  // RENDER_TARGET (not global_takes)
+            0x10, // DEPTH_STENCIL_WRITE (not global_takes)
+            0x8000_0000, // unknown bit
+        ];
+        for &s0 in &syncs {
+            for &s1 in &syncs {
+                for &a0 in &accesses {
+                    for &a1 in &accesses {
+                        let g = Global { sync: [s0, s1], access: [a0, a1] };
+                        let mut old = Read::default();
+                        old.take(g);
+                        old.widen();
+                        old.host_access();
+
+                        let mut fast = Read::default();
+                        fast.take_fused(g);
+
+                        assert_eq!(old.kept, fast.kept, "mismatch for {g:?}");
+                        assert_eq!(old.orders_indirect, fast.orders_indirect, "indirect mismatch for {g:?}");
+                        assert_eq!(old.dropped, fast.dropped, "dropped mismatch for {g:?}");
+                        assert_eq!(old.widened, fast.widened, "widened mismatch for {g:?}");
+                        assert_eq!(old.any_access, fast.any_access, "any_access mismatch for {g:?}");
+                    }
+                }
+            }
+        }
     }
 }

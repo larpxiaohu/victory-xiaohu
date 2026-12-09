@@ -1967,6 +1967,7 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
 /// and what keeps it (a run whose memory grows for hours says here which of
 /// these grew with it).
 pub(crate) fn memory_line() {
+    crate::indirect_prof::report();
     const EVERY_MS: u64 = 60_000;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -2058,8 +2059,16 @@ unsafe impl Sync for Shadow {}
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
+    #[inline(always)]
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
+    }
+
+    /// The host GPU base virtual address of `self.buffer` (cached at creation
+    /// from `buffer.GetGPUVirtualAddress()`).
+    #[inline(always)]
+    pub(crate) fn gpu_base(&self) -> u64 {
+        self.gpu
     }
 
     /// The title memory the copy is of: its start and length.
@@ -2144,11 +2153,82 @@ impl Shadow {
         let _zone = xiaohu_tracy::zone_fine!("mirror: refresh asked");
         // The layer's card buffer: only held.
         if self.owned {
-            self.owned_use(list, address, len, ask);
+            self.owned_refresh(list, address, len, ask);
             return;
         }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize, ask);
+    }
+
+    /// Whether this shadow is an uploaded buffer object with an open write lock.
+    #[inline]
+    pub(crate) fn has_open_upload_lock(&self) -> bool {
+        self.uploaded.as_ref().is_some_and(|o| o.lock_open())
+    }
+
+    #[inline]
+    fn owned_refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        use crate::perf_flags::SwitchMode;
+        let mode = crate::perf_flags::fast_refresh();
+        if mode == SwitchMode::Off || cfg!(feature = "diagnostics") {
+            self.owned_use(list, address, len, ask);
+            return;
+        }
+        let ptr = Arc::as_ptr(self) as usize;
+        // Fast inline path: check `HostList::held_lately` first with ZERO TLS overhead.
+        // Only fall back to the 64-entry TLS `REFRESH_CACHE` on a `held_lately` collision miss.
+        if !self.has_open_upload_lock() {
+            if list.held_lately_hit(ptr) {
+                if mode == SwitchMode::On {
+                    return;
+                }
+                let held_ok = list.holds_copy_ptr(ptr);
+                let first = self.owned_use(list, address, len, ask);
+                if held_ok && !first {
+                    crate::indirect_prof::note_ok(crate::indirect_prof::VerifySwitch::FastRefresh);
+                } else {
+                    crate::indirect_prof::note_diff(
+                        crate::indirect_prof::VerifySwitch::FastRefresh,
+                        format_args!("lately hit mismatch: held_ok={held_ok} first={first}"),
+                    );
+                }
+                return;
+            }
+            let list_id = list.id();
+            if list_id != 0 {
+                let hit = if self.fed {
+                    REFRESH_CACHE.with_borrow(|c| c.fed_hit(list_id, ptr))
+                } else {
+                    REFRESH_CACHE.with_borrow(|c| c.held_hit(list_id, ptr))
+                };
+                if hit {
+                    if mode == SwitchMode::On {
+                        return;
+                    }
+                    let held_ok = list.holds_copy_ptr(ptr);
+                    let first = self.owned_use(list, address, len, ask);
+                    if held_ok && !first {
+                        crate::indirect_prof::note_ok(crate::indirect_prof::VerifySwitch::FastRefresh);
+                    } else {
+                        crate::indirect_prof::note_diff(
+                            crate::indirect_prof::VerifySwitch::FastRefresh,
+                            format_args!("tls hit mismatch: fed={} list_id={list_id} held_ok={held_ok} first={first}", self.fed),
+                        );
+                    }
+                    return;
+                }
+                self.owned_use(list, address, len, ask);
+                REFRESH_CACHE.with_borrow_mut(|c| {
+                    if self.fed {
+                        c.record_fed(list_id, ptr);
+                    } else {
+                        c.record_held(list_id, ptr);
+                    }
+                });
+                return;
+            }
+        }
+        self.owned_use(list, address, len, ask);
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
@@ -2221,7 +2301,7 @@ impl Shadow {
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = xiaohu_tracy::zone_fine!("mirror: exact refresh asked");
         if self.owned {
-            self.owned_use(list, address, len, ask);
+            self.owned_refresh(list, address, len, ask);
             return;
         }
         let len = len.min(self.start + self.len - address);
@@ -2317,8 +2397,10 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset, pool_id)| {
+            let buffer = host()?
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|buffer| crate::poolheap::hold_in_pool(buffer, &heap, pool_id));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
@@ -4686,6 +4768,86 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
 }
 
+/// Current epoch of `BUFFERS` mutations (`OPENED`), for validating cached spans.
+#[inline]
+pub(crate) fn opened_epoch() -> u64 {
+    OPENED.load(Ordering::Acquire)
+}
+
+/// Finds an owned, non-window, object-free `Shadow` covering `[address, address + len)`
+/// together with its maximal non-overlapping title-address span `[from, until)` and
+/// `OPENED` epoch. Safe to reuse across different offsets in `[from, until)` while
+/// `opened_epoch()` and `stage::seq()` are unchanged.
+pub(crate) fn find_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    let end = address.checked_add(len.max(1))?;
+    if crate::pieces::holds(address, len) {
+        return None;
+    }
+    let map = buffers();
+    let opened = OPENED.load(Ordering::Acquire);
+    let (key, from, until) = holding_span(&map, address, end)?;
+    let entry = map.map.get(&key)?;
+    let shadow = entry.shadow.as_ref()?;
+    if entry.object.is_some() || !shadow.owned || shadow.window {
+        return None;
+    }
+    let safe_from = from.max(shadow.start);
+    let safe_until = until.min(entry.end).min(shadow.start.saturating_add(shadow.len));
+    if address >= safe_from && end <= safe_until {
+        Some((shadow.clone(), safe_from, safe_until, opened))
+    } else {
+        None
+    }
+}
+
+/// Thread-local per-`HostList::id()` fast-hold cache for `XIAOHU_FAST_REFRESH`.
+struct RefreshCache {
+    fed_list_id: u64,
+    fed_ptr: usize,
+    held_list_id: u64,
+    held: [usize; 64],
+}
+
+impl RefreshCache {
+    const fn new() -> Self {
+        Self {
+            fed_list_id: 0,
+            fed_ptr: 0,
+            held_list_id: 0,
+            held: [0; 64],
+        }
+    }
+
+    #[inline]
+    fn fed_hit(&self, list_id: u64, ptr: usize) -> bool {
+        self.fed_list_id == list_id && self.fed_ptr == ptr
+    }
+
+    #[inline]
+    fn record_fed(&mut self, list_id: u64, ptr: usize) {
+        self.fed_list_id = list_id;
+        self.fed_ptr = ptr;
+    }
+
+    #[inline]
+    fn held_hit(&self, list_id: u64, ptr: usize) -> bool {
+        self.held_list_id == list_id && self.held[(ptr >> 6) & 63] == ptr
+    }
+
+    #[inline]
+    fn record_held(&mut self, list_id: u64, ptr: usize) {
+        if self.held_list_id != list_id {
+            self.held = [0; 64];
+            self.held_list_id = list_id;
+        }
+        self.held[(ptr >> 6) & 63] = ptr;
+    }
+}
+
+thread_local! {
+    static REFRESH_CACHE: std::cell::RefCell<RefreshCache> = const { std::cell::RefCell::new(RefreshCache::new()) };
+}
+
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
 /// ask that uses the copy and lets it go.
 #[track_caller]
@@ -6196,5 +6358,27 @@ mod grid_start_tests {
         assert!(super::let_go_taken(taken_start));
         assert!(untake(taken_start as usize));
         let _ = (WINDOW, Buffers::new, Entry { end: 0, shadow: None, taken: false, upload: false, object: None });
+    }
+
+    #[test]
+    fn refresh_cache_invalidates_on_list_id_change() {
+        let mut cache = super::RefreshCache::new();
+        assert!(!cache.fed_hit(1, 0x1000));
+        cache.record_fed(1, 0x1000);
+        assert!(cache.fed_hit(1, 0x1000));
+        assert!(!cache.fed_hit(2, 0x1000));
+        assert!(!cache.fed_hit(1, 0x2000));
+
+        assert!(!cache.held_hit(10, 0x4000));
+        cache.record_held(10, 0x4000);
+        cache.record_held(10, 0x4040);
+        assert!(cache.held_hit(10, 0x4000));
+        assert!(cache.held_hit(10, 0x4040));
+        assert!(!cache.held_hit(11, 0x4000));
+        // Recording on a new list ID clears all prior list entries.
+        cache.record_held(11, 0x8000);
+        assert!(cache.held_hit(11, 0x8000));
+        assert!(!cache.held_hit(10, 0x4000));
+        assert!(!cache.held_hit(11, 0x4000));
     }
 }

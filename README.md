@@ -1,4 +1,4 @@
-# Xiaohu v3.1.2
+# Xiaohu v3.1.3
 
 **Xiaohu** is an open-source Xbox Series compatibility layer and launcher
 tuned for **NVIDIA RTX** and **AMD Radeon (RDNA 2/3/3.5/4)** GPUs on Windows.
@@ -14,7 +14,7 @@ affiliated with or endorsed by the game's developer or publisher.
 
 ---
 
-## Quick Start (Xiaohu v3.1.2)
+## Quick Start (Xiaohu v3.1.3)
 
 ### 1. Recommended: `Xiaohu-Launcher.cmd` (GUI Launcher)
 
@@ -104,7 +104,7 @@ loading screen. Run once from an **Administrator PowerShell** (using
 ## 8 GB VRAM & 16 GB RAM Profiles
 
 - **8 GB VRAM GPUs (`< 10 GB` detected) / Mode 7 (`LOW SPEC`):**
-  Automatically passes `--stream-budget 2500` (`1500` on 6 GB cards) and a
+  Automatically passes `--stream-budget 2500` on cards under 10 GB and a
   hardware-matched `--card-budget` to the Xiaohu engine, caps Frame Gen at
   2x on 8 GB cards, and keeps safe VRAM headroom.
 - **16 GB RAM PCs (`< 20 GiB` detected) / `PLAY_16GB.cmd`:**

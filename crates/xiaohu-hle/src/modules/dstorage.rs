@@ -26,9 +26,10 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, DerefMut};
+use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use xiaohu_formats::bcpack::{self, Tables};
@@ -136,17 +137,26 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
+    let own_handles = own_handles_enabled();
+    let flags = if own_handles {
+        // Synchronous buffered handle: each worker reopens its own synchronous
+        // file object (`ReOpenFile`) on drives without a seek penalty so cache
+        // hits stay on NTFS Fast I/O with no `FILE_OBJECT` lock contention,
+        // while drives that seek (or unknown) read one at a time.
+        0
+    } else {
+        // Default path (`XIAOHU_DSTORAGE_OWN_HANDLES=0` / unset): single overlapped
+        // handle shared across all worker threads.
+        FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS
+    };
     // Goes through `files`, so paths on our virtual drives work too.
-    // Open with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` so all 12
-    // worker threads issue truly concurrent reads to the same `.rpf` archive
-    // without serializing on Windows' synchronous `FILE_OBJECT` kernel lock.
     let handle = super::files::CreateFileW(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+        flags,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -159,11 +169,34 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let state = if own_handles {
+        let seeks = seek_penalty(&file);
+        match seeks {
+            Some(false) => log_own_handles_status_once(true, seeks, "no seek penalty"),
+            Some(true) => log_own_handles_status_once(false, seeks, "drive seeks"),
+            None => log_own_handles_status_once(false, seeks, "seek penalty unknown"),
+        }
+        tracing::debug!(
+            path = name,
+            iid = iid_text(iid),
+            seek_penalty = ?seeks,
+            own_handles = true,
+            "dstorage: file opened"
+        );
+        File::new(file, seeks, id)
+    } else {
+        tracing::debug!(
+            path = name,
+            iid = iid_text(iid),
+            own_handles = false,
+            "dstorage: file opened"
+        );
+        File::new_overlapped(file, id)
+    };
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
 }
 
@@ -735,13 +768,385 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<15> as *const (),
 ]);
 
-// Files.
+// Files and per-worker handle pool.
+
+static EXTRA_HANDLES_LIVE: AtomicUsize = AtomicUsize::new(0);
+static EXTRA_HANDLES_PEAK: AtomicUsize = AtomicUsize::new(0);
+static EXTRA_HANDLES_OPENED: AtomicU64 = AtomicU64::new(0);
+static EXTRA_HANDLES_FAILED: AtomicU64 = AtomicU64::new(0);
+static OPEN_FILES_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+pub(super) struct HandleStats {
+    pub(super) live: usize,
+    pub(super) peak: usize,
+    pub(super) opened: u64,
+    pub(super) failed: u64,
+    pub(super) files_open: usize,
+}
+
+pub(super) fn handle_stats() -> HandleStats {
+    HandleStats {
+        live: EXTRA_HANDLES_LIVE.load(Ordering::Relaxed),
+        peak: EXTRA_HANDLES_PEAK.load(Ordering::Relaxed),
+        opened: EXTRA_HANDLES_OPENED.load(Ordering::Relaxed),
+        failed: EXTRA_HANDLES_FAILED.load(Ordering::Relaxed),
+        files_open: OPEN_FILES_LIVE.load(Ordering::Relaxed),
+    }
+}
+
+/// Parses `XIAOHU_DSTORAGE_OWN_HANDLES` / `VICTORY_DSTORAGE_OWN_HANDLES`.
+/// Default is off (`Ok(false)`); returns `Err(raw)` for unrecognized values.
+fn parse_own_handles(raw: Option<&str>) -> Result<bool, &str> {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    if v.eq_ignore_ascii_case("0")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        Ok(false)
+    } else if v.eq_ignore_ascii_case("1")
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        Ok(true)
+    } else {
+        Err(v)
+    }
+}
+
+fn log_own_handles_status_once(enabled: bool, seeks: Option<bool>, reason: &str) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        if enabled {
+            tracing::info!(
+                enabled = true,
+                seek_penalty = ?seeks,
+                cap_per_file = max_readers_per_file(),
+                "dstorage: per-worker file handles enabled ({reason}; XIAOHU_DSTORAGE_OWN_HANDLES=1)"
+            );
+        } else {
+            tracing::info!(
+                enabled = false,
+                seek_penalty = ?seeks,
+                reason,
+                "dstorage: per-worker file handles disabled ({reason}; XIAOHU_DSTORAGE_OWN_HANDLES=1 enables)"
+            );
+        }
+    });
+}
+
+/// Whether workers read archives through their own reopened synchronous handles
+/// (`ReOpenFile`) on drives without a seek penalty. Read once at start; default
+/// OFF (the single overlapped handle path already reads concurrently). Set
+/// `XIAOHU_DSTORAGE_OWN_HANDLES=1` (alias `VICTORY_DSTORAGE_OWN_HANDLES=1`) to
+/// opt in.
+fn own_handles_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_DSTORAGE_OWN_HANDLES")
+            .or_else(|_| std::env::var("VICTORY_DSTORAGE_OWN_HANDLES"))
+            .ok();
+        let was_set = raw.as_deref().is_some_and(|s| !s.trim().is_empty());
+        match parse_own_handles(raw.as_deref()) {
+            Ok(on) => {
+                if !on {
+                    let reason = if was_set { "switched off" } else { "default off" };
+                    log_own_handles_status_once(false, None, reason);
+                }
+                on
+            }
+            Err(bad) => {
+                tracing::warn!(
+                    value = bad,
+                    "dstorage: unrecognized XIAOHU_DSTORAGE_OWN_HANDLES value; using default off"
+                );
+                log_own_handles_status_once(false, None, "default off");
+                false
+            }
+        }
+    })
+}
+
+/// Periodic handle-count line (first at 10 s, then every 30 s) in all builds.
+fn maybe_log_handle_stats() {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static NEXT_MS: AtomicU64 = AtomicU64::new(10_000);
+    let now = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let next = NEXT_MS.load(Ordering::Relaxed);
+    if now < next {
+        return;
+    }
+    if NEXT_MS
+        .compare_exchange(next, now.saturating_add(30_000), Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let s = handle_stats();
+    tracing::info!(
+        extra_live = s.live,
+        extra_peak = s.peak,
+        reopened = s.opened,
+        reopen_failed = s.failed,
+        files_open = s.files_open,
+        cap_per_file = max_readers_per_file(),
+        "dstorage: file handles"
+    );
+}
+
+/// Maximum number of reopened handles a single `File` may hold open at once
+/// (equals the configured DirectStorage worker count).
+fn max_readers_per_file() -> usize {
+    configured_worker_count()
+}
+
+/// A reopened read-only synchronous handle owned by a [`File`]'s reader pool.
+/// Dropping closes the OS handle and decrements both per-file and process-wide
+/// live handle counters.
+struct ReaderHandle {
+    file: std::fs::File,
+    file_live: Arc<AtomicUsize>,
+}
+
+impl Drop for ReaderHandle {
+    fn drop(&mut self) {
+        self.file_live.fetch_sub(1, Ordering::AcqRel);
+        EXTRA_HANDLES_LIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 struct File {
     file: std::fs::File,
+    /// True when `file` was opened with `FILE_FLAG_OVERLAPPED` (default when
+    /// `XIAOHU_DSTORAGE_OWN_HANDLES` is unset or `0`).
+    overlapped: bool,
+    /// Handles the workers read through, reopened from `file` and given
+    /// back after each read. A synchronous handle runs one read at a time,
+    /// so workers sharing `file` would wait for each other's reads.
+    readers: Mutex<Vec<ReaderHandle>>,
+    /// Upper bound on reopened handles alive for this file (worker count).
+    max_readers: usize,
+    /// Reopened handles currently alive for this file (checked out + pooled).
+    live_readers: Arc<AtomicUsize>,
+    /// No more handles are opened: switched off, `file` is on a drive that
+    /// seeks (or one the host can't tell), or the host refused to reopen it.
+    /// Reads that find `readers` empty go through `file`, one at a time.
+    no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        OPEN_FILES_LIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl File {
+    /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
+    /// host can't tell). Reads go side by side only where it's known not to.
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+        Self::new_with_cap(file, seeks, id, max_readers_per_file())
+    }
+
+    fn new_with_cap(
+        file: std::fs::File,
+        seeks: Option<bool>,
+        id: Option<store::FileId>,
+        max_readers: usize,
+    ) -> Self {
+        OPEN_FILES_LIVE.fetch_add(1, Ordering::Relaxed);
+        File {
+            file,
+            overlapped: false,
+            readers: Mutex::new(Vec::new()),
+            max_readers,
+            live_readers: Arc::new(AtomicUsize::new(0)),
+            no_readers: AtomicBool::new(seeks != Some(false) || max_readers == 0),
+            id,
+        }
+    }
+
+    fn new_overlapped(file: std::fs::File, id: Option<store::FileId>) -> Self {
+        OPEN_FILES_LIVE.fetch_add(1, Ordering::Relaxed);
+        File {
+            file,
+            overlapped: true,
+            readers: Mutex::new(Vec::new()),
+            max_readers: 0,
+            live_readers: Arc::new(AtomicUsize::new(0)),
+            no_readers: AtomicBool::new(true),
+            id,
+        }
+    }
+
+    /// A handle of its own for one read: a returned one, else `file`
+    /// reopened (`None` if disabled, at cap, or the host refuses; read through
+    /// `file` then).
+    fn reader(&self) -> Option<ReaderHandle> {
+        if self.live_readers.load(Ordering::Relaxed) == 0 && self.no_readers.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        if let Some(reader) = self
+            .readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+        {
+            return Some(reader);
+        }
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut current = self.live_readers.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max_readers {
+                return None;
+            }
+            match self.live_readers.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `file` is an open handle; the new one is ours alone.
+        let handle = unsafe {
+            ReOpenFile(
+                self.file.as_raw_handle(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                0,
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            self.live_readers.fetch_sub(1, Ordering::Release);
+            EXTRA_HANDLES_FAILED.fetch_add(1, Ordering::Relaxed);
+            let error = std::io::Error::last_os_error();
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                tracing::debug!(%error, "dstorage: reopening a file failed");
+                static REOPEN_FAILED_LOGGED: std::sync::Once = std::sync::Once::new();
+                REOPEN_FAILED_LOGGED.call_once(|| {
+                    tracing::info!(
+                        enabled = false,
+                        reason = "reopen failed",
+                        %error,
+                        "dstorage: per-worker file handles fell back to primary handle (reopen failed)"
+                    );
+                });
+            }
+            return None;
+        }
+        let live = EXTRA_HANDLES_LIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        EXTRA_HANDLES_PEAK.fetch_max(live, Ordering::Relaxed);
+        EXTRA_HANDLES_OPENED.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: a handle we just opened and nobody else owns.
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        Some(ReaderHandle {
+            file,
+            file_live: Arc::clone(&self.live_readers),
+        })
+    }
+
+    fn return_reader(&self, reader: ReaderHandle) {
+        let mut pool = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < self.max_readers {
+            pool.push(reader);
+        }
+        // Otherwise `reader` drops here, closing the handle and decrementing live counters.
+    }
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// reads side by side could cost more seeks than they save. `None` if the
+/// host can't tell.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
+        VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                VOLUME_NAME_GUID,
+            )
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c == u16::from(b'\\'))
+        .nth(3)?
+        .0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -980,6 +1385,21 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+fn configured_worker_count() -> usize {
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .or_else(|_| std::env::var("XIAOHU_DSTORAGE_WORKERS"))
+            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or(default_workers)
+    })
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -1011,15 +1431,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("XIAOHU_DSTORAGE_WORKERS"))
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+        let workers = configured_worker_count();
         let priority = std::env::var("VICTORY_DSTORAGE_PRIORITY")
             .or_else(|_| std::env::var("XIAOHU_DSTORAGE_PRIORITY"))
             .ok()
@@ -1034,11 +1446,13 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         scheduler.workers.store(started, Ordering::Release);
+        let own_handles = own_handles_enabled();
         tracing::info!(
             workers = started,
             priority,
             low_ram = is_low_ram_host(),
             lpt_sort = lpt_batch_sort_enabled(),
+            own_handles,
             "dstorage: workers started"
         );
         #[cfg(feature = "diagnostics")]
@@ -1635,6 +2049,7 @@ extern "system" fn submit(this: QueueRef) {
         (added, lanes.idle_workers)
     };
     scheduler.wake_workers(added, idle);
+    maybe_log_handle_stats();
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -2082,20 +2497,30 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let reader = state.reader();
+    let use_overlapped = reader.is_none() && state.overlapped;
+    let file = reader.as_ref().map_or(&state.file, |r| &r.file);
     let mut done = 0;
-    loop {
+    let read = loop {
         if done == out.len() {
             break Ok(());
         }
-        match read_overlapped(file, &mut out[done..], request.offset + done as u64) {
+        let res = if use_overlapped {
+            read_overlapped(file, &mut out[done..], request.offset + done as u64)
+        } else {
+            file.seek_read(&mut out[done..], request.offset + done as u64)
+        };
+        match res {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    if let Some(reader) = reader {
+        state.return_reader(reader);
     }
+    read
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -2202,6 +2627,304 @@ mod queue_tests {
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    /// Workers reading one file at once each read through a handle of
+    /// their own, which is kept for the next read.
+    #[test]
+    fn concurrent_reads_of_a_file_take_handles_of_their_own() {
+        let path = std::env::temp_dir().join(format!("xiaohu-dstorage-readers-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
+        let handles = [
+            state.file.as_raw_handle(),
+            a.file.as_raw_handle(),
+            b.file.as_raw_handle(),
+        ];
+        assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
+        // Each its own file object (a duplicated handle would share one, and
+        // its reads would still wait for each other): positions are apart.
+        use std::io::Seek;
+        a.file.seek(std::io::SeekFrom::Start(9)).unwrap();
+        assert_eq!(b.file.stream_position().unwrap(), 0);
+        state.return_reader(a);
+        state.return_reader(b);
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset: 40, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut out = [0u8; 16];
+        assert_eq!(read_from(&request, &mut out), Ok(()));
+        assert_eq!(out[..], bytes[40..56]);
+        let mut past = [0u8; 32];
+        assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
+        // SAFETY: created above and not shared.
+        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len(), 2);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Only a drive known not to seek reads side by side: one that seeks,
+    /// or one the host can't tell, keeps reading through its one handle.
+    #[test]
+    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
+        let path = std::env::temp_dir().join(format!("xiaohu-dstorage-seeks-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
+            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let request = Request {
+                options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+                source: file.cast_const(), offset: 8, source_size: 16, intermediate_size: 0, tag: 0,
+                name: std::ptr::null(),
+            };
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+            // A reopened handle is kept for the next read; none is opened otherwise.
+            // SAFETY: created above and not shared.
+            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
+            assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
+            release::<File>(file.cast());
+        }
+
+        // The real query, through `open_file`: the file starts the way
+        // `File::new` says for whatever this drive answers.
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
+        // SAFETY: just created and not shared.
+        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
+        assert_eq!(
+            state.no_readers.load(Ordering::Relaxed),
+            !own_handles_enabled() || seek_penalty(&state.file) != Some(false)
+        );
+        if own_handles_enabled() {
+            assert_eq!(state.max_readers, max_readers_per_file());
+        }
+        release::<File>(raw.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file the host refuses to reopen (here: held without sharing)
+    /// stops trying and reads through its own handle, to the end and past.
+    #[test]
+    fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("xiaohu-dstorage-unshared-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File::new(
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
+            Some(false),
+            None,
+        );
+        assert!(state.reader().is_none());
+        assert!(state.no_readers.load(Ordering::Relaxed));
+        assert_eq!(state.live_readers.load(Ordering::Acquire), 0);
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = |offset| Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 16,
+            source: file.cast_const(), offset, source_size: 16, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        for _ in 0..2 {
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request(48), &mut out), Ok(()));
+            assert_eq!(out[..], bytes[48..64]);
+            assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
+        }
+        // SAFETY: created above and not shared.
+        assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn own_handles_switch_parses_values() {
+        assert_eq!(parse_own_handles(None), Ok(false));
+        assert_eq!(parse_own_handles(Some("")), Ok(false));
+        assert_eq!(parse_own_handles(Some("  ")), Ok(false));
+        for on in ["1", "on", "ON", "true", "True", "yes", " 1 "] {
+            assert_eq!(parse_own_handles(Some(on)), Ok(true), "{on}");
+        }
+        for off in ["0", "off", "OFF", "false", "False", "no", " 0 "] {
+            assert_eq!(parse_own_handles(Some(off)), Ok(false), "{off}");
+        }
+        assert_eq!(parse_own_handles(Some("maybe")), Err("maybe"));
+    }
+
+    /// A file's reader pool never holds more reopened handles than its cap
+    /// (= worker count), even when more threads read concurrently.
+    #[test]
+    fn reader_pool_is_bounded_by_worker_cap_and_reuses_handles() {
+        let path = std::env::temp_dir().join(format!(
+            "xiaohu-dstorage-cap-{}.bin",
+            std::process::id()
+        ));
+        let len = 64 * 1024usize;
+        let expected: Vec<u8> = (0..len).map(|i| ((i.wrapping_mul(17) ^ (i >> 5)) & 0xff) as u8).collect();
+        std::fs::write(&path, &expected).unwrap();
+
+        let cap = 3usize;
+        let state = File::new_with_cap(std::fs::File::open(&path).unwrap(), Some(false), None, cap);
+        // Take `cap` handles at once: all succeed with distinct raw handles.
+        let mut held = Vec::new();
+        for _ in 0..cap {
+            held.push(state.reader().expect("within cap"));
+        }
+        assert_eq!(state.live_readers.load(Ordering::Acquire), cap);
+        // Next request beyond the cap returns None rather than opening a 4th handle.
+        assert!(state.reader().is_none());
+        assert_eq!(state.live_readers.load(Ordering::Acquire), cap);
+
+        // Return handles and verify reuse does not grow live_readers.
+        let first_raw = held[0].file.as_raw_handle();
+        for r in held {
+            state.return_reader(r);
+        }
+        assert_eq!(state.readers.lock().unwrap().len(), cap);
+        let reused = state.reader().expect("reused handle");
+        assert_eq!(state.live_readers.load(Ordering::Acquire), cap);
+        state.return_reader(reused);
+        // Popping all `cap` handles recovers the original raw handles.
+        let mut again = Vec::new();
+        for _ in 0..cap {
+            again.push(state.reader().unwrap());
+        }
+        assert!(again.iter().any(|r| r.file.as_raw_handle() == first_raw));
+        for r in again {
+            state.return_reader(r);
+        }
+
+        // Hammer the same cap-3 file from 8 concurrent threads: every read matches
+        // and live_readers never exceeds `cap`.
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let file_addr = file as usize;
+        let expected = Arc::new(expected);
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8usize)
+            .map(|tid| {
+                let expected = Arc::clone(&expected);
+                let max_seen = Arc::clone(&max_seen);
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 1024];
+                    for iter in 0..200usize {
+                        let off = (tid * 4099 + iter * 257) % (expected.len() - 1024);
+                        let want = 1 + ((tid * 31 + iter * 19) % 1024);
+                        let req = Request {
+                            options: 0,
+                            destination: std::ptr::null_mut(),
+                            _page_offset: 0,
+                            destination_size: want as u32,
+                            source: file_addr as *const c_void,
+                            offset: off as u64,
+                            source_size: want as u32,
+                            intermediate_size: 0,
+                            tag: 0,
+                            name: std::ptr::null(),
+                        };
+                        assert_eq!(read_from(&req, &mut buf[..want]), Ok(()));
+                        assert_eq!(&buf[..want], &expected[off..off + want]);
+                        // SAFETY: `file` stays alive until all threads join below.
+                        let live = unsafe { &*(file_addr as *const Instance<File>) }
+                            .state
+                            .live_readers
+                            .load(Ordering::Relaxed);
+                        max_seen.fetch_max(live, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("worker panicked");
+        }
+        assert!(max_seen.load(Ordering::Acquire) <= cap);
+        // SAFETY: all threads joined above.
+        let inst = unsafe { &*file.cast::<Instance<File>>() };
+        assert!(inst.state.live_readers.load(Ordering::Acquire) <= cap);
+        assert!(inst.state.readers.lock().unwrap().len() <= cap);
+        let live_arc = Arc::clone(&inst.state.live_readers);
+        release::<File>(file.cast());
+        assert_eq!(live_arc.load(Ordering::Acquire), 0);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Opening, reopening pooled readers, and closing many files must close
+    /// every reopened handle without leaking OS handles.
+    #[test]
+    fn opening_and_closing_many_files_does_not_leak_handles() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let handle_count = || -> u32 {
+            let mut count = 0u32;
+            // SAFETY: querying this process's own handle count.
+            let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+            assert_ne!(ok, 0, "GetProcessHandleCount failed");
+            count
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "xiaohu-dstorage-leak-{}.bin",
+            std::process::id()
+        ));
+        let bytes: Vec<u8> = (0..128u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let files_n = 400usize;
+        let cap = 4usize;
+        // Warm up once before taking the baseline handle count.
+        let before = handle_count();
+        for i in 0..files_n {
+            let state = File::new_with_cap(std::fs::File::open(&path).unwrap(), Some(false), None, cap);
+            let live_arc = Arc::clone(&state.live_readers);
+            let held: Vec<_> = (0..cap).map(|_| state.reader().expect("reopen")).collect();
+            assert_eq!(live_arc.load(Ordering::Acquire), cap);
+            for r in held {
+                state.return_reader(r);
+            }
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let off = (i % 64) as u64;
+            let req = Request {
+                options: 0,
+                destination: std::ptr::null_mut(),
+                _page_offset: 0,
+                destination_size: 16,
+                source: file.cast_const(),
+                offset: off,
+                source_size: 16,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&req, &mut out), Ok(()));
+            assert_eq!(&out[..], &bytes[off as usize..off as usize + 16]);
+            release::<File>(file.cast());
+            assert_eq!(
+                live_arc.load(Ordering::Acquire),
+                0,
+                "file {i}: reopened handles not closed on release"
+            );
+        }
+        let after = handle_count();
+        // 400 primary + 1600 reopened = 2000 handles created and closed;
+        // allow small noise from parallel test threads but catch any real leak.
+        let delta = after.saturating_sub(before);
+        assert!(
+            delta < 64,
+            "possible handle leak across {files_n} files x {cap} readers: before={before} after={after} delta={delta}"
+        );
+        // On Windows, deleting the file also proves no unclosed handle remains on it.
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {

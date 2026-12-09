@@ -174,7 +174,10 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = crate::lockzone::lock_zone_fine!(state, "wait: list state", "hold: list state");
+    guard.mark_dirty();
+    f(list, &mut guard);
+    drop(guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -190,7 +193,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            crate::lockzone::lock_zone!(&list.state, "wait: list state", "hold: list state").tables_done();
         }
     }
 }
@@ -254,6 +257,7 @@ pub(crate) fn with_recording<R>(
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.mark_dirty();
     Some(f(host, &mut state))
 }
 
@@ -313,12 +317,14 @@ static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mute
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    crate::lockzone::lock_zone!(&SPARE_STATES, "wait: SPARE_STATES", "hold: SPARE_STATES")
+        .pop()
+        .unwrap_or_default()
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list() -> Option<crate::host::HostList> {
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut idle = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE");
     let Idle(list, bytes) = idle.0.pop()?;
     idle.1 -= bytes;
     Some(list)
@@ -363,33 +369,45 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
-        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let idle_len = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE").0.len();
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
                 state.clear();
                 states.push(state);
             }
-            drop(_uploads);
-            if !ran.contains(&i) {
+            {
+                let _z = xiaohu_tracy::zone!("recycle: drop uploads");
+                drop(_uploads);
+            }
+            let was_run = {
+                let _z = xiaohu_tracy::zone!("recycle: ran.contains");
+                ran.contains(&i)
+            };
+            if !was_run {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                let _z = xiaohu_tracy::zone!("recycle: drop_later");
                 crate::host::drop_later(host);
                 continue;
             }
             if projected >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                let _z = xiaohu_tracy::zone!("recycle: drop_later");
                 crate::host::drop_later(host);
                 continue;
             }
-            host.release();
+            {
+                let _z = xiaohu_tracy::zone!("recycle: host.release");
+                host.release();
+            }
             let bytes = host.scratch_kept();
             to_idle.push((host, bytes));
             projected += 1;
         }
         if !states.is_empty() {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut spare = crate::lockzone::lock_zone!(&SPARE_STATES, "wait: SPARE_STATES", "hold: SPARE_STATES");
             for state in states {
                 if spare.len() < IDLE_MOST.0 {
                     spare.push(state);
@@ -401,7 +419,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !to_idle.is_empty() {
             let mut overflow = Vec::new();
             {
-                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut idle = crate::lockzone::lock_zone!(&IDLE, "wait: IDLE", "hold: IDLE");
                 for (host, bytes) in to_idle {
                     if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
                         idle.0.push(Idle(host, bytes));
@@ -413,8 +431,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                     }
                 }
             }
-            for host in overflow {
-                crate::host::drop_later(host);
+            if !overflow.is_empty() {
+                let _z = xiaohu_tracy::zone!("recycle: drop_later");
+                for host in overflow {
+                    crate::host::drop_later(host);
+                }
             }
         }
         return;
@@ -733,7 +754,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(
+            &mut *crate::lockzone::lock_zone!(&list.state, "wait: list state", "hold: list state"),
+            spare,
+        );
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -827,7 +851,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(
+            &mut *crate::lockzone::lock_zone!(&list.state, "wait: list state", "hold: list state"),
+            spare,
+        );
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -990,33 +1017,47 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     xiaohu_tracy::title_thread_name("title: records lists");
     let _zone = xiaohu_tracy::zone!("list: reset");
-    crate::dlssfg::discard_recording(this);
-    // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    // The parts of a recording that was cut and never submitted go with it
-    // (a submission takes the parts it runs).
     {
-        // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
-        list.gate.clear();
-        list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
-        list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
-        list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
-        let open = list.open_events.get_mut().unwrap_or_else(|e| e.into_inner());
-        if !open.names.is_empty() || open.overflow != 0 {
-            open.clear();
+        let _pre = xiaohu_tracy::zone!("reset: pre-state");
+        crate::dlssfg::discard_recording(this);
+        // Every submission of the list has run (submissions are waited for).
+        // SAFETY: the title passes one of our lists.
+        let uploads = unsafe { &(*this.cast::<List>()).uploads };
+        uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // The parts of a recording that was cut and never submitted go with it
+        // (a submission takes the parts it runs).
+        {
+            // SAFETY: the title passes one of our lists, and neither records
+            // into it nor submits it during its reset.
+            let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+            list.earlier.clear();
+            list.gate.clear();
+            list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+            list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
+            list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+            let open = list.open_events.get_mut().unwrap_or_else(|e| e.into_inner());
+            if !open.names.is_empty() || open.overflow != 0 {
+                open.clear();
+            }
         }
     }
-    with_state(this, |host, state| {
+    if let Some(host) = host_list(this) {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        // SAFETY: the title passes one of our lists.
+        let state_lock = unsafe { &(*this.cast::<List>()).state };
+        let mut state = crate::lockzone::lock_zone!(state_lock, "wait: list state", "hold: list state");
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
-        crate::cardzones::own(host, crate::cardzones::START);
+        {
+            let _z = xiaohu_tracy::zone!("reset: card mark");
+            crate::cardzones::own(host, crate::cardzones::START);
+        }
         state.reset(pipeline);
-    });
+        drop(state);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded(started);
+    }
     S_OK
 }
 
@@ -2870,11 +2911,60 @@ extern "system" fn execute_indirect(
 ) {
     let _zone = xiaohu_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
-    let Some((stride, args)) = crate::signature::layout(signature) else {
+    let mode = crate::perf_flags::fast_indirect();
+    if mode != crate::perf_flags::SwitchMode::Off
+        && let Some((kind, stride, sig_cell)) = crate::signature::cached_single(signature)
+    {
+        let (address, counter) = {
+            let _z = xiaohu_tracy::zone_fine!("exec_ind: layout_addrs");
+            let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+            let counter = if count.is_null() {
+                None
+            } else {
+                crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset)
+            };
+            (address, counter)
+        };
+        let mut ran = false;
+        if let Some(address) = address
+            && (count.is_null() || counter.is_some())
+        {
+            const DISPATCH: u32 = 2;
+            with_state(this, |list, s| {
+                ran = s.execute_indirect_with_sig(list, (kind, stride, max), address, counter, Some(sig_cell));
+                if kind != DISPATCH {
+                    s.queried(list, ran);
+                }
+            });
+        }
+        if ran {
+            return;
+        }
+        INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SEEN_FAST: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN_FAST.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&(signature as usize)) {
+            seen.push(signature as usize);
+            tracing::warn!(
+                stride,
+                kind,
+                max,
+                address = ?address.map(|a| format!("{a:#x}")),
+                counted = !count.is_null(),
+                "indirect execution: dropped (said once per signature)"
+            );
+        }
         return;
+    }
+    let (stride, args, address, counter) = {
+        let _z = xiaohu_tracy::zone_fine!("exec_ind: layout_addrs");
+        let Some((stride, args)) = crate::signature::layout(signature) else {
+            return;
+        };
+        let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+        let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+        (stride, args, address, counter)
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2883,7 +2973,7 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = s.execute_indirect_with_sig(list, (kind, stride, max), address, counter, None);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }

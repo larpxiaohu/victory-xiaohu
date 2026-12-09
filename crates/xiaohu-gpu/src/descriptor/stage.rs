@@ -282,7 +282,7 @@ impl Drop for Staged {
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
-            crate::host::retire(resource);
+            crate::host::retire_com_one(resource);
         }
     }
 }
@@ -469,9 +469,7 @@ impl Drop for Ended {
         }
         drop(framed);
         // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire(resource);
-        }
+        crate::host::retire_com_batch(resources);
     }
 }
 
@@ -488,7 +486,7 @@ fn retire(ended: Ended) {
 /// [`retire`] of each of `ended`, under one lock.
 fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     let ready = {
-        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = crate::lockzone::lock_zone!(&ORDER, "wait: stage ORDER", "hold: stage ORDER");
         let stamp = order.serial;
         for ended in ended {
             count(match ended {
@@ -521,6 +519,10 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
+    if ready.is_empty() {
+        return;
+    }
+    let _z = xiaohu_tracy::zone!("stage: let_go");
     if ready.len() >= REAPED_FROM {
         crate::host::drop_later(ready);
     } else {
@@ -549,7 +551,7 @@ impl Live {
     /// place among the live lists taken under the same lock.
     pub(crate) fn begin(&mut self) -> u64 {
         if self.0 == 0 {
-            let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut order = crate::lockzone::lock_zone!(&ORDER, "wait: stage ORDER", "hold: stage ORDER");
             order.serial += 1;
             self.0 = order.serial;
             let serial = self.0;
@@ -569,7 +571,7 @@ impl Live {
             return;
         }
         let ready = {
-            let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut order = crate::lockzone::lock_zone!(&ORDER, "wait: stage ORDER", "hold: stage ORDER");
             order.live.remove(&self.0);
             order.ready()
         };
@@ -1149,6 +1151,92 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             })
         }
         _ => None,
+    }
+}
+
+/// Result of [`probe`]: carries both the [`Quick`] slot summary and the
+/// already-loaded table entry/key or carried slot so a caller that misses
+/// `Seen::ready` can resolve the [`Taken`] view without re-indexing `TABLE`/
+/// `PLACED_TABLE`, re-verifying `carried`, or re-loading `Entry::key`.
+pub(crate) struct Probe {
+    pub(crate) quick: Quick,
+    kind: ProbeKind,
+}
+
+enum ProbeKind {
+    Kept { entry: &'static Entry, key: u64 },
+    Carried(Carried),
+    PlacedEntry { entry: &'static Entry, key: u64, generation: u32 },
+}
+
+/// Combined [`quick`] probe that retains the resolved entry/key for
+/// [`resolve_probed`].
+#[inline]
+pub(crate) fn probe(r: &Record) -> Option<Probe> {
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            let entry = entry_made(r.i)?;
+            let key = entry.key.load(Acquire);
+            let flags = (key >> 32) as u32;
+            answers(key, r.generation).then_some(Probe {
+                quick: Quick {
+                    index: key as u32,
+                    texture: flags & TEXTURE != 0,
+                    carried: false,
+                },
+                kind: ProbeKind::Kept { entry, key },
+            })
+        }
+        PLACED | MIP => {
+            if r.generation >> KIND_SHIFT == PLACED
+                && let Some(c) = carried(r)
+            {
+                return Some(Probe {
+                    quick: Quick { index: c.index, texture: false, carried: true },
+                    kind: ProbeKind::Carried(c),
+                });
+            }
+            let (i, generation) = carried_entry(r)?;
+            let entry = PLACED_TABLE.made(i)?;
+            let key = entry.key.load(Acquire);
+            let flags = (key >> 32) as u32;
+            answers(key, generation).then_some(Probe {
+                quick: Quick {
+                    index: key as u32,
+                    texture: flags & TEXTURE != 0,
+                    carried: false,
+                },
+                kind: ProbeKind::PlacedEntry { entry, key, generation },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Completes a [`probe`] hit into a [`Taken`] view using the already-loaded
+/// entry and key (`touch_used` true for [`take`], false for [`find`]). Returns
+/// `None` if a concurrent replacement invalidated the entry between loads, in
+/// which case the caller falls back to [`take`] / [`find`].
+#[inline]
+pub(crate) fn resolve_probed(probe: &Probe, r: &Record, live: &Live, touch_used: bool) -> Option<Taken> {
+    debug_assert!(live.serial() != 0, "a staged view resolved for a list not live");
+    match &probe.kind {
+        ProbeKind::Kept { entry, key } => {
+            let kept = kept_answering(entry, *key, r.generation, None)?;
+            if touch_used {
+                touch(&entry.used, now());
+            }
+            Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+        }
+        ProbeKind::Carried(c) => take_carried(c),
+        ProbeKind::PlacedEntry { entry, key, generation } => {
+            let words = u64::from(r.generation) << 32 | u64::from(r.i);
+            let kept = kept_answering(entry, *key, *generation, Some(words))?;
+            if touch_used {
+                touch(&entry.used, now());
+            }
+            Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+        }
     }
 }
 
@@ -1854,6 +1942,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
 /// [`PLACED_TABLE`], and its record carries that ([`named`]; its host view
 /// is made at its first use). Zero words for any other view, or one not
 /// made (no staging region yet, no slot free, refused).
+pub(crate) fn bytes_words_for(i: u32, generation: u32, at: u64, len: u32) -> [u32; 5] {
+    ways::add(Way::Bytes);
+    bytes_words(&Record { i, generation, carried: [0; 5] }, at, len)
+}
+
 pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     let View::Placed(unordered, resource, desc) = view else { return [0; 5] };
     let entry = |place: u64| {

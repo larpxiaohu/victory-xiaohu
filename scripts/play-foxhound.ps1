@@ -22,6 +22,8 @@ param(
     [ValidateSet('1080', '1440', '1080to1440', '4k', '936', '720')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
+    # Render scale for DLSS and FSR: medium (0.5), high (0.75), or a number from 0.33 to 1.0 (empty leaves -Dlss to decide).
+    [string]$RenderScale = '',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
     [switch]$FrameGen,
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
@@ -95,6 +97,7 @@ function Format-RestartArgs([hashtable]$Given, [hashtable]$More) {
     if ($Given.NoSmallRamWindows) { $a += '-NoSmallRamWindows' }
     if ($Given.NoD3D12) { $a += '-NoD3D12' }
     $a += "-Res $(& $q $Given.Res)", "-Dlss $(& $q $Given.Dlss)"
+    if ($Given.RenderScale) { $a += "-RenderScale $(& $q $Given.RenderScale)" }
     if ($Given.FrameGen) { $a += '-FrameGen' }
     $a += "-FrameGenX $([int]$Given.FrameGenX)"
     if ($Given.FrameGenReady -and -not $Given.NoFrameGenReady) { $a += '-FrameGenReady' }
@@ -305,6 +308,33 @@ function Resolve-ReflexSettings([hashtable]$Settings, $Menu, [hashtable]$More) {
         $Settings.Remove('VICTORY_REFLEX_BOOST')
     }
 }
+# Normalizes -RenderScale (medium -> 0.5, high -> 0.75, or a number 0.33..1.0); empty/invalid returns ''.
+function Resolve-RenderScaleValue([string]$Raw) {
+    $t = "$Raw".Trim().ToLowerInvariant()
+    if (-not $t) { return '' }
+    if ($t -eq 'medium') { return '0.5' }
+    if ($t -eq 'high') { return '0.75' }
+    $num = 0.0
+    if ([double]::TryParse($t, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$num)) {
+        if ($num -ge 0.33 -and $num -le 1.0) {
+            return $num.ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+        }
+    }
+    return ''
+}
+# Sets XIAOHU_UPSCALER_SCALE for both DLSS and FSR when -RenderScale is given, unless the player explicitly
+# saved an upscaler mode/scale in victory-settings.txt or asked for -Dlss off.
+function Set-RenderScaleSetting([hashtable]$Settings, [string]$RenderScale, $Menu, [bool]$ExplicitDlssOff) {
+    $val = Resolve-RenderScaleValue $RenderScale
+    if (-not $val -or $ExplicitDlssOff) { return '' }
+    if ($Menu) {
+        foreach ($mk in 'VICTORY_MENU_DLSS', 'XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE') {
+            if ($Menu.Contains($mk) -and "$($Menu[$mk])".Trim()) { return '' }
+        }
+    }
+    $Settings['XIAOHU_UPSCALER_SCALE'] = $val
+    return $val
+}
 # End of Format-RestartArgs.
 # As given, before the menu's saved choices stand in for them below.
 $given = @{
@@ -312,7 +342,7 @@ $given = @{
     NoD3D12 = [bool]$NoD3D12
     Ram16 = [bool]$Ram16
     Ram16GB = [bool]$Ram16GB; NoRam16GB = [bool]$NoRam16GB
-    Build = $Build; SeriesS = [bool]$SeriesS; Res = $Res; Dlss = $Dlss; FrameGen = [bool]$FrameGen; FrameGenX = $FrameGenX
+    Build = $Build; SeriesS = [bool]$SeriesS; Res = $Res; Dlss = $Dlss; RenderScale = $RenderScale; FrameGen = [bool]$FrameGen; FrameGenX = $FrameGenX
     FrameGenReady = [bool]$FrameGenReady; NoFrameGenReady = [bool]$NoFrameGenReady; FgType = $FgType; Fps = $Fps
     FixedStep = [bool]$FixedStep; PictureFixes = [bool]$PictureFixes; NoPictureFixes = [bool]$NoPictureFixes; LowWaterLight = [bool]$LowWaterLight; Card8GB = [bool]$Card8GB; NoCard8GB = [bool]$NoCard8GB; Card12GB = [bool]$Card12GB; NoCard12GB = [bool]$NoCard12GB
 }
@@ -350,6 +380,7 @@ if (-not ($Ram16 -and -not $menuRestart) -and $menu.Contains('VICTORY_MENU_CONSO
 if ($SeriesS -and -not $resExplicit) { $Res = '1080' }
 if ($menu['VICTORY_MENU_RES'] -in '1080', '1440', '1080to1440', '4k', '936', '720') { $Res = $menu['VICTORY_MENU_RES'] }
 if ($menu.Contains('VICTORY_MENU_DLSS')) { $Dlss = Resolve-MenuDlssMode $menu['VICTORY_MENU_DLSS'] $Dlss }
+$explicitDlssOff = ($Dlss -eq 'off')
 $timesWanted = $FrameGenX
 # Explicit fresh PLAY_16GB (-Ram16) launch (not an F1 SAVE AND RESTART):
 # a stale saved VICTORY_MENU_FRAMEGEN line in victory-settings.txt must not silently force FG back on.
@@ -1035,6 +1066,7 @@ if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
         $settings.VICTORY_STREAM_BOUND = '1'
     }
 }
+$null = Set-RenderScaleSetting $settings $RenderScale $menu $explicitDlssOff
 Join-Settings $settings $menu $More
 Resolve-ReflexSettings $settings $menu $More
 # Self-heal stale VICTORY_UPSCALER=off / XIAOHU_UPSCALER=off left in victory-settings.txt when DLSS/PC FSR
@@ -1476,6 +1508,9 @@ Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Na
 foreach ($stale in 'XIAOHU_FRAME_GENERATION', 'XIAOHU_FRAME_GENERATOR') {
     Remove-Item "Env:$stale" -ErrorAction SilentlyContinue
 }
+if ($menu.Contains('VICTORY_MENU_DLSS') -and "$($menu['VICTORY_MENU_DLSS'])".Trim() -and -not $settings.ContainsKey('XIAOHU_UPSCALER_SCALE')) {
+    Remove-Item 'Env:XIAOHU_UPSCALER_SCALE' -ErrorAction SilentlyContinue
+}
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 if ($menuRestart) { $env:VICTORY_MENU_RESTART = $menuRestart }
 
@@ -1483,8 +1518,13 @@ $log = $null
 $writer = $null
 $logName = 'victory-nvidia-{0:yyyyMMdd-HHmmss}-{1}.log' -f (Get-Date), $PID
 $logDirs = @()
+if ($checks -and (Get-Command Get-XiaohuLogsDir -ErrorAction SilentlyContinue)) {
+    $primaryLogDir = Get-XiaohuLogsDir $localAppData
+    if ($primaryLogDir) { $logDirs += $primaryLogDir }
+}
 if ($localAppData) { $logDirs += (Join-Path $localAppData 'victory\logs') }
 if ($env:TEMP) { $logDirs += (Join-Path $env:TEMP 'victory-logs') }
+$logDirs = @($logDirs | Select-Object -Unique)
 $logErr = $null
 foreach ($dir in $logDirs) {
     try {
@@ -1547,12 +1587,23 @@ Push-Location $repo
 try {
     $preloadArgs = @('preload')
     if ($settings.VICTORY_PRELOAD_USED -eq '0') { $preloadArgs += '--all' } else { $preloadArgs += '--used' }
+    $sbLogsDir = if ($checks -and (Get-Command Get-XiaohuLogsDir -ErrorAction SilentlyContinue)) { Get-XiaohuLogsDir $localAppData } elseif ($localAppData) { Join-Path $localAppData 'victory\logs' } else { '' }
+    $sbVer = if ($checks -and (Get-Command Get-XiaohuBadgeText -ErrorAction SilentlyContinue)) { Get-XiaohuBadgeText $repo } else { $xiaohuBrand }
     if ($PreloadOnly) {
         # Preload missing cached D3D12 pipelines via Xiaohu `preload` and exit cleanly without starting the game.
         Write-Host "Preloading cached D3D12 pipelines for $xiaohuBrand. This may take a few minutes if new pipelines need compiling."
         $began = Get-Date
-        & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; $line }
-        $preloadCode = $LASTEXITCODE
+        $sbScope = if ($settings.VICTORY_PRELOAD_USED -eq '0') { 'all' } else { 'common' }
+        $sbLog = if ($checks -and (Get-Command New-ShaderBuildLogger -ErrorAction SilentlyContinue)) {
+            New-ShaderBuildLogger -LogsDir $sbLogsDir -Scope $sbScope -Threads $logicalThreads -Version $sbVer -StartedAt $began
+        } else { $null }
+        $preloadCode = 1
+        try {
+            & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; if ($sbLog) { Write-ShaderBuildLogLine -Logger $sbLog -RawLine $line }; $line }
+            $preloadCode = $LASTEXITCODE
+        } finally {
+            if ($sbLog -and -not $sbLog.Closed) { Complete-ShaderBuildLog -Logger $sbLog -ExitCode $preloadCode -CancelRequested ($preloadCode -eq 130) }
+        }
         $hasCreatedList = $libDir -and (Test-Path -LiteralPath (Join-Path $libDir 'created-pipelines.bin') -PathType Leaf)
         if ($preloadCode -eq 0 -and $hasCreatedList) { Save-PreloadedShaderStamp $victory $menuFile $libDir }
         $how = if ($preloadCode -eq 0) { 'done' } else { "ended with code $preloadCode" }
@@ -1565,8 +1616,17 @@ try {
         # Preload missing cached D3D12 pipelines before starting the game; lines go to the log too.
         Write-Host 'Preloading cached D3D12 pipelines before the game starts. This may take a few minutes if new pipelines need compiling.'
         $began = Get-Date
-        & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; $line }
-        $preloadCode = $LASTEXITCODE
+        $sbScope = if ($settings.VICTORY_PRELOAD_USED -eq '0') { 'all' } else { 'common' }
+        $sbLog = if ($checks -and (Get-Command New-ShaderBuildLogger -ErrorAction SilentlyContinue)) {
+            New-ShaderBuildLogger -LogsDir $sbLogsDir -Scope $sbScope -Threads $logicalThreads -Version $sbVer -StartedAt $began
+        } else { $null }
+        $preloadCode = 1
+        try {
+            & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; if ($sbLog) { Write-ShaderBuildLogLine -Logger $sbLog -RawLine $line }; $line }
+            $preloadCode = $LASTEXITCODE
+        } finally {
+            if ($sbLog -and -not $sbLog.Closed) { Complete-ShaderBuildLog -Logger $sbLog -ExitCode $preloadCode -CancelRequested ($preloadCode -eq 130) }
+        }
         $hasCreatedList = $libDir -and (Test-Path -LiteralPath (Join-Path $libDir 'created-pipelines.bin') -PathType Leaf)
         if ($preloadCode -eq 0 -and $hasCreatedList) { Save-PreloadedShaderStamp $victory $menuFile $libDir }
         $how = if ($preloadCode -eq 0) { 'done' } else { "ended with code $preloadCode" }
@@ -1636,8 +1696,19 @@ try {
                 if ($wantAll) { $runPreloadArgs += '--all' } else { $runPreloadArgs += '--used' }
                 Write-Host ($(if ($wantAll) { 'Building all shaders before the game starts (Ctrl+C cancels and keeps progress)...' } else { 'Building common shaders before the game starts (Ctrl+C cancels and keeps progress)...' }))
                 $began = Get-Date
-                & $victory @runPreloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; $line }
-                $preloadCode = $LASTEXITCODE
+                $sbResumed = [bool]($pbStatus -and (-not $pbStatus.DriverChanged) -and [int]$pbStatus.WarmCount -gt 0)
+                $sbResumedFrom = if ($sbResumed) { [int]$pbStatus.WarmCount } else { 0 }
+                $sbResumedTotal = if ($pbStatus -and [int]$pbStatus.ListedTotal -gt 0) { [int]$pbStatus.ListedTotal } else { 0 }
+                $sbLog = if ($checks -and (Get-Command New-ShaderBuildLogger -ErrorAction SilentlyContinue)) {
+                    New-ShaderBuildLogger -LogsDir $sbLogsDir -Scope $(if ($wantAll) { 'all' } else { 'common' }) -Threads $logicalThreads -Version $sbVer -Resumed $sbResumed -ResumedFrom $sbResumedFrom -ResumedTotal $sbResumedTotal -StartedAt $began
+                } else { $null }
+                $preloadCode = 1
+                try {
+                    & $victory @runPreloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; if ($sbLog) { Write-ShaderBuildLogLine -Logger $sbLog -RawLine $line }; $line }
+                    $preloadCode = $LASTEXITCODE
+                } finally {
+                    if ($sbLog -and -not $sbLog.Closed) { Complete-ShaderBuildLog -Logger $sbLog -ExitCode $preloadCode -CancelRequested ($preloadCode -eq 130) }
+                }
                 if ($preloadCode -eq 130) {
                     Write-Host 'Shader build canceled. Shaders already built were kept; the next start will continue.'
                     Write-RunLog '# preload: canceled by user (resumable)'

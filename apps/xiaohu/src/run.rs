@@ -37,6 +37,17 @@ pub fn run(
     if let Some(hw) = hardware {
         hw.print_lines();
     }
+    // Set console model and explicit card-memory budget BEFORE anything can
+    // initialize the D3D12 host (such as `shader_replace::open` /
+    // `spawn_auto_stamp_after_warmup` -> `probe_view_limit` -> `host()`),
+    // so `cardmem::init_card12_profile` decides against the real console mode
+    // and `--card-budget`.
+    xiaohu_hle::console::set(match console {
+        Console::SeriesX => xiaohu_hle::console::Console::SeriesX,
+        Console::SeriesS => xiaohu_hle::console::Console::SeriesS,
+    });
+    crate::outln!("console        {}", xiaohu_hle::console::current().name());
+    xiaohu_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let cfg = xiaohu_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = xiaohu_loader::prepare(&original)?;
@@ -137,12 +148,6 @@ pub fn run(
             }
         }
     }
-    xiaohu_hle::console::set(match console {
-        Console::SeriesX => xiaohu_hle::console::Console::SeriesX,
-        Console::SeriesS => xiaohu_hle::console::Console::SeriesS,
-    });
-    crate::outln!("console        {}", xiaohu_hle::console::current().name());
-    xiaohu_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = xiaohu_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         crate::outln!("title dll      {name} at {:#x}", dll.base());

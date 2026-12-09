@@ -142,7 +142,7 @@ fn ensure_reset_worker() {
                             ready[kind].push(pooled);
                         }
                     }
-                    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut free = crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE");
                     free[DIRECT].extend(ready[DIRECT].drain(..));
                     free[COPY].extend(ready[COPY].drain(..));
                 }
@@ -159,7 +159,7 @@ fn free(pooled: Arc<Pooled>) {
     ensure_reset_worker();
     let kind = pooled.kind;
     let (lock, cv) = &TO_RESET;
-    lock.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    crate::lockzone::lock_zone!(lock, "wait: alloc TO_RESET", "hold: alloc TO_RESET")[kind].push(pooled);
     cv.notify_one();
 }
 
@@ -279,17 +279,19 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE")[kind].pop();
     let pooled = match kept {
         Some(p) => p,
         None => {
             // Reclaim one allocator waiting in the background reset queue before
             // allocating a fresh D3D12 command allocator during a sudden burst.
-            let pending = TO_RESET.0.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+            let pending = crate::lockzone::lock_zone!(&TO_RESET.0, "wait: alloc TO_RESET", "hold: alloc TO_RESET")[kind].pop();
             if let Some(p) = pending {
+                let _z = xiaohu_tracy::zone!("alloc: inline Reset");
                 reset_one(&p);
                 p
             } else {
+                let _z = xiaohu_tracy::zone!("alloc: CreateCommandAllocator");
                 let Some(host) = crate::host::host() else {
                     return Err(windows::core::Error::empty());
                 };

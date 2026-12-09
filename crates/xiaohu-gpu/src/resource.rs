@@ -1339,6 +1339,8 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only when the
     /// title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Lock-free mirror of `made`, initialized once under `made`'s lock.
+    made_once: std::sync::OnceLock<Made>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1753,6 +1755,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
             crate::texevents::object_made(this, &host);
         }
+        let _ = r.host.made_once.set((host.clone(), twin.clone()));
         *made = Some((host, twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -2254,6 +2257,20 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+/// Lock-free borrowed host copy and twin of title texture `this` once created,
+/// falling back to [`hosted`] on first use.
+pub(crate) fn host_side_ref<'a>(this: This) -> Option<&'a Made> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if let Some(m) = r.host.made_once.get() {
+        return Some(m);
+    }
+    hosted(this, true)?;
+    r.host.made_once.get()
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {
@@ -2427,7 +2444,7 @@ fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset)) = &in_pool {
+        if let Some((pool_heap, offset, pool_id)) = &in_pool {
             let _zone = xiaohu_tracy::zone!("host texture: CreatePlacedResource2");
             let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateResource);
             // SAFETY: as the committed creation below, in a live heap at
@@ -2444,7 +2461,7 @@ fn host_texture(
                 )
             };
             match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
+                (Ok(()), Some(t)) if crate::poolheap::hold_in_pool(&t, pool_heap, *pool_id) => {
                     pooled.set(true);
                     return Ok(Some(t));
                 }
@@ -2631,6 +2648,7 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            made_once: std::sync::OnceLock::new(),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3014,6 +3032,7 @@ fn at_handle(
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+    let _ = resource.host.made_once.set((host.clone(), None));
     *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)

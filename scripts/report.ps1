@@ -35,8 +35,13 @@ $repo = Split-Path $PSScriptRoot -Parent
 $inv = [Globalization.CultureInfo]::InvariantCulture
 # More names to take out (the self-test's made-up owner).
 $script:ExtraNames = @()
+$script:ShaderBuildDirOverride = ''
 $untaggedImage = '^victory-image-[0-9a-f]{16}\.dll$'
 $details = $env:VICTORY_REPORT_DETAILS -eq '1' -or $SelfTest
+try {
+    $lcTop = Join-Path $PSScriptRoot 'launch-checks.ps1'
+    if (Test-Path -LiteralPath $lcTop -PathType Leaf) { . $lcTop }
+} catch { }
 
 # ---- Privacy -------------------------------------------------------------------------------------------------
 
@@ -145,23 +150,275 @@ function Protect-Text([string]$Text, $Ctx) {
 # ---- The run's log -------------------------------------------------------------------------------------------
 
 # The newest run log, '' where none. Searches %LOCALAPPDATA%\victory\logs (xiaohu-v3-*.log, victory-nvidia-*.log, *.log),
-# VICTORY_HOME\logs, and %LOCALAPPDATA%\xiaohu\logs / XIAOHU_HOME\logs fallback.
+# VICTORY_HOME\logs, and %LOCALAPPDATA%\xiaohu\logs / XIAOHU_HOME\logs fallback. Excludes shader-build-*.log.
 function Find-RunLog([string]$LocalAppData = $env:LOCALAPPDATA) {
     $c = @()
     foreach ($envLog in @($env:VICTORY_LOG_FILE, $env:XIAOHU_LOG_FILE)) {
         try { if ($envLog -and (Test-Path -LiteralPath $envLog -PathType Leaf)) { $c += Get-Item -LiteralPath $envLog } } catch { }
     }
-    $dirs = @()
-    if ($LocalAppData) { $dirs += (Join-Path $LocalAppData 'victory\logs') }
-    if ($env:VICTORY_HOME) { $dirs += (Join-Path $env:VICTORY_HOME 'logs') }
-    if ($LocalAppData) { $dirs += (Join-Path $LocalAppData 'xiaohu\logs') }
-    if ($env:XIAOHU_HOME) { $dirs += (Join-Path $env:XIAOHU_HOME 'logs') }
-    foreach ($d in ($dirs | Select-Object -Unique)) {
-        try { if ($d -and (Test-Path -LiteralPath $d)) { $c += @(Get-ChildItem -LiteralPath $d -Filter *.log -File -ErrorAction SilentlyContinue) } } catch { }
+    $dirs = if (Get-Command Get-XiaohuLogSearchDirs -ErrorAction SilentlyContinue) {
+        @(Get-XiaohuLogSearchDirs $LocalAppData $true)
+    } else {
+        $d0 = @()
+        if ($LocalAppData) { $d0 += (Join-Path $LocalAppData 'victory\logs') }
+        if ($env:VICTORY_HOME) { $d0 += (Join-Path $env:VICTORY_HOME 'logs') }
+        if ($LocalAppData) { $d0 += (Join-Path $LocalAppData 'xiaohu\logs') }
+        if ($env:XIAOHU_HOME) { $d0 += (Join-Path $env:XIAOHU_HOME 'logs') }
+        @($d0 | Select-Object -Unique)
+    }
+    foreach ($d in $dirs) {
+        try {
+            if ($d -and (Test-Path -LiteralPath $d)) {
+                $c += @(Get-ChildItem -LiteralPath $d -Filter *.log -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'shader-build-*.log' })
+            }
+        } catch { }
     }
     $newest = $c | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($newest) { return $newest.FullName }
     return ''
+}
+
+# The newest shader-build-*.log within $MaxAgeHours (default 48 h), or '' when none exists.
+function Find-ShaderBuildLog([string]$LocalAppData = $env:LOCALAPPDATA, [double]$MaxAgeHours = 48.0, [object]$Now = $null, [string[]]$SearchDirs = @()) {
+    try {
+        $refNow = if ($null -ne $Now) { [datetime]$Now } else { Get-Date }
+        $dirs = if ($SearchDirs -and $SearchDirs.Count -gt 0) {
+            @($SearchDirs | Where-Object { "$_".Trim() } | Select-Object -Unique)
+        } elseif (Get-Command Get-XiaohuLogSearchDirs -ErrorAction SilentlyContinue) {
+            @(Get-XiaohuLogSearchDirs $LocalAppData $true)
+        } else {
+            $d0 = @()
+            if ($LocalAppData) { $d0 += (Join-Path $LocalAppData 'victory\logs') }
+            if ($env:VICTORY_HOME) { $d0 += (Join-Path $env:VICTORY_HOME 'logs') }
+            if ($LocalAppData) { $d0 += (Join-Path $LocalAppData 'xiaohu\logs') }
+            if ($env:XIAOHU_HOME) { $d0 += (Join-Path $env:XIAOHU_HOME 'logs') }
+            @($d0 | Select-Object -Unique)
+        }
+        $c = @()
+        foreach ($d in $dirs) {
+            try {
+                if ($d -and (Test-Path -LiteralPath $d -PathType Container)) {
+                    $c += @(Get-ChildItem -LiteralPath $d -Filter 'shader-build-*.log' -File -ErrorAction SilentlyContinue)
+                }
+            } catch { }
+        }
+        $fresh = @($c | Where-Object { ($refNow - $_.LastWriteTime).TotalHours -le $MaxAgeHours })
+        $newest = $fresh | Sort-Object @{ Expression = { $_.LastWriteTimeUtc }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $true } | Select-Object -First 1
+        if ($newest) { return $newest.FullName }
+    } catch { }
+    return ''
+}
+
+# Parses a shader-build-YYYYMMDD-HHMMSS.log file written by launcher-gui.ps1 / play-foxhound.ps1.
+function Read-ShaderBuildLog([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        $b = @{
+            Path               = $Path
+            FileName           = [IO.Path]::GetFileName($Path)
+            Scope              = ''
+            Threads            = 0
+            Version            = ''
+            Resumed            = $false
+            ResumedFrom        = 0
+            Step1LastDone      = 0
+            Step1Total         = 0
+            Step1LastRate      = 0.0
+            Step1LastElapsed   = 0
+            Step2LastDone      = 0
+            Step2Total         = 0
+            Step2LastRate      = 0.0
+            Step2LastElapsed   = 0
+            Step2LastEta       = -1
+            Step2ProgressCount = 0
+            HasStart           = $false
+            HasEnd             = $false
+            Outcome            = ''
+            ExitCode           = $null
+            Cached             = 0
+            Built              = 0
+            Failed             = 0
+            Total              = 0
+            ElapsedSec         = 0.0
+            AvgRate            = 0.0
+            Warnings           = (New-Object System.Collections.Generic.List[string])
+            Errors             = (New-Object System.Collections.Generic.List[string])
+        }
+        $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+        $rd = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+        try {
+            while ($null -ne ($raw = $rd.ReadLine())) {
+                $line = "$raw".Trim()
+                if (-not $line) { continue }
+                if ($line -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d start:\s*(.+)$') {
+                    $b.HasStart = $true
+                    $m = Parse-InEffectMap $Matches[1]
+                    if ($m['scope']) { $b.Scope = $m['scope'].ToLowerInvariant() }
+                    if ($m['threads'] -match '^\d+$') { $b.Threads = [int]$m['threads'] }
+                    if ($m['version']) { $b.Version = $m['version'] }
+                    if ($m['resumed']) {
+                        $b.Resumed = $m['resumed'].StartsWith('yes', [StringComparison]::OrdinalIgnoreCase)
+                        if ($m['resumed'] -match 'from\s+(\d+)(?:\s+of\s+(\d+))?') {
+                            $b.ResumedFrom = [int]$Matches[1]
+                            if ($Matches[2] -and $b.Total -eq 0) { $b.Total = [int]$Matches[2] }
+                        }
+                    }
+                    continue
+                }
+                if ($line -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d resumed:\s*(\d+)/(\d+)') {
+                    $b.Resumed = $true
+                    $b.ResumedFrom = [int]$Matches[1]
+                    if ([int]$Matches[2] -gt 0 -and $b.Total -eq 0) { $b.Total = [int]$Matches[2] }
+                    continue
+                }
+                if ($line -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d progress:\s*(.+)$') {
+                    $m = Parse-InEffectMap $Matches[1]
+                    $step = if ($m['step'] -match '^\d+$') { [int]$m['step'] } else { 0 }
+                    $done = 0; $tot = 0
+                    if ($m['done'] -match '^(\d+)/(\d+)$') { $done = [int]$Matches[1]; $tot = [int]$Matches[2] }
+                    $rate = if ($m['rate'] -match '^([\d.]+)/s$') { [double]::Parse($Matches[1], $inv) } else { 0.0 }
+                    $el = if ($m['elapsed'] -match '^(\d+)s$') { [int]$Matches[1] } else { 0 }
+                    $eta = if ($m['eta'] -match '^(\d+)s$') { [int]$Matches[1] } else { -1 }
+                    if ($step -eq 1) {
+                        $b.Step1LastDone = $done; $b.Step1Total = $tot; $b.Step1LastRate = $rate; $b.Step1LastElapsed = $el
+                    } elseif ($step -eq 2) {
+                        $b.Step2ProgressCount++
+                        $b.Step2LastDone = $done; $b.Step2Total = $tot; $b.Step2LastRate = $rate; $b.Step2LastElapsed = $el; $b.Step2LastEta = $eta
+                        if ($tot -gt 0) { $b.Total = $tot }
+                    }
+                    continue
+                }
+                if ($line -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d WARNING:\s*(.+)$') {
+                    $b.Warnings.Add($Matches[1].Trim())
+                    continue
+                }
+                if ($line -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ERROR:\s*(.+)$') {
+                    $b.Errors.Add($Matches[1].Trim())
+                    continue
+                }
+                if ($line -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d end:\s*(.+)$') {
+                    $b.HasEnd = $true
+                    $m = Parse-InEffectMap $Matches[1]
+                    if ($m['outcome']) { $b.Outcome = $m['outcome'].ToLowerInvariant() }
+                    if ($m['exit_code'] -match '^-?\d+$') { $b.ExitCode = [int]$m['exit_code'] }
+                    if ($m['cached'] -match '^\d+$') { $b.Cached = [int]$m['cached'] }
+                    if ($m['built'] -match '^\d+$') { $b.Built = [int]$m['built'] }
+                    if ($m['failed'] -match '^\d+$') { $b.Failed = [int]$m['failed'] }
+                    if ($m['total'] -match '^\d+$' -and [int]$m['total'] -gt 0) { $b.Total = [int]$m['total'] }
+                    if ($m['elapsed'] -match '^([\d.]+)s$') { $b.ElapsedSec = [double]::Parse($Matches[1], $inv) }
+                    if ($m['avg_rate'] -match '^([\d.]+)/s$') { $b.AvgRate = [double]::Parse($Matches[1], $inv) }
+                    continue
+                }
+            }
+        } finally {
+            $rd.Dispose()
+        }
+        if (-not $b.HasStart -and -not $b.HasEnd -and $b.Step2ProgressCount -eq 0 -and $b.Step1LastDone -eq 0) { return $null }
+        return $b
+    } catch { return $null }
+}
+
+function Format-BuildDurationShort([double]$Seconds) {
+    if ($Seconds -le 0.0) { return '0 s' }
+    if ($Seconds -lt 90.0) { return "$([math]::Max(1, [int][math]::Round($Seconds))) s" }
+    if ($Seconds -lt 7200.0) { return "$([int][math]::Round($Seconds / 60.0)) min" }
+    $hrs = $Seconds / 3600.0
+    if ($hrs -ge 10.0) { return "$([int][math]::Round($hrs)) hours" }
+    $h = [int][math]::Floor($hrs)
+    $m = [int][math]::Round(($Seconds - $h * 3600.0) / 60.0)
+    if ($m -ge 60) { $h++; $m = 0 }
+    if ($m -gt 0) { return "$h h $m min" }
+    return "$h h"
+}
+
+# Formats one or two `Shader build:` report lines from a parsed shader-build log.
+# Second line appears when step-2 rate is < 5/s on an >= 8-thread PC or estimated total for common scope > 60 min.
+function Format-ShaderBuildReportLines($Build, [string]$CardName = '', $Run = $null) {
+    if (-not $Build) { return @() }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $scope = if ($Build.Scope) { [string]$Build.Scope } else { 'common' }
+    $threads = if ([int]$Build.Threads -gt 0) { [int]$Build.Threads } else { [Environment]::ProcessorCount }
+    $total = if ([int]$Build.Total -gt 0) { [int]$Build.Total } elseif ([int]$Build.Step2Total -gt 0) { [int]$Build.Step2Total } else { 0 }
+
+    $step2Rate = if ($Build.Step2ProgressCount -gt 0 -and [double]$Build.Step2LastRate -gt 0.0) {
+        [double]$Build.Step2LastRate
+    } elseif ($Build.HasEnd -and [int]$Build.Built -gt 0 -and [double]$Build.AvgRate -gt 0.0) {
+        [double]$Build.AvgRate
+    } else {
+        0.0
+    }
+
+    $totPart = if ($total -gt 0) { " of $($total.ToString('N0', $inv))" } else { '' }
+    $line1 = ''
+    if ($Build.HasEnd) {
+        $elText = Format-BuildDurationShort ([double]$Build.ElapsedSec)
+        if ($Build.Outcome -eq 'finished') {
+            if ([int]$Build.Built -eq 0 -and [int]$Build.Cached -gt 0) {
+                $line1 = "Shader build: $scope, $($Build.Cached.ToString('N0', $inv))$totPart already cached in $elText, finished; $threads threads"
+            } else {
+                $dispRate = if ([double]$Build.AvgRate -gt 0.0) { [double]$Build.AvgRate } else { $step2Rate }
+                $cachedNote = if ([int]$Build.Cached -gt 0) { " ($($Build.Cached.ToString('N0', $inv)) cached)" } else { '' }
+                $failNote = if ([int]$Build.Failed -gt 0) { ", $($Build.Failed.ToString('N0', $inv)) failed" } else { '' }
+                $rateNote = if ($dispRate -gt 0.0) { " ($($dispRate.ToString('0.0', $inv)) a second)" } else { '' }
+                $line1 = "Shader build: $scope, $($Build.Built.ToString('N0', $inv))$totPart built$cachedNote in $elText, finished$failNote$rateNote; $threads threads"
+            }
+        } elseif ($Build.Outcome -eq 'cancelled') {
+            if ([int]$Build.Built -eq 0 -and $Build.Step2ProgressCount -eq 0 -and [int]$Build.Step1LastDone -gt 0) {
+                $r1 = if ([double]$Build.Step1LastRate -gt 0.0) { " ($($Build.Step1LastRate.ToString('0.0', $inv)) a second)" } else { '' }
+                $line1 = "Shader build: $scope, step 1 (translating) $($Build.Step1LastDone.ToString('N0', $inv)) of $($Build.Step1Total.ToString('N0', $inv)) in $elText, then cancelled$r1; $threads threads"
+            } else {
+                $builtShown = if ([int]$Build.Built -gt 0) { [int]$Build.Built } else { [int]$Build.Step2LastDone }
+                $dispRate = if ($step2Rate -gt 0.0) { $step2Rate } elseif ([double]$Build.AvgRate -gt 0.0) { [double]$Build.AvgRate } else { 0.0 }
+                $rem = if ($total -gt 0) { [math]::Max(0, $total - ([int]$Build.Cached + $builtShown)) } else { 0 }
+                $etaSec = if ([int]$Build.Step2LastEta -gt 0) { [double]$Build.Step2LastEta } elseif ($rem -gt 0 -and $dispRate -gt 0.0) { $rem / $dispRate } else { -1.0 }
+                $paren = @()
+                if ($dispRate -gt 0.0) { $paren += "$($dispRate.ToString('0.0', $inv)) a second" }
+                if ($etaSec -gt 0.0) { $paren += "at this rate the rest takes about $(Format-BuildDurationShort $etaSec)" }
+                $parenStr = if ($paren.Count -gt 0) { " ($($paren -join '; '))" } else { '' }
+                $line1 = "Shader build: $scope, $($builtShown.ToString('N0', $inv))$totPart built in $elText, then cancelled$parenStr; $threads threads"
+            }
+        } else {
+            $builtShown = if ([int]$Build.Built -gt 0) { [int]$Build.Built } else { [int]$Build.Step2LastDone }
+            $codeTxt = if ($null -ne $Build.ExitCode) { "exit code $($Build.ExitCode)" } else { 'failed' }
+            $errTail = if ($Build.Errors.Count -gt 0) { ": $($Build.Errors[0])" } else { '' }
+            $line1 = "Shader build: $scope, $($builtShown.ToString('N0', $inv))$totPart built in $elText, then failed ($codeTxt$errTail); $threads threads"
+        }
+    } elseif ($Build.Step2ProgressCount -gt 0) {
+        $elText = Format-BuildDurationShort ([double]$Build.Step2LastElapsed)
+        $rem = if ($total -gt 0) { [math]::Max(0, $total - [int]$Build.Step2LastDone) } else { 0 }
+        $etaSec = if ([int]$Build.Step2LastEta -gt 0) { [double]$Build.Step2LastEta } elseif ($rem -gt 0 -and $step2Rate -gt 0.0) { $rem / $step2Rate } else { -1.0 }
+        $paren = @()
+        if ($step2Rate -gt 0.0) { $paren += "$($step2Rate.ToString('0.0', $inv)) a second" }
+        if ($etaSec -gt 0.0) { $paren += "at this rate the rest takes about $(Format-BuildDurationShort $etaSec)" }
+        $parenStr = if ($paren.Count -gt 0) { " ($($paren -join '; '))" } else { '' }
+        $line1 = "Shader build: $scope, $($Build.Step2LastDone.ToString('N0', $inv))$totPart built in $elText, unfinished$parenStr; $threads threads"
+    } elseif ([int]$Build.Step1LastDone -gt 0) {
+        $elText = Format-BuildDurationShort ([double]$Build.Step1LastElapsed)
+        $r1 = if ([double]$Build.Step1LastRate -gt 0.0) { " ($($Build.Step1LastRate.ToString('0.0', $inv)) a second)" } else { '' }
+        $line1 = "Shader build: $scope, step 1 (translating) $($Build.Step1LastDone.ToString('N0', $inv)) of $($Build.Step1Total.ToString('N0', $inv)) in $elText, unfinished$r1; $threads threads"
+    } else {
+        $line1 = "Shader build: $scope, started (no progress recorded); $threads threads"
+    }
+    $lines.Add($line1)
+
+    $hasStep2Work = ($Build.Step2ProgressCount -gt 0 -and [double]$Build.Step2LastRate -gt 0.0) -or ($Build.HasEnd -and [int]$Build.Built -gt 0 -and [double]$Build.ElapsedSec -gt 0.0)
+    $slowByThreads = $hasStep2Work -and ($threads -ge 8) -and ($step2Rate -gt 0.0) -and ($step2Rate -lt 5.0)
+    $effCommonTotal = if ($total -gt 0) { $total } else { 6567 }
+    $estCommonTotalSec = if ($step2Rate -gt 0.0) { $effCommonTotal / $step2Rate } else { 0.0 }
+    $slowByCommonTime = $hasStep2Work -and ($scope -eq 'common') -and (($estCommonTotalSec -gt 3600.0) -or ($Build.HasEnd -and $Build.Outcome -eq 'finished' -and [double]$Build.ElapsedSec -gt 3600.0))
+
+    if ($slowByThreads -or $slowByCommonTime) {
+        $isIntelCard = [bool]($CardName -and ($CardName -match 'Intel|\bArc\b|Iris|UHD'))
+        $runIntelLock = [bool]($Run -and (($Run.IntelSerialized -eq $true) -or ($Run.InEffectSwitches -match '\b(?:XIAOHU|VICTORY)_INTEL_IGC_LOCK=(?:1|on|true)\b') -or ($Run.Header -match '\b(?:XIAOHU|VICTORY)_INTEL_IGC_LOCK=(?:1|on|true)\b')))
+        $runIntelOff = [bool]($Run -and (($Run.InEffectSwitches -match '\b(?:XIAOHU|VICTORY)_INTEL_IGC_LOCK=(?:0|off|false)\b') -or ($Run.Header -match '\b(?:XIAOHU|VICTORY)_INTEL_IGC_LOCK=(?:0|off|false)\b')))
+        $why = if (($isIntelCard -and -not $runIntelOff) -or $runIntelLock) {
+            'on Intel graphics cards the program compiles one pipeline at a time on purpose (XIAOHU_INTEL_IGC_LOCK / intel_serialized)'
+        } else {
+            'the graphics driver is compiling slowly: check the driver version and that nothing else is using the processor'
+        }
+        $lines.Add("Shader build: very slow for this PC ($($step2Rate.ToString('0.0', $inv)) a second on $threads threads): $why")
+    }
+    return @($lines)
 }
 
 function Get-Median([double[]]$v) {
@@ -722,7 +979,8 @@ function Read-RunLog([string]$Path) {
         InferredUnknownSettings = (New-Object System.Collections.Generic.List[string])
         InferredTitleHash = ''
         # Native mods loader (apps\xiaohu\src\mods.rs)
-        ModsOff = $false; ModsLoaded = (New-Object Collections.Generic.List[string]); ModsFailed = (New-Object Collections.Generic.List[object]) }
+        ModsOff = $false; ModsLoaded = (New-Object Collections.Generic.List[string]); ModsFailed = (New-Object Collections.Generic.List[object])
+        IntelSerialized = $false }
     $stampRe = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+(\S+?):\s(.*)$'
     $ansi = [regex]'\x1b\[[0-9;]*m'
     # v2.3 host.rs 5-second line: "<fps> fps, ..., <draws> draws/frame, dropped <n> without a host pipeline (<m> being made) and <k> indirect"
@@ -966,6 +1224,9 @@ function Read-RunLog([string]$Path) {
                     $r.AmdSwitches[$am.Groups[1].Value] = $am.Groups[2].Value
                 }
             }
+        }
+        if ($nt -eq 'victory_gpu::pipeline::make' -and $msg -match '\bintel_serialized=true\b') {
+            $r.IntelSerialized = $true
         }
         if ($nt -eq 'victory_gpu::pipeline::library' -and $msg -match '^(?:no host pipeline library|host pipeline library (?:loaded|rejected))') {
             $r.Library = $msg
@@ -2626,7 +2887,7 @@ function Format-Bar1Tail([string]$Bar1Note, [bool]$CvvRefused, [string]$Windows)
     "; BAR1=$Bar1Note"
 }
 
-function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild = 0, [string]$OverrideCardName = '', [string]$OverrideDriver = '') {
+function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild = 0, [string]$OverrideCardName = '', [string]$OverrideDriver = '', [string]$OverrideShaderBuildDir = '') {
     $out = New-Object System.Collections.Generic.List[string]
     $say = { param($s) if ($s) { $out.Add($s) } }
     $gb = { param($mb) ([double]$mb / 1024).ToString('0.#', $inv) }
@@ -2815,6 +3076,20 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         $hash = if ($exeFound) { (Get-FileHash -LiteralPath $exeFound -Algorithm SHA256).Hash.Substring(0, 8) } else { '' }
         $logBuild = if ($run -and $run.BuildRev) { ", log build $($run.BuildRev)$(if ($run.BuildProfile) { " ($($run.BuildProfile))" })" } else { '' }
         if ($ver -or $hash -or $logBuild) { & $say "Fork:      $(if ($ver) { $ver } else { 'version not known' })$(if ($hash) { ", $exeName SHA-256 $hash" })$logBuild" }
+    }
+    catch { }
+    try {
+        $sbDir = if ($OverrideShaderBuildDir) { $OverrideShaderBuildDir } else { $script:ShaderBuildDirOverride }
+        $sbLogPath = if ($sbDir) { Find-ShaderBuildLog -SearchDirs @($sbDir) } else { Find-ShaderBuildLog }
+        if ($sbLogPath) {
+            $sbData = Read-ShaderBuildLog $sbLogPath
+            if ($sbData) {
+                $effCard = if ($OverrideCardName) { $OverrideCardName } else { $cardName }
+                foreach ($sbLine in @(Format-ShaderBuildReportLines $sbData $effCard $run)) {
+                    & $say $sbLine
+                }
+            }
+        }
     }
     catch { }
 
@@ -3131,7 +3406,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
             try {
                 $me = Get-Item -LiteralPath $LogPath
                 $next = Get-ChildItem -LiteralPath $me.DirectoryName -Filter *.log -File -ErrorAction Stop |
-                    Where-Object { $_.CreationTime -gt $me.CreationTime -and $_.FullName -ne $me.FullName } | Sort-Object CreationTime | Select-Object -First 1
+                    Where-Object { $_.Name -notlike 'shader-build-*.log' -and $_.CreationTime -gt $me.CreationTime -and $_.FullName -ne $me.FullName } | Sort-Object CreationTime | Select-Object -First 1
                 if ($next -and $next.CreationTime -lt $until) { $until = $next.CreationTime; $span = "from the start to the next run ($([int]($until - $to).TotalMinutes) min after the end)" }
             }
             catch { }
@@ -3328,8 +3603,12 @@ function Invoke-SelfTest {
     }
     # The whole report on a made-up log whose lines hold the names and paths.
     $dir = Join-Path $tempRoot ("victory-report-test-" + [guid]::NewGuid().ToString('N'))
+    $savedSbOverride = $script:ShaderBuildDirOverride
     try {
         New-Item -ItemType Directory -Force $dir | Out-Null
+        $emptySbDir = Join-Path $dir 'empty-shader-builds'
+        New-Item -ItemType Directory -Force $emptySbDir | Out-Null
+        $script:ShaderBuildDirOverride = $emptySbDir
         $logPath = Join-Path $dir 'victory-nvidia-test.log'
         $t = [datetime]::UtcNow.AddMinutes(-3)
         $st = { param($s) $t.AddSeconds($s).ToString('yyyy-MM-ddTHH:mm:ss.ffffff', $inv) + 'Z' }
@@ -4194,7 +4473,10 @@ function Invoke-SelfTest {
         if ($modsOffLine -ne 'Mods:      off (XIAOHU_NO_MODS=1)') { throw "Mods off line mismatch: $modsOffLine" }
     }
     catch { $bad++; Write-Host "self-test failed: $($_.Exception.Message)" }
-    finally { try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+    finally {
+        $script:ShaderBuildDirOverride = $savedSbOverride
+        try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    }
     # The version in a copy from the zip (no clone, no docs folder): RELEASE\MANIFEST.txt, HOW-TO-RUN.md, FORK.md, plus victory.exe SHA-256 fallback.
     $zip = Join-Path $tempRoot ("victory-report-zip-" + [guid]::NewGuid().ToString('N'))
     try {
@@ -4286,6 +4568,125 @@ function Invoke-SelfTest {
     }
     catch { $bad++; Write-Host "RT default self-test failed: $($_.Exception.Message)" }
     finally { try { Remove-Item -LiteralPath $rtTmp -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+
+    # Shader-build log report lines self-tests: fast build, slow cancelled build, Intel slow build (card + switch/log),
+    # slow common build on <8 threads (>60 min), no log, log older than 48h, Find-RunLog exclusion, and privacy.
+    $sbTmp = Join-Path $tempRoot ("victory-report-sb-" + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Force $sbTmp | Out-Null
+        $sbNoneDir = Join-Path $sbTmp 'none'
+        $sbOldDir = Join-Path $sbTmp 'old'
+        $sbFastDir = Join-Path $sbTmp 'fast'
+        $sbCancelDir = Join-Path $sbTmp 'cancel'
+        $sbSlow4Dir = Join-Path $sbTmp 'slow4'
+        $sbMixDir = Join-Path $sbTmp 'mix'
+        foreach ($d in @($sbNoneDir, $sbOldDir, $sbFastDir, $sbCancelDir, $sbSlow4Dir, $sbMixDir)) {
+            New-Item -ItemType Directory -Force $d | Out-Null
+        }
+
+        # 1. No shader-build log -> 0 Shader build: lines.
+        $repNoSb = @(Get-ReportLines '' '' -OverrideShaderBuildDir $sbNoneDir)
+        if (@($repNoSb -like 'Shader build:*').Count -ne 0) { $bad++; Write-Host 'unexpected Shader build line when no log exists' }
+        else { Write-Host 'ok: Shader build: omitted when no shader-build log exists' }
+
+        # 2. Log older than 48 hours -> 0 Shader build: lines.
+        $oldSbPath = Join-Path $sbOldDir 'shader-build-20261205-100000.log'
+        [IO.File]::WriteAllLines($oldSbPath, @(
+            '2026-12-05 10:00:00 start: scope=common; threads=16; resumed=no; version=Xiaohu v3.1.1',
+            '2026-12-05 10:00:55 end: outcome=finished; exit_code=0; cached=0; built=6567; failed=0; total=6567; elapsed=55.0s; avg_rate=119.4/s'
+        ), (New-Object Text.UTF8Encoding($false)))
+        (Get-Item -LiteralPath $oldSbPath).LastWriteTime = (Get-Date).AddHours(-49)
+        $repOldSb = @(Get-ReportLines '' '' -OverrideShaderBuildDir $sbOldDir)
+        if (@($repOldSb -like 'Shader build:*').Count -ne 0) { $bad++; Write-Host 'unexpected Shader build line for log older than 48 hours' }
+        else { Write-Host 'ok: Shader build: omitted when shader-build log is older than 48 hours' }
+
+        # 3. Fast build -> 1 Shader build: line, no slow warning.
+        $fastSbPath = Join-Path $sbFastDir 'shader-build-20261208-150000.log'
+        [IO.File]::WriteAllLines($fastSbPath, @(
+            '2026-12-08 15:00:00 start: scope=common; threads=16; resumed=no; version=Xiaohu v3.1.1',
+            '2026-12-08 15:00:30 progress: step=2; done=3600/6567; rate=120.0/s; elapsed=30s; eta=25s',
+            '2026-12-08 15:00:55 end: outcome=finished; exit_code=0; cached=0; built=6567; failed=0; total=6567; elapsed=55.0s; avg_rate=119.4/s'
+        ), (New-Object Text.UTF8Encoding($false)))
+        $repFastSb = @(Get-ReportLines '' '' -OverrideCardName 'NVIDIA GeForce RTX 4070' -OverrideShaderBuildDir $sbFastDir)
+        $fastSbLines = @($repFastSb -like 'Shader build:*')
+        if ($fastSbLines.Count -ne 1 -or $fastSbLines[0] -ne 'Shader build: common, 6,567 of 6,567 built in 55 s, finished (119.4 a second); 16 threads') {
+            $bad++; Write-Host ("fast Shader build lines mismatch: " + ($fastSbLines -join ' | '))
+        } else { Write-Host "ok: $($fastSbLines[0])" }
+
+        # 4. Slow cancelled build on NVIDIA (1.7/s on 16 threads) -> 2 lines, generic slow-driver reason.
+        $cancelSbPath = Join-Path $sbCancelDir 'shader-build-20261208-151000.log'
+        [IO.File]::WriteAllLines($cancelSbPath, @(
+            '2026-12-08 15:10:00 start: scope=common; threads=16; resumed=no; version=Xiaohu v3.1.1',
+            '2026-12-08 15:21:30 progress: step=2; done=1183/6567; rate=1.7/s; elapsed=690s; eta=3167s',
+            '2026-12-08 15:22:00 progress: step=2; done=1234/6567; rate=1.7/s; elapsed=720s; eta=3137s',
+            '2026-12-08 15:22:00 end: outcome=cancelled; exit_code=130; cached=0; built=1234; failed=0; total=6567; elapsed=720.0s; avg_rate=1.7/s'
+        ), (New-Object Text.UTF8Encoding($false)))
+        $repCancelNv = @(Get-ReportLines '' '' -OverrideCardName 'NVIDIA GeForce RTX 4070' -OverrideShaderBuildDir $sbCancelDir)
+        $cancelNvLines = @($repCancelNv -like 'Shader build:*')
+        $wantCancel1 = 'Shader build: common, 1,234 of 6,567 built in 12 min, then cancelled (1.7 a second; at this rate the rest takes about 52 min); 16 threads'
+        $wantCancel2Nv = 'Shader build: very slow for this PC (1.7 a second on 16 threads): the graphics driver is compiling slowly: check the driver version and that nothing else is using the processor'
+        if ($cancelNvLines.Count -ne 2 -or $cancelNvLines[0] -ne $wantCancel1 -or $cancelNvLines[1] -ne $wantCancel2Nv) {
+            $bad++; Write-Host ("slow cancelled NVIDIA lines mismatch: " + ($cancelNvLines -join ' | '))
+        } elseif ((Protect-Text $cancelNvLines[0] $ctx) -cne $cancelNvLines[0] -or (Protect-Text $cancelNvLines[1] $ctx) -cne $cancelNvLines[1]) {
+            $bad++; Write-Host 'Protect-Text unexpectedly altered clean Shader build lines'
+        } else { Write-Host "ok: $($cancelNvLines[0])"; Write-Host "ok: $($cancelNvLines[1])" }
+
+        # 5. Slow build on Intel card -> names Intel one-at-a-time compilation.
+        $repCancelIntel = @(Get-ReportLines '' '' -OverrideCardName 'Intel(R) Arc(TM) B580 Graphics' -OverrideShaderBuildDir $sbCancelDir)
+        $cancelIntelLines = @($repCancelIntel -like 'Shader build:*')
+        $wantCancel2Intel = 'Shader build: very slow for this PC (1.7 a second on 16 threads): on Intel graphics cards the program compiles one pipeline at a time on purpose (XIAOHU_INTEL_IGC_LOCK / intel_serialized)'
+        if ($cancelIntelLines.Count -ne 2 -or $cancelIntelLines[1] -ne $wantCancel2Intel) {
+            $bad++; Write-Host ("slow Intel card lines mismatch: " + ($cancelIntelLines -join ' | '))
+        } else { Write-Host "ok: $($cancelIntelLines[1])" }
+
+        # 6. Slow build where run log shows intel_serialized=true (even if card name is generic).
+        $intelRunLog = Join-Path $sbTmp 'xiaohu-v3-intel-ser.log'
+        [IO.File]::WriteAllLines($intelRunLog, @(
+            '# xiaohu=v3.0 exe=victory.exe console=series-s build=release switches: XIAOHU_INTEL_IGC_LOCK=1',
+            '2026-12-08T15:00:01.000000Z  INFO xiaohu_gpu::pipeline::make: bg_workers=1 while_held_bg=1 urgent_workers=1 intel_serialized=true host pipeline workers: pool ready'
+        ), (New-Object Text.UTF8Encoding($false)))
+        $repIntelRun = @(Get-ReportLines $intelRunLog '' -OverrideCardName 'Generic GPU' -OverrideShaderBuildDir $sbCancelDir)
+        $intelRunSb = @($repIntelRun -like 'Shader build:*')
+        if ($intelRunSb.Count -ne 2 -or $intelRunSb[1] -ne $wantCancel2Intel) {
+            $bad++; Write-Host ("slow intel_serialized run log lines mismatch: " + ($intelRunSb -join ' | '))
+        } else { Write-Host 'ok: intel_serialized / XIAOHU_INTEL_IGC_LOCK in run log triggers Intel explanation' }
+
+        # 7. Slow common build on a 4-thread PC (> 60 min estimated total for common scope) -> still flags slow.
+        $slow4Path = Join-Path $sbSlow4Dir 'shader-build-20261208-153000.log'
+        [IO.File]::WriteAllLines($slow4Path, @(
+            '2026-12-08 15:30:00 start: scope=common; threads=4; resumed=no; version=Xiaohu v3.1.1',
+            '2026-12-08 15:40:00 progress: step=2; done=600/6567; rate=1.0/s; elapsed=600s; eta=5967s',
+            '2026-12-08 15:40:00 end: outcome=cancelled; exit_code=130; cached=0; built=600; failed=0; total=6567; elapsed=600.0s; avg_rate=1.0/s'
+        ), (New-Object Text.UTF8Encoding($false)))
+        $repSlow4 = @(Get-ReportLines '' '' -OverrideCardName 'NVIDIA GeForce GTX 1660' -OverrideShaderBuildDir $sbSlow4Dir)
+        $slow4Lines = @($repSlow4 -like 'Shader build:*')
+        if ($slow4Lines.Count -ne 2 -or $slow4Lines[1] -notlike '*very slow for this PC (1.0 a second on 4 threads)*') {
+            $bad++; Write-Host ("slow 4-thread common build lines mismatch: " + ($slow4Lines -join ' | '))
+        } else { Write-Host "ok: $($slow4Lines[1])" }
+
+        # 8. Find-RunLog excludes shader-build-*.log even when shader-build-*.log is newer.
+        $mixVicLogs = Join-Path $sbMixDir 'victory\logs'
+        New-Item -ItemType Directory -Force $mixVicLogs | Out-Null
+        $mixGameLog = Join-Path $mixVicLogs 'victory-nvidia-20261208-140000-1.log'
+        $mixSbLog = Join-Path $mixVicLogs 'shader-build-20261208-155000.log'
+        [IO.File]::WriteAllText($mixGameLog, '# game log')
+        [IO.File]::WriteAllText($mixSbLog, '2026-12-08 15:50:00 start: scope=common; threads=16; resumed=no; version=Xiaohu v3.1.1')
+        (Get-Item -LiteralPath $mixGameLog).LastWriteTime = (Get-Date).AddMinutes(-10)
+        (Get-Item -LiteralPath $mixSbLog).LastWriteTime = (Get-Date)
+        $savedVLog2 = $env:VICTORY_LOG_FILE; $savedLLog2 = $env:XIAOHU_LOG_FILE; $savedVH2 = $env:VICTORY_HOME; $savedLH2 = $env:XIAOHU_HOME
+        try {
+            $env:VICTORY_LOG_FILE = ''; $env:XIAOHU_LOG_FILE = ''; $env:VICTORY_HOME = ''; $env:XIAOHU_HOME = ''
+            $foundRun = Find-RunLog $sbMixDir
+            $foundSb = Find-ShaderBuildLog $sbMixDir
+            if ($foundRun -ne $mixGameLog -or $foundSb -ne $mixSbLog) {
+                $bad++; Write-Host "Find-RunLog / Find-ShaderBuildLog separation failed: run=$foundRun sb=$foundSb"
+            } else { Write-Host 'ok: Find-RunLog ignores shader-build-*.log while Find-ShaderBuildLog picks it' }
+        } finally {
+            $env:VICTORY_LOG_FILE = $savedVLog2; $env:XIAOHU_LOG_FILE = $savedLLog2; $env:VICTORY_HOME = $savedVH2; $env:XIAOHU_HOME = $savedLH2
+        }
+    }
+    catch { $bad++; Write-Host "shader-build self-test failed: $($_.Exception.Message)" }
+    finally { try { Remove-Item -LiteralPath $sbTmp -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
 
     # Guard: no user-visible string in scripts\*.ps1 or root *.cmd may carry a hard-coded v3.<digit> version.
     try {

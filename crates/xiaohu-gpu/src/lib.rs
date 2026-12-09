@@ -15,6 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod lockzone;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -91,6 +92,7 @@ pub mod hwrt_policy;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod indirect_prof;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

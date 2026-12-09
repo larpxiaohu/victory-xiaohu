@@ -162,6 +162,50 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     Some(count)
 }
 
+/// Live-validates that transient `layout` still has slot count `expected_count`
+/// and identical `(index | class << CLASS_SHIFT)` entries to `expected_entries`
+/// without clearing or rebuilding a `Vec<u32>`. Returns `false` if any entry is
+/// out of range or differs, so the caller can fall back to [`entries`].
+pub(crate) fn matches_transient_layout(layout: u64, expected_count: u32, expected_entries: &[u32]) -> bool {
+    if layout == 0 {
+        return false;
+    }
+    // SAFETY: a layout the title's fill names, title data live while used.
+    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+    if count != expected_count {
+        return false;
+    }
+    let byte = |at: u64| -> u32 {
+        // SAFETY: as above.
+        u32::from(unsafe { ((layout + at) as *const u8).read() })
+    };
+    let runs = [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))];
+    let total = runs[0].1 as usize + runs[1].1 as usize + runs[2].1 as usize;
+    if total != expected_entries.len() {
+        return false;
+    }
+    const SHAPE: u32 = INDEX | 3 << CLASS_SHIFT;
+    let mut at = layout + 24;
+    let mut idx = 0usize;
+    for (class, n) in runs {
+        let class_bits = class << CLASS_SHIFT;
+        for _ in 0..n {
+            // SAFETY: as above, the layout's words.
+            let word = unsafe { (at as *const u32).read_unaligned() };
+            at += 4;
+            let k = word >> 16 & 0x3FF;
+            if k >= count {
+                return false;
+            }
+            if (expected_entries[idx] & SHAPE) != (k | class_bits) {
+                return false;
+            }
+            idx += 1;
+        }
+    }
+    true
+}
+
 /// The front end's place of the title's array of persistent table objects
 /// ([`persistent_tables`]): the array's address, its count, the address of
 /// the byte that says they are made, and in an object the offsets of the
@@ -485,4 +529,51 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (XIAOHU_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_layout(count: u16, srvs: &[u32], uavs: &[u32], cbvs: &[u32]) -> Vec<u8> {
+        let mut buf = vec![0u8; 24 + (srvs.len() + uavs.len() + cbvs.len()) * 4];
+        buf[8..10].copy_from_slice(&count.to_le_bytes());
+        buf[11] = srvs.len() as u8;
+        buf[13] = uavs.len() as u8;
+        buf[15] = cbvs.len() as u8;
+        let mut at = 24usize;
+        for &slot in srvs.iter().chain(uavs.iter()).chain(cbvs.iter()) {
+            let word = (slot & 0x3FF) << 16;
+            buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            at += 4;
+        }
+        buf
+    }
+
+    #[test]
+    fn matches_transient_layout_agrees_with_entries() {
+        let buf = make_layout(16, &[0, 3], &[5], &[12, 15]);
+        let ptr = buf.as_ptr() as u64;
+        let mut parsed = Vec::new();
+        let count = entries(Described::Transient(ptr), &mut parsed).expect("valid layout");
+        assert_eq!(count, 16);
+        assert!(matches_transient_layout(ptr, count, &parsed));
+        // Flag bits above CLASS_SHIFT + 2 (such as BYTES_VIEW) are ignored by shape comparison.
+        let mut flagged = parsed.clone();
+        flagged[0] |= 1u32 << 28;
+        assert!(matches_transient_layout(ptr, count, &flagged));
+
+        // Count mismatch, slot mismatch, class mismatch, out-of-range slot, null pointer.
+        assert!(!matches_transient_layout(ptr, count + 1, &parsed));
+        let mut wrong_slot = parsed.clone();
+        wrong_slot[1] = 4 | (SRV << CLASS_SHIFT);
+        assert!(!matches_transient_layout(ptr, count, &wrong_slot));
+        let mut wrong_class = parsed.clone();
+        wrong_class[2] = 5 | (SRV << CLASS_SHIFT);
+        assert!(!matches_transient_layout(ptr, count, &wrong_class));
+        assert!(!matches_transient_layout(0, count, &parsed));
+
+        let oob = make_layout(4, &[0, 9], &[], &[]);
+        assert!(!matches_transient_layout(oob.as_ptr() as u64, 4, &[0, 9]));
+    }
 }

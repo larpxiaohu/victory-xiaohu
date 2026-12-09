@@ -10,7 +10,7 @@
 //! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
 //!   bound by the Classic PC controls profile, unbound by default): in the
 //!   pilot's seat of a plane or helicopter the keys send the title's aircraft
-//!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
+//!   pad inputs (W / S throttle, A / D rudder, numpad / IJKL pitch and roll, ...);
 //!   [`seat`]'s `AircraftPilot` turns them on.
 //! - Vehicle camera auto-center (`vehicle_auto_center = on|auto|off`, or
 //!   `XIAOHU_VEHICLE_AUTO_CENTER` / `VICTORY_VEHICLE_AUTO_CENTER`, live-cycled
@@ -765,6 +765,23 @@ mod tests {
 
     fn write_u32(buf: &mut [u8], off: usize, val: u32) {
         buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    #[test]
+    fn helicopter_model_uses_aircraft_controls() {
+        // is_aircraft clears the vehicle pointer's low four flag bits.
+        #[repr(align(16))]
+        struct Vehicle([u8; 0x30]);
+
+        let mut vehicle = Vehicle([0; 0x30]);
+        let mut model = [0u32; 0x80];
+        model[0x99 / 4] = u32::from_ne_bytes([0, MODEL_TYPE_VEHICLE, 0, 0]);
+        write_u64(&mut vehicle.0, 0x20, model.as_ptr() as u64);
+        for (vehicle_type, aircraft) in [(0, false), (1, true), (5, true), (6, true), (9, false)] {
+            model[VEH_MODEL_TYPE_OFF as usize / 4] = vehicle_type;
+            // SAFETY: vehicle and model cover the offsets read by is_aircraft.
+            assert_eq!(unsafe { is_aircraft(vehicle.0.as_ptr() as u64) }, aircraft);
+        }
     }
 
     #[test]

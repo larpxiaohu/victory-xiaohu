@@ -477,7 +477,11 @@ fn stamp_ready_retirements(
                 ready_release
             } else {
                 let count = ready_release.len();
-                retired.extend(ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)));
+                retired.extend(
+                    ready_release
+                        .into_iter()
+                        .map(|(_, bytes, com_count, obj)| (stamp, bytes, com_count, obj)),
+                );
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
             }
@@ -1529,7 +1533,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     let drop_now = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = crate::lockzone::lock_zone!(&RETIRED, "wait: RETIRED", "hold: RETIRED");
         if started <= FINISHED.load(Ordering::SeqCst) {
             Some(object)
         } else {
@@ -1546,16 +1550,61 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
-/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
-/// never completion side effects such as `rt::Remake`.
-type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
+/// shadow Arcs, and opt-in batched descriptor COM handles) whose `Drop`
+/// performs only COM `Release()` / memory free — never completion side effects
+/// such as `rt::Remake`.
+/// Tuple fields: `(stamp, bytes, com_count, object)`.
+type ReleaseEntry = (u64, usize, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `xiaohu-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+/// Un-sized COM resource handles (`XIAOHU_RETIRE_COM_BATCH`) currently queued
+/// in `xiaohu-reaper`; batches that would push queued COM handles over
+/// `REAPER_COM_CAP` drop inline in `bury` instead so card memory cannot sit
+/// unbounded on the background thread.
+static REAPER_COM_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const REAPER_COM_CAP: usize = 512;
+
+fn try_reserve_reaper_budget(bytes: usize, com_count: usize) -> bool {
+    if bytes > REAPER_BYTE_BUDGET || com_count > REAPER_COM_CAP {
+        return false;
+    }
+    if bytes != 0 {
+        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        if prev.saturating_add(bytes) > REAPER_BYTE_BUDGET {
+            REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+    }
+    if com_count != 0 {
+        let prev = REAPER_COM_COUNT.fetch_add(com_count, Ordering::Relaxed);
+        if prev.saturating_add(com_count) > REAPER_COM_CAP {
+            REAPER_COM_COUNT.fetch_sub(com_count, Ordering::Relaxed);
+            if bytes != 0 {
+                REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            return false;
+        }
+    }
+    true
+}
+
+fn release_reaper_budget(bytes: usize, com_count: usize) {
+    if bytes != 0 {
+        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    }
+    if com_count != 0 {
+        REAPER_COM_COUNT.fetch_sub(com_count, Ordering::Relaxed);
+    }
+}
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
+    retire_release_counted(bytes, 0, object);
+}
+
+fn retire_release_counted<T: Send + 'static>(bytes: usize, com_count: usize, object: T) {
     #[cfg(test)]
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
@@ -1568,7 +1617,8 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_release.push((last_token, bytes, Box::new(object)));
+            win.pending_release
+                .push((last_token, bytes, com_count, Box::new(object)));
             return;
         }
         STARTED.load(Ordering::SeqCst)
@@ -1579,12 +1629,12 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         return;
     }
     let drop_now = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = crate::lockzone::lock_zone!(&RETIRED_RELEASE, "wait: RETIRED_RELEASE", "hold: RETIRED_RELEASE");
         if started <= FINISHED.load(Ordering::SeqCst) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, bytes, Box::new(object)));
+            retired.push((started, bytes, com_count, Box::new(object)));
             RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
             None
         }
@@ -1595,11 +1645,114 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     }
 }
 
-fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
+/// Verify counters for `XIAOHU_RETIRE_COM_BATCH=verify`:
+/// `[0]` = verified batches/items dropped only after `FINISHED >= stamp`,
+/// `[1]` = premature drop violations (must be 0).
+static RETIRE_VERIFY: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Wrapper used only under `XIAOHU_RETIRE_COM_BATCH=verify` to assert that a
+/// release-only COM retirement dropped via the old `RETIRED` path is never
+/// dropped before its recorded submission fence `stamp` has finished.
+struct RetireVerifyGuard<T> {
+    stamp: u64,
+    _inner: T,
+}
+
+impl<T> Drop for RetireVerifyGuard<T> {
+    fn drop(&mut self) {
+        let finished = FINISHED.load(Ordering::SeqCst);
+        RETIRE_VERIFY[0].fetch_add(1, Ordering::Relaxed);
+        if finished < self.stamp {
+            let diffs = RETIRE_VERIFY[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if diffs <= 16 {
+                tracing::error!(
+                    stamp = self.stamp,
+                    finished,
+                    diffs,
+                    "verify(XIAOHU_RETIRE_COM_BATCH): object dropped before submission finished"
+                );
+            }
+        }
+    }
+}
+
+struct SendResource(#[allow(dead_code)] ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded; Release() may run on any thread.
+unsafe impl Send for SendResource {}
+
+struct SendResources(#[allow(dead_code)] Vec<ID3D12Resource>);
+// SAFETY: D3D12 resources are free-threaded; Release() may run on any thread.
+unsafe impl Send for SendResources {}
+
+/// Retires a release-only COM resource (`ID3D12Resource`) according to
+/// `XIAOHU_RETIRE_COM_BATCH`:
+/// - `Off` (default): routes to `retire` (original synchronous `RETIRED`).
+/// - `On`: routes to `retire_release_counted(0, 1, SendResource(object))`
+///   (bounded `xiaohu-reaper`, capped at `REAPER_COM_CAP` handles with inline
+///   release fallback in `bury`).
+/// - `Verify`: runs the OLD `retire` path wrapped in a fence-eligibility check
+///   confirming `FINISHED >= stamp` at drop time.
+pub(crate) fn retire_com_one(object: ID3D12Resource) {
+    match crate::perf_flags::opt_retire_com_batch() {
+        crate::perf_flags::OptMode::Off => retire(object),
+        crate::perf_flags::OptMode::On => retire_release_counted(0, 1, SendResource(object)),
+        crate::perf_flags::OptMode::Verify => {
+            let stamp = STARTED.load(Ordering::SeqCst);
+            retire(RetireVerifyGuard { stamp, _inner: object });
+        }
+    }
+}
+
+/// Retires a batch of release-only COM resources (`Vec<ID3D12Resource>`) under a
+/// single lock acquisition when `XIAOHU_RETIRE_COM_BATCH=1`:
+/// - `Off` (default): original per-element `retire(old)` loop.
+/// - `On`: retires the entire `Vec` as one `ReleaseEntry` in `RETIRED_RELEASE`,
+///   charged `objects.len()` handles against `REAPER_COM_CAP` with inline
+///   release fallback in `bury`.
+/// - `Verify`: runs the OLD per-element `retire` path with fence-eligibility
+///   checks on each element.
+pub(crate) fn retire_com_batch(objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    match crate::perf_flags::opt_retire_com_batch() {
+        crate::perf_flags::OptMode::Off => {
+            for old in objects {
+                retire(old);
+            }
+        }
+        crate::perf_flags::OptMode::On => {
+            let count = objects.len();
+            retire_release_counted(0, count, SendResources(objects));
+        }
+        crate::perf_flags::OptMode::Verify => {
+            let stamp = STARTED.load(Ordering::SeqCst);
+            for old in objects {
+                retire(RetireVerifyGuard { stamp, _inner: old });
+            }
+        }
+    }
+}
+
+/// Logs cumulative verify counters for `XIAOHU_RETIRE_COM_BATCH=verify`.
+fn retire_verify_line() {
+    if crate::perf_flags::opt_retire_com_batch().is_verify() {
+        let checked = RETIRE_VERIFY[0].load(Ordering::Relaxed);
+        let diffs = RETIRE_VERIFY[1].load(Ordering::Relaxed);
+        tracing::info!(
+            checked,
+            diffs,
+            "verify(XIAOHU_RETIRE_COM_BATCH): fence-eligibility checks"
+        );
+    }
+}
+
+fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, usize, Vec<ReleaseEntry>)>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, Vec<ReleaseEntry>)>(64);
         std::thread::Builder::new()
             .name("xiaohu-reaper".into())
             .spawn(move || {
@@ -1610,11 +1763,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                while let Ok((bytes, batch)) = rx.recv() {
+                while let Ok((bytes, com_count, batch)) = rx.recv() {
+                    let _z = xiaohu_tracy::zone!("reaper: drop batch");
                     drop(batch);
-                    if bytes != 0 {
-                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                    }
+                    release_reaper_budget(bytes, com_count);
                 }
             })
             .ok()
@@ -1626,12 +1778,13 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `xiaohu-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// uploads/shadows and opt-in COM batches) is handed to the bounded
+/// `xiaohu-reaper` worker when enabled and within both `REAPER_BYTE_BUDGET` and
+/// `REAPER_COM_CAP`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
     let _zone = xiaohu_tracy::zone!("host: bury");
     let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = crate::lockzone::lock_zone!(&RETIRED, "wait: RETIRED", "hold: RETIRED");
         if retired.is_empty() {
             Vec::new()
         } else {
@@ -1645,9 +1798,12 @@ fn bury(finished: u64) {
             done
         }
     };
-    drop(done);
+    if !done.is_empty() {
+        let _z = xiaohu_tracy::zone!("bury: drop RETIRED");
+        drop(done);
+    }
     let release_done: Vec<ReleaseEntry> = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = crate::lockzone::lock_zone!(&RETIRED_RELEASE, "wait: RETIRED_RELEASE", "hold: RETIRED_RELEASE");
         if retired.is_empty() {
             return;
         }
@@ -1663,29 +1819,31 @@ fn bury(finished: u64) {
     if release_done.is_empty() {
         return;
     }
-    let batch_bytes = release_done
+    let (batch_bytes, batch_com) = release_done
         .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+        .fold((0usize, 0usize), |(b, c), &(_, eb, ec, _)| {
+            (b.saturating_add(eb), c.saturating_add(ec))
+        });
     if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
+        && try_reserve_reaper_budget(batch_bytes, batch_com)
     {
-        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((bytes, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
-            {
-                if bytes != 0 {
-                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
+        let send_err = {
+            let _z = xiaohu_tracy::zone!("bury: send reaper");
+            tx.try_send((batch_bytes, batch_com, release_done))
+        };
+        if let Err(
+            std::sync::mpsc::TrySendError::Full((bytes, com_count, batch))
+            | std::sync::mpsc::TrySendError::Disconnected((bytes, com_count, batch)),
+        ) = send_err
+        {
+            release_reaper_budget(bytes, com_count);
+            let _z = xiaohu_tracy::zone!("bury: inline drop RETIRED_RELEASE");
+            drop(batch);
         }
-        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+        return;
     }
+    let _z = xiaohu_tracy::zone!("bury: inline drop RETIRED_RELEASE");
     drop(release_done);
 }
 
@@ -2458,6 +2616,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         CARD12_DECIDED.call_once(|| {
             let sys_budget = host.video_memory().map(|[budget, ..]| budget);
             crate::cardmem::init_card12_profile(sys_budget);
+            crate::poolheap::log_pool_retire_setting();
         });
     }
     h
@@ -3171,7 +3330,25 @@ fn create() -> windows::core::Result<Host> {
                 )
             });
         let is_amd = vendor_id == crate::antilag2::PCI_VENDOR_AMD;
+        let is_nvidia = vendor_id == crate::hwrt_policy::NVIDIA_VENDOR_ID;
         xiaohu_shader::emit::set_host_is_amd(is_amd);
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`xiaohu_shader::emit::USER_ZERO`), whichever way the device was chosen.
+        xiaohu_shader::emit::set_host_nvidia(is_nvidia);
+        let user_zero_on = xiaohu_shader::emit::nvidia_user_zero();
+        let user_zero_source = match xiaohu_shader::emit::nvidia_user_zero_override() {
+            Some(true) => "forced on (XIAOHU_NVIDIA_USER_ZERO)",
+            Some(false) => "forced off (XIAOHU_NVIDIA_USER_ZERO)",
+            None if is_nvidia => "default on (NVIDIA)",
+            None => "default off (non-NVIDIA)",
+        };
+        tracing::info!(
+            is_nvidia,
+            nvidia_user_zero = user_zero_on,
+            source = user_zero_source,
+            "nvidia user-zero: {} ({user_zero_source})",
+            if user_zero_on { "on" } else { "off" }
+        );
         xiaohu_shader::emit::set_host_on_wine(on_wine());
         crate::amdgen::set_host_device_id(device_id);
         crate::amdgen::log_amd_switches(is_amd, device_id);
@@ -3253,6 +3430,9 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Places of a list's `read_lately` (`XIAOHU_BIND_REBUILD_FAST`).
+const READ_LATELY: usize = 64;
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -3267,6 +3447,10 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Textures most recently recorded in `named` as plain `SHADER_READ`
+    /// (`0x40 | 0x80`) with `rest().is_none()`: cleared in `clear()` and
+    /// whenever the same copy is used in any other state (`XIAOHU_BIND_REBUILD_FAST`).
+    read_lately: [std::sync::atomic::AtomicUsize; READ_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7981,6 +8165,7 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; READ_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -8717,6 +8902,7 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        crate::poolheap::sweep_retired();
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -12200,6 +12386,7 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
+            let _z = xiaohu_tracy::zone!("reset: host.clear");
             self.clear();
         }
         self.open();
@@ -12223,20 +12410,24 @@ impl HostList {
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
+            let _z = xiaohu_tracy::zone!("host: release clear");
             self.clear();
         }
         let old = std::mem::replace(
-            &mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases"),
             [None, None, None],
         );
-        drop(old);
+        {
+            let _z = xiaohu_tracy::zone!("host: release drop leases");
+            drop(old);
+        }
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
-        self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
+        crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases")[LEASE_LIST].is_none()
     }
 
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
@@ -12245,21 +12436,27 @@ impl HostList {
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let old = {
-            let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            let mut leases = crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases");
             leases[side].take()
         };
-        drop(old);
+        if old.is_some() {
+            let _z = xiaohu_tracy::zone!("reset: drop old lease");
+            drop(old);
+        }
         let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
-        self.leases.lock().unwrap_or_else(|e| e.into_inner())[side] = Some(lease);
-        if side == LEASE_LIST {
-            self.dirty.store(true, Ordering::Relaxed);
+        {
+            let _z = xiaohu_tracy::zone!("reset: publish lease");
+            crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases")[side] = Some(lease);
+            if side == LEASE_LIST {
+                self.dirty.store(true, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
 
     /// The side `side` was closed ([`HostList::open_side`]).
     fn closed_side(&self, side: usize) {
-        if let Some(lease) = &self.leases.lock().unwrap_or_else(|e| e.into_inner())[side] {
+        if let Some(lease) = &crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases")[side] {
             lease.closed();
         }
     }
@@ -12281,6 +12478,9 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for read in &self.read_lately {
+            read.store(0, Ordering::Relaxed);
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -12327,6 +12527,15 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        let ptr = std::sync::Arc::as_ptr(copy) as usize;
+        let rl_slot = &self.read_lately[(ptr >> 6) % READ_LATELY];
+        let rebuild_mode = crate::perf_flags::bind_rebuild_fast();
+        let plain_read = wanted == SHADER_READ && copy.rest().is_none();
+        if plain_read && !cfg!(feature = "diagnostics") && rebuild_mode.is_on() && rl_slot.load(Ordering::Relaxed) == ptr {
+            return false;
+        }
+        let verify_read_hit = plain_read && rebuild_mode.is_verify() && rl_slot.load(Ordering::Relaxed) == ptr;
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -12344,7 +12553,7 @@ impl HostList {
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(ptr).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -12352,8 +12561,21 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if rebuild_mode.active() {
+                if plain_read {
+                    rl_slot.store(ptr, Ordering::Relaxed);
+                } else if rl_slot.load(Ordering::Relaxed) == ptr {
+                    rl_slot.store(0, Ordering::Relaxed);
+                }
+            }
             (before, new)
         };
+        if verify_read_hit {
+            crate::draw::verify_rebuild_result(
+                before == class && !_new,
+                format_args!("HostList::uses read_lately hit for copy={ptr:#x} had before={before} class={class} new={_new}"),
+            );
+        }
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
         // its twin's: the title has the texture in that layout all the
@@ -12413,6 +12635,34 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+    }
+
+    /// Batched [`HostList::stated`] for all texture entries of one barrier-group call:
+    /// acquires `named` once and `entries` once instead of twice per texture barrier,
+    /// reading directly from `textures` and `says` with no temporary scratch buffer.
+    pub(crate) fn stated_batch(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        textures: &[crate::barriers::Texture],
+        says: &[(usize, bool)],
+    ) {
+        if textures.is_empty() {
+            return;
+        }
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for &(at, written) in says {
+                let copy = &copies[at];
+                named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            }
+        }
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.reserve(textures.len());
+            for (texture, &(at, _)) in textures.iter().zip(says) {
+                entries.push((copies[at].clone(), texture.sub, texture.layout[1]));
+            }
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -13078,7 +13328,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut held_first, mut held_again) = (0u64, 0u64);
         {
-            let mut deferred = self.deferred();
+            let mut deferred = crate::lockzone::lock_zone!(&self.deferred, "wait: host deferred", "hold: host deferred");
             let cur = deferred.copies_held.len();
             deferred.copies_held.reserve(spans.len().saturating_sub(cur));
             for (shadow, from, to) in spans {
@@ -13598,6 +13848,11 @@ impl HostList {
         self.deferred().refreshed.contains(&(std::sync::Arc::as_ptr(shadow) as usize, address, len))
     }
 
+    /// Always-available version of `refresh_asked` for `XIAOHU_BIND_REBUILD_FAST=verify`.
+    pub(crate) fn refresh_asked_checked(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
+        self.deferred().refreshed.contains(&(std::sync::Arc::as_ptr(shadow) as usize, address, len))
+    }
+
     /// Holds host copy `shadow` (one whose card buffer is the layer's,
     /// `crate::shadow::Shadow::only_held`) until the list is reset, once
     /// however often it is asked: the copy holds its buffer, and the
@@ -13636,6 +13891,28 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+    }
+
+    /// Verify-mode helper: whether the list holds `shadow` in `deferred.copies_held`.
+    pub(crate) fn holds_copy_checked(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
+        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+    }
+
+    /// Verify-mode helper: whether the list holds COM raw pointer `id` in `deferred.kept_ids`.
+    pub(crate) fn kept_id_checked(&self, id: usize) -> bool {
+        self.deferred().kept_ids.contains(&id)
+    }
+
+    /// Lock-free inline fast check of the 8-slot `held_lately` array (`XIAOHU_FAST_REFRESH`):
+    /// avoids TLS borrow on the ~75% of calls that already hit `held_lately`.
+    #[inline]
+    pub(crate) fn held_lately_hit(&self, ptr: usize) -> bool {
+        self.held_lately[(ptr >> 6) % HELD_LATELY].load(Ordering::Relaxed) == ptr
+    }
+
+    /// Verify helper (`XIAOHU_FAST_REFRESH=verify`): whether `copies_held` contains `ptr`.
+    pub(crate) fn holds_copy_ptr(&self, ptr: usize) -> bool {
+        self.deferred().copies_held.contains_key(&ptr)
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -14890,6 +15167,248 @@ static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// When `XIAOHU_FLIP_COVER` expands the swap chain to the full monitor, the
+/// centred picture's own size (`w << 32 | h`), or `0` when the picture fills
+/// the whole swap chain (default).
+static PICTURE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Physical monitor size (`w << 32 | h`) captured when entering borderless
+/// mode, or `0` when windowed.
+static BORDERLESS_MONITOR_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Active centred picture size when `XIAOHU_FLIP_COVER` expands the swap chain
+/// beyond the picture, or `None` on the default path.
+pub(crate) fn picture_size() -> Option<[u32; 2]> {
+    let packed = PICTURE_SIZE.load(Ordering::Relaxed);
+    if packed == 0 {
+        return None;
+    }
+    let w = (packed >> 32) as u32;
+    let h = packed as u32;
+    (w > 0 && h > 0).then_some([w, h])
+}
+
+/// Opt-in monitor-covering borderless pillarbox mode (`XIAOHU_FLIP_COVER` /
+/// `VICTORY_FLIP_COVER`, default off).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlipCoverMode {
+    Off,
+    /// Borderless over full monitor + monitor-sized swap chain + `DXGI_ALPHA_MODE_IGNORE` + `DXGI_SCALING_STRETCH`.
+    On,
+    /// Same as `On`, with `DXGI_SCALING_NONE`.
+    ScalingNone,
+}
+
+impl FlipCoverMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            FlipCoverMode::Off => "off",
+            FlipCoverMode::On => "on",
+            FlipCoverMode::ScalingNone => "none",
+        }
+    }
+
+    const fn is_on(self) -> bool {
+        !matches!(self, FlipCoverMode::Off)
+    }
+}
+
+fn parse_flip_cover(raw: Option<&str>) -> FlipCoverMode {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return FlipCoverMode::Off;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => FlipCoverMode::On,
+        "none" | "scaling_none" => FlipCoverMode::ScalingNone,
+        _ => FlipCoverMode::Off,
+    }
+}
+
+fn flip_cover_mode() -> FlipCoverMode {
+    static MODE: OnceLock<FlipCoverMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_FLIP_COVER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_FLIP_COVER")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let mode = parse_flip_cover(raw.as_deref());
+        tracing::info!(
+            mode = mode.as_str(),
+            "flip: monitor-covering borderless pillarbox (XIAOHU_FLIP_COVER=1|none; default off)"
+        );
+        mode
+    })
+}
+
+/// Opt-in windowed swap-chain promotion parameters (`XIAOHU_FLIP_WINDOWED` /
+/// `VICTORY_FLIP_WINDOWED`, default off).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlipWindowedMode {
+    Off,
+    /// Regular window kept as-is: `DXGI_SCALING_NONE`, `DXGI_ALPHA_MODE_IGNORE`,
+    /// `DWMWCP_DONOTROUND`, swap chain matched to physical client rect, tearing kept.
+    On,
+    /// Same as `On`, plus omits `ALLOW_TEARING` (`Present(0, 0)` for MPO promotion tests).
+    NoTear,
+}
+
+impl FlipWindowedMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            FlipWindowedMode::Off => "off",
+            FlipWindowedMode::On => "on",
+            FlipWindowedMode::NoTear => "mpo",
+        }
+    }
+
+    const fn is_on(self) -> bool {
+        !matches!(self, FlipWindowedMode::Off)
+    }
+}
+
+fn parse_flip_windowed(raw: Option<&str>) -> FlipWindowedMode {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return FlipWindowedMode::Off;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => FlipWindowedMode::On,
+        "mpo" | "notear" | "no_tear" | "no-tear" => FlipWindowedMode::NoTear,
+        _ => FlipWindowedMode::Off,
+    }
+}
+
+fn flip_windowed_mode() -> FlipWindowedMode {
+    static MODE: OnceLock<FlipWindowedMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_FLIP_WINDOWED")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_FLIP_WINDOWED")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let mode = parse_flip_windowed(raw.as_deref());
+        tracing::info!(
+            mode = mode.as_str(),
+            "flip: windowed swap-chain promotion (XIAOHU_FLIP_WINDOWED=1|mpo; default off)"
+        );
+        mode
+    })
+}
+
+fn explicit_windowed_display_mode() -> bool {
+    std::env::var("XIAOHU_DISPLAY_MODE")
+        .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("windowed"))
+}
+
+/// Swap-chain size for `XIAOHU_FLIP_COVER`: expands to `monitor` when active
+/// and the picture fits inside the monitor (respecting the oversize rule),
+/// otherwise keeps `pic`.
+fn flip_cover_swap_size(pic: (u32, u32), monitor: Option<(u32, u32)>, active: bool) -> (u32, u32) {
+    if !active {
+        return pic;
+    }
+    match monitor {
+        Some((mw, mh)) if mw >= pic.0 && mh >= pic.1 && mw > 0 && mh > 0 => (mw, mh),
+        _ => pic,
+    }
+}
+
+/// Swap-chain size for `XIAOHU_FLIP_WINDOWED`: matches the window's physical
+/// client rect (clamped to `monitor` when known) so `DXGI_SCALING_NONE` never
+/// clips and DWM never downscales.
+fn flip_windowed_swap_size(
+    pic: (u32, u32),
+    client: Option<(u32, u32)>,
+    monitor: Option<(u32, u32)>,
+    active: bool,
+) -> (u32, u32) {
+    if !active {
+        return pic;
+    }
+    let Some((cw, ch)) = client else {
+        return pic;
+    };
+    if cw == 0 || ch == 0 {
+        return pic;
+    }
+    match monitor {
+        Some((mw, mh)) if mw > 0 && mh > 0 => (cw.min(mw), ch.min(mh)),
+        _ => (cw, ch),
+    }
+}
+
+/// Resolves `(Scaling, AlphaMode, force_no_tearing)` for `DXGI_SWAP_CHAIN_DESC1`.
+/// When both switches are off, returns the exact default `(STRETCH, UNSPECIFIED, false)`.
+fn flip_swap_chain_params(
+    cover: FlipCoverMode,
+    windowed: FlipWindowedMode,
+) -> (DXGI_SCALING, DXGI_ALPHA_MODE, bool) {
+    match cover {
+        FlipCoverMode::On => (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_IGNORE, false),
+        FlipCoverMode::ScalingNone => (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, false),
+        FlipCoverMode::Off => match windowed {
+            FlipWindowedMode::Off => (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_UNSPECIFIED, false),
+            FlipWindowedMode::On => (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, false),
+            FlipWindowedMode::NoTear => (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, true),
+        },
+    }
+}
+
+/// Controls Windows 11 rounded-corner DWM clipping (`DWMWA_WINDOW_CORNER_PREFERENCE`).
+/// Harmless on Windows 10 (returns `E_INVALIDARG`, ignored).
+fn set_window_corner_preference(hwnd: HWND, do_not_round: bool) {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut std::ffi::c_void,
+            dwattribute: u32,
+            pvattribute: *const std::ffi::c_void,
+            cbattribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DEFAULT: u32 = 0;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    let pref = if do_not_round { DWMWCP_DONOTROUND } else { DWMWCP_DEFAULT };
+    // SAFETY: plain DWM attribute query on our window handle with a 4-byte stack value.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd.0,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const pref).cast(),
+            size_of_val(&pref) as u32,
+        );
+    }
+}
+
+fn borderless_monitor_pixels() -> Option<(u32, u32)> {
+    let packed = BORDERLESS_MONITOR_SIZE.load(Ordering::Relaxed);
+    if packed == 0 {
+        return None;
+    }
+    let w = (packed >> 32) as u32;
+    let h = packed as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn window_client_pixels() -> Option<(u32, u32)> {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    let raw = if hwnd != 0 {
+        hwnd as isize
+    } else {
+        title_window()?.0 as isize
+    };
+    client_size(raw)
+}
+
 /// How an `output`-sized picture is shown in a `client`-sized window, if it
 /// is scaled down there along either axis: the scale of each axis (at most
 /// 1, what is kept of its samples) and the share of the picture's pixels
@@ -15038,6 +15557,69 @@ mod oversized_generation_tests {
         assert_eq!(
             oversized_generation_warning((1920, 1080), (2560, 1440)),
             None
+        );
+    }
+
+    #[test]
+    fn flip_switches_parse_and_default_off() {
+        use super::{
+            DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+            FlipCoverMode, FlipWindowedMode, flip_cover_swap_size, flip_swap_chain_params,
+            flip_windowed_swap_size, parse_flip_cover, parse_flip_windowed,
+        };
+        assert_eq!(parse_flip_cover(None), FlipCoverMode::Off);
+        assert_eq!(parse_flip_cover(Some("")), FlipCoverMode::Off);
+        assert_eq!(parse_flip_cover(Some("0")), FlipCoverMode::Off);
+        assert_eq!(parse_flip_cover(Some("1")), FlipCoverMode::On);
+        assert_eq!(parse_flip_cover(Some("true")), FlipCoverMode::On);
+        assert_eq!(parse_flip_cover(Some("none")), FlipCoverMode::ScalingNone);
+
+        assert_eq!(parse_flip_windowed(None), FlipWindowedMode::Off);
+        assert_eq!(parse_flip_windowed(Some("0")), FlipWindowedMode::Off);
+        assert_eq!(parse_flip_windowed(Some("1")), FlipWindowedMode::On);
+        assert_eq!(parse_flip_windowed(Some("mpo")), FlipWindowedMode::NoTear);
+        assert_eq!(parse_flip_windowed(Some("notear")), FlipWindowedMode::NoTear);
+
+        // Default swap-chain parameters remain untouched when both switches are off.
+        assert_eq!(
+            flip_swap_chain_params(FlipCoverMode::Off, FlipWindowedMode::Off),
+            (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_UNSPECIFIED, false)
+        );
+        assert_eq!(
+            flip_swap_chain_params(FlipCoverMode::On, FlipWindowedMode::Off),
+            (DXGI_SCALING_STRETCH, DXGI_ALPHA_MODE_IGNORE, false)
+        );
+        assert_eq!(
+            flip_swap_chain_params(FlipCoverMode::ScalingNone, FlipWindowedMode::Off),
+            (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, false)
+        );
+        assert_eq!(
+            flip_swap_chain_params(FlipCoverMode::Off, FlipWindowedMode::On),
+            (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, false)
+        );
+        assert_eq!(
+            flip_swap_chain_params(FlipCoverMode::Off, FlipWindowedMode::NoTear),
+            (DXGI_SCALING_NONE, DXGI_ALPHA_MODE_IGNORE, true)
+        );
+
+        // Cover mode expands 2560x1440 to 3440x1440, preserves oversize rule, and is a no-op when inactive.
+        assert_eq!(flip_cover_swap_size((2560, 1440), Some((3440, 1440)), true), (3440, 1440));
+        assert_eq!(flip_cover_swap_size((2560, 1440), Some((3440, 1440)), false), (2560, 1440));
+        assert_eq!(flip_cover_swap_size((3840, 2160), Some((3440, 1440)), true), (3840, 2160));
+        assert_eq!(flip_cover_swap_size((2560, 1440), None, true), (2560, 1440));
+
+        // Windowed mode matches physical client rect clamped to monitor.
+        assert_eq!(
+            flip_windowed_swap_size((2560, 1440), Some((1904, 1041)), Some((3440, 1440)), true),
+            (1904, 1041)
+        );
+        assert_eq!(
+            flip_windowed_swap_size((2560, 1440), Some((1904, 1041)), Some((3440, 1440)), false),
+            (2560, 1440)
+        );
+        assert_eq!(
+            flip_windowed_swap_size((2560, 1440), Some((4000, 2000)), Some((3440, 1440)), true),
+            (3440, 1440)
         );
     }
 }
@@ -15511,6 +16093,8 @@ impl Meter {
             if five_sec {
                 Meter::log_intervals(intervals);
                 crate::texevents::flicker_log_line(frames);
+                crate::draw::tails_verify_line();
+                retire_verify_line();
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::makings_line();
                 #[cfg(feature = "diagnostics")]
@@ -15636,6 +16220,9 @@ impl Meter {
                 crate::antilag2::line();
                 crate::cardzones::report();
                 crate::shadow::memory_line();
+                crate::descriptor::fill_line();
+                crate::draw::bind_counters_line();
+                crate::draw::bind_verify_line();
                 if let Some(report) = ON_EVERY_REPORT.get() {
                     report();
                 }
@@ -17432,6 +18019,122 @@ mod execute_own_retirement_tests {
         assert_eq!(registering_count(), 0);
     }
 
+    #[test]
+    fn retire_com_batch_reaper_cap_enforces_count_and_falls_back_inline() {
+        let _state = StateGuard::enter(350, 350);
+
+        // Wait for any prior async reaper work from earlier tests to drain.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while REAPER_COM_COUNT.load(Ordering::SeqCst) != 0 || REAPER_BYTES.load(Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < deadline, "reaper budgets did not drain before test");
+            std::thread::yield_now();
+        }
+
+        // 1. Direct budget reservation and rollback on COM count overflow.
+        assert!(try_reserve_reaper_budget(1024, REAPER_COM_CAP));
+        assert_eq!(REAPER_BYTES.load(Ordering::SeqCst), 1024);
+        assert_eq!(REAPER_COM_COUNT.load(Ordering::SeqCst), REAPER_COM_CAP);
+        // One more COM handle must fail and also roll back its byte reservation.
+        assert!(!try_reserve_reaper_budget(2048, 1));
+        assert_eq!(REAPER_BYTES.load(Ordering::SeqCst), 1024);
+        assert_eq!(REAPER_COM_COUNT.load(Ordering::SeqCst), REAPER_COM_CAP);
+        release_reaper_budget(1024, REAPER_COM_CAP);
+        assert_eq!(REAPER_BYTES.load(Ordering::SeqCst), 0);
+        assert_eq!(REAPER_COM_COUNT.load(Ordering::SeqCst), 0);
+
+        struct RecordDropThread {
+            dropped: Arc<AtomicBool>,
+            thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        }
+        impl Drop for RecordDropThread {
+            fn drop(&mut self) {
+                *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let caller = std::thread::current().id();
+
+        // 2. Single batch over REAPER_COM_CAP drops inline on the caller thread in `bury`.
+        STARTED.store(351, Ordering::SeqCst);
+        let over_dropped = Arc::new(AtomicBool::new(false));
+        let over_thread = Arc::new(Mutex::new(None));
+        retire_release_counted(
+            0,
+            REAPER_COM_CAP + 1,
+            RecordDropThread {
+                dropped: Arc::clone(&over_dropped),
+                thread: Arc::clone(&over_thread),
+            },
+        );
+        assert!(!over_dropped.load(Ordering::SeqCst));
+        FINISHED.store(351, Ordering::SeqCst);
+        bury(351);
+        assert!(
+            over_dropped.load(Ordering::SeqCst),
+            "over-cap COM batch must drop inline before bury returns"
+        );
+        assert_eq!(*over_thread.lock().unwrap(), Some(caller));
+        assert_eq!(REAPER_COM_COUNT.load(Ordering::SeqCst), 0);
+
+        // 3. When in-flight COM count is already at REAPER_COM_CAP, even a 1-handle batch drops inline.
+        struct ReleaseBudgetGuard(usize, usize);
+        impl Drop for ReleaseBudgetGuard {
+            fn drop(&mut self) {
+                release_reaper_budget(self.0, self.1);
+            }
+        }
+        assert!(try_reserve_reaper_budget(0, REAPER_COM_CAP));
+        let held_budget = ReleaseBudgetGuard(0, REAPER_COM_CAP);
+        STARTED.store(352, Ordering::SeqCst);
+        let capped_dropped = Arc::new(AtomicBool::new(false));
+        let capped_thread = Arc::new(Mutex::new(None));
+        retire_release_counted(
+            0,
+            1,
+            RecordDropThread {
+                dropped: Arc::clone(&capped_dropped),
+                thread: Arc::clone(&capped_thread),
+            },
+        );
+        assert!(!capped_dropped.load(Ordering::SeqCst));
+        FINISHED.store(352, Ordering::SeqCst);
+        bury(352);
+        assert!(
+            capped_dropped.load(Ordering::SeqCst),
+            "COM batch reaching REAPER_COM_CAP must drop inline before bury returns"
+        );
+        assert_eq!(*capped_thread.lock().unwrap(), Some(caller));
+        assert_eq!(REAPER_COM_COUNT.load(Ordering::SeqCst), REAPER_COM_CAP);
+        drop(held_budget);
+        assert_eq!(REAPER_COM_COUNT.load(Ordering::SeqCst), 0);
+
+        // 4. A within-cap batch routes to `xiaohu-reaper` and releases its count budget when dropped.
+        STARTED.store(353, Ordering::SeqCst);
+        let ok_dropped = Arc::new(AtomicBool::new(false));
+        let ok_thread = Arc::new(Mutex::new(None));
+        retire_release_counted(
+            0,
+            4,
+            RecordDropThread {
+                dropped: Arc::clone(&ok_dropped),
+                thread: Arc::clone(&ok_thread),
+            },
+        );
+        assert!(!ok_dropped.load(Ordering::SeqCst));
+        FINISHED.store(353, Ordering::SeqCst);
+        bury(353);
+        assert!(wait_for_flag(&ok_dropped));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while REAPER_COM_COUNT.load(Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < deadline, "reaper did not release REAPER_COM_COUNT");
+            std::thread::yield_now();
+        }
+        if crate::perf_flags::opt_release_held() {
+            assert_ne!(*ok_thread.lock().unwrap(), Some(caller));
+        }
+    }
+
     fn wait_for_cleared(flag: &AtomicBool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(2);
         while flag.load(Ordering::SeqCst) {
@@ -17476,7 +18179,7 @@ mod execute_own_retirement_tests {
         stamp_ready_retirements(
             80,
             vec![Retired(Box::new(FlagOnDrop(Arc::clone(&dropped_retired))))],
-            vec![(0, 64, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
+            vec![(0, 64, 0, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
         );
 
         assert!(dropped_retired.load(Ordering::SeqCst));
@@ -17526,7 +18229,29 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        let pic = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        let cover = flip_cover_mode();
+        let windowed_opt = flip_windowed_mode();
+        let cover_active = cover.is_on()
+            && !explicit_windowed_display_mode()
+            && (SHOWN_IN.load(Ordering::Acquire) == 0 || BORDERLESS_STATE.load(Ordering::Relaxed));
+        let (width, height) = if cover_active {
+            let mon = borderless_monitor_pixels().or_else(monitor_pixels);
+            let target = flip_cover_swap_size(pic, mon, true);
+            let packed = if target != pic {
+                u64::from(pic.0) << 32 | u64::from(pic.1)
+            } else {
+                0
+            };
+            PICTURE_SIZE.store(packed, Ordering::Relaxed);
+            target
+        } else if windowed_opt.is_on() && !cover.is_on() && !is_borderless() {
+            PICTURE_SIZE.store(0, Ordering::Relaxed);
+            flip_windowed_swap_size(pic, window_client_pixels(), monitor_pixels(), true)
+        } else {
+            PICTURE_SIZE.store(0, Ordering::Relaxed);
+            pic
+        };
         if xiaohu_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| {
@@ -17543,7 +18268,7 @@ impl Host {
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
             && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
+            && crate::planes::present_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -17884,8 +18609,14 @@ impl Host {
                 u64::from(width) << 32 | u64::from(height),
                 Ordering::Relaxed,
             );
+            let cover_mode = flip_cover_mode();
+            let windowed_mode = flip_windowed_mode();
+            let (scaling, alpha_mode, flip_no_tearing) = flip_swap_chain_params(cover_mode, windowed_mode);
+            if windowed_mode.is_on() && !cover_mode.is_on() {
+                set_window_corner_preference(hwnd, true);
+            }
             TEARING.store(
-                !oversized && crate::dxgi::tearing_allowed(&factory),
+                !oversized && !flip_no_tearing && crate::dxgi::tearing_allowed(&factory),
                 Ordering::Relaxed,
             );
             let buffers = buffers();
@@ -17899,7 +18630,9 @@ impl Host {
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: buffers,
+                Scaling: scaling,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: alpha_mode,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
@@ -17946,7 +18679,7 @@ impl Host {
                 .map(|v| v.trim().to_ascii_lowercase())
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| {
-                    if STARTUP_BORDERLESS.load(Ordering::Relaxed) {
+                    if cover_mode.is_on() || STARTUP_BORDERLESS.load(Ordering::Relaxed) {
                         "borderless".to_owned()
                     } else {
                         String::new()
@@ -17954,6 +18687,7 @@ impl Host {
                 });
             match display_mode.as_str() {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+                    BORDERLESS_STATE.store(true, Ordering::Relaxed);
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
@@ -17962,6 +18696,7 @@ impl Host {
                     );
                     tracing::info!(
                         mode = %display_mode,
+                        flip_cover = cover_mode.as_str(),
                         "display mode: borderless fullscreen queued on window thread"
                     );
                 }
@@ -17976,6 +18711,8 @@ impl Host {
                 format = format.0,
                 buffers,
                 tearing = tearing_on,
+                scaling = scaling.0,
+                alpha = alpha_mode.0,
                 "swap chain: presenting to a window"
             );
             tracing::info!("{}", crate::dxgi::vsync_status_line(!tearing_on));
@@ -17984,6 +18721,8 @@ impl Host {
                 DISPLAY_LOGGED.call_once(|| {
                     let tearing_str = if tearing_on {
                         "on (default)"
+                    } else if flip_no_tearing {
+                        "off (XIAOHU_FLIP_WINDOWED=mpo)"
                     } else if crate::dxgi::tearing_env_disabled() {
                         "off (environment)"
                     } else if oversized {
@@ -18004,11 +18743,15 @@ impl Host {
                     } else if borderless_queued {
                         if dm_env.is_some() {
                             "borderless (environment)"
+                        } else if cover_mode.is_on() {
+                            "borderless (XIAOHU_FLIP_COVER)"
                         } else {
                             "borderless (F1 menu / settings.ini)"
                         }
                     } else if dm_env.is_some() {
                         "windowed (environment)"
+                    } else if windowed_mode.is_on() {
+                        "windowed (XIAOHU_FLIP_WINDOWED)"
                     } else {
                         "windowed (default)"
                     };
@@ -19380,7 +20123,11 @@ fn switch_borderless(hwnd: HWND) {
                 (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
             };
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
+            BORDERLESS_MONITOR_SIZE.store(0, Ordering::Relaxed);
             BORDERLESS_STATE.store(false, Ordering::Relaxed);
+            if flip_cover_mode().is_on() && !flip_windowed_mode().is_on() {
+                set_window_corner_preference(hwnd, false);
+            }
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
@@ -19391,6 +20138,31 @@ fn switch_borderless(hwnd: HWND) {
         {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
+        }
+        // Record the physical monitor pixel dimensions for `XIAOHU_FLIP_COVER`
+        // (independent of process DPI awareness).
+        {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+            }
+            const PER_MONITOR: isize = -4;
+            let mut phys = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+            let phys_ok = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut phys).as_bool();
+            if was != 0 {
+                SetThreadDpiAwarenessContext(was);
+            }
+            if phys_ok {
+                let pw = (phys.rcMonitor.right - phys.rcMonitor.left).max(0) as u32;
+                let ph = (phys.rcMonitor.bottom - phys.rcMonitor.top).max(0) as u32;
+                if pw > 0 && ph > 0 {
+                    BORDERLESS_MONITOR_SIZE.store(u64::from(pw) << 32 | u64::from(ph), Ordering::Relaxed);
+                }
+            }
+        }
+        if flip_cover_mode().is_on() {
+            set_window_corner_preference(hwnd, true);
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -20412,6 +21184,7 @@ pub(crate) mod pix_test_support {
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; READ_LATELY],
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),

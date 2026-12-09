@@ -94,6 +94,17 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** Truncated or zero-filled `.rpf` files (often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf` from a paused/resumed torrent download that still shows the right file size).
 - **Fix:** Run a **Force Recheck** in your torrent client on the game folder to repair corrupted blocks.
 
+### `+0x2279daa` — Crashes Shortly After the World Appears on 6 GB GPUs (e.g. RTX 3050 6 GB Laptop)
+- **Exact Cause:** The title's per-frame streaming pressure check (`xmem_stream_pressure_frame_update_q`) hit an unrecoverable streaming-pool deadlock: `g_mem_stream_pool_used` remained pinned at `g_mem_stream_pool_budget` with zero evictable objects for 3+ stalled frames while a streaming-pause or blocking load was active. On 6 GB cards (`<= 6,500 MB` VRAM), the automatic 8 GB/6 GB low-memory profile forces `XIAOHU_STREAM_BUDGET=1500`, shrinking the Series S streaming pool from `3,977 MB` down to `1,500 MB` (and scaling all 10 category budgets to 37.7%) — below Series S's ~2,130–2,180 MB non-evictable working set.
+- **Fix:**
+  1. Open a Command Prompt in the program folder before launching **`PLAY_FRAMEGEN.cmd`** and raise the streaming pool budget above the title's working set:
+     ```cmd
+     set XIAOHU_STREAM_BUDGET=2500
+     PLAY_FRAMEGEN.cmd
+     ```
+     *(Or set `XIAOHU_STREAM_BUDGET=2500` in `victory-settings.txt`, or `stream_budget = 2500` in `options.ini`.)*
+  2. Keep **Ray Tracing OFF** and **Series S** (Mode 3) on 6 GB cards so total VRAM stays within the 6 GB card's budget alongside the 2,500 MB stream pool.
+
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).
 - **Fix:** Simply relaunch — already-compiled pipeline blobs in `Xiaohu\cache` are kept, so the next start picks up right where it left off.

@@ -507,6 +507,32 @@ pub(crate) struct Stage {
     pub(crate) plan: Arc<Plan>,
 }
 
+/// Pre-decoded user-data word source computed once per shader in [`Plan::of`]
+/// so `draw::State::bind` avoids linear scans over `made` and per-word
+/// `RootType` dispatch on every draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserDataOp {
+    /// Table whose list offset may be written by `stage_lists` at `plan.tables[table_idx]`;
+    /// falls back to the bound heap byte offset of `slot` when not listed (e.g. sampler table).
+    TableListed { index: u16, slot: u8, table_idx: u16 },
+    /// Table when the stage does not read view tables through lists (`!plan.lists`).
+    TableOffset { index: u16, slot: u8 },
+    /// Root constant dword (`RootType::Constants`).
+    Constant { index: u16, slot: u8, dword: u16 },
+    /// `USER_VIEW_BIAS` for root view `slot`.
+    ViewBias { index: u16, slot: u8 },
+    /// `USER_QUAD_MASK`.
+    QuadMask { index: u16 },
+    /// `USER_MEMORY_BASE`.
+    MemoryBase { index: u16 },
+    /// Host word that is always 0 at bind time (`USER_GROUP_BASE`, `USER_ZERO`, `USER_RTAS*`).
+    Zero { index: u16 },
+    /// Other `RootType::Other(kind)` (`USER_VIEW_ADDRESS`, unknown).
+    HostWord { index: u16, kind: u32, slot: u8, dword: u32 },
+    /// Root argument of another type (rare / unset -> `user_value`).
+    OtherRoot { index: u16, slot: u8, root: xiaohu_shader::RootType, dword: u32 },
+}
+
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
@@ -516,6 +542,8 @@ pub(crate) struct Plan {
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
     pub(crate) structures: bool,
+    /// It picks buffers from the view heap by index (`t<SLOT_STRIDES>`).
+    pub(crate) has_strides: bool,
     /// The root SRV slots whose raw view's early bytes the shader adds
     /// (`USER_VIEW_BIAS`), one bit per slot.
     pub(crate) biased: [u64; 4],
@@ -527,6 +555,8 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// Pre-decoded user-data ops matching `t.host.user_data` in order.
+    pub(crate) user_data_ops: Vec<UserDataOp>,
 }
 
 /// One table of a [`Plan`].
@@ -552,6 +582,9 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// Precomputed `every_slot || !slot_bits.is_empty()` for O(1) skip of
+    /// `built.bytes` scanning when no entry of this table is a slot-only view.
+    pub(crate) has_slot_views: bool,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -562,7 +595,10 @@ pub(crate) struct TablePlan {
 impl Plan {
     pub(crate) fn of(t: &Translated, meta: &super::NativeMeta) -> Plan {
         use xiaohu_shader::RootType;
-        use xiaohu_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
+        use xiaohu_shader::emit::{
+            SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLES, USER_GROUP_BASE, USER_MEMORY_BASE,
+            USER_QUAD_MASK, USER_VIEW_BIAS, USER_ZERO, sites,
+        };
         let host = &t.host;
         let mut biased = [0u64; 4];
         for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
@@ -586,7 +622,8 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let tables = slots
+        let lists = host.root_srvs.contains(&SLOT_TABLES);
+        let tables: Vec<TablePlan> = slots
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
@@ -606,6 +643,19 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let slot_bits = {
+                    let mut bits = Vec::new();
+                    for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != xiaohu_shader::emit::EVERY_ENTRY) {
+                        let at = v.1 as usize / 64;
+                        if bits.len() <= at {
+                            bits.resize(at + 1, 0u64);
+                        }
+                        bits[at] |= 1 << (v.1 % 64);
+                    }
+                    bits
+                };
+                let every_slot = host.slot_views.contains(&(slot, xiaohu_shader::emit::EVERY_ENTRY));
+                let has_slot_views = every_slot || !slot_bits.is_empty();
                 TablePlan {
                     slot,
                     used,
@@ -614,18 +664,9 @@ impl Plan {
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
-                    slot_bits: {
-                        let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != xiaohu_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
-                            if bits.len() <= at {
-                                bits.resize(at + 1, 0u64);
-                            }
-                            bits[at] |= 1 << (v.1 % 64);
-                        }
-                        bits
-                    },
-                    every_slot: host.slot_views.contains(&(slot, xiaohu_shader::emit::EVERY_ENTRY)),
+                    slot_bits,
+                    every_slot,
+                    has_slot_views,
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads
@@ -636,14 +677,52 @@ impl Plan {
                 }
             })
             .collect();
+        let user_data_ops: Vec<UserDataOp> = host
+            .user_data
+            .iter()
+            .map(|u| {
+                let index = u.index as u16;
+                match u.root {
+                    RootType::Other(USER_VIEW_BIAS) => UserDataOp::ViewBias { index, slot: u.slot },
+                    RootType::Other(USER_QUAD_MASK) => UserDataOp::QuadMask { index },
+                    RootType::Other(USER_MEMORY_BASE) => UserDataOp::MemoryBase { index },
+                    RootType::Other(USER_GROUP_BASE | USER_ZERO) => UserDataOp::Zero { index },
+                    RootType::Other(kind)
+                        if kind == sites::USER_RTAS_HEAP
+                            || kind.wrapping_sub(sites::USER_RTAS) < u32::from(sites::RTAS_VIEWS) =>
+                    {
+                        UserDataOp::Zero { index }
+                    }
+                    RootType::Other(kind) => {
+                        UserDataOp::HostWord { index, kind, slot: u.slot, dword: u.dword }
+                    }
+                    RootType::Table => {
+                        if lists
+                            && let Some(ti) = tables.iter().position(|tp| tp.slot == u.slot)
+                            && let Ok(table_idx) = u16::try_from(ti)
+                        {
+                            UserDataOp::TableListed { index, slot: u.slot, table_idx }
+                        } else {
+                            UserDataOp::TableOffset { index, slot: u.slot }
+                        }
+                    }
+                    RootType::Constants if u.dword <= u32::from(u16::MAX) => {
+                        UserDataOp::Constant { index, slot: u.slot, dword: u.dword as u16 }
+                    }
+                    root => UserDataOp::OtherRoot { index, slot: u.slot, root, dword: u.dword },
+                }
+            })
+            .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
+            has_strides: host.root_srvs.contains(&SLOT_STRIDES),
             biased,
             structure_user,
             table_used,
             tables,
+            user_data_ops,
         }
     }
 

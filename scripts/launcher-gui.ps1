@@ -26,6 +26,7 @@ param(
     # With -Preview: the window's size in pixels at 100 % (960x520 is a 1920x1080 screen at 200 %).
     [string]$PreviewSize = '1200x800',
     [ValidateSet('Play', 'Saves', 'Mods', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
+    [ValidateSet('', 'medium', 'high')][string]$PreviewRenderScale = '',
     # Off-screen snapshot mode: renders all tabs and Settings pages to PNGs in this folder without showing a window
     # and without writing to any settings file.
     [string]$Snapshot = '',
@@ -286,28 +287,59 @@ function Set-DriverNoticeDismissed([string]$Dir, [string]$DriverVersion, [bool]$
     return $h
 }
 
+$RenderScaleIniKey = 'render_scale'
+$RenderScales = @(
+    @{ Id = 'medium'; Label = 'Medium'; Scale = '0.5'; Sub = '0.5 (half each way)'; Tag = 'RECOMMENDED' }
+    @{ Id = 'high';   Label = 'High';   Scale = '0.75'; Sub = '0.75 (sharper picture)'; Tag = '' }
+)
+function Resolve-RenderScale([string]$Raw) {
+    $t = "$Raw".Trim().ToLowerInvariant()
+    if ($t -eq 'high') { return 'high' }
+    return 'medium'
+}
+function Get-RenderScaleInfo([string]$Choice) {
+    $id = Resolve-RenderScale $Choice
+    return ($RenderScales | Where-Object { $_.Id -eq $id } | Select-Object -First 1)
+}
+function Get-RenderScaleValue([string]$Choice) {
+    return (Get-RenderScaleInfo $Choice).Scale
+}
+function Get-SavedRenderScale([string]$Dir) {
+    $ini = Read-LauncherIni $Dir
+    return (Resolve-RenderScale ([string]$ini[$RenderScaleIniKey]))
+}
+function Set-SavedRenderScale([string]$Dir, [string]$Choice) {
+    $id = Resolve-RenderScale $Choice
+    $h = Read-LauncherIni $Dir
+    $h[$RenderScaleIniKey] = $id
+    Write-LauncherIni $Dir $h
+    return $h
+}
+
 # ---- Modes and starting the game --------------------------------------------------------------------------------
 
 # The modes of PLAY_FRAMEGEN.cmd (scripts\play-gta6-framegen.ps1 sets what each means) and PLAY_16GB.cmd.
 $Modes = @(
-    @{ Id = '1'; Num = '1'; Title = 'Series X 1440p + DLSS Quality + frame gen'; Sub = 'The sharpest picture with frame generation. Slower.'; Tag = 'SHARPER, SLOWER'; Kind = '' }
-    @{ Id = '2'; Num = '2'; Title = 'Series X 1440p + DLSS Quality'; Sub = 'As 1, without frame generation.'; Tag = ''; Kind = '' }
-    @{ Id = '3'; Num = '3'; Title = 'Series S + DLSS/FSR Performance + frame gen (Recommended)'; Sub = 'Best all-around smoothness and FPS across all PCs.'; Tag = 'RECOMMENDED'; Kind = 'rec' }
-    @{ Id = '4'; Num = '4'; Title = 'Series X 1440p + DLSS Performance + frame gen'; Sub = 'Series X with the faster DLSS mode.'; Tag = ''; Kind = '' }
-    @{ Id = '5'; Num = '5'; Title = 'EXTREME Series S'; Sub = 'DLSS Performance + frame gen + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
-    @{ Id = '6'; Num = '6'; Title = 'EXTREME Series X 1440p'; Sub = 'DLSS Performance + frame gen + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
-    @{ Id = '7'; Num = '7'; Title = 'LOW SPEC (8 GB cards)'; Sub = 'Series S + DLSS Performance + frame gen, less texture memory.'; Tag = 'LOW SPEC 8 GB'; Kind = '' }
-    @{ Id = '16'; Num = '16'; Title = '16 GB RAM profile'; Sub = 'Series S + DLSS Quality, no frame gen, lower memory caps (PLAY_16GB.cmd).'; Tag = '16 GB RAM'; Kind = '' }
+    @{ Id = '1'; Num = '1'; Title = 'Series X 1440p + frame gen'; Sub = '2560x1440 output with frame generation 2x.'; Tag = '1440P'; Kind = '' }
+    @{ Id = '2'; Num = '2'; Title = 'Series X 1440p (no frame gen)'; Sub = '2560x1440 output without frame generation.'; Tag = ''; Kind = '' }
+    @{ Id = '3'; Num = '3'; Title = 'Series S 1080p + frame gen'; Sub = 'Best all-around smoothness and FPS across all PCs.'; Tag = 'RECOMMENDED'; Kind = 'rec' }
+    @{ Id = '4'; Num = '4'; Title = 'Series X 1440p + frame gen (alt)'; Sub = 'Same as Mode 1 (uses Render scale above).'; Tag = ''; Kind = '' }
+    @{ Id = '5'; Num = '5'; Title = 'EXTREME Series S 1080p'; Sub = '1080p + frame gen + uncapped FPS + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
+    @{ Id = '6'; Num = '6'; Title = 'EXTREME Series X 1440p'; Sub = '1440p + frame gen + uncapped FPS + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
+    @{ Id = '7'; Num = '7'; Title = 'LOW SPEC (8 GB cards)'; Sub = 'Series S 1080p + frame gen, less texture memory.'; Tag = 'LOW SPEC 8 GB'; Kind = '' }
+    @{ Id = '16'; Num = '16'; Title = '16 GB RAM profile'; Sub = 'Series S 1080p, no frame gen, lower memory caps (PLAY_16GB.cmd).'; Tag = '16 GB RAM'; Kind = '' }
 )
 $ModeIds = @($Modes | ForEach-Object { $_.Id })
 
-# What PLAY (or Check setup / Preload Shaders) runs: the .cmd and its cmd.exe arguments (the .cmd's own console window).
-function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload) {
+# What PLAY (or Check setup / Preload Shaders) runs: the .cmd, its cmd.exe arguments, and the render scale env value.
+function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [string]$RenderScale = 'medium') {
     $file = if ($Mode -eq '16' -and -not $Preload) { 'PLAY_16GB.cmd' } else { 'PLAY_FRAMEGEN.cmd' }
     $path = Join-Path $repo $file
     $arg = if ($Preload) { if ($Mode -eq '16') { 'preload' } else { "preload $Mode" } } elseif ($Check) { 'check' } elseif ($Mode -eq '16') { '' } else { $Mode }
     $inner = if ($arg) { "`"$path`" $arg" } else { "`"$path`"" }
-    return @{ File = $file; Path = $path; Arguments = "/c `"$inner`"" }
+    $rs = Resolve-RenderScale $RenderScale
+    $rsVal = Get-RenderScaleValue $rs
+    return @{ File = $file; Path = $path; Arguments = "/c `"$inner`""; RenderScale = $rs; ScaleValue = $rsVal; Env = @{ GTA6_RENDER_SCALE = $rsVal } }
 }
 
 # PowerShell for the report: pwsh where there is one, as REPORT.cmd chooses (`where pwsh`).
@@ -1378,17 +1410,22 @@ function Find-LatestRunLog([string]$LocalAppData = '', [switch]$CheckEnvLog) {
             try { if ($envLog -and (Test-Path -LiteralPath $envLog -PathType Leaf)) { $c += Get-Item -LiteralPath $envLog } } catch { }
         }
     }
-    $dirs = @()
-    if ($LocalAppData) {
-        $dirs += (Join-Path $LocalAppData 'victory\logs')
-        $dirs += (Join-Path $LocalAppData 'xiaohu\logs')
+    $dirs = if (Get-Command Get-XiaohuLogSearchDirs -ErrorAction SilentlyContinue) {
+        @(Get-XiaohuLogSearchDirs $LocalAppData ([bool]$CheckEnvLog))
+    } else {
+        $d0 = @()
+        if ($LocalAppData) {
+            $d0 += (Join-Path $LocalAppData 'victory\logs')
+            $d0 += (Join-Path $LocalAppData 'xiaohu\logs')
+        }
+        if ($CheckEnvLog) {
+            if ($env:VICTORY_HOME) { $d0 += (Join-Path $env:VICTORY_HOME 'logs') }
+            if ($env:XIAOHU_HOME) { $d0 += (Join-Path $env:XIAOHU_HOME 'logs') }
+        }
+        @($d0 | Select-Object -Unique)
     }
-    if ($CheckEnvLog) {
-        if ($env:VICTORY_HOME) { $dirs += (Join-Path $env:VICTORY_HOME 'logs') }
-        if ($env:XIAOHU_HOME) { $dirs += (Join-Path $env:XIAOHU_HOME 'logs') }
-    }
-    foreach ($d in ($dirs | Select-Object -Unique)) {
-        try { if ($d -and (Test-Path -LiteralPath $d -PathType Container)) { $c += @(Get-ChildItem -LiteralPath $d -Filter *.log -File -ErrorAction SilentlyContinue) } } catch { }
+    foreach ($d in $dirs) {
+        try { if ($d -and (Test-Path -LiteralPath $d -PathType Container)) { $c += @(Get-ChildItem -LiteralPath $d -Filter *.log -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'shader-build-*.log' }) } } catch { }
     }
     $newest = $c | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($newest) { return $newest.FullName }
@@ -1627,9 +1664,30 @@ function Invoke-SelfTestHeadless {
         & $check ($movedCount -eq 2 -and $iniAfter['mode'] -eq '7' -and (-not $iniAfter.ContainsKey('ray_tracing')) -and (-not $iniAfter.ContainsKey('victory_mnk'))) 'legacy launcher.ini keys migrated once and removed while preserving mode=7'
         & $check ($afterMigModel.ItemsById['ray_tracing'].CurrentId -eq 'on' -and (-not $afterMigModel.ItemsById['ray_tracing'].FromLegacyIni) -and $afterMigModel.ItemsById['mnk_mode'].CurrentId -eq 'mapper') 'migrated settings now read from victory-settings.txt as single source of truth'
 
-        # 8. Play commands, paste validation, stray merge, reset backup, game_dir.txt.
+        # 8. Play commands, render scale persistence, paste validation, stray merge, reset backup, game_dir.txt.
         $c3 = Get-PlayCommand '3'; $c16 = Get-PlayCommand '16'
+        $c3Med = Get-PlayCommand '3' -RenderScale 'medium'
+        $c3High = Get-PlayCommand '3' -RenderScale 'high'
+        $c16High = Get-PlayCommand '16' -RenderScale 'high'
+        $cBad = Get-PlayCommand '1' -RenderScale 'ultra'
         & $check ($c3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" 3`"" -and $c16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_16GB.cmd')`"`"") 'Get-PlayCommand produces expected PLAY_FRAMEGEN.cmd / PLAY_16GB.cmd commands'
+        & $check ($c3.RenderScale -eq 'medium' -and $c3.ScaleValue -eq '0.5' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.5') 'Get-PlayCommand defaults render scale to Medium (0.5)'
+        & $check ($c3Med.ScaleValue -eq '0.5' -and $c3Med.Env['GTA6_RENDER_SCALE'] -eq '0.5' -and $c3High.RenderScale -eq 'high' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75' -and $c16High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.5 for Medium and 0.75 for High'
+        & $check ($cBad.RenderScale -eq 'medium' -and $cBad.ScaleValue -eq '0.5' -and $cBad.Env['GTA6_RENDER_SCALE'] -eq '0.5') 'Get-PlayCommand falls back to Medium (0.5) for unknown render scale'
+
+        $rsIniDir = Join-Path $tmp 'render-scale-ini'
+        New-Item -ItemType Directory -Force $rsIniDir | Out-Null
+        & $check ((Get-SavedRenderScale $rsIniDir) -eq 'medium') 'render_scale defaults to medium when launcher.ini is absent'
+        Write-LauncherIni $rsIniDir @{ mode = '1' }
+        & $check ((Get-SavedRenderScale $rsIniDir) -eq 'medium') 'render_scale defaults to medium when key is missing from launcher.ini'
+        $null = Set-SavedRenderScale $rsIniDir 'high'
+        $rsIniHigh = Read-LauncherIni $rsIniDir
+        & $check ((Get-SavedRenderScale $rsIniDir) -eq 'high' -and $rsIniHigh['render_scale'] -eq 'high' -and $rsIniHigh['mode'] -eq '1') 'render_scale=high saves and reads back from launcher.ini while preserving mode'
+        $null = Set-SavedRenderScale $rsIniDir 'medium'
+        $rsIniMed = Read-LauncherIni $rsIniDir
+        & $check ((Get-SavedRenderScale $rsIniDir) -eq 'medium' -and $rsIniMed['render_scale'] -eq 'medium' -and $rsIniMed['mode'] -eq '1') 'render_scale=medium saves and reads back from launcher.ini while preserving mode'
+        Write-LauncherIni $rsIniDir @{ mode = '2'; render_scale = 'ultra' }
+        & $check ((Get-SavedRenderScale $rsIniDir) -eq 'medium') 'unknown saved render_scale value in launcher.ini falls back to medium'
         $paste = ConvertFrom-PastedLines "VICTORY_A=1`r`nXIAOHU_HDR=1`r`n# comment`r`nBAD_LINE"
         & $check ($paste.Good.Count -eq 2 -and $paste.Bad.Count -eq 1 -and $paste.Skipped -eq 1) 'ConvertFrom-PastedLines parses VICTORY_* and XIAOHU_* lines and skips comments'
         $backup = Reset-SettingsFile $sp
@@ -1720,11 +1778,26 @@ function Invoke-SelfTestHeadless {
                 Join-Settings $sModsOff $mModsOn @{}
                 $noModsCleared = (-not $sModsOff.ContainsKey('XIAOHU_NO_MODS'))
 
-                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared }
+                $rsMedVal = Resolve-RenderScaleValue 'medium'
+                $rsHighVal = Resolve-RenderScaleValue 'high'
+                $rsNumVal = Resolve-RenderScaleValue '0.75'
+                $rsBadVal = Resolve-RenderScaleValue 'bogus'
+                $sRs0 = @{}; $rRs0 = Set-RenderScaleSetting $sRs0 '0.75' ([ordered]@{}) $false
+                $sRsMenu = @{}; $rRsMenu = Set-RenderScaleSetting $sRsMenu '0.75' ([ordered]@{ VICTORY_MENU_DLSS = 'balanced' }) $false
+                $sRsOff = @{}; $rRsOff = Set-RenderScaleSetting $sRsOff '0.75' ([ordered]@{}) $true
+                $rsRestart = Format-RestartArgs @{ Exe = 'game.exe'; Build = 'release'; Res = '1080'; Dlss = 'quality'; RenderScale = '0.75'; FrameGenX = 2; FgType = 'auto'; Fps = 0 } @{}
+                $rsOk = ($rsMedVal -eq '0.5' -and $rsHighVal -eq '0.75' -and $rsNumVal -eq '0.75' -and $rsBadVal -eq '' -and
+                    $rRs0 -eq '0.75' -and $sRs0['XIAOHU_UPSCALER_SCALE'] -eq '0.75' -and
+                    $rRsMenu -eq '' -and (-not $sRsMenu.ContainsKey('XIAOHU_UPSCALER_SCALE')) -and
+                    $rRsOff -eq '' -and (-not $sRsOff.ContainsKey('XIAOHU_UPSCALER_SCALE')) -and
+                    $rsRestart -like "*-RenderScale '0.75'*")
+
+                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk }
             }
             & $check ($pfTestRes.AllModes -and $pfTestRes.UpAlias -and $pfTestRes.UpEmpty) 'play-foxhound.ps1 Resolve-MenuDlssMode passes through ultraperformance and every F1 upscaler_mode value'
             & $check ($pfTestRes.DefKeepsBoost -and $pfTestRes.ExplicitOnWins -and $pfTestRes.ExplicitBoostKept) 'play-foxhound.ps1 Resolve-ReflexSettings keeps default boost and lets explicit VICTORY_REFLEX win'
             & $check ($pfTestRes.NoModsSet -and $pfTestRes.NoModsCleared) 'play-foxhound.ps1 Join-Settings sets XIAOHU_NO_MODS=1 when off and clears it when empty'
+            & $check ($pfTestRes.RenderScaleOk) 'play-foxhound.ps1 RenderScale helpers set XIAOHU_UPSCALER_SCALE for 0.5/0.75, respect victory-settings.txt, and survive F1 restart args'
         } else {
             & $check $false 'could not locate play-foxhound.ps1 helper block'
         }
@@ -1813,6 +1886,64 @@ function Invoke-SelfTestHeadless {
         try { $rpProc.Dispose() } catch { }
         $rpProgress = @($rpAll | ForEach-Object { ConvertFrom-PreloadProgressLine $_ } | Where-Object { $_ -and $_.Kind -eq 'compile' })
         & $check ($rpEarly -ge 3 -and $rpAll.Count -eq 4 -and ($rpAll -contains 'last line') -and (@($rpAll | Where-Object { $_ -match 'on the error stream' }).Count -eq 1) -and $rpProgress.Count -eq 1 -and $rpProgress[0].Done -eq 3) 'a real child process is read line by line while it runs (output and error streams), without event handlers'
+
+        # Shader-build log writer: start/progress/alert/end formatting, 30s throttle, privacy masking, error swallowing, keep-10 pruning.
+        $sbT0 = [datetime]::new(2026, 12, 8, 16, 0, 0)
+        $sbStartFresh = Format-ShaderBuildStartLine -At $sbT0 -Scope 'common' -Threads 16 -Version 'Xiaohu test-build' -Resumed $false
+        $sbStartRes   = Format-ShaderBuildStartLine -At $sbT0 -Scope 'all' -Threads 8 -Version 'Xiaohu test-build' -Resumed $true -ResumedFrom 1200 -ResumedTotal 6567
+        & $check (($sbStartFresh -eq '2026-12-08 16:00:00 start: scope=common; threads=16; resumed=no; version=Xiaohu test-build') -and ($sbStartRes -eq '2026-12-08 16:00:00 start: scope=all; threads=8; resumed=yes (from 1200 of 6567); version=Xiaohu test-build')) 'shader-build log start line formats scope, threads, resumed count, and version'
+
+        $sbProg1 = Format-ShaderBuildProgressLine -At $sbT0.AddSeconds(15) -Step 1 -Done 1200 -Total 4332 -Rate 80.0 -ElapsedSec 15 -EtaSec -1
+        $sbProg2 = Format-ShaderBuildProgressLine -At $sbT0.AddSeconds(720) -Step 2 -Done 1234 -Total 6567 -Rate 1.7 -ElapsedSec 720 -EtaSec 3137
+        & $check (($sbProg1 -eq '2026-12-08 16:00:15 progress: step=1; done=1200/4332; rate=80.0/s; elapsed=15s') -and ($sbProg2 -eq '2026-12-08 16:12:00 progress: step=2; done=1234/6567; rate=1.7/s; elapsed=720s; eta=3137s')) 'shader-build log progress line formats step 1 (no eta) and step 2 (with eta)'
+
+        $sbWarnMasked = Format-ShaderBuildAlertLine -At $sbT0.AddSeconds(5) -Level 'WARNING' -Message 'Low space in C:\Users\JaneExample\AppData\Local\victory\cache for JaneExample (jane@example.com)' -ExtraNames @('JaneExample')
+        $sbEndCancel = Format-ShaderBuildEndLine -At $sbT0.AddSeconds(720) -Outcome 'cancelled' -ExitCode 130 -Cached 0 -Built 1234 -Failed 0 -Total 6567 -ElapsedSec 720.0 -AvgRate 1.71
+        $sbEndDone   = Format-ShaderBuildEndLine -At $sbT0.AddSeconds(300) -Outcome 'finished' -ExitCode 0 -Cached 50 -Built 6500 -Failed 17 -Total 6567 -ElapsedSec 300.0 -AvgRate 21.7
+        $sbEndFail   = Format-ShaderBuildEndLine -At $sbT0.AddSeconds(3) -Outcome 'failed' -ExitCode 1 -Cached 0 -Built 0 -Failed 0 -Total 0 -ElapsedSec 3.2 -AvgRate 0.0
+        & $check (($sbWarnMasked -notmatch 'JaneExample|jane@example\.com|AppData') -and ($sbWarnMasked -match 'WARNING:.*<path>') -and ($sbEndCancel -eq '2026-12-08 16:12:00 end: outcome=cancelled; exit_code=130; cached=0; built=1234; failed=0; total=6567; elapsed=720.0s; avg_rate=1.7/s') -and ($sbEndDone -match 'outcome=finished; exit_code=0; cached=50; built=6500; failed=17; total=6567') -and ($sbEndFail -match 'outcome=failed; exit_code=1;')) 'shader-build log masks paths/names in alerts and formats finished/cancelled/failed end lines'
+
+        $thFirst = Test-ShaderBuildProgressThrottle $null $sbT0 30.0
+        $thEarly = Test-ShaderBuildProgressThrottle $sbT0 $sbT0.AddSeconds(29.9) 30.0
+        $thDue   = Test-ShaderBuildProgressThrottle $sbT0 $sbT0.AddSeconds(30.0) 30.0
+        $thLater = Test-ShaderBuildProgressThrottle $sbT0 $sbT0.AddSeconds(45.0) 30.0
+        & $check ($thFirst -and (-not $thEarly) -and $thDue -and $thLater) 'shader-build log 30-second progress throttle allows first line and blocks until 30s elapsed'
+
+        $sbLogDir = Join-Path $tmp 'sb-log-test'
+        $sbLogger = New-ShaderBuildLogger -LogsDir $sbLogDir -Scope 'common' -Threads 16 -Version 'Xiaohu test-build' -Resumed $false -StartedAt $sbT0
+        Write-ShaderBuildLogLine -Logger $sbLogger -RawLine '[preload] phase=translate 100 / 1000 (10.0%) | 50.0/s | 2s' -Now $sbT0.AddSeconds(2)
+        Write-ShaderBuildLogLine -Logger $sbLogger -RawLine '[preload] phase=translate 500 / 1000 (50.0%) | 50.0/s | 10s' -Now $sbT0.AddSeconds(10)
+        Write-ShaderBuildLogLine -Logger $sbLogger -RawLine '[preload] WARNING: disk space low on C:\Users\JaneExample\cache' -Now $sbT0.AddSeconds(12)
+        Write-ShaderBuildLogLine -Logger $sbLogger -RawLine '[preload] 120 / 6567 (1.8%) | cached: 0 | compiled: 120 | failed: 0 | 2.0/s | 35s | eta: 3223s' -Now $sbT0.AddSeconds(35)
+        Write-ShaderBuildLogLine -Logger $sbLogger -RawLine '[preload] 140 / 6567 (2.1%) | cached: 0 | compiled: 140 | failed: 0 | 2.0/s | 45s | eta: 3213s' -Now $sbT0.AddSeconds(45)
+        Write-ShaderBuildLogLine -Logger $sbLogger -RawLine '[preload] cancelled after 60.0s: kept 0 cached + 180 newly compiled pipelines on disk (of 6567 total; next start will resume).' -Now $sbT0.AddSeconds(60)
+        Complete-ShaderBuildLog -Logger $sbLogger -ExitCode 130 -CancelRequested $true -Now $sbT0.AddSeconds(60)
+        $sbWritten = @(Get-Content -LiteralPath $sbLogger.Path)
+        $sbProgCount = @($sbWritten | Where-Object { $_ -match ' progress: ' }).Count
+        $sbWarnCount = @($sbWritten | Where-Object { $_ -match ' WARNING: ' }).Count
+        # Unwritable path (file used as directory) must swallow all errors without throwing.
+        $sbBadFile = Join-Path $tmp 'sb-not-a-dir.txt'
+        [IO.File]::WriteAllText($sbBadFile, 'x')
+        $sbSwallowed = $true
+        try {
+            $sbBadLogger = New-ShaderBuildLogger -LogsDir $sbBadFile -Scope 'common' -Threads 16 -Version 'Xiaohu test-build' -StartedAt $sbT0
+            Write-ShaderBuildLogLine -Logger $sbBadLogger -RawLine '[preload] WARNING: test' -Now $sbT0.AddSeconds(1)
+            Complete-ShaderBuildLog -Logger $sbBadLogger -ExitCode 1 -Now $sbT0.AddSeconds(2)
+        } catch { $sbSwallowed = $false }
+        & $check (($sbWritten.Count -eq 5) -and ($sbProgCount -eq 2) -and ($sbWarnCount -eq 1) -and ($sbWritten[0] -match ' start: ') -and ($sbWritten[-1] -match ' end: outcome=cancelled; exit_code=130; cached=0; built=180; failed=0; total=6567;') -and ($sbWritten -join "`n") -notmatch 'JaneExample' -and $sbSwallowed) 'shader-build logger writes throttled progress, masked alerts, end line, and swallows write errors'
+
+        $sbPruneDir = Join-Path $tmp 'sb-prune-test'
+        New-Item -ItemType Directory -Force -Path $sbPruneDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $sbPruneDir 'victory-nvidia-keep.log'), 'game log')
+        for ($i = 1; $i -le 14; $i++) {
+            $pfPath = Join-Path $sbPruneDir ('shader-build-20261208-1200{0:D2}.log' -f $i)
+            [IO.File]::WriteAllText($pfPath, "log $i")
+            (Get-Item -LiteralPath $pfPath).LastWriteTimeUtc = $sbT0.AddMinutes($i)
+        }
+        $sbRemoved = Remove-OldShaderBuildLogs -LogsDir $sbPruneDir -Keep 10
+        $sbRemaining = @(Get-ChildItem -LiteralPath $sbPruneDir -Filter 'shader-build-*.log' -File | Sort-Object Name)
+        $sbGameKept = Test-Path -LiteralPath (Join-Path $sbPruneDir 'victory-nvidia-keep.log') -PathType Leaf
+        & $check ($sbRemoved -eq 4 -and $sbRemaining.Count -eq 10 -and $sbRemaining[0].Name -eq 'shader-build-20261208-120005.log' -and $sbRemaining[-1].Name -eq 'shader-build-20261208-120014.log' -and $sbGameKept) 'shader-build log pruning keeps only the 10 newest shader-build logs and leaves game logs untouched'
 
         $pbIniDir = Join-Path $tmp 'pb-ini'
         New-Item -ItemType Directory -Force -Path $pbIniDir | Out-Null
@@ -2145,7 +2276,10 @@ if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.Apartme
     $again = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', $PSCommandPath)
     if ($SelfTest) { $again += '-SelfTest' }
     if ($SchemaFixture) { $again += @('-SchemaFixture', $SchemaFixture) }
-    if ($Preview) { $again += @('-Preview', $Preview, '-PreviewSize', $PreviewSize, '-PreviewPage', $PreviewPage) }
+    if ($Preview) {
+        $again += @('-Preview', $Preview, '-PreviewSize', $PreviewSize, '-PreviewPage', $PreviewPage)
+        if ($PreviewRenderScale) { $again += @('-PreviewRenderScale', $PreviewRenderScale) }
+    }
     if ($Snapshot) {
         $again += @('-Snapshot', $Snapshot, '-SnapshotScale', $SnapshotScale, '-SnapshotWidth', $SnapshotWidth, '-SnapshotHeight', $SnapshotHeight)
         if ($SnapshotLang) { $again += @('-SnapshotLang', $SnapshotLang) }
@@ -2740,6 +2874,22 @@ $Xaml = @'
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
+      <Style x:Key="ScaleChoice" TargetType="RadioButton">
+        <Setter Property="GroupName" Value="RenderScale"/><Setter Property="Margin" Value="0,0,12,0"/><Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+          <Border x:Name="Ring" CornerRadius="13" BorderThickness="2" BorderBrush="Transparent">
+            <Border x:Name="Bd" CornerRadius="11" Background="#0F131B" BorderBrush="#222938" BorderThickness="1.5" Padding="12,7">
+              <ContentPresenter/>
+            </Border>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#191F2C"/><Setter TargetName="Bd" Property="BorderBrush" Value="#3C465E"/></Trigger>
+            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1D1810"/><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
       <Style x:Key="PlayBtn" TargetType="Button">
         <Setter Property="Foreground" Value="#0B0E14"/><Setter Property="Cursor" Value="Hand"/><Setter Property="MinWidth" Value="210"/><Setter Property="Height" Value="66"/>
         <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
@@ -3099,7 +3249,30 @@ $Xaml = @'
                   </Grid>
                 </Border>
                 <TextBlock Text="Choose a mode" Style="{StaticResource H1}"/>
-                <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,14" Text="Mode 3 is recommended for all PCs (best all-around smoothness and FPS). RTX 50 cards (12 GB+) get 4x frame generation automatically (8 GB cards cap at 2x). Your choice is remembered."/>
+                <TextBlock Style="{StaticResource Muted}" Margin="0,3,0,12" Text="Mode 3 is recommended for all PCs (best all-around smoothness and FPS). RTX 50 cards (12 GB+) get 4x frame generation automatically (8 GB cards cap at 2x). Your choice is remembered."/>
+                <Border x:Name="RenderScaleBox" Style="{StaticResource Card}" Padding="14,10" Margin="0,0,0,12">
+                  <StackPanel>
+                    <TextBlock Text="Render scale" FontSize="14.5" FontWeight="SemiBold"/>
+                    <TextBlock Style="{StaticResource Muted}" FontSize="12.5" Margin="0,2,0,8" Text="High looks sharper and costs about a fifth of the frame rate with ray tracing on."/>
+                    <UniformGrid x:Name="ScaleGrid" Columns="2" Margin="0,0,-12,0" KeyboardNavigation.DirectionalNavigation="Contained">
+                      <RadioButton x:Name="ScaleMedium" Style="{StaticResource ScaleChoice}" Tag="medium" AutomationProperties.Name="Render scale: Medium (Recommended), 0.5">
+                        <StackPanel>
+                          <WrapPanel VerticalAlignment="Center">
+                            <TextBlock Text="Medium" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <Border Style="{StaticResource PillAccent}" Margin="8,0,0,0" VerticalAlignment="Center"><TextBlock Text="RECOMMENDED" Style="{StaticResource PillText}"/></Border>
+                          </WrapPanel>
+                          <TextBlock Text="0.5 (half each way)" Foreground="#98A2B3" FontSize="12" Margin="0,1,0,0"/>
+                        </StackPanel>
+                      </RadioButton>
+                      <RadioButton x:Name="ScaleHigh" Style="{StaticResource ScaleChoice}" Tag="high" AutomationProperties.Name="Render scale: High, 0.75">
+                        <StackPanel>
+                          <TextBlock Text="High" FontSize="14" FontWeight="SemiBold"/>
+                          <TextBlock Text="0.75 (sharper picture)" Foreground="#98A2B3" FontSize="12" Margin="0,1,0,0"/>
+                        </StackPanel>
+                      </RadioButton>
+                    </UniformGrid>
+                  </StackPanel>
+                </Border>
                 <UniformGrid x:Name="ModeGrid" Columns="2" Margin="0,0,-12,0" KeyboardNavigation.DirectionalNavigation="Contained">
 @@MODECARDS@@
                 </UniformGrid>
@@ -3622,9 +3795,9 @@ function Open-Kbm {
     if (Test-Path -LiteralPath $k) { if (Open-Path $k) { Set-Status "Opened $([IO.Path]::GetFileName($k)) (keyboard and mouse)." } } else { Set-Status 'Keyboard and mouse guide is not in this folder.' }
 }
 function Open-Logs {
-    $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'
-    if (-not (Test-Path -LiteralPath $logs)) { Set-Status 'No logs yet: the game writes them in %LOCALAPPDATA%\victory\logs at its first start.'; $logs = Join-Path $env:LOCALAPPDATA 'victory' }
-    if (Test-Path -LiteralPath $logs) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$logs`"" | Out-Null }
+    $logs = if (Get-Command Get-XiaohuLogsDir -ErrorAction SilentlyContinue) { Get-XiaohuLogsDir } else { Join-Path $env:LOCALAPPDATA 'victory\logs' }
+    if (-not (Test-Path -LiteralPath $logs)) { Set-Status 'No logs yet: the game writes them in %LOCALAPPDATA%\victory\logs at its first start.'; $logs = Split-Path $logs -Parent }
+    if ($logs -and (Test-Path -LiteralPath $logs)) { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$logs`"" | Out-Null }
 }
 
 # ---- Pages and layout -------------------------------------------------------------------------------------------
@@ -4019,7 +4192,10 @@ function Update-Layout([double]$Width = 0) {
         $modesWidth = $Width - 52 - 354
     }
     $ui.ModeGrid.Columns = if ($modesWidth -lt 480) { 1 } else { 2 }
-    $ui.PlayNote.Visibility = if ($Width -lt 760) { 'Collapsed' } else { 'Visible' }
+    if ($ui.ScaleGrid) { $ui.ScaleGrid.Columns = if ($modesWidth -lt 360) { 1 } else { 2 } }
+    $script:CompactPlayBar = $Width -lt 760
+    $ui.PlayNote.Visibility = if ($script:CompactPlayBar) { 'Collapsed' } else { 'Visible' }
+    if (Get-Command Update-ModeVisuals -ErrorAction SilentlyContinue) { Update-ModeVisuals }
     if ($Width -lt 900) {
         $ui.SetCol0.Width = $star; $ui.SetCol1.Width = New-Object Windows.GridLength(0)
         [Windows.Controls.Grid]::SetColumn($ui.SetRight, 0); [Windows.Controls.Grid]::SetRow($ui.SetRight, 1)
@@ -4034,6 +4210,8 @@ function Update-Layout([double]$Width = 0) {
 # ---- Modes ------------------------------------------------------------------------------------------------------
 
 $script:Mode = '3'
+$script:RenderScale = 'medium'
+$script:CompactPlayBar = $false
 $script:ModeFromUser = $false
 $script:Recommended = ''
 
@@ -4047,8 +4225,13 @@ function Update-ModeVisuals {
         $ui["ForPc$($m.Id)"].Visibility = if ($m.Id -eq $script:Recommended) { 'Visible' } else { 'Collapsed' }
     }
     $info = Get-ModeInfo $script:Mode
+    $rsInfo = Get-RenderScaleInfo $script:RenderScale
     $label = if ($script:Mode -eq '16') { '16 GB RAM profile' } else { "Mode $($script:Mode)" }
-    $ui.PlaySummary.Text = "${label}: $($info.Title)"
+    if ($script:CompactPlayBar) {
+        $ui.PlaySummary.Text = "${label}  |  Render scale: $($rsInfo.Label) ($($rsInfo.Scale))"
+    } else {
+        $ui.PlaySummary.Text = "${label}: $($info.Title)  |  Render scale: $($rsInfo.Label) ($($rsInfo.Scale))"
+    }
     $how = if ($script:Mode -eq '16') { 'PLAY_16GB.cmd' } else { "PLAY_FRAMEGEN.cmd $($script:Mode)" }
     $ui.PlayNote.Text = "Starts $how in a console window with the game's messages: keep it open while playing. In the game: F1 / F10 settings menu, F9 stats panel."
 }
@@ -4062,8 +4245,20 @@ function Select-Mode([string]$Id, [switch]$FromUser) {
     Update-ModeVisuals
 }
 
+function Select-RenderScale([string]$Choice) {
+    $id = Resolve-RenderScale $Choice
+    $script:RenderScale = $id
+    $rb = if ($id -eq 'high') { $ui.ScaleHigh } else { $ui.ScaleMedium }
+    if ($rb -and -not $rb.IsChecked) { $script:Selecting = $true; $rb.IsChecked = $true; $script:Selecting = $false }
+    Update-ModeVisuals
+}
+
 function Save-Mode {
     try { $h = Read-LauncherIni $script:SettingsDir; $h['mode'] = $script:Mode; Write-LauncherIni $script:SettingsDir $h } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
+}
+
+function Save-RenderScale {
+    try { $null = Set-SavedRenderScale $script:SettingsDir $script:RenderScale } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
 }
 
 # ---- This PC ----------------------------------------------------------------------------------------------------
@@ -4325,7 +4520,7 @@ function Show-Readings($r, $err) {
     Show-DriverAdvice $r.DriverAdvice
     # Recommendation: always recommend Mode 3 across all PCs for the best all-around smoothness and FPS.
     $script:Recommended = '3'
-    $title = 'Mode 3: Series S + DLSS/FSR Performance + frame gen (Recommended)'
+    $title = 'Mode 3: Series S 1080p + frame gen (Recommended)'
     $why = @('Recommended across all PCs for the best all-around smoothness and FPS (Mode 1 is optional for Series X 1440p).')
     if ($r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
         $why += "This card has $(Format-GB $r.CardMB) of VRAM (under 10 GB): the 8 GB profile turns on automatically, and Mode 7 (LOW SPEC) is also available."
@@ -4901,6 +5096,7 @@ $script:PbLastDone = 0
 $script:PbLastRate = 0.0
 $script:PbLastEtaSec = -1
 $script:PbLastError = ''
+$script:PbLogger = $null
 $PbTimer = New-Object Windows.Threading.DispatcherTimer
 $PbTimer.Interval = [TimeSpan]::FromMilliseconds(250)
 
@@ -4947,17 +5143,20 @@ function Show-PrebuildChoiceDialog($Decision, $StatusObj) {
 }
 
 function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
-    $c = Get-PlayCommand $script:Mode
+    $c = Get-PlayCommand $script:Mode -RenderScale $script:RenderScale
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     if (@(Get-GameProcesses).Count) { Set-Status 'The game is already running. Close it first.'; return }
     Save-Mode
+    Save-RenderScale
     $prevHandled = $env:VICTORY_PREBUILD_HANDLED
     $prevMode = $env:VICTORY_PREBUILD_MODE
     $prevAdviceShown = $env:VICTORY_DRIVER_ADVICE_SHOWN
+    $prevRenderScale = $env:GTA6_RENDER_SCALE
     try {
         if ($PrebuildHandled) { $env:VICTORY_PREBUILD_HANDLED = '1' } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($PrebuildMode) { $env:VICTORY_PREBUILD_MODE = $PrebuildMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         $env:VICTORY_DRIVER_ADVICE_SHOWN = '1'
+        $env:GTA6_RENDER_SCALE = $c.ScaleValue
         $script:GameCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
     } catch {
         Set-Status "Could not start $($c.File): $($_.Exception.Message)"
@@ -4966,6 +5165,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
         if ($null -ne $prevHandled) { $env:VICTORY_PREBUILD_HANDLED = $prevHandled } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($null -ne $prevMode) { $env:VICTORY_PREBUILD_MODE = $prevMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         if ($null -ne $prevAdviceShown) { $env:VICTORY_DRIVER_ADVICE_SHOWN = $prevAdviceShown } else { Remove-Item Env:VICTORY_DRIVER_ADVICE_SHOWN -ErrorAction SilentlyContinue }
+        if ($null -ne $prevRenderScale) { $env:GTA6_RENDER_SCALE = $prevRenderScale } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
     }
     $script:GameSeen = $false; $script:IdleSince = $null
     Set-LaunchButtonsEnabled $false
@@ -5039,6 +5239,18 @@ function Start-PrebuildOverlay([string]$Choice) {
         return
     }
 
+    $script:PbLogger = $null
+    try {
+        if (Get-Command New-ShaderBuildLogger -ErrorAction SilentlyContinue) {
+            $pbLogsDir = if (Get-Command Get-XiaohuLogsDir -ErrorAction SilentlyContinue) { Get-XiaohuLogsDir } else { Join-Path $env:LOCALAPPDATA 'victory\logs' }
+            $pbVer = if (Get-Command Get-XiaohuBadgeText -ErrorAction SilentlyContinue) { Get-XiaohuBadgeText $repo } else { $script:XiaohuBrand }
+            $pbResumed = [bool]($st -and (-not $st.DriverChanged) -and [int]$st.WarmCount -gt 0)
+            $pbResumedFrom = if ($pbResumed) { [int]$st.WarmCount } else { 0 }
+            $pbResumedTotal = if ($st -and [int]$st.ListedTotal -gt 0) { [int]$st.ListedTotal } else { 0 }
+            $script:PbLogger = New-ShaderBuildLogger -LogsDir $pbLogsDir -Scope $(if ($wantAll) { 'all' } else { 'common' }) -Threads ([Environment]::ProcessorCount) -Version $pbVer -Resumed $pbResumed -ResumedFrom $pbResumedFrom -ResumedTotal $pbResumedTotal -StartedAt $script:PbStartedAt
+        }
+    } catch { $script:PbLogger = $null }
+
     $ui.PbProgTitle.Text = if ($wantAll) { 'Building all shaders...' } else { 'Building common shaders...' }
     $ui.PbProgSub.Text = 'Running at below-normal priority (leaving CPU cores free). The game starts by itself when done.'
     $ui.PbProgBar.Value = 0
@@ -5076,6 +5288,9 @@ $PbTimer.Add_Tick({
             $line = ''
             while ($script:PbLines.TryDequeue([ref]$line)) {
                 $parsed = ConvertFrom-PreloadProgressLine $line
+                if ($script:PbLogger) {
+                    Write-ShaderBuildLogLine -Logger $script:PbLogger -RawLine $line -Parsed $parsed
+                }
                 if (-not $parsed) {
                     if ($line -match '^Preloading\s+(\d+)\s+') {
                         $script:PbLastTotal = [int]$Matches[1]
@@ -5129,6 +5344,10 @@ $PbTimer.Add_Tick({
 
             $PbTimer.Stop()
             $rc = if ($script:PbProc) { $script:PbProc.ExitCode } else { -1 }
+            if ($script:PbLogger) {
+                Complete-ShaderBuildLog -Logger $script:PbLogger -ExitCode $rc -CancelRequested ([bool]$script:PbCancelSent)
+                $script:PbLogger = $null
+            }
             try { if ($script:PbProc) { $script:PbProc.Dispose() } } catch { }
             $script:PbProc = $null
             if ($script:PbCancelFile) { Remove-Item -LiteralPath $script:PbCancelFile -Force -ErrorAction SilentlyContinue; $script:PbCancelFile = '' }
@@ -5164,10 +5383,11 @@ $PbTimer.Add_Tick({
 function Start-Game {
     if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Wait for shader preload to finish before starting the game.'; return }
     if ($script:PbProc -and -not $script:PbProc.HasExited) { Set-Status 'Shader build is already running.'; return }
-    $c = Get-PlayCommand $script:Mode
+    $c = Get-PlayCommand $script:Mode -RenderScale $script:RenderScale
     if (-not (Test-Path -LiteralPath $c.Path)) { Set-Status "$($c.File) is not in this folder. Extract the WHOLE zip, then start Xiaohu-Launcher.cmd from the extracted folder."; return }
     if (@(Get-GameProcesses).Count) { Set-Status 'The game is already running. Close it first.'; return }
     Save-Mode
+    Save-RenderScale
 
     if (Get-Command Resolve-PrebuildDecision -ErrorAction SilentlyContinue) {
         $st = $script:ShaderStatus
@@ -5255,6 +5475,14 @@ foreach ($m in $Modes) {
             Start-ShaderStatusRefresh
         })
 }
+foreach ($rsBtn in @($ui.ScaleMedium, $ui.ScaleHigh)) {
+    $rsBtn.Add_Checked({
+            param($s, $e)
+            if ($script:Selecting) { return }
+            Select-RenderScale ([string]$s.Tag)
+            Save-RenderScale
+        })
+}
 $ui.RecUse.Add_Click({ if ($script:Recommended) { Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
 $ui.PlayBtn.Add_Click({ Start-Game })
 $ui.DriverPlayAnywayBtn.Add_Click({ Start-Game })
@@ -5322,8 +5550,17 @@ $ui.PbProgCancelBtn.Add_Click({
         }
     })
 $ui.CheckBtn.Add_Click({
-        $c = Get-PlayCommand $script:Mode -Check
-        if (Test-Path -LiteralPath $c.Path) { Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo | Out-Null; Set-Status "Started $($c.File) check in a console window." }
+        $c = Get-PlayCommand $script:Mode -Check -RenderScale $script:RenderScale
+        if (Test-Path -LiteralPath $c.Path) {
+            $prevRenderScale = $env:GTA6_RENDER_SCALE
+            try {
+                $env:GTA6_RENDER_SCALE = $c.ScaleValue
+                Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo | Out-Null
+                Set-Status "Started $($c.File) check in a console window."
+            } finally {
+                if ($null -ne $prevRenderScale) { $env:GTA6_RENDER_SCALE = $prevRenderScale } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
+            }
+        }
         else { Set-Status "$($c.File) is not in this folder." }
     })
 $ui.GameBrowse.Add_Click({
@@ -5579,6 +5816,7 @@ function Initialize-Window {
     $ini = Read-LauncherIni $script:SettingsDir
     $script:ModeSaved = $ModeIds -contains $ini['mode']
     Select-Mode $(if ($script:ModeSaved) { $ini['mode'] } else { '3' })
+    Select-RenderScale ([string]$ini[$RenderScaleIniKey])
     Sync-PrebuildPrefCombo
     Update-SettingsUi
     Update-SavesUi
@@ -5603,6 +5841,7 @@ function Invoke-SelfTest {
     $realStampsBefore = Get-RealSettingsWatchStamps $repo
     & $check ($null -ne $window) 'window built from the XAML'
     $need = @('RootBorder', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSaves', 'NavMods', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'CheckBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+        'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh',
         'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
@@ -5630,10 +5869,12 @@ function Invoke-SelfTest {
     try {
         # What PLAY and Preload Shaders run.
         $c3 = Get-PlayCommand '3'; $c16 = Get-PlayCommand '16'; $cc = Get-PlayCommand '7' -Check
+        $c3High = Get-PlayCommand '3' -RenderScale 'high'
         $cp3 = Get-PlayCommand '3' -Preload; $cp16 = Get-PlayCommand '16' -Preload
         & $check ($c3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" 3`"") "mode 3 runs: cmd $($c3.Arguments)"
         & $check ($c16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_16GB.cmd')`"`"") "16 GB runs: cmd $($c16.Arguments)"
         & $check ($cc.Arguments -like '*PLAY_FRAMEGEN.cmd" check"') 'Check setup runs PLAY_FRAMEGEN.cmd check'
+        & $check ($c3.ScaleValue -eq '0.5' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.5' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.5 for Medium and 0.75 for High'
         & $check ($cp3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload 3`"") "Preload Shaders (mode 3) runs: cmd $($cp3.Arguments)"
         & $check ($cp16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload`"") "Preload Shaders (16 GB) runs: cmd $($cp16.Arguments)"
 
@@ -5791,6 +6032,16 @@ function Invoke-SelfTest {
         Write-LauncherIni $tmp @{ mode = '7' }
         $iniBytes = [IO.File]::ReadAllBytes((Join-Path $tmp 'launcher.ini'))
         & $check ((Read-LauncherIni $tmp)['mode'] -eq '7' -and $iniBytes[0] -ne 0xEF) 'launcher.ini keeps the mode (no byte-order mark)'
+        & $check ((Get-SavedRenderScale $tmp) -eq 'medium') 'launcher.ini defaults render_scale to medium when absent'
+        $null = Set-SavedRenderScale $tmp 'high'
+        & $check ((Get-SavedRenderScale $tmp) -eq 'high' -and (Read-LauncherIni $tmp)['mode'] -eq '7') 'launcher.ini saves render_scale=high while keeping mode=7'
+        Write-LauncherIni $tmp @{ mode = '7'; render_scale = 'not-a-scale' }
+        & $check ((Get-SavedRenderScale $tmp) -eq 'medium') 'launcher.ini unknown render_scale falls back to medium'
+        Select-RenderScale 'high'
+        & $check ($script:RenderScale -eq 'high' -and $ui.ScaleHigh.IsChecked -and $ui.PlaySummary.Text -like '*Render scale: High (0.75)*') 'UI selects High render scale and updates PLAY summary'
+        Select-RenderScale 'medium'
+        & $check ($script:RenderScale -eq 'medium' -and $ui.ScaleMedium.IsChecked -and $ui.PlaySummary.Text -like '*Render scale: Medium (0.5)*') 'UI selects Medium render scale and updates PLAY summary'
+        Write-LauncherIni $tmp @{ mode = '7' }
         $fake = Join-Path $tmp 'Fake Game [Repack]'; New-Item -ItemType Directory -Force $fake | Out-Null
         & $check (-not (Test-GameDir $fake)) 'an empty folder is not a game folder'
         foreach ($f in 'game_scarlett_master.exe', 'shaders.rpf') { [IO.File]::WriteAllText((Join-Path $fake $f), '') }
@@ -5841,6 +6092,10 @@ function Invoke-SelfTest {
             $root = $window.Content
             $window.Content = $null
             $ui["Nav$PreviewPage"].IsChecked = $true
+            if ($PreviewRenderScale) {
+                Select-Mode '3'
+                Select-RenderScale $PreviewRenderScale
+            }
             Update-Layout ($w - 210 - 2)
             $root.Measure((New-Object Windows.Size($w, $h)))
             $root.Arrange((New-Object Windows.Rect(0, 0, $w, $h)))

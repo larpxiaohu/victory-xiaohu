@@ -359,6 +359,15 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
         None,
     );
     let hw_rt_val = if rt_decision.enabled { "1" } else { "0" };
+    let host_nvidia = xiaohu_gpu::dxgi::selected_adapter()
+        .is_some_and(|a| a.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID);
+    let user_zero_raw = get("XIAOHU_NVIDIA_USER_ZERO")
+        .filter(|s| !s.is_empty())
+        .or_else(|| get("VICTORY_NVIDIA_USER_ZERO").filter(|s| !s.is_empty()));
+    let user_zero_on = xiaohu_shader::emit::parse_nvidia_user_zero_override(
+        user_zero_raw.as_deref(),
+    )
+    .unwrap_or(host_nvidia);
     let norm: &[(&str, &str)] = &[
         ("hw_rt", hw_rt_val),
         ("hw_rt_lift", bool_on("XIAOHU_HW_RT_LIFT", "VICTORY_HW_RT_LIFT", true)),
@@ -368,6 +377,7 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
             "amd_glass_prepass",
             bool_on("XIAOHU_AMD_GLASS_PREPASS", "VICTORY_AMD_GLASS_PREPASS", false),
         ),
+        ("nvidia_user_zero", if user_zero_on { "1" } else { "0" }),
     ];
     for &(name, val) in norm {
         hasher.update(name.as_bytes());
@@ -391,6 +401,8 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
         "XIAOHU_HW_RT_LIFT",
         "XIAOHU_HWRT_MIN_T",
         "XIAOHU_BVH_MISS",
+        "XIAOHU_NVIDIA_USER_ZERO",
+        "VICTORY_NVIDIA_USER_ZERO",
     ];
 
     for &sw in xiaohu_shader::SWITCHES.iter().chain(extra_switches.iter()) {

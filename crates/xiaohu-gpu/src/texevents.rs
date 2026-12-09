@@ -2855,6 +2855,13 @@ pub(crate) fn record_as_made(handle: u64) {
     }
 }
 
+/// Number of title slots currently held by `crate::texevents` (0 means
+/// `record_as_made` is a guaranteed no-op).
+#[inline]
+pub(crate) fn holding_count() -> u64 {
+    HOLDING.load(Relaxed)
+}
+
 /// After the drain made the due slot at `handle` again: one still due was
 /// not made (no shader-visible heap has the handle: every other making
 /// ends the hold), and the hold is given up.

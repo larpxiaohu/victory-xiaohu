@@ -29,6 +29,14 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// F7 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
+/// Jumps selection to Save & Restart without restarting.
+pub const JUMP_RESTART: u32 = 0x400;
+
+/// Keyboard key (`R`) that jumps selection to Save & Restart while a main settings page is open.
+const JUMP_RESTART_VK: u8 = b'R';
+/// Gamepad button (`Y` on Xbox / `Triangle` on PlayStation; matches `gameinput::Y`) that jumps
+/// selection to Save & Restart while a main settings page is open.
+const JUMP_RESTART_PAD_BUTTON: u32 = 0x20;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
@@ -103,7 +111,7 @@ fn post_close_step(
 const VISIBLE: usize = 19;
 const PAGE_COUNT: usize = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     PerformancePreset,
     ControlsEditor,
@@ -158,16 +166,16 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("ds5_icons"),
     Page0Item::Extra("ds5_triggers"),
     Page0Item::Section("menu.section.actions"),
+    Page0Item::Action(Action::Close),
     Page0Item::Action(Action::SaveAndRestart),
-    Page0Item::Action(Action::ExitGame),
-    Page0Item::Action(Action::PreloadShaders),
-    Page0Item::Action(Action::ResetDefaults),
     Page0Item::Action(Action::ExportSave),
     Page0Item::Action(Action::ImportSave),
-    Page0Item::Action(Action::Close),
+    Page0Item::Action(Action::ResetDefaults),
+    Page0Item::Action(Action::PreloadShaders),
+    Page0Item::Action(Action::ExitGame),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Entry {
     Section(&'static str),
     Opt(usize),
@@ -179,6 +187,14 @@ impl Entry {
     fn selectable(self) -> bool {
         !matches!(self, Entry::Section(_))
     }
+}
+
+/// Flat row shown in a main settings page: either the conditional top
+/// "Save & Restart now (N changes)" banner row or a regular page [`Entry`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisplayEntry {
+    PendingSaveAndRestart,
+    Regular(Entry),
 }
 
 struct ImportPicker {
@@ -281,6 +297,8 @@ pub(super) struct Menu {
     page: usize,
     /// Per page: index of the currently selected selectable item (0-based among selectable items).
     cursor: [usize; PAGE_COUNT],
+    /// Per page: whether the conditional top "Save & Restart now (N changes)" row is focused.
+    on_pending_restart: [bool; PAGE_COUNT],
     /// Per page: first flat-row index shown in the viewport.
     top: [usize; PAGE_COUNT],
     /// Most recent input device used to open or navigate the menu.
@@ -294,6 +312,8 @@ pub(super) struct Menu {
     /// Raw virtual keys held on the previous poll (for edge detection in ControlsEditor).
     prev_vks: Vec<u8>,
     held: u32,
+    /// Whether the jump-to-Save-&-Restart shortcut (`R` or pad `Y`/`Triangle`) was held on the previous poll.
+    jump_restart_held: bool,
     /// Digital gamepad button bitmask from the current poll (for targeted close swallow).
     last_pad_buttons: u32,
     /// Raw keyboard virtual keys from the current poll (for targeted close swallow).
@@ -355,6 +375,30 @@ fn selectable_rows(entries: &[Entry]) -> Vec<usize> {
         .collect()
 }
 
+/// Builds the rendered flat display list for `page`, prepending the conditional
+/// top `"Save & Restart now (N changes)"` row when `has_pending` is true.
+fn display_entries_for_page(s: &State, page: usize, has_pending: bool) -> Vec<DisplayEntry> {
+    let reg = entries_for_page(s, page);
+    let mut out = Vec::with_capacity(reg.len() + usize::from(has_pending));
+    if has_pending {
+        out.push(DisplayEntry::PendingSaveAndRestart);
+    }
+    out.extend(reg.into_iter().map(DisplayEntry::Regular));
+    out
+}
+
+fn has_ctrl_or_alt(raw_vks: &[u8]) -> bool {
+    raw_vks
+        .iter()
+        .any(|&vk| matches!(vk, 0x11 | 0x12 | 0xA2 | 0xA3 | 0xA4 | 0xA5))
+}
+
+fn jump_restart_inputs(pad_buttons: u32, raw_vks: &[u8]) -> (bool, bool) {
+    let pad = (pad_buttons & JUMP_RESTART_PAD_BUTTON) != 0;
+    let kb = raw_vks.contains(&JUMP_RESTART_VK) && !has_ctrl_or_alt(raw_vks);
+    (pad, kb)
+}
+
 fn index(pick: Pick) -> usize {
     pick.map_or(0, |i| i + 1)
 }
@@ -406,8 +450,18 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
     let prev_input = s.menu.last_input;
+    let main_page_open = s.menu.open
+        && s.menu.controls_editor.is_none()
+        && s.menu.import_picker.is_none();
+    let (jump_pad, jump_kb) = jump_restart_inputs(pad_buttons, raw_vks);
+    let jump_held = jump_pad || jump_kb;
+    let jump_pressed = jump_held && !s.menu.jump_restart_held;
+    s.menu.jump_restart_held = jump_held;
+
     if let Some(dev) = detect_input_device(held, pad_buttons, raw_vks) {
         s.menu.last_input = dev;
+    } else if main_page_open && jump_kb && pad_buttons == 0 {
+        s.menu.last_input = InputDevice::Keyboard;
     }
     let input_changed = s.menu.last_input != prev_input;
     let pressed = held & !s.menu.held;
@@ -492,6 +546,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
     let now = Instant::now();
     let mut act = pressed;
+    if main_page_open && jump_pressed {
+        act |= JUMP_RESTART;
+    }
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
             let d = pressed & DIRECTIONS;
@@ -519,6 +576,7 @@ fn close(s: &mut State) {
     crate::modules::gameinput::mouse::set_capturing_rebind(false);
     s.menu.open = false;
     OPEN.store(false, Ordering::Release);
+    s.menu.on_pending_restart = [false; PAGE_COUNT];
     s.menu.confirm_action = None;
     s.menu.import_picker = None;
     s.menu.controls_editor = None;
@@ -541,6 +599,7 @@ fn close(s: &mut State) {
     }
 }
 
+#[cfg(test)]
 fn keep_in_view(entries: &[Entry], flat_idx: usize, top: &mut usize) {
     // Include the section header directly above `flat_idx` when moving upward.
     let anchor = if flat_idx > 0 && matches!(entries[flat_idx - 1], Entry::Section(_)) {
@@ -548,6 +607,27 @@ fn keep_in_view(entries: &[Entry], flat_idx: usize, top: &mut usize) {
     } else {
         flat_idx
     };
+    if anchor < *top {
+        *top = anchor;
+    } else if flat_idx >= *top + VISIBLE {
+        *top = flat_idx + 1 - VISIBLE;
+    }
+}
+
+fn keep_in_view_display(entries: &[DisplayEntry], flat_idx: usize, top: &mut usize) {
+    // Include the section header directly above `flat_idx` when moving upward.
+    let mut anchor = if flat_idx > 0
+        && matches!(entries[flat_idx - 1], DisplayEntry::Regular(Entry::Section(_)))
+    {
+        flat_idx - 1
+    } else {
+        flat_idx
+    };
+    // When returning to the first setting (or its section header) while the top
+    // "Save & Restart now" row is present, reveal the top row directly above it.
+    if anchor == 1 && matches!(entries.first(), Some(DisplayEntry::PendingSaveAndRestart)) {
+        anchor = 0;
+    }
     if anchor < *top {
         *top = anchor;
     } else if flat_idx >= *top + VISIBLE {
@@ -1135,23 +1215,72 @@ fn act_on(s: &mut State, act: u32) {
     }
 
     let page = s.menu.page;
+    let has_pending = !pending_restarts(s).is_empty();
+    if !has_pending {
+        s.menu.on_pending_restart = [false; PAGE_COUNT];
+    }
     let entries = entries_for_page(s, page);
     let sel = selectable_rows(&entries);
     if sel.is_empty() {
         return;
     }
     let at_sel = s.menu.cursor[page].min(sel.len() - 1);
-    let flat_idx = sel[at_sel];
-    let current = entries[flat_idx];
+    let on_top = has_pending && s.menu.on_pending_restart[page];
+    let current = if on_top {
+        Entry::Action(Action::SaveAndRestart)
+    } else {
+        entries[sel[at_sel]]
+    };
 
-    if act & UP != 0 {
+    if act & JUMP_RESTART != 0 {
         s.menu.confirm_action = None;
         s.menu.note = None;
-        s.menu.cursor[page] = (at_sel + sel.len() - 1) % sel.len();
+        if has_pending {
+            s.menu.on_pending_restart[page] = true;
+            s.menu.top[page] = 0;
+        } else {
+            s.menu.page = 0;
+            let p0_entries = entries_for_page(s, 0);
+            let p0_sel = selectable_rows(&p0_entries);
+            if let Some(sr_sel) = p0_sel
+                .iter()
+                .position(|&flat| p0_entries[flat] == Entry::Action(Action::SaveAndRestart))
+            {
+                s.menu.on_pending_restart[0] = false;
+                s.menu.cursor[0] = sr_sel;
+            }
+        }
+    } else if act & UP != 0 {
+        s.menu.confirm_action = None;
+        s.menu.note = None;
+        if has_pending {
+            if on_top {
+                s.menu.on_pending_restart[page] = false;
+                s.menu.cursor[page] = sel.len() - 1;
+            } else if at_sel == 0 {
+                s.menu.on_pending_restart[page] = true;
+            } else {
+                s.menu.cursor[page] = at_sel - 1;
+            }
+        } else {
+            s.menu.cursor[page] = (at_sel + sel.len() - 1) % sel.len();
+        }
     } else if act & DOWN != 0 {
         s.menu.confirm_action = None;
         s.menu.note = None;
-        s.menu.cursor[page] = (at_sel + 1) % sel.len();
+        if has_pending {
+            if on_top {
+                s.menu.on_pending_restart[page] = false;
+                s.menu.cursor[page] = 0;
+            } else if at_sel + 1 == sel.len() {
+                s.menu.on_pending_restart[page] = true;
+                s.menu.cursor[page] = 0;
+            } else {
+                s.menu.cursor[page] = at_sel + 1;
+            }
+        } else {
+            s.menu.cursor[page] = (at_sel + 1) % sel.len();
+        }
     } else if act & PREV_PAGE != 0 {
         s.menu.confirm_action = None;
         s.menu.note = None;
@@ -1163,7 +1292,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & LEFT != 0 {
         s.menu.confirm_action = None;
         s.menu.note = None;
-        if matches!(current, Entry::Opt(_) | Entry::Extra(_)) {
+        if !on_top && matches!(current, Entry::Opt(_) | Entry::Extra(_)) {
             step_entry(s, current, -1);
         } else {
             s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
@@ -1171,7 +1300,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & RIGHT != 0 {
         s.menu.confirm_action = None;
         s.menu.note = None;
-        if matches!(current, Entry::Opt(_) | Entry::Extra(_)) {
+        if !on_top && matches!(current, Entry::Opt(_) | Entry::Extra(_)) {
             step_entry(s, current, 1);
         } else {
             s.menu.page = (page + 1) % PAGE_COUNT;
@@ -1296,12 +1425,25 @@ fn act_on(s: &mut State, act: u32) {
     }
 
     let page = s.menu.page;
-    let entries = entries_for_page(s, page);
-    let sel = selectable_rows(&entries);
-    if !sel.is_empty() {
-        let idx = s.menu.cursor[page].min(sel.len() - 1);
+    let has_pending_after = !pending_restarts(s).is_empty();
+    if !has_pending_after {
+        s.menu.on_pending_restart = [false; PAGE_COUNT];
+    }
+    let reg_entries = entries_for_page(s, page);
+    let reg_sel = selectable_rows(&reg_entries);
+    if !reg_sel.is_empty() {
+        let idx = s.menu.cursor[page].min(reg_sel.len() - 1);
         s.menu.cursor[page] = idx;
-        keep_in_view(&entries, sel[idx], &mut s.menu.top[page]);
+        if has_pending && !has_pending_after {
+            s.menu.top[page] = s.menu.top[page].saturating_sub(1);
+        }
+        let disp_entries = display_entries_for_page(s, page, has_pending_after);
+        let selected_flat = if has_pending_after && s.menu.on_pending_restart[page] {
+            0
+        } else {
+            reg_sel[idx] + usize::from(has_pending_after)
+        };
+        keep_in_view_display(&disp_entries, selected_flat, &mut s.menu.top[page]);
     }
 }
 
@@ -1557,6 +1699,20 @@ fn restart_legend() -> String {
         .to_owned()
 }
 
+fn pending_restart_top_label(count: usize) -> String {
+    if count == 1 {
+        xiaohu_core::i18n::lookup("menu.restart.top_one")
+            .unwrap_or("Save & Restart now (1 change)")
+            .to_owned()
+    } else {
+        format_locale(
+            "menu.restart.top_many",
+            "Save & Restart now ({0} changes)",
+            &[&count],
+        )
+    }
+}
+
 fn format_pending_about(about: &str, in_effect: &str, saved: &str) -> String {
     let lead = format_locale(
         "menu.restart.now_after",
@@ -1681,7 +1837,7 @@ fn format_pending_notice(pending: &[PendingRestart]) -> Option<String> {
     };
     Some(format_locale(
         "menu.restart.notice",
-        "Restart the game to apply: {0}",
+        "Restart the game to apply: {0} (F1, then Save & Restart)",
         &[&list],
     ))
 }
@@ -1772,7 +1928,8 @@ fn action_label(a: Action) -> &'static str {
         Action::PerformancePreset => xiaohu_core::i18n::lookup("look.start.graphics_preset.label")
             .unwrap_or("Performance preset"),
         Action::ControlsEditor => "Keybinds & M&K Controls",
-        Action::SaveAndRestart => "Save & Restart",
+        Action::SaveAndRestart => xiaohu_core::i18n::lookup("menu.action.save_restart")
+            .unwrap_or("Save & Restart"),
         Action::ExitGame => "Exit Game",
         Action::PreloadShaders => "Preload Shaders",
         Action::ResetDefaults => "Reset to Defaults",
@@ -1841,14 +1998,14 @@ fn split_title(raw: &str, fallback_title: &str) -> (String, String) {
 }
 
 /// Returns which of the 5 Page-0 sections (`0..=4`) owns `selected_flat`.
-fn active_section_index(entries: &[Entry], selected_flat: usize) -> usize {
+fn active_section_index_display(entries: &[DisplayEntry], selected_flat: usize) -> usize {
     let mut section = 0usize;
     let mut seen_any = false;
     for (i, entry) in entries.iter().enumerate() {
         if i > selected_flat {
             break;
         }
-        if matches!(entry, Entry::Section(_)) {
+        if matches!(entry, DisplayEntry::Regular(Entry::Section(_))) {
             if seen_any {
                 section += 1;
             }
@@ -2015,6 +2172,7 @@ fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
         footer_move: ("UP/DOWN".to_owned(), "PICK".to_owned()),
         footer_change: ("ESC / B".to_owned(), "BACK".to_owned()),
         footer_page: None,
+        footer_restart: None,
         footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "IMPORT".to_owned()),
         footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
         restart_legend: None,
@@ -2298,6 +2456,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
         footer_change: ("L/R / DEL".to_owned(), "CHANGE / CLEAR".to_owned()),
         footer_page: None,
+        footer_restart: None,
         footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "REBIND".to_owned()),
         footer_close: ("ESC".to_owned(), "BACK".to_owned()),
         restart_legend: None,
@@ -2313,14 +2472,23 @@ fn build_menu_view(s: &State) -> MenuView {
     }
 
     let page = s.menu.page;
-    let entries = entries_for_page(s, page);
-    let sel = selectable_rows(&entries);
+    let pending = pending_restarts(s);
+    let pending_count = pending.len();
+    let restart_pending = pending_count > 0;
+    let reg_entries = entries_for_page(s, page);
+    let sel = selectable_rows(&reg_entries);
+    let disp_entries = display_entries_for_page(s, page, restart_pending);
     let at_sel = s.menu.cursor[page].min(sel.len().saturating_sub(1));
-    let selected_flat = sel.get(at_sel).copied().unwrap_or(0);
-    let top = s.menu.top[page];
+    let on_top = restart_pending && s.menu.on_pending_restart[page];
+    let selected_flat = if on_top {
+        0
+    } else {
+        sel.get(at_sel).copied().unwrap_or(0) + usize::from(restart_pending)
+    };
+    let top = s.menu.top[page].min(disp_entries.len().saturating_sub(1));
 
     let (brand, title) = split_title(xiaohu_core::i18n::text("menu.title"), "SETTINGS");
-    let active_sec = active_section_index(&entries, selected_flat);
+    let active_sec = active_section_index_display(&disp_entries, selected_flat);
     let tabs = sidebar_tabs_for_page(page, active_sec);
 
     let page_badge = match page {
@@ -2332,10 +2500,26 @@ fn build_menu_view(s: &State) -> MenuView {
     let mut rows = Vec::with_capacity(VISIBLE);
     for slot in 0..VISIBLE {
         let flat = top + slot;
-        let Some(&entry) = entries.get(flat) else {
+        let Some(&disp_entry) = disp_entries.get(flat) else {
             break;
         };
         let selected = flat == selected_flat;
+        let entry = match disp_entry {
+            DisplayEntry::PendingSaveAndRestart => {
+                rows.push(MenuRow::Item {
+                    icon: MenuIcon::Restart,
+                    label: pending_restart_top_label(pending_count),
+                    restart_only: false,
+                    selected,
+                    control: RowControl::Action {
+                        badge: action_badge(Action::SaveAndRestart, false).to_owned(),
+                        confirming: false,
+                    },
+                });
+                continue;
+            }
+            DisplayEntry::Regular(entry) => entry,
+        };
         match entry {
             Entry::Section(sec_key) => {
                 rows.push(MenuRow::Section {
@@ -2454,7 +2638,7 @@ fn build_menu_view(s: &State) -> MenuView {
         }
     }
 
-    let page_has_restart_only = entries.iter().any(|entry| match *entry {
+    let page_has_restart_only = reg_entries.iter().any(|entry| match *entry {
         Entry::Opt(o) => s.opts[o].is_restart_only(s.live),
         Entry::Extra(ex_i) => s.extras[ex_i].is_restart_only(),
         Entry::Section(_) | Entry::Action(_) => false,
@@ -2462,8 +2646,11 @@ fn build_menu_view(s: &State) -> MenuView {
     let restart_legend = page_has_restart_only.then(restart_legend);
 
     // Bottom info card text & amber highlight state.
-    let selected_entry = entries.get(selected_flat).copied();
-    let restart_pending = !pending_restarts(s).is_empty();
+    let selected_entry = match disp_entries.get(selected_flat).copied() {
+        Some(DisplayEntry::PendingSaveAndRestart) => Some(Entry::Action(Action::SaveAndRestart)),
+        Some(DisplayEntry::Regular(e)) => Some(e),
+        None => None,
+    };
 
     let (info_text, info_amber) = if let Some(note) = &s.menu.note {
         (note.clone(), true)
@@ -2590,6 +2777,23 @@ fn build_menu_view(s: &State) -> MenuView {
             ),
         };
 
+    let restart_hint_key = match prompt_style {
+        MenuPromptStyle::Xbox => "Y",
+        MenuPromptStyle::PlayStation => "Triangle",
+        MenuPromptStyle::Keyboard => "R",
+    };
+    let restart_hint_label = xiaohu_core::i18n::lookup("menu.restart.shortcut")
+        .unwrap_or("SAVE & RESTART")
+        .to_owned();
+    let footer_restart = Some((restart_hint_key.to_owned(), restart_hint_label, restart_pending));
+
+    let total_items = (sel.len() + usize::from(restart_pending)).max(1);
+    let current_index = if on_top {
+        1
+    } else {
+        at_sel + 1 + usize::from(restart_pending)
+    };
+
     MenuView {
         brand,
         title,
@@ -2600,18 +2804,19 @@ fn build_menu_view(s: &State) -> MenuView {
         prev_page_hint: Some(prev_hint.to_owned()),
         next_page_hint: Some(next_hint.to_owned()),
         next_page_alt_hint: next_alt.map(str::to_owned),
-        current_index: at_sel + 1,
-        total_items: sel.len().max(1),
+        current_index,
+        total_items,
         tabs,
         rows,
         scroll_top: top,
         visible_rows: VISIBLE,
-        total_rows: entries.len().max(1),
+        total_rows: disp_entries.len().max(1),
         info_text,
         info_amber,
         footer_move,
         footer_change,
         footer_page,
+        footer_restart,
         footer_apply,
         footer_close,
         restart_legend,
@@ -2801,7 +3006,10 @@ mod tests {
             let entries = entries_for_page(&sb, 0);
             let sel = selectable_rows(&entries);
             // Focus "Save & Restart" in the Actions section at the bottom.
-            let target_sel = sel.len().saturating_sub(7);
+            let target_sel = sel
+                .iter()
+                .position(|&flat| entries[flat] == Entry::Action(Action::SaveAndRestart))
+                .expect("Save & Restart in ACTIONS");
             sb.menu.cursor[0] = target_sel;
             sb.menu.top[0] = entries.len().saturating_sub(VISIBLE);
             let bottom_view = build_menu_view(&sb);
@@ -3433,7 +3641,7 @@ mod tests {
         );
         assert_eq!(
             format_pending_notice(&one).as_deref(),
-            Some("Restart the game to apply: Ray Tracing (HW DXR)")
+            Some("Restart the game to apply: Ray Tracing (HW DXR) (F1, then Save & Restart)")
         );
 
         // Two pending rows (resolution + ray_tracing).
@@ -3451,7 +3659,7 @@ mod tests {
         );
         assert_eq!(
             format_pending_notice(&two).as_deref(),
-            Some("Restart the game to apply: Resolution, Ray Tracing (HW DXR)")
+            Some("Restart the game to apply: Resolution, Ray Tracing (HW DXR) (F1, then Save & Restart)")
         );
 
         // Five pending rows -> notice summarizes overflow with "(+2 more)", log lists every row.
@@ -3473,8 +3681,23 @@ mod tests {
         let notice_five = format_pending_notice(&five).unwrap();
         assert_eq!(
             notice_five,
-            "Restart the game to apply: DLSS Preset, Resolution, Ray Tracing (HW DXR) (+2 more)"
+            "Restart the game to apply: DLSS Preset, Resolution, Ray Tracing (HW DXR) (+2 more) (F1, then Save & Restart)"
         );
+
+        // Localized notices in German and Spanish also tell the player how to restart.
+        xiaohu_core::i18n::set_language(Some("de"));
+        let notice_de = format_pending_notice(&two).unwrap();
+        assert!(
+            notice_de.contains("F1") && notice_de.contains("Speichern & neu starten"),
+            "de notice missing restart instruction: {notice_de:?}"
+        );
+        xiaohu_core::i18n::set_language(Some("es"));
+        let notice_es = format_pending_notice(&two).unwrap();
+        assert!(
+            notice_es.contains("F1") && notice_es.contains("Guardar y reiniciar"),
+            "es notice missing restart instruction: {notice_es:?}"
+        );
+        xiaohu_core::i18n::set_language(Some("en"));
     }
 
     #[test]
@@ -3599,6 +3822,338 @@ mod tests {
         assert!(ini_off.contains("vsync = off"), "{ini_off}");
         assert!(vic_off.contains("XIAOHU_VSYNC=0"), "{vic_off}");
         assert_eq!(reparsed_off, Some(Some(0)));
+    }
+
+    #[test]
+    fn pending_save_and_restart_top_row_appears_only_with_pending_and_up_reaches_it() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("menu-top-restart-row");
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        let rt = find_extra(&s, "ray_tracing").unwrap();
+        let res = find_opt(&s, "resolution").unwrap();
+        s.extras[rt].running = 1;
+        s.extras[rt].wanted = 1;
+        s.menu.cursor = [0; PAGE_COUNT];
+        s.menu.top = [0; PAGE_COUNT];
+
+        // 1. With nothing pending, no top Save & Restart row exists; first row is the section header.
+        let view_none = build_menu_view(&s);
+        assert!(matches!(view_none.rows.first(), Some(MenuRow::Section { .. })));
+        assert!(!view_none.rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Item { label, .. } if label.starts_with("Save & Restart now")
+        )));
+        let base_total = view_none.total_items;
+
+        // 2. Make one restart-only change (ray_tracing off -> on): top row appears with "(1 change)".
+        s.extras[rt].wanted = 2;
+        let view_one = build_menu_view(&s);
+        assert_eq!(view_one.total_items, base_total + 1);
+        assert!(matches!(
+            view_one.rows.first(),
+            Some(MenuRow::Item {
+                label,
+                selected: false,
+                control: RowControl::Action { badge, confirming: false },
+                ..
+            }) if label == "Save & Restart now (1 change)" && badge == "Enter Restarts"
+        ));
+
+        // 3. Make a second restart-only change (resolution 2560x1440 -> 1920x1080): "(2 changes)".
+        let idx_1080 = s.opts[res]
+            .def
+            .choices
+            .iter()
+            .position(|c| c.text == "1920x1080")
+            .unwrap();
+        s.opts[res].wanted = Some(idx_1080);
+        let view_two = build_menu_view(&s);
+        assert!(matches!(
+            view_two.rows.first(),
+            Some(MenuRow::Item { label, selected: false, .. }) if label == "Save & Restart now (2 changes)"
+        ));
+
+        // 4. One Up from the first setting on Page 0 selects the top row; Down returns to the first setting.
+        s.menu.page = 0;
+        s.menu.cursor[0] = 0;
+        s.menu.on_pending_restart[0] = false;
+        act_on(&mut s, UP);
+        assert!(s.menu.on_pending_restart[0]);
+        let view_top_sel = build_menu_view(&s);
+        assert_eq!(view_top_sel.current_index, 1);
+        assert!(view_top_sel.info_amber);
+        assert!(matches!(
+            view_top_sel.rows.first(),
+            Some(MenuRow::Item { label, selected: true, .. }) if label == "Save & Restart now (2 changes)"
+        ));
+        act_on(&mut s, DOWN);
+        assert!(!s.menu.on_pending_restart[0]);
+        assert_eq!(s.menu.cursor[0], 0);
+
+        // 5. Same on Page 1 (Picture): top row appears above the first setting and one Up reaches it.
+        s.menu.page = 1;
+        s.menu.cursor[1] = 0;
+        s.menu.on_pending_restart[1] = false;
+        act_on(&mut s, UP);
+        assert!(s.menu.on_pending_restart[1]);
+        let view_p1 = build_menu_view(&s);
+        assert!(matches!(
+            view_p1.rows.first(),
+            Some(MenuRow::Item { label, selected: true, .. }) if label == "Save & Restart now (2 changes)"
+        ));
+
+        // 6. Undoing all pending changes removes the top row completely and clears top-row focus.
+        s.extras[rt].wanted = 1;
+        s.opts[res].wanted = s.opts[res].running;
+        let view_p1_undone = build_menu_view(&s);
+        assert!(!view_p1_undone.rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Item { label, .. } if label.starts_with("Save & Restart now")
+        )));
+        s.menu.page = 0;
+        let view_p0_undone = build_menu_view(&s);
+        assert_eq!(view_p0_undone.total_items, base_total);
+        assert!(matches!(view_p0_undone.rows.first(), Some(MenuRow::Section { .. })));
+    }
+
+    #[test]
+    fn jump_restart_shortcut_only_moves_selection_and_never_restarts() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("menu-jump-restart");
+        xiaohu_core::i18n::set_language(Some("en"));
+
+        // Verify input matcher: keyboard R (without Ctrl/Alt) and pad Y (0x20).
+        assert_eq!(jump_restart_inputs(0, &[b'R']), (false, true));
+        assert_eq!(jump_restart_inputs(0, &[0x11, b'R']), (false, false));
+        assert_eq!(jump_restart_inputs(0, &[0x12, b'R']), (false, false));
+        assert_eq!(jump_restart_inputs(JUMP_RESTART_PAD_BUTTON, &[]), (true, false));
+        assert_eq!(jump_restart_inputs(0x4, &[]), (false, false));
+
+        // 1. With nothing pending, jumping from Page 1 moves to Page 0 -> ACTIONS -> Save & Restart
+        //    and does NOT trigger a restart, set a restart note, or close the menu.
+        let mut s = sample_state();
+        let rt = find_extra(&s, "ray_tracing").unwrap();
+        s.extras[rt].running = 1;
+        s.extras[rt].wanted = 1;
+        s.menu.page = 1;
+        s.menu.cursor[1] = 3;
+        act_on(&mut s, JUMP_RESTART);
+        assert!(s.menu.open);
+        assert_eq!(s.menu.page, 0);
+        assert!(!s.menu.on_pending_restart[0]);
+        assert_eq!(s.menu.note, None);
+        assert_eq!(s.menu.confirm_action, None);
+        let entries = entries_for_page(&s, 0);
+        let sel = selectable_rows(&entries);
+        assert_eq!(
+            entries[sel[s.menu.cursor[0]]],
+            Entry::Action(Action::SaveAndRestart)
+        );
+        // Pressing the shortcut a second time still only keeps selection there and never restarts.
+        act_on(&mut s, JUMP_RESTART);
+        assert!(s.menu.open);
+        assert_eq!(s.menu.note, None);
+        assert_eq!(
+            entries[sel[s.menu.cursor[0]]],
+            Entry::Action(Action::SaveAndRestart)
+        );
+
+        // 2. With a pending change, jumping from anywhere on Page 1 selects the top row on Page 1
+        //    and still does NOT trigger a restart.
+        s.extras[rt].wanted = 2;
+        s.menu.page = 1;
+        s.menu.cursor[1] = 5;
+        s.menu.top[1] = 4;
+        act_on(&mut s, JUMP_RESTART);
+        assert!(s.menu.open);
+        assert_eq!(s.menu.page, 1);
+        assert!(s.menu.on_pending_restart[1]);
+        assert_eq!(s.menu.top[1], 0);
+        assert_eq!(s.menu.note, None);
+        // Pressing again does not restart.
+        act_on(&mut s, JUMP_RESTART);
+        assert!(s.menu.open);
+        assert_eq!(s.menu.note, None);
+
+        // 3. Footer hint shows the localized label and active key for Keyboard / Xbox / PlayStation.
+        s.menu.last_input = InputDevice::Keyboard;
+        let vk = build_menu_view(&s);
+        assert_eq!(
+            vk.footer_restart,
+            Some(("R".to_owned(), "SAVE & RESTART".to_owned(), true))
+        );
+        xiaohu_core::i18n::set_language(Some("de"));
+        let vde = build_menu_view(&s);
+        assert_eq!(
+            vde.footer_restart,
+            Some(("R".to_owned(), "SPEICHERN & NEUSTART".to_owned(), true))
+        );
+        xiaohu_core::i18n::set_language(Some("es"));
+        let ves = build_menu_view(&s);
+        assert_eq!(
+            ves.footer_restart,
+            Some(("R".to_owned(), "GUARDAR Y REINICIAR".to_owned(), true))
+        );
+        xiaohu_core::i18n::set_language(Some("en"));
+    }
+
+    #[test]
+    fn actions_order_puts_close_and_save_restart_first_and_exit_game_last_with_confirmations_intact() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("menu-actions-order");
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        let rt = find_extra(&s, "ray_tracing").unwrap();
+        s.extras[rt].running = 1;
+        s.extras[rt].wanted = 1;
+
+        let entries = entries_for_page(&s, 0);
+        let actions_hdr = entries
+            .iter()
+            .position(|&e| e == Entry::Section("menu.section.actions"))
+            .expect("ACTIONS section on Page 0");
+        let actions: Vec<Action> = entries[actions_hdr + 1..]
+            .iter()
+            .map(|&e| match e {
+                Entry::Action(a) => a,
+                _ => panic!("expected only Action entries after ACTIONS header"),
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                Action::Close,
+                Action::SaveAndRestart,
+                Action::ExportSave,
+                Action::ImportSave,
+                Action::ResetDefaults,
+                Action::PreloadShaders,
+                Action::ExitGame,
+            ]
+        );
+        assert_eq!(actions.last().copied(), Some(Action::ExitGame));
+
+        // Verify two-press confirmations remain unchanged for ResetDefaults, PreloadShaders, and ExitGame.
+        let sel = selectable_rows(&entries);
+        for destructive in [Action::ResetDefaults, Action::PreloadShaders, Action::ExitGame] {
+            let idx = sel
+                .iter()
+                .position(|&flat| entries[flat] == Entry::Action(destructive))
+                .unwrap();
+            s.menu.cursor[0] = idx;
+            s.menu.confirm_action = None;
+            s.menu.note = None;
+            act_on(&mut s, CONFIRM);
+            assert_eq!(
+                s.menu.confirm_action,
+                Some(destructive),
+                "first press on destructive action must arm two-press confirmation"
+            );
+            assert!(s.menu.open, "first press must not close or execute");
+            // BACK cancels confirmation without closing the menu.
+            act_on(&mut s, BACK);
+            assert_eq!(s.menu.confirm_action, None);
+            assert!(s.menu.open);
+        }
+
+        // Save & Restart (both in ACTIONS and via the top pending row) keeps its existing 1-press rule
+        // (with no VICTORY_MENU_PLAY in test env, trigger_restart writes the saved note without arming confirm_action).
+        if std::env::var("VICTORY_MENU_PLAY").ok().filter(|v| !v.trim().is_empty()).is_none() {
+            let sr_idx = sel
+                .iter()
+                .position(|&flat| entries[flat] == Entry::Action(Action::SaveAndRestart))
+                .unwrap();
+            s.menu.cursor[0] = sr_idx;
+            s.menu.note = None;
+            act_on(&mut s, CONFIRM);
+            assert_eq!(s.menu.confirm_action, None);
+            assert!(
+                s.menu.note.as_deref().is_some_and(|n| n.contains("Saved.")),
+                "expected Save & Restart to run on first press, got {:?}",
+                s.menu.note
+            );
+
+            // Top pending row runs the exact same Save & Restart path.
+            s.extras[rt].wanted = 2;
+            s.menu.on_pending_restart[0] = true;
+            s.menu.note = None;
+            act_on(&mut s, CONFIRM);
+            assert_eq!(s.menu.confirm_action, None);
+            assert!(
+                s.menu.note.as_deref().is_some_and(|n| n.contains("Saved.")),
+                "expected top Save & Restart row to run on first press, got {:?}",
+                s.menu.note
+            );
+        }
+
+        // Optional preview export for visual review of after-*.png across 720p & 1080p.
+        if let Ok(dir) = std::env::var("XIAOHU_MENU_RESTART_PREVIEW_DIR")
+            && !dir.trim().is_empty()
+        {
+            let dir = std::path::Path::new(dir.trim());
+
+            // 1. Nothing pending (Page 0 top, keyboard style).
+            let mut s_none = sample_state();
+            let rt_i = find_extra(&s_none, "ray_tracing").unwrap();
+            s_none.extras[rt_i].running = 1;
+            s_none.extras[rt_i].wanted = 1;
+            s_none.menu.cursor[0] = 0;
+            s_none.menu.top[0] = 0;
+            s_none.menu.last_input = InputDevice::Keyboard;
+            let v_none = build_menu_view(&s_none);
+            for (w, h, tag) in [(1280u32, 720u32, "720p"), (1920, 1080, "1080p")] {
+                let (rw, rh, rgba) = overlay::render_menu_rgba(&v_none, w, h);
+                write_composited_preview(&dir.join(format!("after-none-{tag}.png")), rw, rh, &rgba);
+            }
+
+            // 2. Two restart-only changes pending (Resolution + Ray Tracing), top row selected.
+            let mut s_pend = sample_state();
+            let rt_i = find_extra(&s_pend, "ray_tracing").unwrap();
+            s_pend.extras[rt_i].running = 1;
+            s_pend.extras[rt_i].wanted = 2;
+            let res_i = find_opt(&s_pend, "resolution").unwrap();
+            let idx_1080 = s_pend.opts[res_i]
+                .def
+                .choices
+                .iter()
+                .position(|c| c.text == "1920x1080")
+                .unwrap();
+            s_pend.opts[res_i].wanted = Some(idx_1080);
+            s_pend.menu.cursor[0] = 0;
+            s_pend.menu.on_pending_restart[0] = true;
+            s_pend.menu.top[0] = 0;
+            s_pend.menu.last_input = InputDevice::Keyboard;
+            let v_pend = build_menu_view(&s_pend);
+            for (w, h, tag) in [(1280u32, 720u32, "720p"), (1920, 1080, "1080p")] {
+                let (rw, rh, rgba) = overlay::render_menu_rgba(&v_pend, w, h);
+                write_composited_preview(&dir.join(format!("after-pending-{tag}.png")), rw, rh, &rgba);
+            }
+
+            // 3. Bottom ACTIONS section (1080p) and post-close notice (1080p).
+            let entries = entries_for_page(&s_none, 0);
+            let sel = selectable_rows(&entries);
+            let sr_sel = sel
+                .iter()
+                .position(|&flat| entries[flat] == Entry::Action(Action::SaveAndRestart))
+                .unwrap();
+            s_none.menu.cursor[0] = sr_sel;
+            s_none.menu.top[0] = entries.len().saturating_sub(VISIBLE);
+            let v_act = build_menu_view(&s_none);
+            let (aw, ah, argba) = overlay::render_menu_rgba(&v_act, 1920, 1080);
+            write_composited_preview(&dir.join("after-actions-1080p.png"), aw, ah, &argba);
+
+            let notice = format_pending_notice(&pending_restarts(&s_pend)).unwrap();
+            let (nw, nh, nrgba) = overlay::render_notice_rgba(&notice, 1920, 1080);
+            write_composited_preview(&dir.join("after-notice-1080p.png"), nw, nh, &nrgba);
+
+            // 4. German 720p with 2 pending changes to verify longest European strings fit cleanly.
+            xiaohu_core::i18n::set_language(Some("de"));
+            let v_de = build_menu_view(&s_pend);
+            let (dw, dh, drgba) = overlay::render_menu_rgba(&v_de, 1280, 720);
+            write_composited_preview(&dir.join("after-pending-de-720p.png"), dw, dh, &drgba);
+            xiaohu_core::i18n::set_language(Some("en"));
+        }
     }
 }
 

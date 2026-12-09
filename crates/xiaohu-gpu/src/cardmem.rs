@@ -337,14 +337,14 @@ fn latch_card12_profile(raw_system_budget: Option<u64>) -> bool {
         };
         let on = decide_card12_profile(env_override, console, effective_budget);
         let budget_mb = effective_budget.map_or(0, |b| b >> 20);
+        let c_name = match console {
+            crate::console::Console::SeriesX => "Series X",
+            crate::console::Console::SeriesS => "Series S",
+        };
         if on {
             if env_override.is_none() && console == crate::console::Console::SeriesX {
                 tracing::info!("12 GB profile: on (budget {budget_mb} MB, Series X)");
             } else {
-                let c_name = match console {
-                    crate::console::Console::SeriesX => "Series X",
-                    crate::console::Console::SeriesS => "Series S",
-                };
                 tracing::info!("12 GB profile: on (budget {budget_mb} MB, {c_name}, forced)");
             }
         } else if env_override == Some(false)
@@ -353,6 +353,15 @@ fn latch_card12_profile(raw_system_budget: Option<u64>) -> bool {
             tracing::info!(
                 "12 GB profile: off (budget {budget_mb} MB, Series X, XIAOHU_CARD12_PROFILE=0)"
             );
+        } else if console == crate::console::Console::SeriesS
+            && (CARD12_BUDGET_MIN_MB..=CARD12_BUDGET_MAX_MB).contains(&budget_mb)
+        {
+            tracing::info!("12 GB profile: off (budget {budget_mb} MB, Series S)");
+        } else if asked > 0
+            && raw_system_budget
+                .is_some_and(|sys| (CARD12_BUDGET_MIN_MB..=CARD12_BUDGET_MAX_MB).contains(&(sys >> 20)))
+        {
+            tracing::info!("12 GB profile: off (budget {budget_mb} MB, {c_name}, --card-budget)");
         }
         on
     })
@@ -796,9 +805,11 @@ pub(crate) fn share_pool() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): covers 6 / 8 / 10 GB cards (< 10 GiB DXGI budget),
-/// avoiding unnecessary `poolheap` sharing overhead on 12 GB and 16+ GB cards.
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]): covers 6 / 8 / 10 / 12 GB cards (< 12 GiB DXGI budget,
+/// including 12 GB cards in Series S mode where the 12 GB Series X profile is
+/// off), while leaving 16 GB (~14.2-15.4 GiB) and 24 GB (~21-23 GiB) cards
+/// untouched.
+const SHARE_UNDER: u64 = 12 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -886,14 +897,16 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn share_under_protects_up_to_10gb_and_avoids_12gb_plus() {
-        assert_eq!(SHARE_UNDER, 10 * GIB);
-        // 6 GB / 8 GB / 10 GB DXGI budgets (< 10 GiB) share the alias pool.
+    fn share_under_protects_up_to_12gb_and_avoids_16gb_plus() {
+        assert_eq!(SHARE_UNDER, 12 * GIB);
+        // 6 GB / 8 GB / 10 GB / 12 GB DXGI budgets (< 12 GiB) share the alias pool.
         assert!(5 * GIB < SHARE_UNDER);
         assert!(7 * GIB < SHARE_UNDER);
         assert!(9 * GIB < SHARE_UNDER);
-        // 12 GB / 16 GB / 24 GB DXGI budgets (>= 10 GiB) skip sharing overhead.
-        assert!(!(11 * GIB < SHARE_UNDER));
+        assert!(11_242 * MIB < SHARE_UNDER);
+        assert!(11_349 * MIB < SHARE_UNDER);
+        // 16 GB / 24 GB DXGI budgets (>= 12 GiB) skip sharing overhead.
+        assert!(!(14_500 * MIB < SHARE_UNDER));
         assert!(!(15 * GIB < SHARE_UNDER));
         assert!(!(22 * GIB < SHARE_UNDER));
     }

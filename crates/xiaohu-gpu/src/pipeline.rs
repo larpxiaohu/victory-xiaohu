@@ -1262,4 +1262,51 @@ mod stream_tests {
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
     }
+
+    #[test]
+    fn plan_maps_user_zero_to_zero_op() {
+        use std::sync::OnceLock;
+        use super::{NativeMeta, Translated, host};
+        use xiaohu_shader::emit::{HostShader, USER_ZERO, UserData};
+        use xiaohu_shader::{HwStage, RootType};
+
+        let translated = Translated {
+            host: HostShader {
+                stage: HwStage::Ps,
+                dxil: Vec::new(),
+                user_data: vec![
+                    UserData { index: 0, slot: 2, root: RootType::Constants, dword: 0 },
+                    UserData { index: 1, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 },
+                ],
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            },
+            replaced: false,
+            plan: OnceLock::new(),
+        };
+        let meta = NativeMeta {
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+        };
+        let plan = host::Plan::of(&translated, &meta);
+        assert!(matches!(
+            plan.user_data_ops.as_slice(),
+            [
+                host::UserDataOp::Constant { index: 0, slot: 2, dword: 0 },
+                host::UserDataOp::Zero { index: 1 },
+            ]
+        ));
+    }
 }
