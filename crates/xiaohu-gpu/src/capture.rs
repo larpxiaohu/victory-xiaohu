@@ -19,6 +19,12 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// Whether frames are captured (`XIAOHU_CAPTURE` names a folder): without
+/// it the capture key has nothing to do, so input leaves the key alone.
+pub fn on() -> bool {
+    folder().is_some()
+}
+
 /// The frame asked for on demand ([`listed`]), `u64::MAX` for none.
 static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -70,6 +76,115 @@ fn recorded(window: u64) -> Option<u64> {
     }
 }
 
+/// Event-driven watcher for the on-demand `now` trigger file inside
+/// `XIAOHU_CAPTURE` (`XIAOHU_CAPTURE_NOW_WATCH`). Replaces per-present
+/// `std::fs::remove_file(f.join("now"))` (`DeleteFileW` / `NtOpenFile`) with
+/// a single relaxed/acquire atomic load on the hot path while keeping
+/// identical detection semantics when a `now` file appears.
+struct NowWatcher {
+    found: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    active: bool,
+    now_path: PathBuf,
+    #[cfg_attr(not(test), allow(dead_code))]
+    stop_event: usize,
+}
+
+impl NowWatcher {
+    fn start(folder: &std::path::Path) -> Self {
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_FILE_NAME, FindCloseChangeNotification, FindFirstChangeNotificationW,
+            FindNextChangeNotification,
+        };
+        use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+
+        let now_path = folder.join("now");
+        let found = std::sync::Arc::new(AtomicBool::new(false));
+        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is null-terminated UTF-16.
+        let change_handle = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME) };
+        if change_handle.is_null() || change_handle == INVALID_HANDLE_VALUE {
+            return Self { found, active: false, now_path, stop_event: 0 };
+        }
+        // SAFETY: manual-reset unnamed event for optional clean shutdown in tests.
+        let stop_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if stop_event.is_null() {
+            // SAFETY: valid change notification handle returned above.
+            unsafe { FindCloseChangeNotification(change_handle) };
+            return Self { found, active: false, now_path, stop_event: 0 };
+        }
+        // Check once synchronously AFTER arming `FindFirstChangeNotificationW` so
+        // any `now` file present before startup is caught without a race window.
+        if std::fs::remove_file(&now_path).is_ok() {
+            found.store(true, Ordering::Release);
+        }
+        let bg_found = std::sync::Arc::clone(&found);
+        let bg_path = now_path.clone();
+        let ch = change_handle as usize;
+        let ev = stop_event as usize;
+        let spawned = std::thread::Builder::new()
+            .name("xiaohu-capture-watch".into())
+            .spawn(move || {
+                let handles = [ch as windows_sys::Win32::Foundation::HANDLE, ev as windows_sys::Win32::Foundation::HANDLE];
+                loop {
+                    // SAFETY: both handles remain valid for the duration of this thread.
+                    let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    if r != WAIT_OBJECT_0 {
+                        break;
+                    }
+                    // Re-arm BEFORE unlinking so any `now` file created during
+                    // `remove_file` wakes the next wait without missing an event.
+                    // SAFETY: valid change notification handle.
+                    let rearmed = unsafe { FindNextChangeNotification(handles[0]) } != 0;
+                    if std::fs::remove_file(&bg_path).is_ok() {
+                        bg_found.store(true, Ordering::Release);
+                    }
+                    if !rearmed {
+                        break;
+                    }
+                }
+                // SAFETY: owned handles.
+                unsafe {
+                    FindCloseChangeNotification(handles[0]);
+                    CloseHandle(handles[1]);
+                }
+            });
+        if spawned.is_err() {
+            // SAFETY: thread did not start; close both handles here.
+            unsafe {
+                FindCloseChangeNotification(change_handle);
+                CloseHandle(stop_event);
+            }
+            return Self { found, active: false, now_path, stop_event: 0 };
+        }
+        Self { found, active: true, now_path, stop_event: ev }
+    }
+
+    #[inline]
+    fn take(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.active {
+            self.found.load(Ordering::Acquire) && self.found.swap(false, Ordering::AcqRel)
+        } else {
+            std::fs::remove_file(&self.now_path).is_ok()
+        }
+    }
+
+    #[cfg(test)]
+    fn stop(&self) {
+        if self.stop_event != 0 {
+            // SAFETY: valid event handle while watcher is alive.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetEvent(
+                    self.stop_event as windows_sys::Win32::Foundation::HANDLE,
+                );
+            }
+        }
+    }
+}
+
 /// Frames listed in `XIAOHU_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
@@ -93,9 +208,16 @@ pub(crate) fn listed(n: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if CHECKED.swap(n, Relaxed) != n
         && let Some(f) = folder()
-        && std::fs::remove_file(f.join("now")).is_ok()
     {
-        NOW.store(n + 2, Relaxed);
+        let triggered = if crate::perf_flags::capture_now_watch() {
+            static WATCHER: std::sync::OnceLock<NowWatcher> = std::sync::OnceLock::new();
+            WATCHER.get_or_init(|| NowWatcher::start(f)).take()
+        } else {
+            std::fs::remove_file(f.join("now")).is_ok()
+        };
+        if triggered {
+            NOW.store(n + 2, Relaxed);
+        }
     }
     let on_demand = on_demand(n);
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
@@ -298,21 +420,115 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         }
     }
     let path = folder.join(format!("{name}.png"));
+    let write = move || write_png(&path, w, h, 8, None, &raw);
+    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
+        tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+/// The colour code points of an HDR10 picture (PNG `cICP`: BT.2020
+/// primaries, PQ transfer, RGB, full range), for viewers that show HDR.
+const CICP_HDR10: [u8; 4] = [9, 16, 0, 1];
+
+/// Writes RGB rows `raw` (a 0 filter byte before each row) as a PNG of
+/// `depth` bits per sample (8, or 16 with big-endian samples). The 8-bit
+/// SDR file is byte for byte what it was before HDR captures existed.
+fn png_bytes(w: u32, h: u32, depth: u8, cicp: Option<[u8; 4]>, raw: &[u8]) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([depth, 2, 0, 0, 0]); // RGB
+    chunk(&mut png, b"IHDR", &header);
+    if let Some(cicp) = cicp {
+        chunk(&mut png, b"cICP", &cicp);
+    }
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn write_png(path: &std::path::Path, w: u32, h: u32, depth: u8, cicp: Option<[u8; 4]>, raw: &[u8]) {
+    match std::fs::write(path, png_bytes(w, h, depth, cicp, raw)) {
+        Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+    }
+}
+
+/// Whether `XIAOHU_CAPTURE_HDR_RAW` is on: an HDR10 frame is also saved as
+/// it is, as `<name>-hdr.png` (16-bit PQ BT.2020, tagged `cICP`). Off by
+/// default.
+fn hdr_raw_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_CAPTURE_HDR_RAW"))
+}
+
+/// `R10G10B10A2` rows of one picture as PNG rows: tone-mapped from PQ
+/// BT.2020 to sRGB with `tonemap` (HDR10 output), else the codes' top 8
+/// bits (a 10-bit SDR picture). `words` holds `w` pixels a row.
+fn rows_1010102(words: &[u32], w: usize, tonemap: Option<&crate::hdrshot::Tonemap>) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((w * 3 + 1) * (words.len() / w.max(1)));
+    for line in words.chunks_exact(w.max(1)) {
+        raw.push(0);
+        for &word in line {
+            let codes = crate::hdrshot::unpack_1010102(word);
+            match tonemap {
+                Some(t) => raw.extend(t.pixel(codes)),
+                None => raw.extend(codes.map(|v| (v >> 2) as u8)),
+            }
+        }
+    }
+    raw
+}
+
+/// The 16-bit PNG rows of an HDR10 picture's untouched codes.
+fn rows_1010102_deep(words: &[u32], w: usize) -> Vec<u8> {
+    let mut deep = Vec::with_capacity((w * 6 + 1) * (words.len() / w.max(1)));
+    for line in words.chunks_exact(w.max(1)) {
+        deep.push(0);
+        for &word in line {
+            for v in crate::hdrshot::unpack_1010102(word) {
+                deep.extend(crate::hdrshot::widen_10_to_16(v).to_be_bytes());
+            }
+        }
+    }
+    deep
+}
+
+/// Saves `R10G10B10A2` rows (`pitch` bytes apart) as `<name>.png`, sized as
+/// [`save_as`] sizes. With HDR10 output active (`hdr`) the codes are PQ
+/// BT.2020 and are tone-mapped to sRGB around the UI's paper white
+/// ([`crate::hdrshot`]); with `XIAOHU_CAPTURE_HDR_RAW` the untouched codes
+/// go to `<name>-hdr.png` too. Otherwise they are SDR codes and their top 8
+/// bits are kept. The pixels are picked here; the conversion and the
+/// writing run on a capture thread.
+fn save_1010102_as(name: &str, width: u32, height: u32, pitch: usize, hdr: bool, rows: &[u8]) {
+    let Some(folder) = folder() else { return };
+    let full = with_overlay();
+    let (w, h, step) = if full {
+        (width.max(1), height.max(1), 1usize)
+    } else {
+        ((width / 2).max(1), (height / 2).max(1), 2usize)
+    };
+    let mut words = Vec::with_capacity(w as usize * h as usize);
+    for y in 0..h as usize {
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
+        for x in 0..w as usize {
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..4];
+            words.push(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+        }
+    }
+    let path = folder.join(format!("{name}.png"));
+    let raw_path = (hdr && hdr_raw_wanted()).then(|| folder.join(format!("{name}-hdr.png")));
+    let paper_white = crate::hdr::paper_white();
     let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+        let tonemap = hdr.then(|| crate::hdrshot::Tonemap::new(paper_white));
+        write_png(&path, w, h, 8, None, &rows_1010102(&words, w as usize, tonemap.as_ref()));
+        if let Some(raw_path) = raw_path {
+            write_png(&raw_path, w, h, 16, Some(CICP_HDR10), &rows_1010102_deep(&words, w as usize));
         }
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
@@ -425,16 +641,19 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] (8-bit colour, or 10-bit:
+/// an HDR10 swap chain's, tone-mapped to sRGB, or a 10-bit SDR one's).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    let ten_bit = matches!(f.Format, DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM);
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        _ if ten_bit => false,
         other => {
             tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
             return;
@@ -449,7 +668,12 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if ten_bit {
+            let name = format!("frame-{frame}");
+            save_1010102_as(&name, f.Width, f.Height, f.RowPitch as usize, crate::hdr::hdr_active(), rows);
+        } else {
+            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        }
         buffer.Unmap(0, None);
     }
 }
@@ -1696,6 +1920,80 @@ mod probe_shape_tests {
     }
 }
 
+#[cfg(test)]
+mod cpui_capture_tests {
+    #[test]
+    fn cpui_capture_now_watcher_detects_preexisting_and_runtime_files_and_microbench() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("xiaohu-cap-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp capture dir");
+
+        // 1. Pre-existing `now` file is caught and unlinked at start.
+        let now_file = dir.join("now");
+        std::fs::write(&now_file, b"1").expect("write preexisting now");
+        let watcher = super::NowWatcher::start(&dir);
+        assert!(watcher.active, "watcher should arm on existing dir");
+        assert!(watcher.take(), "preexisting now must trigger once");
+        assert!(!watcher.take(), "second take must be false");
+        assert!(!now_file.exists(), "now file must be removed");
+
+        // 2. Unrelated file creation does not trigger.
+        let other = dir.join("frame-1.png");
+        std::fs::write(&other, b"png").expect("write sibling");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!watcher.take(), "unrelated file must not trigger");
+
+        // 3. Runtime `now` creation triggers asynchronously and removes file.
+        std::fs::write(&now_file, b"2").expect("write runtime now");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw = false;
+        while Instant::now() < deadline {
+            if watcher.take() {
+                saw = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw, "runtime now file must trigger watcher");
+        assert!(!now_file.exists(), "runtime now file must be removed");
+        assert!(!watcher.take(), "must not double-trigger");
+
+        // 4. Microbenchmark: legacy remove_file(dir.join("now")) vs watcher.take()
+        let legacy_iters = 500u64;
+        let t0 = Instant::now();
+        let mut legacy_hits = 0u64;
+        for _ in 0..legacy_iters {
+            if std::fs::remove_file(black_box(&dir).join("now")).is_ok() {
+                legacy_hits += 1;
+            }
+        }
+        let legacy_ns = t0.elapsed().as_nanos() as f64 / legacy_iters as f64;
+        black_box(legacy_hits);
+
+        let fast_iters = 200_000u64;
+        let t1 = Instant::now();
+        let mut fast_hits = 0u64;
+        for _ in 0..fast_iters {
+            if black_box(&watcher).take() {
+                fast_hits += 1;
+            }
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / fast_iters as f64;
+        black_box(fast_hits);
+        eprintln!(
+            "CPUI_BENCH capture_now_watch: legacy={legacy_ns:.1} ns/call fast={fast_ns:.2} ns/call ({:.1}x)",
+            legacy_ns / fast_ns.max(0.01)
+        );
+
+        watcher.stop();
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(all(test, feature = "diagnostics"))]
 mod packed_bgr_tests {
     #[test]
@@ -1718,5 +2016,52 @@ mod packed_bgr_tests {
                 "format {format}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod hdr_capture_tests {
+    use super::{CICP_HDR10, png_bytes, rows_1010102, rows_1010102_deep};
+    use crate::hdrshot::{Tonemap, nits_to_pq};
+
+    fn word(r: u32, g: u32, b: u32) -> u32 {
+        r | (g << 10) | (b << 20) | (0b11 << 30)
+    }
+
+    #[test]
+    fn sdr_png_layout_is_unchanged() {
+        // 8-bit RGB, no cICP: IHDR straight after the signature, then IDAT.
+        let raw = [0u8, 10, 20, 30];
+        let png = png_bytes(1, 1, 8, None, &raw);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[16..29], &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        assert_eq!(&png[37..41], b"IDAT");
+        assert!(!png.windows(4).any(|w| w == b"cICP"));
+    }
+
+    #[test]
+    fn hdr_raw_png_is_16_bit_and_tagged() {
+        let png = png_bytes(1, 1, 16, Some(CICP_HDR10), &rows_1010102_deep(&[word(0x3ff, 0, 0x200)], 1));
+        assert_eq!(&png[24..26], &[16, 2]);
+        assert_eq!(&png[37..41], b"cICP");
+        assert_eq!(&png[41..45], &[9, 16, 0, 1]);
+        assert_eq!(rows_1010102_deep(&[word(0x3ff, 0, 0x200)], 1), vec![0, 0xff, 0xff, 0, 0, 0x80, 0x20]);
+    }
+
+    #[test]
+    fn hdr_rows_are_tone_mapped_and_sdr_rows_kept() {
+        let pw = (nits_to_pq(150.0) * 1023.0).round() as u32;
+        let words = [word(0, 0, 0), word(pw, pw, pw), word(0x3ff, 0x3ff, 0x3ff), word(0x200, 0x100, 0x004)];
+        let t = Tonemap::new(150.0);
+        let hdr = rows_1010102(&words, 2, Some(&t));
+        assert_eq!(hdr.len(), 2 * (1 + 2 * 3));
+        assert_eq!(hdr[0], 0);
+        assert_eq!(&hdr[1..4], &[0, 0, 0]);
+        assert!((241..=245).contains(&hdr[4]), "paper white -> {}", hdr[4]);
+        assert!(hdr[8] >= 253);
+        // The same codes as SDR: the top 8 bits.
+        let sdr = rows_1010102(&words, 2, None);
+        assert_eq!(&sdr[7..14], &[0, 0xff, 0xff, 0xff, 0x80, 0x40, 0x01]);
     }
 }

@@ -504,7 +504,9 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    // Six hex digits and nothing else: so each pair below is cut between
+    // characters, and `from_str_radix` is given no sign to take.
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -1194,7 +1196,16 @@ pub(super) fn triggers() -> Triggers {
     if !enabled() || STOPPING.load(Ordering::Acquire) {
         return Triggers::default();
     }
-    let now_ms = trigger_clock_ms();
+    triggers_at(trigger_clock_ms())
+}
+
+/// Evaluates desired trigger effects using a caller-provided millisecond clock
+/// so `host::read` never calls `trigger_clock_ms()` twice per HID report.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn triggers_at(now_ms: u64) -> Triggers {
+    if !enabled() || STOPPING.load(Ordering::Acquire) {
+        return Triggers::default();
+    }
     ENGINE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1842,6 +1853,27 @@ mod host {
     static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
     /// Lock-free count of open pads (fast skip when no PlayStation HID pad is open).
     static PAD_COUNT: AtomicUsize = AtomicUsize::new(0);
+    /// Generation bumped whenever any pad's requested rumble changes so reader
+    /// threads can skip locking `PADS` on unchanged idle HID reports.
+    static RUMBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    /// `XIAOHU_PS_READ_FAST` (or `VICTORY_PS_READ_FAST`, default ON): avoid
+    /// duplicate `trigger_clock_ms()` calls, skip `PADS` mutex on unchanged
+    /// HID reports when rumble has not changed, and take a non-blocking
+    /// `GetOverlappedResult` on synchronous `ReadFile` completion.
+    #[inline]
+    fn ps_read_fast() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let val = std::env::var("XIAOHU_PS_READ_FAST")
+                .or_else(|_| std::env::var("VICTORY_PS_READ_FAST"))
+                .ok();
+            !matches!(
+                val.as_deref().map(str::trim),
+                Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+            )
+        })
+    }
 
     fn lock() -> std::sync::MutexGuard<'static, Vec<Pad>> {
         PADS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1880,7 +1912,10 @@ mod host {
     /// went away is ignored.
     pub(in super::super) fn rumble(id: u64, low: u16, high: u16) {
         if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
-            pad.rumble = (low, high);
+            if pad.rumble != (low, high) {
+                pad.rumble = (low, high);
+                RUMBLE_GEN.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -1902,6 +1937,7 @@ mod host {
                     wake.push(pad.handle);
                 }
             }
+            RUMBLE_GEN.fetch_add(1, Ordering::Release);
             wake
         };
         if handles_to_wake.is_empty() {
@@ -2185,6 +2221,9 @@ mod host {
         };
         let mut sent_lightbar = false;
         let mut write_failed = false;
+        let fast = ps_read_fast();
+        let mut last_published: Option<Option<PadState>> = None;
+        let mut last_rumble_gen = 0u64;
         let why = 'pad: loop {
             if STOPPING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -2192,47 +2231,51 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
-            let now_ms = trigger_clock_ms();
-            let wanted_triggers = if ds_triggers_on {
-                triggers()
-            } else {
-                Triggers::default()
-            };
             let need_lightbar = lightbar.is_some() && !sent_lightbar;
-            if let Some(outgoing_triggers) =
-                driver.plan(now_ms, wanted_triggers, wanted != sent, need_lightbar)
-                && reports.output > 0
-                && !wrote.is_null()
-            {
-                let report = rumble_report_with_lightbar(
-                    kind,
-                    bluetooth,
-                    reports.output,
-                    wanted.0,
-                    wanted.1,
-                    outgoing_triggers,
-                    lightbar,
-                );
-                let ok = write(handle, wrote, &report);
-                if ok {
-                    sent = wanted;
-                    sent_lightbar = true;
-                } else if !write_failed && !STOPPING.load(Ordering::Acquire) {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
+            let rumble_changed = wanted != sent;
+            let need_output_check = !fast || ds_triggers_on || rumble_changed || need_lightbar;
+            if need_output_check {
+                let now_ms = trigger_clock_ms();
+                let wanted_triggers = if ds_triggers_on {
+                    if fast { super::triggers_at(now_ms) } else { triggers() }
+                } else {
+                    Triggers::default()
+                };
+                if let Some(outgoing_triggers) =
+                    driver.plan(now_ms, wanted_triggers, rumble_changed, need_lightbar)
+                    && reports.output > 0
+                    && !wrote.is_null()
+                {
+                    let report = rumble_report_with_lightbar(
+                        kind,
                         bluetooth,
-                        "a PlayStation pad rumble report did not go out"
+                        reports.output,
+                        wanted.0,
+                        wanted.1,
+                        outgoing_triggers,
+                        lightbar,
                     );
-                }
-                driver.commit(now_ms, outgoing_triggers, ok);
-                if ok && (outgoing_triggers.left[0] != 0 || outgoing_triggers.right[0] != 0) {
-                    trace::hid("update", bluetooth, outgoing_triggers);
-                }
-                if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
-                    pad.rumble_active = sent != (0, 0);
-                    if kind == Sony::DualSense {
-                        pad.triggers_active = driver.any_active();
+                    let ok = write(handle, wrote, &report);
+                    if ok {
+                        sent = wanted;
+                        sent_lightbar = true;
+                    } else if !write_failed && !STOPPING.load(Ordering::Acquire) {
+                        write_failed = true;
+                        tracing::info!(
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad rumble report did not go out"
+                        );
+                    }
+                    driver.commit(now_ms, outgoing_triggers, ok);
+                    if ok && (outgoing_triggers.left[0] != 0 || outgoing_triggers.right[0] != 0) {
+                        trace::hid("update", bluetooth, outgoing_triggers);
+                    }
+                    if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
+                        pad.rumble_active = sent != (0, 0);
+                        if kind == Sony::DualSense {
+                            pad.triggers_active = driver.any_active();
+                        }
                     }
                 }
             }
@@ -2262,43 +2305,60 @@ mod host {
                     "read failed"
                 };
             }
-            loop {
-                // SAFETY: the read started above.
-                let done =
-                    unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, QUIET_MS, 0) };
-                if done != 0 {
-                    if got == 0 {
-                        break 'pad "read nothing";
-                    }
-                    break;
-                }
-                // SAFETY: plain query.
-                if unsafe { GetLastError() } != WAIT_TIMEOUT {
+            if fast && started != 0 {
+                // Synchronous completion: fetch transferred length without entering
+                // the timed `GetOverlappedResultEx` wait path.
+                // SAFETY: `ReadFile` completed synchronously on `overlapped`.
+                if unsafe { GetOverlappedResult(handle, &overlapped, &mut got, 0) } == 0 {
                     break 'pad if STOPPING.load(Ordering::Acquire) {
                         "exiting"
                     } else {
                         "read failed"
                     };
                 }
-                if STOPPING.load(Ordering::Acquire) {
-                    // SAFETY: cancel the read and wait for it to end before leaving.
-                    unsafe {
-                        CancelIoEx(handle, &overlapped);
-                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
-                    }
-                    break 'pad "exiting";
+                if got == 0 {
+                    break 'pad "read nothing";
                 }
-                // Silent: whatever was held is not held any more, and the
-                // pad may be gone without the read failing.
-                set(None);
-                if !full_reports(handle, kind, &mut reports.feature) {
-                    // SAFETY: cancel the read and wait for it to end, so
-                    // nothing writes into the input buffer once we return.
-                    unsafe {
-                        CancelIoEx(handle, &overlapped);
-                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
+            } else {
+                loop {
+                    // SAFETY: the read started above.
+                    let done =
+                        unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, QUIET_MS, 0) };
+                    if done != 0 {
+                        if got == 0 {
+                            break 'pad "read nothing";
+                        }
+                        break;
                     }
-                    break 'pad "not answering";
+                    // SAFETY: plain query.
+                    if unsafe { GetLastError() } != WAIT_TIMEOUT {
+                        break 'pad if STOPPING.load(Ordering::Acquire) {
+                            "exiting"
+                        } else {
+                            "read failed"
+                        };
+                    }
+                    if STOPPING.load(Ordering::Acquire) {
+                        // SAFETY: cancel the read and wait for it to end before leaving.
+                        unsafe {
+                            CancelIoEx(handle, &overlapped);
+                            GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                        }
+                        break 'pad "exiting";
+                    }
+                    // Silent: whatever was held is not held any more, and the
+                    // pad may be gone without the read failing.
+                    last_published = Some(None);
+                    set(None);
+                    if !full_reports(handle, kind, &mut reports.feature) {
+                        // SAFETY: cancel the read and wait for it to end, so
+                        // nothing writes into the input buffer once we return.
+                        unsafe {
+                            CancelIoEx(handle, &overlapped);
+                            GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                        }
+                        break 'pad "not answering";
+                    }
                 }
             }
             let report = &reports.input[..got as usize];
@@ -2308,10 +2368,15 @@ mod host {
             } else {
                 parse(kind, report, bluetooth).map(Some)
             };
-            if let Some(state) = state
-                && let Some(asked) = set(state)
-            {
-                wanted = asked;
+            if let Some(state) = state {
+                let rgen = RUMBLE_GEN.load(Ordering::Acquire);
+                if !fast || last_published != Some(state) || rgen != last_rumble_gen {
+                    if let Some(asked) = set(state) {
+                        wanted = asked;
+                    }
+                    last_published = Some(state);
+                    last_rumble_gen = rgen;
+                }
             }
         };
         // Cleanly release motors and any active DualSense adaptive triggers on
@@ -3359,6 +3424,25 @@ mod tests {
                 last = now;
             }
             std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    /// Six bytes that are not six hex digits are no colour: a character of
+    /// more than one byte is not cut in two, and no sign is read as a digit.
+    #[test]
+    fn lightbar_color_parser_takes_six_hex_digits_only() {
+        assert_eq!(parse_lightbar_color("0a1B2c"), Some([0x0A, 0x1B, 0x2C]));
+        for other in [
+            "€€",
+            "#a\u{e9}bcd",
+            "\u{200b}fff",
+            "+1+2+3",
+            "#+f+f+f",
+            "12345",
+            "1234567",
+            "#",
+        ] {
+            assert_eq!(parse_lightbar_color(other), None, "{other:?}");
         }
     }
 }

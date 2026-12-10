@@ -156,6 +156,9 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Section("menu.section.display"),
     Page0Item::Extra("display_mode"),
     Page0Item::Opt("vsync"),
+    Page0Item::Extra("hdr"),
+    Page0Item::Extra("hdr_peak"),
+    Page0Item::Extra("hdr_paper_white"),
     Page0Item::Extra("fps_pill"),
     Page0Item::Extra("perf_panel"),
     Page0Item::Opt("first_person"),
@@ -761,7 +764,7 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
         }
         match row {
             0 => {
-                // Profile: Modern PC (default) / Suggested / Classic PC / Custom
+                // Profile: Suggested (default) / Modern PC / Classic PC / Custom
                 let cur = mouse::profile();
                 let idx = Profile::ALL.iter().position(|&p| p == cur).unwrap_or(0);
                 let next_idx = (idx as isize + dir).rem_euclid(Profile::ALL.len() as isize) as usize;
@@ -771,7 +774,8 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
                         let preset_val = match next {
                             Profile::Suggested => "suggested",
                             Profile::Classic => "classic",
-                            Profile::Modern | Profile::Custom => "",
+                            Profile::Modern => "modern",
+                            Profile::Custom => "",
                         };
                         let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", preset_val);
                         let suffix = if let Some(bak) = backup {
@@ -964,7 +968,7 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
                         match mouse::reset_defaults() {
                             Ok(_) => {
                                 let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
-                                s.menu.note = Some("M&K controls reset to Modern PC defaults.".to_owned());
+                                s.menu.note = Some("M&K controls reset to defaults (Suggested preset).".to_owned());
                             }
                             Err(e) => s.menu.note = Some(format!("Reset failed: {e}")),
                         }
@@ -1947,6 +1951,7 @@ fn extra_icon(key: &str) -> MenuIcon {
     match key {
         "dlss_preset" => MenuIcon::Cube,
         "ray_tracing" => MenuIcon::Sun,
+        "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
         "display_mode" => MenuIcon::Fullscreen,
         "fps_pill" => MenuIcon::FpsBadge,
         "perf_panel" => MenuIcon::Bars,
@@ -2459,7 +2464,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
     }
 
     let info_text = s.menu.note.clone().unwrap_or_else(|| match ed.cursor {
-        0 => "Switch between Modern PC (default), Suggested (an alternative layout many players prefer), Classic PC, or Custom. Switching away from Custom backs it up to controls.custom.bak.ini.".to_owned(),
+        0 => "Switch between Suggested (default; an alternative layout many players prefer), Modern PC, Classic PC, or Custom. Switching away from Custom backs it up to controls.custom.bak.ini.".to_owned(),
         1 => "Adjust mouse look sensitivity live (also '[' / ']' in-game). Saved atomically.".to_owned(),
         2 => "Invert vertical mouse look on both direct 1:1 camera and right-stick fallback.".to_owned(),
         3 => "Reverse scroll wheel direction for weapon / radio cycling.".to_owned(),
@@ -2476,7 +2481,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
             let meta = &mouse::CONTROLS[r - CTRL_OPT_ROWS];
             format!("{} Enter: rebind key/mouse button. Del/Backspace: unbind.", meta.about)
         }
-        r if r == reset_row => "Reset all M&K keybinds and options back to Modern PC defaults.".to_owned(),
+        r if r == reset_row => "Reset all M&K keybinds and options back to the defaults (Suggested preset).".to_owned(),
         _ => "Return to main Xiaohu settings menu.".to_owned(),
     });
     let info_amber = ed.capturing.is_some() || ed.confirm_reset || s.menu.note.is_some();
@@ -2887,11 +2892,9 @@ fn show(s: &State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::I18N_TEST_LOCK;
     use std::path::PathBuf;
-    use std::sync::Mutex;
     use xiaohu_game::settings::SETTINGS;
-
-    static I18N_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn sample_state() -> State {
         let mut opts: Vec<super::super::Opt> = SETTINGS
@@ -3471,7 +3474,7 @@ mod tests {
         let mnk_preset = find_extra(&s, "mnk_preset").unwrap();
         assert!(s.extras[mnk_preset].is_restart_only());
         assert!(!s.extras[mnk_preset].pending_restart());
-        s.extras[mnk_preset].wanted = 1; // suggested
+        s.extras[mnk_preset].wanted = 1; // modern
         assert!(s.extras[mnk_preset].pending_restart());
         s.extras[mnk_preset].wanted = 0;
         assert!(!s.extras[mnk_preset].pending_restart());

@@ -6,7 +6,7 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use xiaohu_core::pipeline_in_flight::{
     IN_FLIGHT, Kind as InFlightKind, MAX_SHADERS as IN_FLIGHT_MAX_SHADERS,
@@ -558,6 +558,9 @@ pub(crate) enum UserDataOp {
     TableOffset { index: u16, slot: u8 },
     /// Root constant dword (`RootType::Constants`).
     Constant { index: u16, slot: u8, dword: u16 },
+    /// Contiguous run of `count` root constant dwords from `(slot, dword..dword+count)`
+    /// into `values[index..index+count]` (`XIAOHU_USER_DATA_RUNS`).
+    ConstantRun { index: u16, slot: u8, dword: u16, count: u16 },
     /// `USER_VIEW_BIAS` for root view `slot`.
     ViewBias { index: u16, slot: u8 },
     /// `USER_QUAD_MASK`.
@@ -583,6 +586,13 @@ pub(crate) struct Plan {
     pub(crate) structures: bool,
     /// It picks buffers from the view heap by index (`t<SLOT_STRIDES>`).
     pub(crate) has_strides: bool,
+    /// Precomputed from `NativeMeta::stores`, `NativeMeta::stores_by_address`,
+    /// and `!Translated::host::half_views.is_empty()` so `draw::State::bind`
+    /// never calls `Stage::translated()` / `Stage::meta()` `OnceLock`s on the
+    /// release fast path (`XIAOHU_BIND_OWING_INLINE`).
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    pub(crate) has_half_views: bool,
     /// The root SRV slots whose raw view's early bytes the shader adds
     /// (`USER_VIEW_BIAS`), one bit per slot.
     pub(crate) biased: [u64; 4],
@@ -596,11 +606,29 @@ pub(crate) struct Plan {
     pub(crate) tables: Vec<TablePlan>,
     /// Pre-decoded user-data ops matching `t.host.user_data` in order.
     pub(crate) user_data_ops: Vec<UserDataOp>,
+    /// As `user_data_ops`, with contiguous `Constant` entries coalesced into
+    /// `ConstantRun` slice copies (`XIAOHU_USER_DATA_RUNS`).
+    pub(crate) user_data_ops_runs: Vec<UserDataOp>,
 }
 
-/// One table of a [`Plan`].
+/// One table of a [`Plan`]. Hot scalars are packed into cache line 0 (`#[repr(C)]`)
+/// so the `stage_lists` / `reads_any_owed` / `inspect_built_for_stage` fast path
+/// touches a single cache line per table (`XIAOHU_BIND_OWING_INLINE`).
+#[repr(C)]
 pub(crate) struct TablePlan {
+    /// Inline copy of `named_bits[0]` (slots `0..64`) for O(1) `reads_any_owed`
+    /// and `Reads::has` without dereferencing the `named_bits` / `named` Vecs.
+    pub(crate) named_bits0: u64,
+    /// Precomputed bitmask for slots `0..64` that are both slot-only views
+    /// (`every_slot` or `slot_bits[0]`) and named by this stage (`named_bits[0]`),
+    /// allowing `inspect_built_for_stage` to skip scanning `built.bytes` with a
+    /// single bitwise AND when all byte-view slots lie below 64 and `picks` is empty.
+    pub(crate) slot_and_named_mask0: u64,
     pub(crate) slot: u8,
+    pub(crate) every_slot: bool,
+    /// Precomputed `every_slot || !slot_bits.is_empty()` for O(1) skip of
+    /// `built.bytes` scanning when no entry of this table is a slot-only view.
+    pub(crate) has_slot_views: bool,
     /// Its used-resource entries.
     pub(crate) used: Vec<xiaohu_shader::UsedResource>,
     /// The kind the stage names entry k as (its first used-resource entry
@@ -620,10 +648,6 @@ pub(crate) struct TablePlan {
     /// `every_slot`: every entry of the table. At the others a buffer
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
-    pub(crate) every_slot: bool,
-    /// Precomputed `every_slot || !slot_bits.is_empty()` for O(1) skip of
-    /// `built.bytes` scanning when no entry of this table is a slot-only view.
-    pub(crate) has_slot_views: bool,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -695,8 +719,15 @@ impl Plan {
                 };
                 let every_slot = host.slot_views.contains(&(slot, xiaohu_shader::emit::EVERY_ENTRY));
                 let has_slot_views = every_slot || !slot_bits.is_empty();
+                let slot0 = if every_slot { !0u64 } else { slot_bits.first().copied().unwrap_or(0) };
+                let named0 = named_bits.first().copied().unwrap_or(0);
+                let slot_and_named_mask0 = slot0 & named0;
                 TablePlan {
+                    named_bits0: named0,
+                    slot_and_named_mask0,
                     slot,
+                    every_slot,
+                    has_slot_views,
                     used,
                     named,
                     named_bits,
@@ -704,8 +735,6 @@ impl Plan {
                     halves,
                     half_dwords,
                     slot_bits,
-                    every_slot,
-                    has_slot_views,
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads
@@ -752,16 +781,21 @@ impl Plan {
                 }
             })
             .collect();
+        let user_data_ops_runs = coalesce_user_data_ops(&user_data_ops);
         Plan {
             lists,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             has_strides: host.root_srvs.contains(&SLOT_STRIDES),
+            stores: meta.stores,
+            stores_by_address: meta.stores_by_address,
+            has_half_views: !host.half_views.is_empty(),
             biased,
             structure_user,
             table_used,
             tables,
             user_data_ops,
+            user_data_ops_runs,
         }
     }
 
@@ -769,6 +803,56 @@ impl Plan {
     pub(crate) fn biased(&self, slot: u8) -> bool {
         self.biased[usize::from(slot / 64)] & 1 << (slot % 64) != 0
     }
+}
+
+/// Coalesces contiguous `UserDataOp::Constant` entries (same `slot`, consecutive
+/// `index` and `dword`) into `UserDataOp::ConstantRun` (`XIAOHU_USER_DATA_RUNS`).
+pub(crate) fn coalesce_user_data_ops(ops: &[UserDataOp]) -> Vec<UserDataOp> {
+    let mut out = Vec::with_capacity(ops.len());
+    for &op in ops {
+        if let UserDataOp::Constant { index, slot, dword } = op {
+            match out.last_mut() {
+                Some(last @ UserDataOp::Constant { .. }) => {
+                    let UserDataOp::Constant {
+                        index: i0,
+                        slot: s0,
+                        dword: d0,
+                    } = *last
+                    else {
+                        unreachable!()
+                    };
+                    if s0 == slot
+                        && i0.checked_add(1) == Some(index)
+                        && d0.checked_add(1) == Some(dword)
+                    {
+                        *last = UserDataOp::ConstantRun {
+                            index: i0,
+                            slot,
+                            dword: d0,
+                            count: 2,
+                        };
+                        continue;
+                    }
+                }
+                Some(UserDataOp::ConstantRun {
+                    index: i0,
+                    slot: s0,
+                    dword: d0,
+                    count,
+                }) if *s0 == slot
+                    && i0.checked_add(*count) == Some(index)
+                    && d0.checked_add(*count) == Some(dword)
+                    && *count < u16::MAX =>
+                {
+                    *count += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(op);
+    }
+    out
 }
 
 impl Stage {
@@ -891,11 +975,61 @@ impl std::ops::Deref for HostPipelineRef<'_> {
     }
 }
 
+/// Static compute/mesh dispatch metadata precomputed once when a [`HostPipeline`]
+/// is constructed (`XIAOHU_PIPELINE_STATIC_META`), eliminating per-call TLS
+/// cache hashes, shader-hash scans, and stage loops in `dispatch` and
+/// `execute_indirect_with_sig`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StaticDispatchMeta {
+    pub(crate) is_rt_shadow: bool,
+    pub(crate) ambient_role: Option<crate::ambient::Role>,
+    pub(crate) group_base: Option<(u32, u32)>,
+    pub(crate) bounded_indirect: Option<crate::indirect::Bound>,
+    pub(crate) tess_domain_mesh: bool,
+    pub(crate) needs_exposure_check: bool,
+}
+
+impl StaticDispatchMeta {
+    pub(crate) fn of(compute: bool, mesh: bool, stages: &[Stage]) -> Self {
+        let first_compute = stages.first().filter(|_| compute);
+        let group_base = first_compute.and_then(|stage| {
+            let (param, _) = stage.user_data?;
+            let base = xiaohu_shader::RootType::Other(xiaohu_shader::emit::USER_GROUP_BASE);
+            let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+            Some((param, word.index))
+        });
+        let (is_rt_shadow, ambient_role, bounded_indirect) = match first_compute {
+            Some(stage) => (
+                crate::ambient::is_rt_shadow_hash(&stage.shader.hash),
+                crate::ambient::role_by_hash(&stage.shader.hash),
+                group_base.and_then(|_| crate::indirect::bounded(stage.shader.hash.as_str())),
+            ),
+            None => (false, None, None),
+        };
+        let tess_domain_mesh = mesh && stages.iter().any(|s| s.shader.is_tess_domain_mesh());
+        let needs_exposure_check = compute
+            && stages.iter().any(|s| {
+                s.shader.hash.eq_ignore_ascii_case(crate::barriers::EXPOSURE_SUMS)
+                    || s.shader.hash.eq_ignore_ascii_case(crate::barriers::EXPOSURE_METERS)
+            });
+        Self {
+            is_rt_shadow,
+            ambient_role,
+            group_base,
+            bounded_indirect,
+            tess_domain_mesh,
+            needs_exposure_check,
+        }
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Precomputed immutable compute/mesh dispatch metadata.
+    pub(crate) static_meta: StaticDispatchMeta,
     pub(crate) pso: ID3D12PipelineState,
     /// Keeps the `blob_key`-deduplicated `SharedPso` alive while this
     /// `HostPipeline` is resident (`None` when dedup is off).
@@ -1032,10 +1166,18 @@ const STAGE_KIND_COMPUTE: u8 = 0;
 const STAGE_KIND_GRAPHICS: u8 = 1;
 const STAGE_KIND_MESH: u8 = 2;
 
+fn host_is_amd(host: &crate::host::Host) -> bool {
+    // The adapter does not change for the process: ask DXGI once, not
+    // once per pipeline.
+    static IS_AMD: OnceLock<bool> = OnceLock::new();
+    *IS_AMD.get_or_init(|| host.is_amd())
+}
+
 fn root_for_stages(
     device: &ID3D12Device,
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
     stage_kind: u8,
+    is_amd: bool,
     slot_shaders: &[ShaderRef],
 ) -> windows::core::Result<CachedStageRoot> {
     use std::collections::HashMap;
@@ -1071,28 +1213,32 @@ fn root_for_stages(
     // Clear any stale thread-local run-own flag before probing static samplers.
     let _ = super::samplers::take_run_own();
     let mut run_own = false;
-    for &(_, visibility, _, translated) in stages {
+    // On AMD, place every stage's user-data root constants ahead of all
+    // root views so hot per-draw constants stay in the first user-data
+    // SGPRs instead of spilling behind another stage's descriptors.
+    let user_data = if constants_first(is_amd) {
+        let wanted: Vec<(u32, D3D12_SHADER_VISIBILITY)> = stages
+            .iter()
+            .map(|&(_, visibility, _, translated)| {
+                (translated.host.user_data_dwords(), visibility)
+            })
+            .collect();
+        hoist_user_data(&mut params, &wanted)
+    } else {
+        vec![None; stages.len()]
+    };
+    for (k, &(_, visibility, _, translated)) in stages.iter().enumerate() {
         let t = &translated.host;
         let mut stage_b = StageBindings {
-            user_data: None,
+            user_data: user_data[k],
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
         };
         let dwords = t.user_data_dwords();
-        if dwords > 0 {
+        if dwords > 0 && stage_b.user_data.is_none() {
             stage_b.user_data = Some((params.len() as u32, dwords));
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
-                        RegisterSpace: USER_DATA_SPACE,
-                        Num32BitValues: dwords,
-                    },
-                },
-                ShaderVisibility: visibility,
-            });
+            params.push(user_data_param(dwords, visibility));
         }
         for (slots, kind, out) in [
             (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage_b.root_cbvs),
@@ -1187,7 +1333,16 @@ fn root_for_stages(
             unsafe { ranges.as_ptr().add(range_idx) };
     }
 
-    let (sig, blob) = root_signature(device, &params, &samplers, compute, slot_shaders)?;
+    if is_amd {
+        note_root_cost(&params);
+    }
+    let deny = if compute || !deny_unused_stages(is_amd) {
+        D3D12_ROOT_SIGNATURE_FLAG_NONE
+    } else {
+        let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _, _)| v).collect();
+        denied_stages(&visible)
+    };
+    let (sig, blob) = root_signature(device, &params, &samplers, compute, deny, slot_shaders)?;
     // Only names the cached blobs from here on.
     let blob: Arc<[u8]> = if places.is_empty() {
         blob
@@ -1436,8 +1591,14 @@ impl HostPipeline {
         } else {
             STAGE_KIND_GRAPHICS
         };
-        let cached_root =
-            root_for_stages(&host.device, &stages, stage_kind, &slot_shaders[..slot_count]).ok()?;
+        let cached_root = root_for_stages(
+            &host.device,
+            &stages,
+            stage_kind,
+            host_is_amd(host),
+            &slot_shaders[..slot_count],
+        )
+        .ok()?;
         let (stage_ids, stage_count) = if compute.is_some() {
             ([0, 0], 0u8)
         } else {
@@ -1586,7 +1747,13 @@ impl HostPipeline {
         } else {
             STAGE_KIND_GRAPHICS
         };
-        let cached_root = match root_for_stages(&host.device, &stages, stage_kind, slot_slice) {
+        let cached_root = match root_for_stages(
+            &host.device,
+            &stages,
+            stage_kind,
+            host_is_amd(host),
+            slot_slice,
+        ) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -1697,10 +1864,12 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let bound = build_stages(&stages, &bindings);
+            let static_meta = StaticDispatchMeta::of(true, false, &bound);
             return (
                 Some(HostPipeline {
                     compute: true,
                     mesh: false,
+                    static_meta,
                     pso,
                     _shared_pso: shared_pso,
                     root,
@@ -1792,10 +1961,12 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let bound = build_stages(&stages, &bindings);
+            let static_meta = StaticDispatchMeta::of(false, true, &bound);
             return (
                 Some(HostPipeline {
                     compute: false,
                     mesh: true,
+                    static_meta,
                     pso,
                     _shared_pso: shared_pso,
                     root,
@@ -1967,10 +2138,12 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         let bound = build_stages(&stages, &bindings);
+        let static_meta = StaticDispatchMeta::of(false, false, &bound);
         (
             Some(HostPipeline {
                 compute: false,
                 mesh: false,
+                static_meta,
                 pso,
                 _shared_pso: shared_pso,
                 root,
@@ -2381,6 +2554,7 @@ fn track_pipeline_call<T>(
 ) -> windows::core::Result<T> {
     let tid = crate::host::thread_id();
     let started = crate::host::now_us();
+    let _trace = crate::slowtrace::Kind::Pipeline.enter();
     if !FIRST_PIPELINE_LOGGED.load(std::sync::atomic::Ordering::Relaxed)
         && !FIRST_PIPELINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
@@ -2549,9 +2723,11 @@ fn root_signature_hash(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(&[u8::from(compute)]);
+    h.update(&deny.0.to_le_bytes());
     h.update(&(params.len() as u32).to_le_bytes());
     for p in params {
         h.update(&p.ParameterType.0.to_le_bytes());
@@ -2614,11 +2790,155 @@ fn root_signature_hash(
     *h.finalize().as_bytes()
 }
 
+fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// Pushes one user-data root constants parameter per stage of `stages`
+/// (`(dwords, visibility)`, none where `dwords == 0`) onto `params`, before
+/// any root view, and returns each stage's `(root index, dwords)`.
+pub(crate) fn hoist_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    stages: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    stages
+        .iter()
+        .map(|&(dwords, visibility)| {
+            (dwords > 0).then(|| {
+                let at = params.len() as u32;
+                params.push(user_data_param(dwords, visibility));
+                (at, dwords)
+            })
+        })
+        .collect()
+}
+
+/// On AMD (`is_amd()`), place every stage's user-data root constants ahead of
+/// any stage's root views. Temporary A/B kill-switch `XIAOHU_ROOT_CONSTANTS_FIRST=0`
+/// (or `VICTORY_ROOT_CONSTANTS_FIRST=0`) disables this for comparison; remove the
+/// env var once RX 9070 XT A/B confirms the win. Never enabled when `!is_amd`.
+fn constants_first(is_amd: bool) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    is_amd
+        && !*DISABLED.get_or_init(|| {
+            std::env::var_os("XIAOHU_ROOT_CONSTANTS_FIRST")
+                .or_else(|| std::env::var_os("VICTORY_ROOT_CONSTANTS_FIRST"))
+                .is_some_and(|v| v == "0")
+        })
+}
+
+/// On AMD (`is_amd()`), set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS`
+/// for graphics stages absent from the pipeline. Temporary A/B kill-switch
+/// `XIAOHU_ROOT_DENY_UNUSED=0` (or `VICTORY_ROOT_DENY_UNUSED=0`) disables this for
+/// comparison; remove the env var once RX 9070 XT A/B confirms the win. Never
+/// enabled when `!is_amd`.
+fn deny_unused_stages(is_amd: bool) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    is_amd
+        && !*DISABLED.get_or_init(|| {
+            std::env::var_os("XIAOHU_ROOT_DENY_UNUSED")
+                .or_else(|| std::env::var_os("VICTORY_ROOT_DENY_UNUSED"))
+                .is_some_and(|v| v == "0")
+        })
+}
+
+/// Root dwords one AMD graphics stage can take before the driver spills the
+/// rest of its root arguments to memory: an estimate of the user-data SGPRs
+/// left after the ones the driver keeps for itself (heap bases, spill table
+/// pointer), not a documented limit. It only drives the debug note in
+/// `note_root_cost`.
+const ROOT_DWORD_BUDGET: u32 = 13;
+
+/// `(total_dwords, max_stage_dwords)` across `params` using D3D12 root cost
+/// rules (constants = `Num32BitValues`, descriptor table = 1, root view = 2).
+pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
+    let mut total = 0u32;
+    let mut all = 0u32;
+    let mut vs = 0u32;
+    let mut ms = 0u32;
+    let mut ps = 0u32;
+    for p in params {
+        // SAFETY: `ParameterType` selects the active union field.
+        let cost = unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => p.Anonymous.Constants.Num32BitValues,
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                _ => 2,
+            }
+        };
+        total += cost;
+        match p.ShaderVisibility {
+            D3D12_SHADER_VISIBILITY_ALL => all += cost,
+            D3D12_SHADER_VISIBILITY_VERTEX => vs += cost,
+            D3D12_SHADER_VISIBILITY_MESH => ms += cost,
+            D3D12_SHADER_VISIBILITY_PIXEL => ps += cost,
+            // Translated pipelines give geometry, hull, domain and
+            // amplification no root parameter of their own, so the
+            // per-stage maximum leaves them out; they still count in `total`.
+            _ => {}
+        }
+    }
+    let most = all + vs.max(ms).max(ps);
+    (total, most)
+}
+
+fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PIPELINES: AtomicU64 = AtomicU64::new(0);
+    static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+    let n = PIPELINES.fetch_add(1, Ordering::Relaxed) + 1;
+    let (total, most) = root_cost(params);
+    if most > ROOT_DWORD_BUDGET {
+        let over = OVER_BUDGET.fetch_add(1, Ordering::Relaxed) + 1;
+        if over.is_power_of_two() {
+            tracing::debug!(
+                total_dwords = total,
+                max_stage_dwords = most,
+                budget = ROOT_DWORD_BUDGET,
+                over_budget = over,
+                pipelines = n,
+                "amd root signature exceeds 13-dword user-data budget"
+            );
+        }
+    }
+}
+
+/// The stages a graphics root signature denies root access to: those no
+/// translated pipeline runs (hull, domain, amplification), plus any of vertex,
+/// mesh, and pixel absent from `visible`. Geometry access is kept because
+/// `rect_list_gs` may be attached after the root signature is created.
+pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let mut deny = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    for (stage, flag) in [
+        (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_MESH, D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS),
+    ] {
+        if !visible.contains(&stage) {
+            deny |= flag;
+        }
+    }
+    deny
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
     slot_shaders: &[ShaderRef],
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     use std::collections::HashMap;
@@ -2628,11 +2948,13 @@ fn root_signature(
     type CacheKey = (usize, [u8; 32]);
     static CACHE: OnceLock<RwLock<HashMap<CacheKey, (CachedRootSig, Arc<[u8]>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    let key = (device.as_raw() as usize, root_signature_hash(params, samplers, compute));
+    let key = (
+        device.as_raw() as usize,
+        root_signature_hash(params, samplers, compute, deny),
+    );
     if let Some((sig, blob)) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok((sig.0.clone(), blob.clone()));
     }
-
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -2648,7 +2970,8 @@ fn root_signature(
                 pStaticSamplers: samplers.as_ptr(),
                 Flags: input
                     | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                    | deny,
             },
         },
     };

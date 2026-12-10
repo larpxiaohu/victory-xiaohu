@@ -886,8 +886,16 @@ pub fn log_startup(
             xiaohu_hle::modules::gameinput::mouse::MnkBackend::Standard => "standard",
             xiaohu_hle::modules::gameinput::mouse::MnkBackend::Off => "off",
         };
-        format!("on ({backend}, preset {mnk_preset_val})")
-    } else if mnk_preset_val != "default" {
+        if backend == "standard" {
+            // The preset actually in effect and why: default (never chosen),
+            // chosen (controls file / F1 -> Controls) or env (XIAOHU_MNK_PRESET).
+            let (preset, why) = xiaohu_hle::modules::gameinput::mouse::active_preset();
+            format!("on ({backend}, preset {preset}, {why})")
+        } else {
+            // FoxHound / Mapper read controls.txt; the preset does not apply.
+            format!("on ({backend})")
+        }
+    } else if !matches!(mnk_preset_val.as_str(), "suggested" | "default") {
         format!("off (preset {mnk_preset_val}, {mnk_preset_src})")
     } else {
         "off".to_owned()

@@ -259,12 +259,10 @@ thread_local! {
 /// serial `u32` multiplies in `shape_hash`). Used only for local TLS cache
 /// indexing; global `SHAPE_INDEX` still uses `shape_hash` on TLS cache misses.
 #[inline]
-fn fast_shape_hash(shape: &Shape) -> u64 {
+fn fast_shape_hash_parts(unordered: bool, r: &[u32; 14], v: &[u32; 10]) -> u64 {
     const K0: u64 = 0x9E37_79B9_7F4A_7C15;
     const K1: u64 = 0xBF58_476D_1CE4_E5B9;
-    let r = &shape.1;
-    let v = &shape.2;
-    let mut h0 = u64::from(shape.0);
+    let mut h0 = u64::from(unordered);
     let mut h1 = K1;
     let mut i = 0;
     while i < 14 {
@@ -292,11 +290,244 @@ fn fast_shape_hash(shape: &Shape) -> u64 {
     h ^ (h >> 31)
 }
 
+#[inline]
+fn fast_shape_hash(shape: &Shape) -> u64 {
+    fast_shape_hash_parts(shape.0, &shape.1, &shape.2)
+}
+
 /// Thread-local cached shader-visible heap ranges for O(1) L1-resident rejection
 /// of CPU-only descriptor heap handles (`XIAOHU_FAST_PLACED_VIEW`).
 #[inline]
 fn in_shader_heap_fast(handle: u64) -> bool {
     PLACED_TLS.with_borrow_mut(|tls| tls.in_shader_heap(handle))
+}
+
+/// Compact 128-byte (2-cache-line) placed buffer SRV cache entry for
+/// `XIAOHU_DESC_PLACED_CACHE_FAST`: hot metadata (`fast_hash`, `shape_n_plus_1`,
+/// `fed_len`, `fed_offset`, `fed_width`) sits in bytes `0..32` of cache line 0
+/// so tag mismatches touch only one cache line. `fed_len == 0` encodes `None`
+/// (valid `fed_buffer_layout` lengths are always `> 0`).
+const PLACED_FAST_SETS: usize = 128;
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct PlacedFastEntry {
+    fast_hash: u64,
+    shape_n_plus_1: u32,
+    fed_len: u32,
+    fed_offset: u64,
+    fed_width: u64,
+    view: [u32; 10],
+    res: [u32; 14],
+}
+
+const _: () = assert!(std::mem::size_of::<PlacedFastEntry>() == 128);
+
+const EMPTY_PLACED_FAST_ENTRY: PlacedFastEntry = PlacedFastEntry {
+    fast_hash: 0,
+    shape_n_plus_1: 0,
+    fed_len: 0,
+    fed_offset: 0,
+    fed_width: 0,
+    view: [0; 10],
+    res: [0; 14],
+};
+
+struct PlacedSrvTlsFast {
+    heaps_epoch: u64,
+    heaps_min: u64,
+    heaps_span: u64,
+    heaps_len: u8,
+    heaps_overflow: bool,
+    heaps_ranges: [(u64, u64); 8],
+    lru: [u8; PLACED_FAST_SETS],
+    sets: Option<Box<[[PlacedFastEntry; 2]; PLACED_FAST_SETS]>>,
+}
+
+impl PlacedSrvTlsFast {
+    const fn new() -> Self {
+        Self {
+            heaps_epoch: 0,
+            heaps_min: 0,
+            heaps_span: 0,
+            heaps_len: 0,
+            heaps_overflow: false,
+            heaps_ranges: [(0, 0); 8],
+            lru: [0; PLACED_FAST_SETS],
+            sets: None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_heaps(&mut self, epoch: u64) {
+        self.heaps_epoch = epoch;
+        self.heaps_len = 0;
+        self.heaps_overflow = false;
+        self.heaps_min = u64::MAX;
+        self.heaps_span = 0;
+        let mut max_end = 0u64;
+        // SAFETY: null or leaked published Vec.
+        if let Some(heaps) = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() } {
+            if heaps.len() > self.heaps_ranges.len() {
+                self.heaps_overflow = true;
+            } else {
+                for &(start, end, _) in heaps {
+                    let idx = self.heaps_len as usize;
+                    self.heaps_ranges[idx] = (start, end);
+                    self.heaps_len += 1;
+                    if start < self.heaps_min {
+                        self.heaps_min = start;
+                    }
+                    if end > max_end {
+                        max_end = end;
+                    }
+                }
+                if self.heaps_len > 0 && max_end > self.heaps_min {
+                    self.heaps_span = max_end - self.heaps_min;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn in_shader_heap(&mut self, handle: u64) -> bool {
+        let epoch = SHADER_HEAPS_GEN.load(std::sync::atomic::Ordering::Acquire);
+        if self.heaps_epoch != epoch {
+            self.refresh_heaps(epoch);
+        }
+        if !self.heaps_overflow {
+            // Single-instruction bounding-box reject for CPU-only descriptor heaps.
+            if handle.wrapping_sub(self.heaps_min) >= self.heaps_span {
+                return false;
+            }
+            if self.heaps_len == 1 {
+                return true;
+            }
+            for i in 0..self.heaps_len as usize {
+                let (s, e) = self.heaps_ranges[i];
+                if handle >= s && handle < e {
+                    return true;
+                }
+            }
+            return false;
+        }
+        shader_slot(handle).is_some()
+    }
+
+    #[inline]
+    fn probe_shape(
+        &mut self,
+        fh: u64,
+        res: &[u32; 14],
+        view: &[u32; 10],
+    ) -> Option<(u32, Option<(u64, u32, u64)>)> {
+        let sets = self.sets.as_ref()?;
+        let set_idx = (fh as usize) & (PLACED_FAST_SETS - 1);
+        let pair = &sets[set_idx];
+        for way in 0..2 {
+            let e = &pair[way];
+            if e.shape_n_plus_1 != 0 && e.fast_hash == fh && e.view == *view && e.res == *res {
+                self.lru[set_idx] = (way ^ 1) as u8;
+                let fed = (e.fed_len != 0).then_some((e.fed_offset, e.fed_len, e.fed_width));
+                return Some((e.shape_n_plus_1 - 1, fed));
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_shape(
+        &mut self,
+        fh: u64,
+        res: [u32; 14],
+        view: [u32; 10],
+        shape_n: u32,
+        fed_layout: Option<(u64, u32, u64)>,
+    ) {
+        let sets = self.sets.get_or_insert_with(|| {
+            vec![[EMPTY_PLACED_FAST_ENTRY; 2]; PLACED_FAST_SETS]
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("exact PLACED_FAST_SETS length")
+        });
+        let set_idx = (fh as usize) & (PLACED_FAST_SETS - 1);
+        let victim = (self.lru[set_idx] & 1) as usize;
+        self.lru[set_idx] = (victim ^ 1) as u8;
+        let (fed_offset, fed_len, fed_width) = fed_layout.unwrap_or((0, 0, 0));
+        sets[set_idx][victim] = PlacedFastEntry {
+            fast_hash: fh,
+            shape_n_plus_1: shape_n + 1,
+            fed_len,
+            fed_offset,
+            fed_width,
+            view,
+            res,
+        };
+    }
+}
+
+thread_local! {
+    /// Leaf-only `UnsafeCell` TLS cache for `XIAOHU_DESC_PLACED_CACHE_FAST`
+    /// (zero `RefCell` borrow-flag checks; none of its methods re-enter TLS).
+    static PLACED_TLS_FAST: std::cell::UnsafeCell<PlacedSrvTlsFast> = const {
+        std::cell::UnsafeCell::new(PlacedSrvTlsFast::new())
+    };
+}
+
+/// Leaf `UnsafeCell` shader-heap check (`XIAOHU_DESC_PLACED_CACHE_FAST`).
+#[inline]
+fn in_shader_heap_fast_cell(handle: u64) -> bool {
+    PLACED_TLS_FAST.with(|cell| {
+        // SAFETY: `in_shader_heap` never re-enters `PLACED_TLS_FAST`.
+        unsafe { (*cell.get()).in_shader_heap(handle) }
+    })
+}
+
+/// 2-way set-associative compact placed-SRV + shader-heap lookup
+/// (`XIAOHU_DESC_PLACED_CACHE_FAST`).
+#[inline]
+fn lookup_placed_srv_fast_2way(
+    res: &[u32; 14],
+    view: &[u32; 10],
+    handle: u64,
+) -> Option<(u32, Option<(u64, u32, u64)>, bool)> {
+    let fh = fast_shape_hash_parts(false, res, view);
+    let (hit, in_sh) = PLACED_TLS_FAST.with(|cell| {
+        // SAFETY: neither `in_shader_heap` nor `probe_shape` re-enters `PLACED_TLS_FAST`.
+        let tls = unsafe { &mut *cell.get() };
+        let in_sh = tls.in_shader_heap(handle);
+        let hit = tls.probe_shape(fh, res, view);
+        (hit, in_sh)
+    });
+    if let Some((n, fed_layout)) = hit {
+        return Some((n, fed_layout, in_sh));
+    }
+    lookup_placed_srv_fast_2way_miss(fh, *res, *view, in_sh)
+}
+
+#[cold]
+#[inline(never)]
+fn lookup_placed_srv_fast_2way_miss(
+    fh: u64,
+    res: [u32; 14],
+    view: [u32; 10],
+    in_sh: bool,
+) -> Option<(u32, Option<(u64, u32, u64)>, bool)> {
+    let shape: Shape = (false, res, view);
+    let h = shape_hash(&shape);
+    let n = match shape_indexed(&shape, h) {
+        Ok(n) => n,
+        Err(_) => VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?,
+    };
+    let fed_layout = host::fed_buffer_layout(&res, &view);
+    PLACED_TLS_FAST.with(|cell| {
+        // SAFETY: `insert_shape` never re-enters `PLACED_TLS_FAST`.
+        unsafe { (*cell.get()).insert_shape(fh, res, view, n, fed_layout) };
+    });
+    Some((n, fed_layout, in_sh))
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
@@ -480,6 +711,46 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
+    }
+}
+
+/// Gives back a slice of `(heap, first, n)` dynamic slot ranges with a single
+/// `SHADER_HEAPS` read lock and one `HostHeap::release_batch_opt` per distinct
+/// live heap (`XIAOHU_STATE_CLEAR_FAST`, `XIAOHU_RAW_AT_LIST_HELD`).
+pub(crate) fn release_dynamic_batch_opt(entries: &[(usize, u32, u32)], drain_kept: bool) {
+    if entries.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let first_heap = entries[0].0;
+    if entries.iter().all(|&(h, _, _)| h == first_heap) {
+        if heaps.iter().any(|&(_, _, h)| h == first_heap)
+            // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+            && let Some(Some(host)) = unsafe { &*(first_heap as *const Heap) }.host.get()
+        {
+            host.release_batch_opt(entries.iter().map(|&(_, first, n)| (first, n)), drain_kept);
+        }
+        return;
+    }
+    let mut distinct: Vec<usize> = Vec::with_capacity(4);
+    for &(h, _, _) in entries {
+        if !distinct.contains(&h) {
+            distinct.push(h);
+        }
+    }
+    for target in distinct {
+        if heaps.iter().any(|&(_, _, h)| h == target)
+            // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+            && let Some(Some(host)) = unsafe { &*(target as *const Heap) }.host.get()
+        {
+            host.release_batch_opt(
+                entries
+                    .iter()
+                    .filter(|&&(h, _, _)| h == target)
+                    .map(|&(_, first, n)| (first, n)),
+                drain_kept,
+            );
+        }
     }
 }
 
@@ -931,6 +1202,64 @@ fn shape_number(shape: Shape) -> Option<u32> {
         kept[at] = Some((shape, n));
     });
     Some(n)
+}
+
+/// Zero-copy-on-hit variant of [`lookup_placed_srv_fast`] (`XIAOHU_PLACED_SRV_FAST_NORM`):
+/// avoids constructing a 100-byte `Shape` tuple on the stack when the TLS shape cache hits.
+#[inline]
+fn lookup_placed_srv_fast_parts(
+    res: &[u32; 14],
+    view: &[u32; 10],
+    handle: u64,
+) -> Option<(u32, Option<(u64, u32, u64)>, bool)> {
+    let fh = fast_shape_hash_parts(false, res, view);
+    let at = (fh as usize) & (PLACED_CACHE_SLOTS - 1);
+    let (hit, in_sh) = PLACED_TLS.with_borrow_mut(|tls| {
+        let in_sh = tls.in_shader_heap(handle);
+        let entry = &tls.shapes[at];
+        if entry.shape_n_plus_1 != 0
+            && entry.fast_hash == fh
+            && !entry.shape.0
+            && entry.shape.1 == *res
+            && entry.shape.2 == *view
+        {
+            (Some((entry.shape_n_plus_1 - 1, entry.fed_layout)), in_sh)
+        } else {
+            (None, in_sh)
+        }
+    });
+    if let Some((n, fed_layout)) = hit {
+        return Some((n, fed_layout, in_sh));
+    }
+    let shape: Shape = (false, *res, *view);
+    let h = shape_hash(&shape);
+    let n = match shape_indexed(&shape, h) {
+        Ok(n) => n,
+        Err(_) => VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?,
+    };
+    let fed_layout = host::fed_buffer_layout(&shape.1, &shape.2);
+    PLACED_TLS.with_borrow_mut(|tls| {
+        tls.shapes[at] = PlacedShapeEntry {
+            fast_hash: fh,
+            shape,
+            shape_n_plus_1: n + 1,
+            fed_layout,
+        };
+    });
+    Some((n, fed_layout, in_sh))
+}
+
+/// Fast-path normalization of a placed SRV view description (`XIAOHU_PLACED_SRV_FAST_NORM`):
+/// handles `D3D12_SRV_DIMENSION_BUFFER` (`desc[1] == 1`) with direct word moves
+/// (avoiding `memmove`/`memset` calls) and falls back to [`normalize_placed_view_desc`]
+/// for all other dimensions.
+#[inline]
+fn normalize_placed_srv_view_fast(desc: &[u32; 16]) -> [u32; 10] {
+    if desc[1] == 1 {
+        [desc[0], 1, desc[2], 0, desc[4], desc[5], desc[6], desc[7], desc[8], 0]
+    } else {
+        normalize_placed_view_desc(false, desc)
+    }
 }
 
 /// Combined L1-resident shape + `fed_buffer_layout` + shader-heap lookup in a
@@ -1556,6 +1885,17 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
+            #[cfg(target_arch = "x86_64")]
+            if crate::perf_flags::desc_stripe_page() && handle.is_multiple_of(16) {
+                // SAFETY: `handle` is 16-byte aligned and points to a 32-byte view descriptor slot.
+                unsafe {
+                    let lo: core::arch::x86_64::__m128i = std::mem::transmute([VIEW_TAG, i, generation, a]);
+                    let hi: core::arch::x86_64::__m128i = std::mem::transmute([b, c, d, e]);
+                    core::arch::x86_64::_mm_store_si128(handle as *mut core::arch::x86_64::__m128i, lo);
+                    core::arch::x86_64::_mm_store_si128((handle + 16) as *mut core::arch::x86_64::__m128i, hi);
+                }
+                return;
+            }
             // SAFETY: the handle is a view's descriptor slot, 32 bytes.
             unsafe { (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, a, b, c, d, e]) };
         }
@@ -1592,15 +1932,24 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
-static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+const STRIPES_LEGACY: usize = 64;
+const STRIPES_BLOCK: usize = 256;
+static STRIPE: [Stripe; STRIPES_BLOCK] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES_BLOCK];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// The stripe of the record at `handle`: block-hashed (`(handle >> 10) & 255`,
+/// 32 slots / 1 KiB per stripe) under `XIAOHU_DESC_STRIPE_PAGE` so sequential
+/// writes on each thread stay on one L1-hot stripe cache line instead of
+/// sweeping all 64 stripes across cores, or by 32-byte slot when disabled.
+#[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    if crate::perf_flags::desc_stripe_page() {
+        &STRIPE[(handle >> 10) as usize & (STRIPES_BLOCK - 1)].0
+    } else {
+        &STRIPE[(handle >> 5) as usize & (STRIPES_LEGACY - 1)].0
+    }
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1936,6 +2285,22 @@ pub(crate) fn read_decoded_record(handle: u64) -> DecodedRecord {
     decode_record(read_record::<8>(handle))
 }
 
+/// Decodes a little-endian `[u64; 4]` 32-byte descriptor snapshot directly
+/// without re-reading title memory.
+#[inline(always)]
+pub(crate) fn decode_raw_u64(raw: [u64; 4]) -> DecodedRecord {
+    decode_record([
+        raw[0] as u32,
+        (raw[0] >> 32) as u32,
+        raw[1] as u32,
+        (raw[1] >> 32) as u32,
+        raw[2] as u32,
+        (raw[2] >> 32) as u32,
+        raw[3] as u32,
+        (raw[3] >> 32) as u32,
+    ])
+}
+
 /// Reads a 32-byte descriptor slot once under the seqlock, returning both its
 /// raw `[u64; 4]` representation (little-endian, matching unaligned `[u64; 4]`
 /// reads) and its decoded view record.
@@ -1971,14 +2336,29 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// not linger when a descriptor slot is reused.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _zone = xiaohu_tracy::zone_fine!("views: the title creates a view");
-    let (address, size) = match words(desc) {
-        Some([lo, hi, size, _]) => (u64::from(lo) | u64::from(hi) << 32, size),
-        None => (0, 0),
+    let fast_cache = crate::perf_flags::desc_placed_cache_fast();
+    let (address, size) = if fast_cache {
+        if desc.is_null() {
+            (0, 0)
+        } else {
+            // SAFETY: non-null `D3D12_CONSTANT_BUFFER_VIEW_DESC` (16 bytes; first 12 are address + size).
+            let raw = unsafe { desc.cast::<[u32; 3]>().read_unaligned() };
+            (u64::from(raw[0]) | u64::from(raw[1]) << 32, raw[2])
+        }
+    } else {
+        match words(desc) {
+            Some([lo, hi, size, _]) => (u64::from(lo) | u64::from(hi) << 32, size),
+            None => (0, 0),
+        }
     };
     let mode = crate::perf_flags::fast_placed_view();
     if mode != crate::perf_flags::SwitchMode::Off && handle != 0 {
         if let Some([i, generation]) = constant_words(address, size) {
-            let in_sh = in_shader_heap_fast(handle);
+            let in_sh = if fast_cache {
+                in_shader_heap_fast_cell(handle)
+            } else {
+                in_shader_heap_fast(handle)
+            };
             if mode == crate::perf_flags::SwitchMode::On {
                 write_words(handle, i, generation, Some([0; 5]));
                 if in_sh {
@@ -2039,16 +2419,34 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = xiaohu_tracy::zone_fine!("views: the title creates a view");
-    let Some(raw_res) = words(resource) else { return };
+    let Some(mut raw_res) = words(resource) else { return };
     let Some(raw_desc) = words(desc) else { return };
     let mode = crate::perf_flags::fast_placed_view();
+    let fast_norm = crate::perf_flags::placed_srv_fast_norm();
+    let fast_cache = crate::perf_flags::desc_placed_cache_fast();
+    let mut pre_norm_view: Option<[u32; 10]> = None;
+    if fast_norm || fast_cache {
+        raw_res[1] = 0;
+        raw_res[13] = 0;
+    }
     if mode != crate::perf_flags::SwitchMode::Off && handle != 0 && raw_res[0] == 1 {
         let address = u64::from(raw_desc[10]) | u64::from(raw_desc[11]) << 32;
         if !crate::mips::is_handle(address) && address >> PLACED_ADDRESS_BITS == 0 {
-            let res_key = crate::resource::placed_desc_key(&raw_res);
-            let norm_view = normalize_placed_view_desc(false, &raw_desc);
-            let shape: Shape = (false, res_key, norm_view);
-            if let Some((shape_n, Some((byte_offset, len, width)), in_sh)) = lookup_placed_srv_fast(&shape, handle) {
+            let found = if fast_cache {
+                let norm_view = normalize_placed_srv_view_fast(&raw_desc);
+                pre_norm_view = Some(norm_view);
+                lookup_placed_srv_fast_2way(&raw_res, &norm_view, handle)
+            } else if fast_norm {
+                let norm_view = normalize_placed_srv_view_fast(&raw_desc);
+                pre_norm_view = Some(norm_view);
+                lookup_placed_srv_fast_parts(&raw_res, &norm_view, handle)
+            } else {
+                let res_key = crate::resource::placed_desc_key(&raw_res);
+                let norm_view = normalize_placed_view_desc(false, &raw_desc);
+                let shape: Shape = (false, res_key, norm_view);
+                lookup_placed_srv_fast(&shape, handle)
+            };
+            if let Some((shape_n, Some((byte_offset, len, width)), in_sh)) = found {
                 if !crate::pieces::holds(address, 1) {
                     let read = address.checked_add(byte_offset).unwrap_or(u64::MAX);
                     if crate::heapfeed::holds_pair(address, width, read, u64::from(len)) {
@@ -2066,6 +2464,11 @@ pub(crate) extern "system" fn create_placed_srv(
                             VIEW_TAG, i, generation,
                             carried[0], carried[1], carried[2], carried[3], carried[4],
                         ];
+                        let res_key = if fast_norm || fast_cache {
+                            raw_res
+                        } else {
+                            crate::resource::placed_desc_key(&raw_res)
+                        };
                         let norm_desc = normalize_placed_desc(false, &raw_desc);
                         let view = View::Placed(false, res_key, norm_desc);
                         crate::texevents::left(&view);
@@ -2088,8 +2491,20 @@ pub(crate) extern "system" fn create_placed_srv(
             }
         }
     }
-    let resource = crate::resource::placed_desc_key(&raw_res);
-    let desc = normalize_placed_desc(false, &raw_desc);
+    let resource = if fast_norm || fast_cache {
+        raw_res
+    } else {
+        crate::resource::placed_desc_key(&raw_res)
+    };
+    let desc = if let Some(nv) = pre_norm_view {
+        let mut out = [0u32; 16];
+        out[..10].copy_from_slice(&nv);
+        out[10] = raw_desc[10];
+        out[11] = raw_desc[11];
+        out
+    } else {
+        normalize_placed_desc(false, &raw_desc)
+    };
     // A mip handle where the address was: the view of the handle's
     // texture (`crate::mips`; the title's view writers call it directly).
     if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
@@ -2722,5 +3137,246 @@ mod tests {
         assert_eq!(n_old, n_fast2);
         assert_eq!(layout1, Some((0, 8192, 8192)));
         assert_eq!(layout1, layout2);
+    }
+
+    #[test]
+    fn hot3a_placed_srv_fast_norm_matches_legacy_and_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Verify `normalize_placed_srv_view_fast` matches `normalize_placed_view_desc` across all dimensions.
+        for dim in 0u32..=12 {
+            let mut desc = [0xDEAD_BEEFu32; 16];
+            desc[0] = 39;
+            desc[1] = dim;
+            desc[2] = 5768;
+            desc[4] = 16;
+            desc[5] = 0;
+            desc[6] = 2048;
+            desc[7] = 0;
+            desc[8] = 1;
+            assert_eq!(
+                normalize_placed_srv_view_fast(&desc),
+                normalize_placed_view_desc(false, &desc),
+                "dimension {dim} mismatch"
+            );
+        }
+
+        // Verify `lookup_placed_srv_fast_parts` matches `lookup_placed_srv_fast`.
+        let mut raw_res = [0u32; 14];
+        raw_res[0] = 1; // BUFFER
+        raw_res[1] = 0x1234; // dirty padding
+        raw_res[4] = 16384;
+        raw_res[13] = 0x5678; // dirty padding
+        let mut raw_desc = [0xAAAA_BBBBu32; 16];
+        raw_desc[0] = 39;
+        raw_desc[1] = 1;
+        raw_desc[2] = 5768;
+        raw_desc[4] = 0;
+        raw_desc[5] = 0;
+        raw_desc[6] = 4096;
+        raw_desc[7] = 0;
+        raw_desc[8] = 1;
+
+        let old_res = crate::resource::placed_desc_key(&raw_res);
+        let old_view = normalize_placed_view_desc(false, &raw_desc);
+        let old_shape: Shape = (false, old_res, old_view);
+        let ans_old = lookup_placed_srv_fast(&old_shape, 0x1234_0000);
+
+        let mut new_res = raw_res;
+        new_res[1] = 0;
+        new_res[13] = 0;
+        let new_view = normalize_placed_srv_view_fast(&raw_desc);
+        let ans_new = lookup_placed_srv_fast_parts(&new_res, &new_view, 0x1234_0000);
+        assert_eq!(ans_old, ans_new);
+
+        let iters = 300_000usize;
+        let t_old = Instant::now();
+        let mut acc_old = 0u64;
+        for _ in 0..iters {
+            let rr = black_box(raw_res);
+            let rd = black_box(raw_desc);
+            let rk = crate::resource::placed_desc_key(&rr);
+            let nv = normalize_placed_view_desc(false, &rd);
+            let sh: Shape = (false, rk, nv);
+            if let Some((n, _, _)) = lookup_placed_srv_fast(&sh, black_box(0x1234_0000)) {
+                acc_old = acc_old.wrapping_add(u64::from(n));
+            }
+        }
+        let dt_old = t_old.elapsed();
+
+        let t_new = Instant::now();
+        let mut acc_new = 0u64;
+        for _ in 0..iters {
+            let mut rr = black_box(raw_res);
+            let rd = black_box(raw_desc);
+            rr[1] = 0;
+            rr[13] = 0;
+            let nv = normalize_placed_srv_view_fast(&rd);
+            if let Some((n, _, _)) = lookup_placed_srv_fast_parts(&rr, &nv, black_box(0x1234_0000)) {
+                acc_new = acc_new.wrapping_add(u64::from(n));
+            }
+        }
+        let dt_new = t_new.elapsed();
+        assert_eq!(acc_old, acc_new);
+        eprintln!(
+            "BENCH_HOT3A placed_srv_fast_norm ({iters} calls): old={:.2} ns/call new={:.2} ns/call speedup={:.1}x",
+            dt_old.as_nanos() as f64 / iters as f64,
+            dt_new.as_nanos() as f64 / iters as f64,
+            dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
+        );
+    }
+
+    #[test]
+    fn cpud_placed_cache_2way_and_stripe_page_checks_and_benches() {
+        use std::hint::black_box;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Instant;
+
+        // 1. Equivalence of 2-way UnsafeCell cache across 96 distinct buffer shapes (forces
+        //    conflict misses in 64-slot direct-mapped cache, zero conflicts in 128x2 2-way).
+        let mut shapes_res = Vec::with_capacity(96);
+        let mut shapes_view = Vec::with_capacity(96);
+        for k in 0u32..96 {
+            let mut r = [0u32; 14];
+            r[0] = 1;
+            r[4] = (k + 1) * 256;
+            r[6] = 1;
+            r[7] = 1 | (1 << 16);
+            r[9] = 1;
+            r[11] = 1;
+            let mut d = [0u32; 16];
+            d[0] = 39; // R32_TYPELESS
+            d[1] = 1;  // BUFFER
+            d[2] = 5768;
+            d[6] = (k + 1) * 64;
+            d[8] = 1;  // RAW
+            let v = normalize_placed_srv_view_fast(&d);
+            shapes_res.push(r);
+            shapes_view.push(v);
+        }
+        for k in 0..96 {
+            let old = lookup_placed_srv_fast_parts(&shapes_res[k], &shapes_view[k], 0x1234_0000);
+            let new = lookup_placed_srv_fast_2way(&shapes_res[k], &shapes_view[k], 0x1234_0000);
+            assert_eq!(old, new, "shape {k} mismatch");
+        }
+        // Check `in_shader_heap_fast_cell` matches `in_shader_heap_fast`.
+        for h in [0u64, 0x1000, 0x1234_0000, u64::MAX - 32] {
+            assert_eq!(in_shader_heap_fast_cell(h), in_shader_heap_fast(h));
+        }
+
+        // 2. Equivalence of aligned `write_words` + `read_record::<8>`.
+        #[repr(align(32))]
+        struct AlignedSlot([u32; 8]);
+        let mut slot = AlignedSlot([0; 8]);
+        let handle = (&raw mut slot.0) as u64;
+        let carried = [11, 22, 33, 44, 55];
+        write_words(handle, 0xABCD, 0x1234_5678, Some(carried));
+        assert_eq!(
+            read_record::<8>(handle),
+            [VIEW_TAG, 0xABCD, 0x1234_5678, 11, 22, 33, 44, 55]
+        );
+
+        // 3. Microbench: 96-shape working set lookup (direct-mapped 64 vs 2-way 256 UnsafeCell).
+        let rounds = 3_000usize;
+        let total_calls = rounds * 96;
+        let t_old = Instant::now();
+        let mut acc_old = 0u64;
+        for _ in 0..rounds {
+            for k in 0..96 {
+                if let Some((n, _, _)) = lookup_placed_srv_fast_parts(
+                    black_box(&shapes_res[k]),
+                    black_box(&shapes_view[k]),
+                    black_box(0x1234_0000),
+                ) {
+                    acc_old = acc_old.wrapping_add(u64::from(n));
+                }
+            }
+        }
+        let dt_old = t_old.elapsed();
+
+        let t_new = Instant::now();
+        let mut acc_new = 0u64;
+        for _ in 0..rounds {
+            for k in 0..96 {
+                if let Some((n, _, _)) = lookup_placed_srv_fast_2way(
+                    black_box(&shapes_res[k]),
+                    black_box(&shapes_view[k]),
+                    black_box(0x1234_0000),
+                ) {
+                    acc_new = acc_new.wrapping_add(u64::from(n));
+                }
+            }
+        }
+        let dt_new = t_new.elapsed();
+        assert_eq!(acc_old, acc_new);
+        eprintln!(
+            "BENCH_CPUD placed_srv_2way_96shapes ({total_calls} calls): old={:.2} ns/call new={:.2} ns/call speedup={:.2}x",
+            dt_old.as_nanos() as f64 / total_calls as f64,
+            dt_new.as_nanos() as f64 / total_calls as f64,
+            dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
+        );
+
+        // 4. Microbench: `in_shader_heap` (`RefCell`+loop vs `UnsafeCell`+bbox).
+        let sh_iters = 500_000usize;
+        let t_sh_old = Instant::now();
+        let mut sh_old = 0usize;
+        for i in 0..sh_iters {
+            sh_old += usize::from(in_shader_heap_fast(black_box(0x1234_0000 + (i as u64) * 32)));
+        }
+        let dt_sh_old = t_sh_old.elapsed();
+        let t_sh_new = Instant::now();
+        let mut sh_new = 0usize;
+        for i in 0..sh_iters {
+            sh_new += usize::from(in_shader_heap_fast_cell(black_box(0x1234_0000 + (i as u64) * 32)));
+        }
+        let dt_sh_new = t_sh_new.elapsed();
+        assert_eq!(sh_old, sh_new);
+        eprintln!(
+            "BENCH_CPUD in_shader_heap_fast ({sh_iters} calls): old={:.2} ns/call new={:.2} ns/call speedup={:.2}x",
+            dt_sh_old.as_nanos() as f64 / sh_iters as f64,
+            dt_sh_new.as_nanos() as f64 / sh_iters as f64,
+            dt_sh_old.as_secs_f64() / dt_sh_new.as_secs_f64().max(1e-9),
+        );
+
+        // 5. Microbench: 4-thread sequential descriptor writes (`(h>>5)&63` vs `(h>>10)&255` stripes).
+        let bench_stripes: Vec<Stripe> = (0..STRIPES_BLOCK).map(|_| Stripe(AtomicU64::new(0))).collect();
+        let threads = 4usize;
+        let per_thread = 100_000usize;
+        let run_mt = |block_hash: bool| -> std::time::Duration {
+            let start = Instant::now();
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    let stripes = &bench_stripes;
+                    s.spawn(move || {
+                        // Each thread writes sequential 32-byte slots in its own 16 MiB heap slice.
+                        let base = 0x1000_0000u64 + (t as u64) * 0x0100_0000;
+                        for k in 0..per_thread {
+                            let h = base + (k as u64) * 32;
+                            let idx = if block_hash {
+                                (h >> 10) as usize & (STRIPES_BLOCK - 1)
+                            } else {
+                                (h >> 5) as usize & (STRIPES_LEGACY - 1)
+                            };
+                            let st = &stripes[idx].0;
+                            st.fetch_add(1, Ordering::Relaxed);
+                            std::sync::atomic::fence(Ordering::Release);
+                            black_box(h);
+                            st.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+                        }
+                    });
+                }
+            });
+            start.elapsed()
+        };
+        let dt_st_old = run_mt(false);
+        let dt_st_new = run_mt(true);
+        let st_total = threads * per_thread;
+        eprintln!(
+            "BENCH_CPUD stripe_4t_seq_writes ({st_total} ops): old_slot64={:.2} ns/op new_block256={:.2} ns/op speedup={:.2}x",
+            dt_st_old.as_nanos() as f64 / st_total as f64,
+            dt_st_new.as_nanos() as f64 / st_total as f64,
+            dt_st_old.as_secs_f64() / dt_st_new.as_secs_f64().max(1e-9),
+        );
     }
 }

@@ -263,8 +263,11 @@ impl Shared {
         };
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
+        let exact_splat = std::env::var("XIAOHU_MVFG_EXACT_SPLAT").as_deref() == Ok("1");
+        tracing::info!(exact_splat, "MVFG frame generation: scatter footprint");
+        let define = if exact_splat { "#define MVFG_EXACT_SPLAT 1\n" } else { "" };
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let source = format!("#define PASS {pass}\n{define}{SOURCE}");
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.

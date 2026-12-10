@@ -705,10 +705,33 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
     true
 }
 
+/// `XIAOHU_XMA_VOICE_FAST` (or `VICTORY_XMA_VOICE_FAST`, default ON): skip
+/// dead release-build `Instant::now()` calls in `Xma::enable`/`pump_with`/
+/// `decode` and skip the debug-only PCM peak scan in `drain_pcm_block` when
+/// `tracing::Level::DEBUG` is disabled. Pure waste removal; sample-identical.
+#[inline]
+fn xma_voice_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_XMA_VOICE_FAST")
+            .or_else(|_| std::env::var("VICTORY_XMA_VOICE_FAST"))
+            .ok();
+        !matches!(
+            val.as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
+#[inline]
+fn trace_debug_active() -> bool {
+    !xma_voice_fast() || tracing::enabled!(tracing::Level::DEBUG)
+}
+
 /// A decoder that goes on from the carry the context's overlap buffer
 /// names, if a context of the same channels kept one there; the marker is
 /// cleared and the carry dropped, so a buffer is gone on from once.
-fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma::Decoder> {
+fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<Box<xma::Decoder>> {
     let address = context.get(8);
     if address == 0 {
         return None;
@@ -717,12 +740,14 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     let key = carry_mark(bytes, channels)?;
     bytes[..4].fill(0);
     let carry = lock(&CARRIES).kept.remove(&key)?;
-    let mut decoder = xma::Decoder::new(channels, rate);
+    let mut decoder = Box::new(xma::Decoder::new(channels, rate));
     decoder.resume(&carry).then_some(decoder)
 }
 
 struct Voice {
-    decoder: Option<xma::Decoder>,
+    /// Heap-allocated so `Option<Voice>` is ~128 bytes instead of ~60 KB,
+    /// eliminating multi-KB `memcpy`s on every `Xma::enable` / `disable`.
+    decoder: Option<Box<xma::Decoder>>,
     /// Pooled PCM ring from [`BUFFERS`], returned when the voice is disabled.
     pcm: VecDeque<i16>,
     /// Pooled encoded-frame scratch buffer reused across [`xma::read_frame_into`].
@@ -735,7 +760,7 @@ struct Voice {
 
 /// What a voice did, for the debug log when it is disabled.
 struct Trace {
-    since: Instant,
+    since: Option<Instant>,
     /// Samples per channel written to the ring.
     produced: usize,
     frames: u32,
@@ -973,7 +998,7 @@ impl Xma {
         };
         tracing::debug!(
             index,
-            words = ?words.0[..10].iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>(),
+            words = ?HexWords(&words.0[..10]),
             "XMA voice enabled"
         );
         #[cfg(feature = "diagnostics")]
@@ -999,7 +1024,7 @@ impl Xma {
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
-                since: Instant::now(),
+                since: trace_debug_active().then(Instant::now),
                 produced: 0,
                 frames: 0,
                 bad_frames: 0,
@@ -1034,7 +1059,7 @@ impl Xma {
         let t = &voice.trace;
         tracing::debug!(
             index,
-            ms = t.since.elapsed().as_millis(),
+            ms = t.since.map_or(0, |s| s.elapsed().as_millis()),
             produced = t.produced,
             taken = taken.blocks * SAMPLES_PER_BLOCK / words.channels(),
             takes = taken.takes,
@@ -1086,7 +1111,7 @@ impl Xma {
         if self.array == 0 {
             return false;
         }
-        let start = Instant::now();
+        let start = trace_debug_active().then(Instant::now);
         busy.clear();
         if self.active_mask.is_empty() {
             busy.extend((0..self.slots.len() as u32).filter(|&i| {
@@ -1142,9 +1167,11 @@ impl Xma {
             });
             first = false;
         }
-        let took = start.elapsed();
-        if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+        if let Some(start) = start {
+            let took = start.elapsed();
+            if took.as_millis() >= 4 {
+                tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            }
         }
         active > 0
     }
@@ -1152,21 +1179,23 @@ impl Xma {
 
 /// Copies up to [`SAMPLES_PER_BLOCK`] samples from the front of `pcm` into
 /// `out` (`BLOCK_BYTES` little-endian 16-bit PCM) using contiguous `as_slices`
-/// copies, zero-padding any short tail, and updates `peak`.
-fn drain_pcm_block(pcm: &mut VecDeque<i16>, out: &mut [u8], peak: &mut i16) {
+/// copies, zero-padding any short tail, and updates `peak` when requested.
+fn drain_pcm_block_opt(pcm: &mut VecDeque<i16>, out: &mut [u8], peak: Option<&mut i16>) {
     debug_assert_eq!(out.len(), BLOCK_BYTES);
     let avail = pcm.len().min(SAMPLES_PER_BLOCK);
     let (front, back) = pcm.as_slices();
     let n0 = front.len().min(avail);
     let n1 = avail - n0;
-    let mut max_peak = *peak;
-    for &s in &front[..n0] {
-        max_peak = max_peak.max(s.saturating_abs());
+    if let Some(peak) = peak {
+        let mut max_peak = *peak;
+        for &s in &front[..n0] {
+            max_peak = max_peak.max(s.saturating_abs());
+        }
+        for &s in &back[..n1] {
+            max_peak = max_peak.max(s.saturating_abs());
+        }
+        *peak = max_peak;
     }
-    for &s in &back[..n1] {
-        max_peak = max_peak.max(s.saturating_abs());
-    }
-    *peak = max_peak;
     #[cfg(target_endian = "little")]
     {
         if n0 > 0 {
@@ -1196,6 +1225,11 @@ fn drain_pcm_block(pcm: &mut VecDeque<i16>, out: &mut [u8], peak: &mut i16) {
         out[avail * 2..].fill(0);
     }
     pcm.drain(..avail);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn drain_pcm_block(pcm: &mut VecDeque<i16>, out: &mut [u8], peak: &mut i16) {
+    drain_pcm_block_opt(pcm, out, Some(peak));
 }
 
 /// Decode and publish at most one output block. The mixer can advance its
@@ -1228,7 +1262,11 @@ fn step(
     let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
         return false;
     };
-    drain_pcm_block(&mut voice.pcm, out, &mut voice.trace.peak);
+    drain_pcm_block_opt(
+        &mut voice.pcm,
+        out,
+        trace_debug_active().then_some(&mut voice.trace.peak),
+    );
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);
     true
@@ -1278,7 +1316,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, pcm: &mut Vec<i16
                 voice.pcm.extend(&*pcm);
             }
             voice.ended = true;
-            voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
+            voice.trace.ended_ms = voice.trace.since.map(|s| s.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
             return !voice.pcm.is_empty();
@@ -1304,7 +1342,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, pcm: &mut Vec<i16
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    let decoder = voice
+        .decoder
+        .get_or_insert_with(|| Box::new(xma::Decoder::new(channels, context.rate())));
     pcm.clear();
     let needed = xma::FRAME_SAMPLES * channels;
     pcm.reserve(needed);
@@ -1423,7 +1463,7 @@ fn voice_log(xma: &Xma) {
         let taken = taken.blocks * SAMPLES_PER_BLOCK / words.channels();
         tracing::info!(
             index,
-            ms = voice.trace.since.elapsed().as_millis(),
+            ms = voice.trace.since.map_or(0, |s| s.elapsed().as_millis()),
             produced = voice.trace.produced,
             taken,
             read_bit = words.field(2, 0, 26),
@@ -1833,6 +1873,24 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+struct HexWords<'a>(&'a [u32]);
+
+impl std::fmt::Debug for HexWords<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct HexWord(u32);
+        impl std::fmt::Debug for HexWord {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "\"{:08x}\"", self.0)
+            }
+        }
+        let mut list = f.debug_list();
+        for &w in self.0 {
+            list.entry(&HexWord(w));
+        }
+        list.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2141,7 +2199,7 @@ mod tests {
             skip: 0,
             ended: true,
             trace: Trace {
-                since: Instant::now(),
+                since: Some(Instant::now()),
                 produced: 0,
                 frames: 0,
                 bad_frames: 0,
@@ -2493,7 +2551,7 @@ mod tests {
             skip: 0,
             ended: false,
             trace: Trace {
-                since: Instant::now(),
+                since: Some(Instant::now()),
                 produced: 0,
                 frames: 0,
                 bad_frames: 0,
@@ -2651,7 +2709,7 @@ mod tests {
             skip: 0,
             ended: false,
             trace: Trace {
-                since: Instant::now(),
+                since: Some(Instant::now()),
                 produced: 0,
                 frames: 0,
                 bad_frames: 0,
@@ -2870,6 +2928,70 @@ mod tests {
         let started = decoder_thread(Ok(handle)).expect("a started thread is the decoder");
         assert_eq!(started.id(), id);
         assert_ne!(started.id(), std::thread::current().id());
+    }
+
+    #[test]
+    fn hex_words_debug_matches_vec_format() {
+        let sample = [0x05d0_000c_u32, 0x8840_0000, 0x0000_1b32, 0, 0, 0x011f_1000, 0x011f_1000, 0x001e_7200, 0x001e_8900, 0];
+        let old = format!("{:?}", sample.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>());
+        let new = format!("{:?}", HexWords(&sample));
+        assert_eq!(new, old);
+    }
+
+    #[test]
+    fn cpug_voice_boxed_size_and_drain_pcm_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let decoder_sz = std::mem::size_of::<xma::Decoder>();
+        let opt_voice_sz = std::mem::size_of::<Option<Voice>>();
+        eprintln!(
+            "bench_cpug_xma_voice_size: size_of::<xma::Decoder>()={decoder_sz} B, size_of::<Option<Voice>>()={opt_voice_sz} B ({:.1}x smaller)",
+            decoder_sz as f64 / opt_voice_sz as f64
+        );
+        assert!(
+            opt_voice_sz <= 256,
+            "Option<Voice> should stay small with Box<xma::Decoder>, got {opt_voice_sz}"
+        );
+        assert!(decoder_sz > 4096, "expected xma::Decoder to be multi-KB");
+
+        // Equivalence + microbench: drain_pcm_block (with peak scan) vs drain_pcm_block_opt (None).
+        let mut src = VecDeque::with_capacity(SAMPLES_PER_BLOCK * 2);
+        for i in 0..SAMPLES_PER_BLOCK {
+            src.push_back((i as i32 * 257 - 16000) as i16);
+        }
+        let mut out_a = [0u8; BLOCK_BYTES];
+        let mut out_b = [0u8; BLOCK_BYTES];
+        let mut peak = 0i16;
+        let mut qa = src.clone();
+        let mut qb = src.clone();
+        drain_pcm_block_opt(&mut qa, &mut out_a, Some(&mut peak));
+        drain_pcm_block_opt(&mut qb, &mut out_b, None);
+        assert_eq!(out_a, out_b);
+        assert!(qa.is_empty() && qb.is_empty());
+
+        let iters = 100_000usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            qa.clear();
+            qa.extend(src.iter().copied());
+            let mut p = 0i16;
+            drain_pcm_block_opt(black_box(&mut qa), black_box(&mut out_a), Some(&mut p));
+            black_box(p);
+        }
+        let with_peak_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            qb.clear();
+            qb.extend(src.iter().copied());
+            drain_pcm_block_opt(black_box(&mut qb), black_box(&mut out_b), None);
+        }
+        let no_peak_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        eprintln!(
+            "bench_cpug_drain_pcm: with_peak={with_peak_ns:.2} ns/call -> no_peak={no_peak_ns:.2} ns/call ({:.2}x)",
+            with_peak_ns / no_peak_ns.max(0.01)
+        );
     }
 }
 

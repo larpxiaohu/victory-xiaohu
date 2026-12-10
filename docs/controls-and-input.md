@@ -15,7 +15,7 @@ Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. O
 | Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
-| **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L`)* | Right Stick |
+| **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L` by default; rebindable in F10 → Controls)* | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
 | **Sprint** | `Left Shift` | `A` |
@@ -37,10 +37,12 @@ Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. O
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles
-`F1` / `F10` → Controls starts with a **Controls profile** row. You can also pick the startup preset in the Xiaohu Launcher (**Settings → Controls / Input → M&K controls preset**) or pass `XIAOHU_MNK_PRESET=default|suggested|classic`.
+`F1` / `F10` → Controls starts with a **Controls profile** row. You can also pick the startup preset in the Xiaohu Launcher (**Settings → Controls / Input → M&K controls preset**) or pass `XIAOHU_MNK_PRESET=suggested|modern|classic`.
 
-- **Modern PC (default)**: the built-in layout above (the ini names follow Xbox buttons: `sprint` is A, `jump` is X, `crouch` is L3). Nothing changes unless you pick another preset.
-- **Suggested**: an alternative layout many players prefer, with explicit key/mouse bindings (no hidden secondary `1`–`4` or side-button binds on foot), keyboard driving (`W`/`S` gas/brake, `LMB`/`RMB` vehicle fire/aim) enabled by default, vehicle camera auto-center off (free camera), a persistent virtual cursor on the weapon/radio radial wheel (scroll wheel cycles `LT`/`RT` variants inside the wheel), Smooth EMA stick-look fallback (`0.06` sensitivity, `0.25` dead-zone floor, `0.40` EMA smoothing), and half-speed (`0.50x`) `WASD` movement on the map and menus. Every behaviour setting remains individually adjustable in `F1` → Controls or `controls.ini`.
+**Which preset starts.** (1) `XIAOHU_MNK_PRESET` / the launcher setting, when set to `modern`, `suggested` or `classic`, wins (in memory; the controls file is not changed). (2) Otherwise a choice saved in your controls file is kept: a `profile = ...` line (written when you pick a profile in `F1` → Controls) or bindings you edited. (3) Otherwise (you never chose: no controls file, an empty one, a stock Modern PC `controls.ini` without a `profile` line, or the stock `bindings.ini` seeded on first start) **Suggested** starts. Sensitivity and invert settings are kept either way. The value `default` (empty in the launcher) means "no override" and so the default, Suggested; before this change it meant Modern PC, which is now `modern`. The startup log line `mouse & keyboard config ready` shows `preset=` and `preset_source=default|chosen|env`.
+
+- **Suggested (default)**: an alternative layout many players prefer, with explicit key/mouse bindings (no hidden secondary `1`–`4` or side-button binds on foot), keyboard driving (`W`/`S` gas/brake, `LMB`/`RMB` vehicle fire/aim) enabled by default, vehicle camera auto-center off (free camera), a persistent virtual cursor on the weapon/radio radial wheel (scroll wheel cycles `LT`/`RT` variants inside the wheel), Smooth EMA stick-look fallback (`0.06` sensitivity, `0.25` dead-zone floor, `0.40` EMA smoothing), and half-speed (`0.50x`) `WASD` movement on the map and menus. Every behaviour setting remains individually adjustable in `F1` → Controls or `controls.ini`.
+- **Modern PC**: the built-in layout above (the ini names follow Xbox buttons: `sprint` is A, `jump` is X, `crouch` is L3). Pick it in `F1` → Controls (saved as `profile = modern`, kept from then on) or set `XIAOHU_MNK_PRESET=modern`.
 - **Classic PC**: maps traditional PC action-game keys onto the title's Default pad scheme so the in-game *effects* match: `Shift` runs (L3, not A), `Space` jumps (A, not X), `Ctrl` crouches (B, not L3), `F`/`E` interact or enter (Y), `Q` takes cover (RB), `Tab` is the loadout (LB), `C` looks behind (R3), `Caps Lock` is Focus, `Mouse3`/`B` melee (X), `V`/`M` the map (View), `T` the phone, and — in a vehicle — `G` horn (L3), `Q` radio / vehicle menu (D-pad Left), `H` headlights (B), `Space` handbrake (A); in an aircraft's pilot seat the flight keys (below); `Mouse4` / `Mouse5` held for the puzzle drag (below). A `profile = classic` file written before those keys existed stays Classic PC and takes them at the next start.
 - **Custom**: any binding or behaviour edit you make in `F1` → Controls is saved as **Custom** and never overwritten silently. Switching away from Custom backs up your custom file to `controls.custom.bak.ini` in the same settings folder, and switching back to Custom restores it.
 
@@ -72,10 +74,10 @@ Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. O
 | **Radial wheel** | Select Sector / Cycle Variants | Persistent mouse cursor / **Scroll Wheel** (`LT`/`RT`) | Right Stick / `LT`/`RT` |
 | **World map** | Pan / Zoom / Waypoint / WASD | Drag / Scroll / Click / `WASD` at `0.50x` speed | Left Stick / Triggers / `A` |
 
-To switch to **Suggested**:
-- **In-game:** Press **`F1`** → **Controls** → set **Controls profile** to **Suggested** (applies live; keyboard driving activates on next start if it was off).
-- **Launcher:** Open **Settings** → **CONTROLS / INPUT** → set **M&K controls preset** to **Suggested**.
-- **Environment variable:** Set `XIAOHU_MNK_PRESET=suggested` (or `default` to force Default without modifying `controls.ini`).
+Suggested is the default for anyone who never chose a preset. To switch to it from another preset:
+- **In-game:** Press **`F1`** → **Controls** → set **Controls profile** to **Suggested (default)** (applies live; keyboard driving activates on next start if it was off).
+- **Launcher:** Open **Settings** → **CONTROLS / INPUT** → set **M&K controls preset** to **Suggested (default)** (the controls file then decides; an untouched one gets Suggested).
+- **Environment variable:** Set `XIAOHU_MNK_PRESET=suggested` (or `modern` to force Modern PC without modifying `controls.ini`).
 
 ### Optional Vehicle Controls (off by default)
 - **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `XIAOHU_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.
@@ -90,7 +92,7 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Xiaohu\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
-2. Edit any key or sensitivity value and restart the game.
+2. Edit any key or sensitivity value and restart the game. The four `right_stick_*` bindings can also be changed live in **F10 → Controls**. They act only while the mouse is idle, and only in mouse & keyboard mode (with `XIAOHU_CONTROLS=pad` the keyboard stand-in pad keeps `I` `J` `K` `L`).
 
 ### Showing PC Key-Cap Button Prompts In-Game
 To replace in-game Xbox controller icons with PC Keyboard key caps, set in `Xiaohu\bin\launch.ps1`:

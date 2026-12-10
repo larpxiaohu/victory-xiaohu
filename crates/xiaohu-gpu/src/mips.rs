@@ -1031,6 +1031,7 @@ pub fn landed(into: Destination, ok: bool) {
     if hold.len == 0 {
         return;
     }
+    let _trace = crate::slowtrace::Kind::Streaming.enter();
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
     enum Work {
@@ -1321,6 +1322,52 @@ fn relocated(
     r
 }
 
+/// `XIAOHU_MIPS_CPU_SINGLE_DETILE` / `VICTORY_MIPS_CPU_SINGLE_DETILE` (default ON;
+/// `=0` detiles level 0 twice): when a streamed texture is also read by the title's
+/// CPU, detiles level 0 once into WB memory and copies linear rows into upload memory.
+fn mips_cpu_single_detile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_off = |k: &str| {
+            std::env::var(k).is_ok_and(|v| {
+                matches!(
+                    v.trim(),
+                    "0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO"
+                )
+            })
+        };
+        !(is_off("XIAOHU_MIPS_CPU_SINGLE_DETILE") || is_off("VICTORY_MIPS_CPU_SINGLE_DETILE"))
+    })
+}
+
+/// Copies a tightly-packed 2D `image` (`rows` rows of `row_bytes`) into upload
+/// memory at `dst` with row stride `pitch`.
+///
+/// # Safety
+/// `dst` must be valid for writes of at least `(rows - 1) * pitch + row_bytes`
+/// bytes (or `0` when `rows == 0`).
+unsafe fn copy_linear_2d_to_upload(dst: *mut u8, pitch: usize, image: &[u8], rows: usize, row_bytes: usize) {
+    debug_assert!(pitch >= row_bytes && image.len() >= rows * row_bytes);
+    if rows == 0 || row_bytes == 0 {
+        return;
+    }
+    if pitch == row_bytes {
+        // SAFETY: caller guarantees `dst` holds `rows * row_bytes` bytes; distinct from `image`.
+        unsafe { std::ptr::copy_nonoverlapping(image.as_ptr(), dst, rows * row_bytes) };
+    } else {
+        for y in 0..rows {
+            // SAFETY: caller guarantees each row `y * pitch .. y * pitch + row_bytes` is in bounds.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    image.as_ptr().add(y * row_bytes),
+                    dst.add(y * pitch),
+                    row_bytes,
+                );
+            }
+        }
+    }
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1426,13 +1473,57 @@ fn detile(
         };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
-            add(NOT_DETILED, 1);
-            continue;
+        let mut cpu_mip0_image: Option<Vec<u8>> = None;
+        let single_detile_mip0 = cpu
+            && mips_cpu_single_detile_enabled()
+            && !three_d
+            && shift == 0
+            && these.iter().find(|p| p.0 == 0).is_some_and(|mip0| {
+                let m = &layout.mips[0];
+                let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
+                mip0.3.Footprint.Depth == 1
+                    && mip0.4 == m.height
+                    && (mip0.3.Footprint.RowPitch as usize) >= row_bytes
+            });
+        if single_detile_mip0 {
+            let mip0 = these.iter().find(|p| p.0 == 0).expect("checked above");
+            let m = &layout.mips[0];
+            let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
+            let mut image = vec![0u8; row_bytes * m.height as usize];
+            let slice_bytes = image.len();
+            if r.detile(bytes, 0, in_layout, &mut image, row_bytes, slice_bytes).is_err() {
+                add(NOT_DETILED, 1);
+                continue;
+            }
+            // SAFETY: upload memory holds mip 0's footprint starting at `mip0.3.Offset`.
+            unsafe {
+                copy_linear_2d_to_upload(
+                    data.add(mip0.3.Offset as usize),
+                    mip0.3.Footprint.RowPitch as usize,
+                    &image,
+                    m.height as usize,
+                    row_bytes,
+                );
+            }
+            let rest_parts: Vec<crate::texture::Part> = these
+                .iter()
+                .filter(|p| p.0 != 0)
+                .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+                .collect();
+            if !rest_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &rest_parts) {
+                add(NOT_DETILED, 1);
+                continue;
+            }
+            cpu_mip0_image = Some(image);
+        } else {
+            let detile_parts: Vec<crate::texture::Part> = these
+                .iter()
+                .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+                .collect();
+            if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+                add(NOT_DETILED, 1);
+                continue;
+            }
         }
         for &&(level, slice, sub, f, rows, row_bytes) in &these {
             d.done.push((level, slice));
@@ -1447,7 +1538,9 @@ fn detile(
             copies.push((sub, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        if let Some(image) = cpu_mip0_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -1776,6 +1869,7 @@ impl Store {
         frame: u64,
         figures: Option<crate::cardmem::Figures>,
         texheap: Option<[u64; 2]>,
+        sampled_deficit: Option<u64>,
         finished: u64,
     ) -> Vec<Stored> {
         if self.kept.is_empty() {
@@ -1804,11 +1898,11 @@ impl Store {
             MAX_TRIM_EVICTIONS
         };
         let mut evicted = self.trim_to_limit(frame, cap);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = sampled_deficit.unwrap_or_else(|| trim_deficit(f));
         if asked == 0 {
             return evicted;
         }
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let mut free = match texheap {
             Some([heaps, taken]) => heaps.saturating_sub(taken) + going,
             None => u64::MAX,
@@ -1978,6 +2072,10 @@ fn emergency_trim_cap_for(vram_budget: u64) -> usize {
     }
 }
 
+fn trim_deficit(f: crate::cardmem::Figures) -> u64 {
+    f.used.saturating_add(f.reserve()).saturating_sub(f.target())
+}
+
 /// Runs [`Store::trim`] with DXGI memory queries (`crate::cardmem::figures`),
 /// heap queries (`crate::texheap::bytes`), and evicted [`Hosted`] drops all
 /// performed OUTSIDE the `MIPS` mutex.
@@ -1998,9 +2096,16 @@ fn trim_store() {
     }
     let _zone = xiaohu_tracy::zone!("mips: Store::trim");
     let figures = crate::cardmem::figures();
-    let texheap = if figures.is_some() { crate::texheap::bytes() } else { None };
+    // D3D12MA GetBudget may refresh DXGI under allocation churn. The
+    // allocator's free bytes only affect evictions when a deficit exists.
+    let sampled_deficit = figures.filter(|_| crate::perf_flags::trim_budget_on_demand()).map(trim_deficit);
+    let texheap = if figures.is_some() && sampled_deficit != Some(0) {
+        crate::texheap::bytes()
+    } else {
+        None
+    };
     let finished = crate::host::finished();
-    let evicted = with_mips(|m| m.store.trim(frame, figures, texheap, finished));
+    let evicted = with_mips(|m| m.store.trim(frame, figures, texheap, sampled_deficit, finished));
     drop(evicted);
 }
 
@@ -2189,6 +2294,15 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 && let Some(loading) = record.loaded.as_mut()
             {
                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+            }
+            // First use can be a descriptor write or a submission drain. Finish
+            // creation before either can see this handle, outside both locks.
+            if crate::perf_flags::loaded_tex_ahead() {
+                let start = std::time::Instant::now();
+                let (_, created) = hosted.texture_making(Maker::Thread);
+                if created {
+                    LOADED_PLACEMENT_STATS.record_ns(start.elapsed().as_nanos() as u64);
+                }
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2900,6 +3014,7 @@ static MIPS_MADE_LANDING: AtomicU64 = AtomicU64::new(0);
 static MIPS_MADE_COMPLETE: AtomicU64 = AtomicU64::new(0);
 static MIPS_MADE_SUBMIT_MIP: AtomicU64 = AtomicU64::new(0);
 static MIPS_MADE_SUBMIT_LOADED: AtomicU64 = AtomicU64::new(0);
+static LOADED_PLACEMENT_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
 static MIPS_LANDING_ALLOC_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
 static MIPS_DRAIN_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
 
@@ -2937,11 +3052,15 @@ pub(crate) fn tex_ahead_summary_line(at_exit: bool) {
     }
     let drain = MIPS_DRAIN_STATS.snapshot();
     let landing_alloc = MIPS_LANDING_ALLOC_STATS.snapshot();
+    let placement = LOADED_PLACEMENT_STATS.snapshot();
     let tag = if at_exit { "exit" } else { "periodic" };
     tracing::info!(
         when = tag,
         enabled = on,
         made_landing = landing,
+        made_loaded_placement = placement.count,
+        loaded_placement_p99_us = format_args!("{:.1}", placement.p99_us),
+        loaded_placement_max_us = format_args!("{:.1}", placement.max_us),
         made_complete = complete,
         made_submit_mip = submit_mip,
         made_submit_loaded = submit_loaded,
@@ -3153,5 +3272,46 @@ mod tests {
         assert!(!should_tex_ahead(false, true));
         assert!(!should_tex_ahead(true, false));
         assert!(!should_tex_ahead(false, false));
+    }
+
+    #[test]
+    fn copy_linear_2d_to_upload_matches_detile_padded_and_tight() {
+        use xiaohu_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        for &(w, h, bpe, block, swizzle) in &[
+            (256u32, 256u32, 4u32, 1u32, Swizzle::SW_64KB_S),
+            (300, 180, 4, 1, Swizzle::SW_64KB_S),
+            (512, 512, 16, 4, Swizzle::SW_64KB_S),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: w,
+                height: h,
+                depth: 1,
+                mips: 1,
+                element_bytes: bpe,
+                block,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap();
+            let tiled: Vec<u8> = (0..layout.size as usize)
+                .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
+                .collect();
+            let m = &layout.mips[0];
+            let row_bytes = m.width as usize * bpe as usize;
+            let pitch = row_bytes.next_multiple_of(256);
+            let rows = m.height as usize;
+
+            let mut want = vec![0xAAu8; pitch * rows];
+            layout.detile(&tiled, 0, 0, &mut want, pitch, pitch * rows).unwrap();
+
+            let mut image = vec![0u8; row_bytes * rows];
+            let image_len = image.len();
+            layout.detile(&tiled, 0, 0, &mut image, row_bytes, image_len).unwrap();
+            let mut got = vec![0xAAu8; pitch * rows];
+            // SAFETY: `got` holds `pitch * rows` bytes.
+            unsafe { copy_linear_2d_to_upload(got.as_mut_ptr(), pitch, &image, rows, row_bytes) };
+            assert_eq!(got, want);
+        }
     }
 }

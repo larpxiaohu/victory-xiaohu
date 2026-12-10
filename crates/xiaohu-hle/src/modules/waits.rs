@@ -24,7 +24,7 @@
 use std::cell::RefCell;
 use std::hint::spin_loop;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -270,8 +270,79 @@ extern "system" fn Sleep(_ms: u32) {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from)
 }
 
+/// `XIAOHU_WAITS_FAST` (or `VICTORY_WAITS_FAST`, default ON): cache the
+/// `(XIAOHU_CARD_TIMES, XIAOHU_SPIN_BACKOFF)` mode in a single relaxed atomic
+/// byte so `Sleep`/`SleepEx`/`SwitchToThread` skip `main_image()` and
+/// cross-crate `framewaits::title_sleep` when both are off.
+#[inline]
+fn waits_fast_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_WAITS_FAST")
+            .or_else(|_| std::env::var("VICTORY_WAITS_FAST"))
+            .ok();
+        !matches!(
+            val.as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
+const SLEEP_MODE_UNINIT: u8 = 0;
+const SLEEP_MODE_DIRECT: u8 = 1;
+const SLEEP_MODE_BACKOFF: u8 = 2;
+const SLEEP_MODE_TIMED: u8 = 3;
+
+static SLEEP_FAST_MODE: AtomicU8 = AtomicU8::new(SLEEP_MODE_UNINIT);
+
+#[cold]
+#[inline(never)]
+fn init_sleep_fast_mode() -> u8 {
+    let mode = if !waits_fast_enabled() {
+        SLEEP_MODE_TIMED
+    } else {
+        // Probe `framewaits::title_sleep` once to see if `XIAOHU_CARD_TIMES` is off.
+        // We check `XIAOHU_CARD_TIMES` directly using the same switch rule as `cardzones::times()`.
+        if xiaohu_core::switch::on("XIAOHU_CARD_TIMES") {
+            SLEEP_MODE_TIMED
+        } else if spin_backoff_enabled() {
+            SLEEP_MODE_BACKOFF
+        } else {
+            SLEEP_MODE_DIRECT
+        }
+    };
+    SLEEP_FAST_MODE.store(mode, Ordering::Release);
+    mode
+}
+
+#[inline(always)]
+fn sleep_fast_mode() -> u8 {
+    let m = SLEEP_FAST_MODE.load(Ordering::Relaxed);
+    if m != SLEEP_MODE_UNINIT {
+        m
+    } else {
+        init_sleep_fast_mode()
+    }
+}
+
 /// `Sleep(ms)` called from `caller`.
 extern "system" fn sleep_from(ms: u32, caller: usize) {
+    match sleep_fast_mode() {
+        SLEEP_MODE_DIRECT => {
+            // SAFETY: plain wait; neither `XIAOHU_CARD_TIMES` nor spin backoff is enabled.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+            return;
+        }
+        SLEEP_MODE_BACKOFF => {
+            if ms == 0 && maybe_backoff() {
+                return;
+            }
+            // SAFETY: plain wait; `XIAOHU_CARD_TIMES` is off.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+            return;
+        }
+        _ => {}
+    }
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image()
@@ -289,7 +360,7 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
 /// `SleepEx(ms, alertable)`: passes through unchanged unless opt-in spin
 /// backoff is active on a non-alertable `SleepEx(0, 0)` spin loop.
 pub extern "system" fn SleepEx(ms: u32, alertable: i32) -> u32 {
-    if ms == 0 && alertable == 0 && maybe_backoff() {
+    if ms == 0 && alertable == 0 && sleep_fast_mode() != SLEEP_MODE_DIRECT && maybe_backoff() {
         return 0;
     }
     // SAFETY: forwarding the title's arguments unchanged.
@@ -299,7 +370,7 @@ pub extern "system" fn SleepEx(ms: u32, alertable: i32) -> u32 {
 /// `SwitchToThread()`: passes through unchanged unless opt-in spin backoff
 /// engages on a prolonged busy-spin loop.
 pub extern "system" fn SwitchToThread() -> i32 {
-    if maybe_backoff() {
+    if sleep_fast_mode() != SLEEP_MODE_DIRECT && maybe_backoff() {
         return 1;
     }
     // SAFETY: plain yield on the calling thread.
@@ -693,5 +764,45 @@ mod tests {
 
         // SAFETY: close the handle created above after the signaler has joined.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+
+    #[test]
+    fn cpug_waits_fast_mode_dispatch_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Warm up mode cache.
+        let mode = sleep_fast_mode();
+        assert!(matches!(mode, SLEEP_MODE_DIRECT | SLEEP_MODE_BACKOFF | SLEEP_MODE_TIMED));
+
+        let iters = 500_000usize;
+        let caller = 0x1_4000_1234usize;
+        // Legacy wrapper overhead (excluding OS Sleep syscall).
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let place = runtime::main_image()
+                .and_then(|base| black_box(caller).checked_sub(base))
+                .unwrap_or(0);
+            xiaohu_gpu::framewaits::title_sleep(place, 0, || {
+                black_box(maybe_backoff());
+            });
+        }
+        let legacy_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+        // Fast-path wrapper overhead (excluding OS Sleep syscall).
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let m = sleep_fast_mode();
+            if m == SLEEP_MODE_DIRECT {
+                black_box(0u32);
+            } else {
+                black_box(maybe_backoff());
+            }
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        eprintln!(
+            "bench_cpug_sleep_from_wrapper: legacy={legacy_ns:.2} ns/call -> fast={fast_ns:.2} ns/call ({:.2}x)",
+            legacy_ns / fast_ns.max(0.01)
+        );
     }
 }

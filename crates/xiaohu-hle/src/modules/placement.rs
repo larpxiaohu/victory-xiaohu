@@ -1882,6 +1882,42 @@ fn mode() -> Mode {
     })
 }
 
+/// Prefer the domain with the most eligible physical cores, then the larger
+/// L3, then the lowest logical processor. Preserve SMT within that domain.
+fn shared_l3_mask(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> Option<u64> {
+    let fastest = cores.iter().filter(|c| c.1 & allowed != 0).map(|c| c.0).max()?;
+    let fast = cores.iter().filter(|c| c.0 == fastest).fold(0, |m, c| m | c.1) & allowed;
+    let (_, _, _, mask) = caches.iter().filter_map(|&(bytes, domain)| {
+        let mask = domain & fast;
+        let count = cores.iter().filter(|c| c.1 & mask != 0).count();
+        (count >= 2 && bytes > 0).then_some((
+            count, bytes, std::cmp::Reverse(mask.trailing_zeros()), mask,
+        ))
+    }).max()?;
+    (mask != allowed).then_some(mask)
+}
+
+fn frame_cache_mask() -> Option<usize> {
+    static MASK: OnceLock<Option<usize>> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        if !xiaohu_core::switch::on("XIAOHU_FRAME_CACHE") {
+            return None;
+        }
+        match mode() {
+            Mode::Fast => (),
+            Mode::Hybrid if title_affinity_mode() == TitleAffinityMode::Remap
+                && hybrid_pools_policy() == HybridPoolsPolicy::Legacy => (),
+            _ => return None,
+        }
+        let allowed = process_affinity_mask()?;
+        let mask = shared_l3_mask(&classed_cores().ok()?, &l3_caches(), allowed as u64)? as usize;
+        if bound_to().is_some_and(|bound| mask & bound != mask) {
+            return None;
+        }
+        Some(mask)
+    })
+}
+
 /// Reads the mode and, in [`Mode::Fast`] or [`Mode::Hybrid`], configures
 /// processor placement and registers the layer's frame-thread hook. Called
 /// once, before any title code runs.
@@ -1900,6 +1936,8 @@ pub fn start() {
         xiaohu_core::threads::set_background_hint(hint_background_worker);
         tracing::info!(
             mode = ?m,
+            frame_cache_requested = xiaohu_core::switch::on("XIAOHU_FRAME_CACHE"),
+            frame_cache_mask = ?frame_cache_mask(),
             hybrid = topo.is_hybrid,
             p_cores = topo.p_core_physical_count,
             e_cores = topo.e_core_physical_count,
@@ -1932,7 +1970,7 @@ pub fn start() {
         xiaohu_gpu::on_report(report);
         return;
     }
-    if bound_to().is_some() {
+    if bound_to().is_some() || frame_cache_mask().is_some() {
         xiaohu_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         xiaohu_gpu::on_report(report);
@@ -2077,6 +2115,35 @@ pub fn enable_ftz_daz() {
     }
 }
 
+/// Captures the caller's SSE rounding and denormal control bits (MXCSR) so
+/// offloaded audio workers produce bit-identical floating-point PCM.
+pub(super) fn audio_float_mode() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut mode = 0u32;
+        // SAFETY: reads this thread's SSE control word into a local variable.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut mode, options(nostack));
+        }
+        mode
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+/// Restores an MXCSR value previously captured by [`audio_float_mode`].
+pub(super) fn apply_audio_float_mode(mode: u32) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: restores a valid SSE control word captured on the submitting thread.
+    unsafe {
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const mode, options(nostack));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = mode;
+}
+
 /// A title thread's start routine and parameter, passed through [`title_start`].
 struct Start {
     start: extern "system" fn(*mut c_void) -> u32,
@@ -2116,6 +2183,13 @@ pub fn title_thread() {
 fn frame_thread() {
     register_protected_tid(current_thread_id());
     crate::runtime::disable_current_thread_ecoqos();
+    if let Some(mask) = frame_cache_mask() {
+        let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+        if set(current_thread(), mask) != 0 {
+            BOUND_THREADS[Side::Layer as usize].fetch_add(1, Relaxed);
+            return;
+        }
+    }
     if mode() == Mode::Hybrid {
         let topo = topology();
         if topo.is_hybrid {
@@ -2263,6 +2337,12 @@ fn clamp_to_process(mask: usize) -> usize {
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: Once = Once::new();
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if mask == CONSOLE_MASK_RECORDING_WORKERS && let Some(target) = frame_cache_mask() {
+        let previous = set(thread, target);
+        if previous != 0 {
+            return previous;
+        }
+    }
     if mode() == Mode::Hybrid {
         let topo = topology();
         if topo.is_hybrid {
@@ -2441,6 +2521,15 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let mut asked = unsafe { affinity.read_unaligned() };
+    if asked.group == 0 && asked.mask == CONSOLE_MASK_RECORDING_WORKERS
+        && let Some(mask) = frame_cache_mask()
+    {
+        let local = GroupAffinity { mask, ..asked };
+        let done = set(thread, &local, previous);
+        if done != 0 {
+            return done;
+        }
+    }
     if mode() == Mode::Hybrid {
         let topo = topology();
         if topo.is_hybrid {
@@ -2559,6 +2648,18 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_l3_placement() {
+        let zen = [(0, 3), (0, 12), (0, 48), (0, 192), (0, 768), (0, 3072)];
+        let ccx = [(16, 0x3f), (16, 0xfc0)];
+        assert_eq!(shared_l3_mask(&zen, &ccx, 0xfff), Some(0x3f));
+        assert_eq!(shared_l3_mask(&zen, &ccx, 0xfc3), Some(0xfc0));
+        assert_eq!(shared_l3_mask(&zen, &[(32, 0xfff)], 0xfff), None);
+        assert_eq!(shared_l3_mask(&zen, &ccx, 0xc03), None);
+        let hybrid = [(1, 3), (1, 12), (0, 16), (0, 32)];
+        assert_eq!(shared_l3_mask(&hybrid, &[(24, 63)], 63), Some(15));
+    }
 
     fn synthetic_ultra_9_185h_3tier() -> Vec<CpuSetEntry> {
         let mut out = Vec::with_capacity(22);

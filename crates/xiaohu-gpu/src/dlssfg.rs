@@ -495,8 +495,16 @@ fn can(generator: Generator) -> bool {
 /// Whether `VICTORY_FG_NO_8GB_CAP=1` / `XIAOHU_FG_NO_8GB_CAP=1` disables the
 /// automatic 8 GB VRAM 2x safety cap.
 fn no_8gb_cap_override() -> bool {
-    env_var("VICTORY_FG_NO_8GB_CAP", "XIAOHU_FG_NO_8GB_CAP")
-        .is_some_and(|v| v.trim() == "1")
+    if crate::perf_flags::env_cache_fast() {
+        static OVERRIDE: OnceLock<bool> = OnceLock::new();
+        *OVERRIDE.get_or_init(|| {
+            env_var("VICTORY_FG_NO_8GB_CAP", "XIAOHU_FG_NO_8GB_CAP")
+                .is_some_and(|v| v.trim() == "1")
+        })
+    } else {
+        env_var("VICTORY_FG_NO_8GB_CAP", "XIAOHU_FG_NO_8GB_CAP")
+            .is_some_and(|v| v.trim() == "1")
+    }
 }
 
 /// Applies the built-in MFG unlocker policy and the 8 GB VRAM 2x safety cap
@@ -1924,6 +1932,7 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    last_success: Option<(Made, u32)>,
     /// True while the opt-in FG VRAM headroom guard is temporarily pausing FG.
     vram_paused: bool,
     /// Consecutive critically-low VRAM samples seen while unpaused.
@@ -2017,6 +2026,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            last_success: None,
             vram_paused: false,
             vram_low_streak: 0,
             vram_sample_tick: 0,
@@ -2686,6 +2696,33 @@ fn failures_in_a_row(why: &str) -> String {
     format!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}")
 }
 
+fn recovery_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_var("VICTORY_FG_RECOVERY", "XIAOHU_FG_RECOVERY").as_deref() == Some("1");
+        tracing::info!(on, "frame generation: recovery for previously working configurations");
+        on
+    })
+}
+
+/// Retry a proven configuration immediately at the old cutoff. Persistent
+/// failures get one probe per cooldown, subject to the usual VRAM guard.
+fn terminal_frame_failure(p: &mut Presenting, wanted: Made, each: u32) -> bool {
+    p.failures = p.failures.saturating_add(1);
+    if !gives_up(p.failures) {
+        return false;
+    }
+    if !recovery_enabled() || p.last_success != Some((wanted, each)) {
+        return true;
+    }
+    if p.failures > FAILURES_TO_GIVE_UP {
+        p.refused = Some((wanted, Instant::now()));
+    } else {
+        tracing::warn!("frame generation: retrying a previously working configuration on the next eligible frame");
+    }
+    false
+}
+
 /// What a player can try once `generator` is given up after failed
 /// generations: for DLSS, whose failures are NGX's refusals, another model
 /// or another generator. `folder_named` is as for [`models_place`];
@@ -2873,6 +2910,7 @@ fn switch_on(
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
 ) -> u32 {
+    let _ = recovery_enabled();
     let current = generated_each();
     if wanted == current && running() == Some(generator) {
         return current;
@@ -3158,8 +3196,7 @@ pub(crate) fn present(
         }
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over, even_pace) else {
-        p.failures += 1;
-        if gives_up(p.failures) {
+        if terminal_frame_failure(p, wanted, each) {
             give_up(
                 generator,
                 format_args!("{}", failures_in_a_row("no textures for the generated frames")),
@@ -3350,8 +3387,7 @@ pub(crate) fn present(
                     generator.name()
                 );
             }
-            p.failures += 1;
-            if gives_up(p.failures) {
+            if terminal_frame_failure(p, wanted, each) {
                 give_up(
                     generator,
                     format_args!("{}", failures_in_a_row(&why)),
@@ -3370,6 +3406,7 @@ pub(crate) fn present(
         p.earlier = None;
     } else {
         p.failures = 0;
+        p.last_success = Some((wanted, each));
         p.anew = false;
         p.earlier = Some(view);
         RESETS.fetch_add(u64::from(reset), Relaxed);

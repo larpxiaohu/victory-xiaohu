@@ -5,13 +5,173 @@
 //! for the build is `xiaohu_game::hooks::HeapEvents`. What the feed does
 //! with a range is its own.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use xiaohu_game::hooks::{Function, HeapEvents, ViewItems};
 use xiaohu_hle::heapfeed::{self, Event};
+
+/// `XIAOHU_HEAP_EVENTS_FAST` (or `VICTORY_HEAP_EVENTS_FAST`, default ON):
+/// avoid global `BTreeMap` heap nodes in `LAST_KEPT`, precompute frame-heap
+/// writeback base addresses, use lock-free atomic heap marks, and hoist pool
+/// lookup + 64-bit bloom pre-filter in `enqueue_pages`. Pure waste removal.
+#[inline]
+fn heap_events_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_HEAP_EVENTS_FAST")
+            .or_else(|_| std::env::var("VICTORY_HEAP_EVENTS_FAST"))
+            .ok();
+        !matches!(
+            val.as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
+/// Precomputed addresses of the `frame_heaps.written_back` base globals
+/// (`image + f.base + 8 * heap`) populated once in [`heap_events`].
+static WRITEBACK_BASE_ADDRS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static WRITEBACK_BASE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// `XIAOHU_DRAWPACKET_BATCH` (or `VICTORY_DRAWPACKET_BATCH`, default OFF):
+/// buffer small `written_back` announcements (<= 4 KiB) made inside
+/// `drawpacket_built` on the same worker thread and submit them together with
+/// the final 92-byte draw record in one `heapfeed::written_batch` call.
+fn drawpacket_batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_one = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+        is_one("XIAOHU_DRAWPACKET_BATCH") || is_one("VICTORY_DRAWPACKET_BATCH")
+    })
+}
+
+const DP_BATCH_CAP: usize = 16;
+const DP_BATCH_MAX_LEN: usize = 4096;
+
+struct DrawPacketBatch {
+    depth: u32,
+    len: usize,
+    entries: [(usize, usize); DP_BATCH_CAP],
+}
+
+impl DrawPacketBatch {
+    const fn new() -> Self {
+        Self { depth: 0, len: 0, entries: [(0, 0); DP_BATCH_CAP] }
+    }
+}
+
+thread_local! {
+    static DP_BATCH: RefCell<DrawPacketBatch> = const { RefCell::new(DrawPacketBatch::new()) };
+}
+
+/// If this thread is inside `drawpacket_built` (`XIAOHU_DRAWPACKET_BATCH=1`),
+/// buffers `(address, len)` and returns `true`; otherwise returns `false`.
+#[inline]
+fn dp_batch_push(address: usize, len: usize) -> bool {
+    let mut overflow: Option<([(usize, usize); DP_BATCH_CAP], usize)> = None;
+    let buffered = DP_BATCH.with(|cell| {
+        let mut b = cell.borrow_mut();
+        if b.depth == 0 {
+            return false;
+        }
+        if b.len == DP_BATCH_CAP {
+            overflow = Some((b.entries, b.len));
+            b.len = 0;
+        }
+        let idx = b.len;
+        b.entries[idx] = (address, len);
+        b.len = idx + 1;
+        true
+    });
+    if let Some((entries, n)) = overflow {
+        heapfeed::written_batch(&entries[..n], Event::WriteBack);
+    }
+    buffered
+}
+
+struct DrawPacketGuard(bool);
+
+impl DrawPacketGuard {
+    #[inline]
+    fn enter() -> Self {
+        if !drawpacket_batch_on() {
+            return Self(false);
+        }
+        DP_BATCH.with(|cell| {
+            cell.borrow_mut().depth += 1;
+        });
+        Self(true)
+    }
+
+    #[inline]
+    fn push_and_finish(self, record: usize, len: usize) {
+        if self.0 && record != 0 && len > 0 {
+            let _ = dp_batch_push(record, len);
+        }
+        drop(self);
+    }
+}
+
+impl Drop for DrawPacketGuard {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let flushed = DP_BATCH.with(|cell| {
+            let mut b = cell.borrow_mut();
+            b.depth = b.depth.saturating_sub(1);
+            if b.depth == 0 && b.len > 0 {
+                let n = b.len;
+                b.len = 0;
+                Some((b.entries, n))
+            } else {
+                None
+            }
+        });
+        if let Some((entries, n)) = flushed {
+            heapfeed::written_batch(&entries[..n], Event::WriteBack);
+        }
+    }
+}
+
+/// Fixed-capacity stack accumulator that flushes to `heapfeed::written_batch`
+/// without heap allocations.
+struct StackBatch<const N: usize> {
+    buf: [(usize, usize); N],
+    len: usize,
+    event: Event,
+}
+
+impl<const N: usize> StackBatch<N> {
+    #[inline]
+    const fn new(event: Event) -> Self {
+        Self { buf: [(0, 0); N], len: 0, event }
+    }
+
+    #[inline]
+    fn push(&mut self, address: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if self.len == N {
+            self.flush();
+        }
+        self.buf[self.len] = (address, len);
+        self.len += 1;
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.len > 0 {
+            let n = self.len;
+            self.len = 0;
+            heapfeed::written_batch(&self.buf[..n], self.event);
+        }
+    }
+}
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -130,20 +290,37 @@ impl Pool {
 /// the only releases of a page to the free list.
 struct Marks {
     heaps: Mutex<[(usize, usize); 3]>,
+    heaps_atomic: [[AtomicUsize; 2]; 3],
     pool: OnceLock<Pool>,
 }
 
-static MARKS: Marks = Marks { heaps: Mutex::new([(0, 0); 3]), pool: OnceLock::new() };
+static MARKS: Marks = Marks {
+    heaps: Mutex::new([(0, 0); 3]),
+    heaps_atomic: [const { [const { AtomicUsize::new(0) }; 2] }; 3],
+    pool: OnceLock::new(),
+};
 
 impl Marks {
     /// The write-back job wrote heap `i` back from its base to `end`.
     fn job_wrote(&self, i: usize, base: usize, end: usize) {
+        if heap_events_fast() && i < 3 {
+            // The flip runs on the update thread with the render thread idle,
+            // so storing `end` before `base` (Release) gives exact visibility.
+            self.heaps_atomic[i][1].store(end, Ordering::Relaxed);
+            self.heaps_atomic[i][0].store(base, Ordering::Release);
+            return;
+        }
         self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i] = (base, end);
     }
 
     /// Where the job's range of heap `i` ended, if it was of the buffer at
     /// `base`; forgotten either way (the flip moves the heap on).
     fn job_end(&self, i: usize, base: usize) -> Option<usize> {
+        if heap_events_fast() && i < 3 {
+            let of = self.heaps_atomic[i][0].swap(0, Ordering::AcqRel);
+            let end = self.heaps_atomic[i][1].swap(0, Ordering::Relaxed);
+            return (of == base && base != 0).then_some(end);
+        }
         let (of, end) = std::mem::take(&mut self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i]);
         (of == base && base != 0).then_some(end)
     }
@@ -184,14 +361,28 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
     }
     if let Some((t, image)) = TABLE.get() {
         if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
+            if !(drawpacket_batch_on() && len <= DP_BATCH_MAX_LEN && dp_batch_push(address, len)) {
+                heapfeed::written(address, len, Event::WriteBack);
+            }
         }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
+        if heap_events_fast() {
+            let n = WRITEBACK_BASE_COUNT.load(Ordering::Relaxed);
+            for i in 0..n {
+                let addr = WRITEBACK_BASE_ADDRS[i].load(Ordering::Relaxed);
+                // SAFETY: precomputed title global address (`image + f.base + 8 * heap`).
+                let base: usize = unsafe { global(addr) };
+                if base != 0 && base == address {
+                    MARKS.job_wrote(i, base, address + len);
+                }
+            }
+        } else {
+            let f = &t.frame_heaps;
+            for (i, &heap) in f.written_back.iter().enumerate() {
+                // SAFETY: the title's global, eight bytes per heap.
+                let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+                if base != 0 && base == address {
+                    MARKS.job_wrote(i, base, address + len);
+                }
             }
         }
     }
@@ -344,10 +535,23 @@ unsafe fn walk_pages(
     batch: usize,
     head_at: usize,
     next_at: usize,
+    each: impl FnMut(Option<&Pool>, usize, usize),
+) {
+    let pool = MARKS.pool(t, image);
+    // SAFETY: by the contract.
+    unsafe { walk_pages_with_pool(t, image, pool, batch, head_at, next_at, each) };
+}
+
+unsafe fn walk_pages_with_pool(
+    t: &HeapEvents,
+    image: usize,
+    pool: Option<&Pool>,
+    batch: usize,
+    head_at: usize,
+    next_at: usize,
     mut each: impl FnMut(Option<&Pool>, usize, usize),
 ) {
     let tp = &t.transient;
-    let pool = MARKS.pool(t, image);
     // SAFETY: by the contract, the title's global.
     let page = pool.map_or_else(|| unsafe { global::<u32>(image + tp.page_size) } as usize, |p| p.page);
     if batch == 0 || page == 0 {
@@ -388,8 +592,21 @@ unsafe fn walk_pages(
 /// # Safety
 /// As [`walk_freed`].
 unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
-    // SAFETY: by the contract.
-    unsafe { walk_freed(t, image, batch, release_page) };
+    if heapfeed::heap_event_batch() {
+        let mut out = StackBatch::<32>::new(Event::TransientRelease);
+        // SAFETY: by the contract.
+        unsafe {
+            walk_freed(t, image, batch, |pool, memory, page| {
+                if let Some((addr, len)) = release_page_range(pool, memory, page) {
+                    out.push(addr, len);
+                }
+            });
+        }
+        out.flush();
+    } else {
+        // SAFETY: by the contract.
+        unsafe { walk_freed(t, image, batch, release_page) };
+    }
 }
 
 /// What a keep-enqueue's context holds at its nested enqueue: its kept
@@ -401,10 +618,71 @@ struct Held {
     left: Option<(usize, usize)>,
 }
 
+/// Inline flat table for `LAST_KEPT` (the title has <= 9 contexts): avoids
+/// `BTreeMap` heap node allocations and pointer chasing under the lock.
+const LAST_KEPT_INLINE: usize = 16;
+
+struct LastKeptFlat {
+    len: usize,
+    entries: [(usize, (usize, usize)); LAST_KEPT_INLINE],
+    spill: Vec<(usize, (usize, usize))>,
+}
+
+impl LastKeptFlat {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            entries: [(0, (0, 0)); LAST_KEPT_INLINE],
+            spill: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, key: usize, val: (usize, usize)) -> Option<(usize, usize)> {
+        for i in 0..self.len {
+            if self.entries[i].0 == key {
+                return Some(std::mem::replace(&mut self.entries[i].1, val));
+            }
+        }
+        for (k, v) in &mut self.spill {
+            if *k == key {
+                return Some(std::mem::replace(v, val));
+            }
+        }
+        if self.len < LAST_KEPT_INLINE {
+            self.entries[self.len] = (key, val);
+            self.len += 1;
+        } else {
+            self.spill.push((key, val));
+        }
+        None
+    }
+
+    fn remove(&mut self, key: usize) -> Option<(usize, usize)> {
+        for i in 0..self.len {
+            if self.entries[i].0 == key {
+                let prev = self.entries[i].1;
+                self.len -= 1;
+                self.entries[i] = self.entries[self.len];
+                return Some(prev);
+            }
+        }
+        if let Some(pos) = self.spill.iter().position(|(k, _)| *k == key) {
+            return Some(self.spill.swap_remove(pos).1);
+        }
+        None
+    }
+}
+
 /// Per context (its page state's address): the page it kept at its last
 /// keep-enqueue of the graphics queue and its cursor there, which is that
 /// page's mark until the page is released.
 static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+static LAST_KEPT_FLAT: Mutex<LastKeptFlat> = Mutex::new(LastKeptFlat::new());
+
+#[inline(always)]
+fn page_bloom_bit(memory: usize) -> u64 {
+    1u64 << (((memory >> 16) ^ (memory >> 22)) & 63)
+}
 
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
@@ -432,6 +710,63 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
+    if heapfeed::heap_event_batch() {
+        const FREED_INLINE: usize = 16;
+        let mut freed_inline = [0usize; FREED_INLINE];
+        let mut freed_n = 0usize;
+        let mut freed_bloom = 0u64;
+        let mut freed_spill: Vec<usize> = Vec::new();
+        let mut released = StackBatch::<32>::new(Event::TransientRelease);
+        let mut retired = StackBatch::<32>::new(Event::TransientRetired);
+        let fast = heap_events_fast();
+        let pool = if fast { MARKS.pool(t, image) } else { None };
+        // SAFETY: by the contract.
+        unsafe {
+            let mut on_freed = |pool: Option<&Pool>, memory: usize, page: usize| {
+                if freed_n < FREED_INLINE {
+                    freed_inline[freed_n] = memory;
+                    freed_n += 1;
+                } else {
+                    freed_spill.push(memory);
+                }
+                freed_bloom |= page_bloom_bit(memory);
+                if let Some((addr, len)) = release_page_range(pool, memory, page) {
+                    released.push(addr, len);
+                }
+            };
+            if fast {
+                walk_pages_with_pool(t, image, pool, batch, tp.entry_freed_at, tp.page_next_at, on_freed);
+            } else {
+                walk_freed(t, image, batch, &mut on_freed);
+            }
+            released.flush();
+            let on_taken = |_: Option<&Pool>, memory: usize, page: usize| {
+                if memory != 0 && memory != held.kept {
+                    let maybe_freed = !fast || (freed_bloom & page_bloom_bit(memory)) != 0;
+                    if !maybe_freed
+                        || (!freed_inline[..freed_n].contains(&memory)
+                            && (freed_spill.is_empty() || !freed_spill.contains(&memory)))
+                    {
+                        retired.push(memory, page);
+                    }
+                }
+            };
+            if fast {
+                walk_pages_with_pool(t, image, pool, batch, tp.entry_taken_at, tp.page_next_taken_at, on_taken);
+            } else {
+                walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, on_taken);
+            }
+        }
+        if let Some((memory, cursor)) = held.left
+            && cursor > memory
+            && let Some(mark) = (if fast { pool } else { MARKS.pool(t, image) }).and_then(|p| p.mark(memory))
+            && mark.load(Ordering::Acquire) == cursor
+        {
+            retired.push(memory, cursor - memory);
+        }
+        retired.flush();
+        return;
+    }
     let mut freed = Vec::new();
     // SAFETY: by the contract.
     unsafe {
@@ -456,11 +791,12 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     }
 }
 
-/// One released page at `memory`, `page` bytes.
-fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
+/// Computes the byte range `(memory, len)` to upload for a released page and
+/// resets its mark.
+fn release_page_range(pool: Option<&Pool>, memory: usize, page: usize) -> Option<(usize, usize)> {
     if memory == 0 {
         seen(OUTSIDE, 1);
-        return;
+        return None;
     }
     let end = memory + page;
     let mark = match pool.and_then(|p| p.mark(memory)) {
@@ -478,8 +814,13 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             end
         }
     };
-    if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
+    (top > memory).then_some((memory, top - memory))
+}
+
+/// One released page at `memory`, `page` bytes.
+fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
+    if let Some((addr, len)) = release_page_range(pool, memory, page) {
+        heapfeed::written(addr, len, Event::TransientRelease);
     }
 }
 
@@ -609,13 +950,24 @@ unsafe fn keep_note(t: &HeapEvents, cmdbuf: usize, below_trim: usize) -> KeepNot
 unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Held {
     // SAFETY: by the contract.
     let now = unsafe { kept(t, image, keeping.cmdbuf) };
-    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = if heap_events_fast() {
+        let mut last = LAST_KEPT_FLAT.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(now) = now else {
+            last.remove(keeping.cmdbuf);
+            return Held::default();
+        };
+        last.insert(keeping.cmdbuf, (now.memory, now.cursor))
+    } else {
+        let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(now) = now else {
+            last.remove(&keeping.cmdbuf);
+            return Held::default();
+        };
+        last.insert(keeping.cmdbuf, (now.memory, now.cursor))
+    };
     let Some(now) = now else {
-        last.remove(&keeping.cmdbuf);
         return Held::default();
     };
-    let before = last.insert(keeping.cmdbuf, (now.memory, now.cursor));
-    drop(last);
     if now.record == keeping.entry.record {
         let expected = trimmed(t, keeping.entry);
         if now.cursor < expected {
@@ -933,6 +1285,29 @@ fn material_written(material: usize, blocks: bool, table: bool) {
         let Some(of) = instances(t, material).filter(|of| of.handles != 0) else {
             return;
         };
+        if heapfeed::heap_event_batch() && (blocks && of.blocks > 1 || (blocks && table && of.blocks > 0 && of.slots > 0)) {
+            let mut batch = StackBatch::<16>::new(Event::Material);
+            if blocks {
+                let sizes: usize = load(of.shader + t.materials.block_sizes_at);
+                if sizes != 0 {
+                    for k in 0..of.blocks {
+                        let size = usize::from(load::<u16>(sizes + size_of::<u16>() * k));
+                        let ptr: usize = load(handle(t, &of, k));
+                        if ptr != 0 && size != 0 {
+                            batch.push(ptr, size);
+                        }
+                    }
+                }
+            }
+            if table && of.slots != 0 {
+                let ptr: usize = load(handle(t, &of, of.blocks));
+                if ptr != 0 {
+                    batch.push(ptr, t.materials.table_slot * of.slots);
+                }
+            }
+            batch.flush();
+            return;
+        }
         if blocks {
             for k in 0..of.blocks {
                 block_written(t, &of, k);
@@ -1212,6 +1587,7 @@ extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e
     if !heapfeed::on() {
         return original(item, model, a, b, e);
     }
+    let guard = DrawPacketGuard::enter();
     let result = original(item, model, a, b, e);
     if item != 0
         && let Some((t, _)) = TABLE.get()
@@ -1219,10 +1595,15 @@ extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e
         // SAFETY: the item the title passed; its caller uses it after the
         // call, so it is alive at the return.
         let record: usize = unsafe { load(item + t.draw_record_at) };
+        if guard.0 {
+            guard.push_and_finish(record, t.draw_record);
+            return result;
+        }
         if record != 0 {
             heapfeed::written(record, t.draw_record, Event::WriteBack);
         }
     }
+    drop(guard);
     result
 }
 
@@ -1455,6 +1836,8 @@ extern "system" fn view_finished(vis: usize) -> u64 {
         }
         // Consecutive entries of one entity are the rule: its item is told
         // once.
+        let batch_on = heapfeed::heap_event_batch();
+        let mut batch = StackBatch::<32>::new(Event::InstanceLists);
         let (mut last, mut told) = (0, 0);
         for i in 0..count.min(WALK_GUARD) {
             let entity: usize = load(entries + v.entry * i + v.entry_entity_at);
@@ -1472,13 +1855,21 @@ extern "system" fn view_finished(vis: usize) -> u64 {
                 continue;
             }
             let bytes = load::<u32>(record + v.record_count_at) as usize * v.list_entry;
+            if bytes == 0 {
+                continue;
+            }
             for lod in 0..v.lods {
                 let lod_list: usize = load(item + v.lod_lists_at + size_of::<u64>() * lod);
-                if lod_list != 0 && bytes != 0 {
-                    heapfeed::written(lod_list, bytes, Event::InstanceLists);
+                if lod_list != 0 {
+                    if batch_on {
+                        batch.push(lod_list, bytes);
+                    } else {
+                        heapfeed::written(lod_list, bytes, Event::InstanceLists);
+                    }
                 }
             }
         }
+        batch.flush();
         if count > WALK_GUARD {
             seen(WALK_STOPPED, 1);
         }
@@ -1497,6 +1888,12 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         return;
     };
     let _ = TABLE.set((events, base));
+    let fh = &events.frame_heaps;
+    let wb_count = fh.written_back.len().min(WRITEBACK_BASE_ADDRS.len());
+    for (i, &heap) in fh.written_back.iter().take(wb_count).enumerate() {
+        WRITEBACK_BASE_ADDRS[i].store(base + fh.base + size_of::<u64>() * heap, Ordering::Relaxed);
+    }
+    WRITEBACK_BASE_COUNT.store(wb_count, Ordering::Release);
     let e = &events;
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until
@@ -1571,4 +1968,110 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawpacket_batch_buffers_and_flushes_on_nested_and_overflow() {
+        // Exercise DP_BATCH nesting and overflow without touching global HOOKED state.
+        DP_BATCH.with(|cell| {
+            let mut b = cell.borrow_mut();
+            b.depth = 1;
+            b.len = 0;
+        });
+        assert!(dp_batch_push(0x1000, 64));
+        assert!(dp_batch_push(0x1040, 92));
+        DP_BATCH.with(|cell| {
+            let b = cell.borrow();
+            assert_eq!(b.len, 2);
+            assert_eq!(b.entries[0], (0x1000, 64));
+            assert_eq!(b.entries[1], (0x1040, 92));
+        });
+        // Overflow past DP_BATCH_CAP flushes and retains the latest entry.
+        for i in 0..DP_BATCH_CAP {
+            assert!(dp_batch_push(0x2000 + i * 64, 64));
+        }
+        DP_BATCH.with(|cell| {
+            let b = cell.borrow();
+            assert!(b.len > 0 && b.len <= DP_BATCH_CAP);
+        });
+        // Dropping guard at depth 1 resets depth to 0 and drains remaining entries.
+        let guard = DrawPacketGuard(true);
+        drop(guard);
+        DP_BATCH.with(|cell| {
+            let b = cell.borrow();
+            assert_eq!(b.depth, 0);
+            assert_eq!(b.len, 0);
+        });
+        // Outside drawpacket_built, dp_batch_push returns false.
+        assert!(!dp_batch_push(0x3000, 64));
+    }
+
+    #[test]
+    fn stack_batch_handles_empty_and_overflow() {
+        let mut b = StackBatch::<4>::new(Event::InstanceLists);
+        b.push(0x1000, 0);
+        assert_eq!(b.len, 0);
+        for i in 0..6 {
+            b.push(0x1000 + i * 16, 16);
+        }
+        assert_eq!(b.len, 2);
+        b.flush();
+        assert_eq!(b.len, 0);
+    }
+
+    #[test]
+    fn cpug_last_kept_flat_matches_btree_and_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut flat = LastKeptFlat::new();
+        let mut tree = BTreeMap::new();
+        // Verify exact equivalence across inline and spill ranges + removals.
+        for i in 1..=24usize {
+            let k = 0x1000_0000 + i * 0x100;
+            let v1 = (0x2000_0000 + i * 0x10000, 0x2000_0000 + i * 0x10000 + 128);
+            assert_eq!(flat.insert(k, v1), tree.insert(k, v1));
+        }
+        for i in 1..=24usize {
+            let k = 0x1000_0000 + i * 0x100;
+            let v2 = (0x3000_0000 + i * 0x10000, 0x3000_0000 + i * 0x10000 + 256);
+            assert_eq!(flat.insert(k, v2), tree.insert(k, v2));
+        }
+        for i in (1..=24usize).step_by(3) {
+            let k = 0x1000_0000 + i * 0x100;
+            assert_eq!(flat.remove(k), tree.remove(&k));
+            assert_eq!(flat.remove(k), tree.remove(&k));
+        }
+
+        // Microbenchmark: 8-context steady-state update (matches game's 8 recording contexts).
+        let mut flat8 = LastKeptFlat::new();
+        let mut tree8 = BTreeMap::new();
+        let keys: [usize; 8] = std::array::from_fn(|i| 0x4000_0000 + i * 0x280);
+        for &k in &keys {
+            flat8.insert(k, (k, k + 64));
+            tree8.insert(k, (k, k + 64));
+        }
+        let iters = 200_000usize;
+        let t0 = Instant::now();
+        for i in 0..iters {
+            let k = keys[i & 7];
+            black_box(tree8.insert(black_box(k), (k, k + (i & 0xfff))));
+        }
+        let tree_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t1 = Instant::now();
+        for i in 0..iters {
+            let k = keys[i & 7];
+            black_box(flat8.insert(black_box(k), (k, k + (i & 0xfff))));
+        }
+        let flat_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        eprintln!(
+            "bench_cpug_last_kept: btree={tree_ns:.2} ns/call -> flat8={flat_ns:.2} ns/call ({:.2}x)",
+            tree_ns / flat_ns.max(0.01)
+        );
+    }
 }

@@ -5,6 +5,14 @@ pub(super) type Info = (usize, usize, u64, u64, u64, usize);
 
 pub(super) enum Runs {
     Direct(usize),
+    /// Single disjoint non-empty run already sorted by `(dst, at)`: every
+    /// coalescable pair `(dst, src, class, at+len == next.at)` is already
+    /// adjacent, so `emit` skips the redundant second sort.
+    SortedSingle(Vec<usize>),
+    /// Multiple disjoint non-empty runs each already sorted by `(dst, at)`:
+    /// produced when overlapping clusters split into runs without zero-length
+    /// copies (`XIAOHU_COPY_RUNS_FAST`), skipping the second sort in `emit`.
+    SortedMulti(Vec<Vec<usize>>),
     Indexed(Vec<Vec<usize>>),
 }
 
@@ -37,11 +45,23 @@ pub(super) fn prepare(
     }
 }
 
+pub(super) fn prepare_runs(
+    n: usize,
+    info: impl Fn(usize) -> Info,
+    fallback: impl FnOnce() -> Runs,
+) -> Runs {
+    if linear(n, &info) {
+        Runs::Direct(n)
+    } else {
+        fallback()
+    }
+}
+
 impl Runs {
     pub(super) fn len(&self) -> usize {
         match self {
-            Self::Direct(_) => 1,
-            Self::Indexed(r) => r.len(),
+            Self::Direct(_) | Self::SortedSingle(_) => 1,
+            Self::SortedMulti(r) | Self::Indexed(r) => r.len(),
         }
     }
     pub(super) fn emit(
@@ -53,6 +73,8 @@ impl Runs {
     ) {
         match self {
             Self::Direct(n) => send(0..*n, info, batch, copy),
+            Self::SortedSingle(r) => send(r.iter().copied(), info, batch, copy),
+            Self::SortedMulti(r) => send(r[k].iter().copied(), info, batch, copy),
             Self::Indexed(r) => emit(&mut r[k], info, batch, copy),
         }
     }

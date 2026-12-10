@@ -397,6 +397,48 @@ pub const DEFAULT_AMD_NO_LIVE_QUADS_HASHES: &[u64] = &[
     0xc10e_7d95_d826_6d2a,
 ];
 
+/// Default pixel shaders excluded from `XIAOHU_NO_LIVE_QUADS=all` on Windows
+/// Intel (kept empty until live bisecting confirms the exact culprit hashes).
+/// Pixel shaders kept OUT of `NO_LIVE_QUADS=all` on Intel: a B580 tester's bisect (10 Dec 2026) found the
+/// starburst at bright indoor lights in this set (glass + the 8-texture forward/resolve group); with it
+/// excepted there is neither the starburst nor the 8x8 blocks.
+pub const DEFAULT_INTEL_NO_LIVE_QUADS_EXCEPT_HASHES: &[u64] = &[
+    0x054f52d0479cb276,
+    0x109fe1c46d634912,
+    0x1af4a50c7fb40c97,
+    0x260233f43749fc02,
+    0x2f50256b5f10d8c7,
+    0x35dff73759428365,
+    0x49a4bf4278c74b5f,
+    0x4c1d7c40575add7a,
+    0x4cde906781d9b043,
+    0x4e99640f6a215df3,
+    0x4fb658bc796985d3,
+    0x5277115a95efdb8d,
+    0x5482212e91c4288c,
+    0x5630e9f88a7bf24d,
+    0x663d1c4f50206212,
+    0x737a5586bc79fabb,
+    0x740f46cb1c3f1a3e,
+    0x7d90de4b7c1b3cf3,
+    0x803a16fca6541b3f,
+    0x913193ef9fec8415,
+    0x9a3acc60433be38a,
+    0xa5d8f39892a63276,
+    0xb37565055f2f7d3b,
+    0xb609416c6f42eefc,
+    0xc4a269f4eeba3cac,
+    0xc5d4ff74b695d1f2,
+    0xc6fbfbbb4a67de7b,
+    0xcc6def9058a4bc0a,
+    0xd36148c34da53e8c,
+    0xde9dbcece5957319,
+    0xf3e2c6ac3a07042c,
+    0xf4b0c80a64b68fdf,
+    0xf6e7139e15a906d8,
+    0xffe13f2a3c685f40,
+];
+
 /// Selection for `XIAOHU_NO_LIVE_QUADS` / `XIAOHU_AMD_NO_LIVE_QUADS` (pixel shaders
 /// whose killed lanes leave at the kill instead of continuing with their quad).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,6 +472,19 @@ impl NoLiveQuads {
             NoLiveQuads::All => true,
             NoLiveQuads::Named(list) => list.binary_search(&hash).is_ok(),
         }
+    }
+
+    /// Like [`Self::takes_for`], excluding any hash present in the sorted
+    /// `except` slice (`XIAOHU_NO_LIVE_QUADS_EXCEPT`).
+    pub fn takes_for_with_except(
+        &self,
+        is_windows_amd: bool,
+        is_windows_intel: bool,
+        hash: u64,
+        except: &[u64],
+    ) -> bool {
+        self.takes_for(is_windows_amd, is_windows_intel, hash)
+            && except.binary_search(&hash).is_err()
     }
 
     /// Canonical cache key string, or `None` when no program is affected on
@@ -528,6 +583,174 @@ pub fn amd_no_live_quads() -> NoLiveQuads {
 pub fn amd_no_live_quads_key() -> Option<String> {
     let wine = host_on_wine();
     amd_no_live_quads_cached().cache_key_for(host_is_amd() && !wine, host_is_intel() && !wine)
+}
+
+/// Exclusion selection for `XIAOHU_NO_LIVE_QUADS_EXCEPT` / `VICTORY_NO_LIVE_QUADS_EXCEPT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoLiveQuadsExcept {
+    /// Follow host: [`DEFAULT_INTEL_NO_LIVE_QUADS_EXCEPT_HASHES`] on Windows Intel, empty elsewhere.
+    ByHost,
+    /// Explicit sorted, deduplicated list of 64-bit hashes (empty for `0`/`off`/`none`).
+    Explicit(Vec<u64>),
+}
+
+/// Parses `XIAOHU_NO_LIVE_QUADS_EXCEPT` (or `VICTORY_NO_LIVE_QUADS_EXCEPT`) into
+/// a sorted, deduplicated list of 64-bit shader hashes. Empty, `0`/`off`/`none`/
+/// `false`/`no`, or malformed entries yield an empty list.
+pub fn parse_no_live_quads_except(value: Option<&str>) -> Vec<u64> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "off" | "none" | "false" | "no") {
+        return Vec::new();
+    }
+    let mut hashes = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let hex = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if hex.len() != 16 {
+            return Vec::new();
+        }
+        let Ok(h) = u64::from_str_radix(hex, 16) else {
+            return Vec::new();
+        };
+        hashes.push(h);
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+/// Resolves `XIAOHU_NO_LIVE_QUADS_EXCEPT` for a given host (`is_windows_intel`).
+/// Explicit values (including `0`/`none`) override the Intel default; unset/empty
+/// falls back to [`DEFAULT_INTEL_NO_LIVE_QUADS_EXCEPT_HASHES`] on Windows Intel
+/// and empty elsewhere.
+pub fn resolve_no_live_quads_except(value: Option<&str>, is_windows_intel: bool) -> Vec<u64> {
+    if value.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return parse_no_live_quads_except(value);
+    }
+    if is_windows_intel {
+        let mut hashes = DEFAULT_INTEL_NO_LIVE_QUADS_EXCEPT_HASHES.to_vec();
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_NO_LIVE_QUADS_OVERRIDE: std::cell::RefCell<Option<(NoLiveQuads, Vec<u64>, bool, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn no_live_quads_except_cached() -> &'static NoLiveQuadsExcept {
+    static SEL: std::sync::OnceLock<NoLiveQuadsExcept> = std::sync::OnceLock::new();
+    SEL.get_or_init(|| {
+        let raw = env_var_os("XIAOHU_NO_LIVE_QUADS_EXCEPT", "VICTORY_NO_LIVE_QUADS_EXCEPT");
+        let text = raw.as_deref().and_then(std::ffi::OsStr::to_str);
+        if text.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            NoLiveQuadsExcept::Explicit(parse_no_live_quads_except(text))
+        } else {
+            NoLiveQuadsExcept::ByHost
+        }
+    })
+}
+
+fn no_live_quads_except_for(is_windows_intel: bool) -> Vec<u64> {
+    match no_live_quads_except_cached() {
+        NoLiveQuadsExcept::ByHost => resolve_no_live_quads_except(None, is_windows_intel),
+        NoLiveQuadsExcept::Explicit(list) => list.clone(),
+    }
+}
+
+/// Active `XIAOHU_NO_LIVE_QUADS_EXCEPT` sorted hash list for the current host.
+pub fn no_live_quads_except() -> Vec<u64> {
+    #[cfg(test)]
+    if let Some((_, list, _, _)) = TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| o.borrow().clone()) {
+        return list;
+    }
+    let wine = host_on_wine();
+    no_live_quads_except_for(host_is_intel() && !wine)
+}
+
+/// Canonical cache-key / log string for `XIAOHU_NO_LIVE_QUADS_EXCEPT` when
+/// non-empty and `XIAOHU_NO_LIVE_QUADS` is active on this host, or `None` when
+/// empty or inactive.
+pub fn no_live_quads_except_key_for(
+    sel: &NoLiveQuads,
+    is_windows_amd: bool,
+    is_windows_intel: bool,
+    except: &[u64],
+) -> Option<String> {
+    if except.is_empty() || sel.cache_key_for(is_windows_amd, is_windows_intel).is_none() {
+        return None;
+    }
+    let mut sorted = except.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    Some(
+        sorted
+            .into_iter()
+            .map(|h| format!("{h:016x}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// Canonical cache-key / log string for `XIAOHU_NO_LIVE_QUADS_EXCEPT` on the
+/// active host, or `None` when empty or inactive.
+pub fn no_live_quads_except_key() -> Option<String> {
+    #[cfg(test)]
+    if let Some((sel, except, amd, intel)) = TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| o.borrow().clone()) {
+        return no_live_quads_except_key_for(&sel, amd, intel, &except);
+    }
+    let wine = host_on_wine();
+    let is_amd = host_is_amd() && !wine;
+    let is_intel = host_is_intel() && !wine;
+    let except = no_live_quads_except_for(is_intel);
+    no_live_quads_except_key_for(amd_no_live_quads_cached(), is_amd, is_intel, &except)
+}
+
+/// Whether `hash` is actively excluded from `XIAOHU_NO_LIVE_QUADS` by
+/// `XIAOHU_NO_LIVE_QUADS_EXCEPT` on the current host (used by `by_hash::rules_for`
+/// to invalidate only the excluded shaders' cache keys when non-empty).
+pub(crate) fn no_live_quads_excepted(hash: u64) -> bool {
+    #[cfg(test)]
+    if let Some((sel, except, amd, intel)) = TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| o.borrow().clone()) {
+        return sel.takes_for(amd, intel, hash) && except.binary_search(&hash).is_ok();
+    }
+    let wine = host_on_wine();
+    let is_amd = host_is_amd() && !wine;
+    let is_intel = host_is_intel() && !wine;
+    let except = no_live_quads_except_for(is_intel);
+    !except.is_empty()
+        && amd_no_live_quads_cached().takes_for(is_amd, is_intel, hash)
+        && except.binary_search(&hash).is_ok()
+}
+
+/// Whether `container`'s pixel program should translate with killed lanes
+/// leaving at the kill (`structure::without_live_quads`) under the active
+/// `XIAOHU_NO_LIVE_QUADS` and `XIAOHU_NO_LIVE_QUADS_EXCEPT` settings.
+pub fn no_live_quads_takes(container: &Container) -> bool {
+    let hash = by_hash::hash(container);
+    #[cfg(test)]
+    if let Some((sel, except, amd, intel)) = TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| o.borrow().clone()) {
+        return sel.takes_for_with_except(amd, intel, hash, &except);
+    }
+    let wine = host_on_wine();
+    let is_amd = host_is_amd() && !wine;
+    let is_intel = host_is_intel() && !wine;
+    let except = no_live_quads_except_for(is_intel);
+    amd_no_live_quads_cached().takes_for_with_except(is_amd, is_intel, hash, &except)
 }
 
 /// Whether pixel-shader `heap_handle` calls without `NonUniformResourceIndex`
@@ -1078,10 +1301,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    let wine = host_on_wine();
-    if amd_no_live_quads_cached().takes_for(host_is_amd() && !wine, host_is_intel() && !wine, by_hash::hash(c))
-        && !structure::live_quad_sources(p).is_empty()
-    {
+    if no_live_quads_takes(c) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -2296,5 +2516,62 @@ mod tests {
             named.cache_key_for(false, true).as_deref(),
             Some("c10e7d95d8266d2a")
         );
+    }
+
+    #[test]
+    fn no_live_quads_except_parsing_and_filtering() {
+        let a = 0x5630_e9f8_8a7b_f24du64;
+        let b = 0x109f_e1c4_6d63_4912u64;
+        let c = 0x55e5_2a40_b5d7_9b20u64;
+
+        // Empty and off keywords produce an empty list.
+        for empty in [None, Some(""), Some("   "), Some("0"), Some("off"), Some("NONE"), Some("false"), Some("no")] {
+            assert!(parse_no_live_quads_except(empty).is_empty(), "{empty:?}");
+        }
+        // Malformed entries fail safe to empty.
+        assert!(parse_no_live_quads_except(Some("not-a-hash")).is_empty());
+        assert!(parse_no_live_quads_except(Some("5630e9f88a7bf24d,deadbeef")).is_empty());
+
+        // Sorting, deduplication, whitespace, and 0x/uppercase handling.
+        let parsed = parse_no_live_quads_except(Some("0x5630E9F88A7BF24D, 109fe1c46d634912, 5630e9f88a7bf24d, "));
+        assert_eq!(parsed, vec![b, a]);
+
+        // Intel Windows default (`ByHost` -> `all`) keeps 'all' for every shader except listed ones.
+        let by_host = parse_no_live_quads(None);
+        assert!(!by_host.takes_for_with_except(false, true, a, &parsed));
+        assert!(!by_host.takes_for_with_except(false, true, b, &parsed));
+        assert!(by_host.takes_for_with_except(false, true, c, &parsed));
+        // Empty exception list preserves Intel 'all' for every shader.
+        assert!(by_host.takes_for_with_except(false, true, a, &[]));
+        assert!(by_host.takes_for_with_except(false, true, c, &[]));
+        // Explicit `=all` with exclusions behaves identically on any host.
+        let all = parse_no_live_quads(Some("all"));
+        assert!(!all.takes_for_with_except(false, false, a, &parsed));
+        assert!(all.takes_for_with_except(false, false, c, &parsed));
+
+        // Cache key is None when empty OR when NO_LIVE_QUADS is inactive on the host (NVIDIA/Wine).
+        assert_eq!(no_live_quads_except_key_for(&by_host, false, true, &[]), None);
+        assert_eq!(no_live_quads_except_key_for(&by_host, false, false, &parsed), None);
+        assert_eq!(
+            no_live_quads_except_key_for(&parse_no_live_quads(Some("0")), false, true, &parsed),
+            None
+        );
+        // Cache key is canonical sorted hex when non-empty and NO_LIVE_QUADS is active.
+        assert_eq!(
+            no_live_quads_except_key_for(&by_host, false, true, &parsed).as_deref(),
+            Some("109fe1c46d634912,5630e9f88a7bf24d")
+        );
+        assert_eq!(
+            no_live_quads_except_key_for(&all, false, false, &parsed).as_deref(),
+            Some("109fe1c46d634912,5630e9f88a7bf24d")
+        );
+
+        // Intel default matches DEFAULT_INTEL_NO_LIVE_QUADS_EXCEPT_HASHES; explicit 0 clears it.
+        assert_eq!(
+            resolve_no_live_quads_except(None, true),
+            DEFAULT_INTEL_NO_LIVE_QUADS_EXCEPT_HASHES.to_vec()
+        );
+        assert!(resolve_no_live_quads_except(None, false).is_empty());
+        assert!(resolve_no_live_quads_except(Some("0"), true).is_empty());
     }
 }

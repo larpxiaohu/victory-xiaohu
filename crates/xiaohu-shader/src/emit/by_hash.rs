@@ -536,12 +536,13 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
-/// as one digest (tags 1–6 for rules/tables, and tags 11–17 for scoped
-/// subsystems: `rayquery.rs` for CS programs with BVH ops, `alike.rs` for
-/// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
-/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
-/// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
-/// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
+/// as one digest (tags 1–6 for rules/tables, tags 11–17 for scoped subsystems:
+/// `rayquery.rs` for CS programs with BVH ops, `alike.rs` for `ALIKE`,
+/// `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts, `bitcode/pairs.rs`
+/// for `Rule::LanePairs` on wave64 CS targeting wave32, `intersect.rs` for BVH
+/// ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`, and `counted.rs` for
+/// backward branches, and tag 18 when `XIAOHU_NO_LIVE_QUADS_EXCEPT` excludes a
+/// pixel shader from `XIAOHU_NO_LIVE_QUADS`); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
@@ -722,6 +723,12 @@ fn rules_digest_with_scoped(
     if features.backward_branch {
         push_tag!(17);
         f.bytes(scoped_counted);
+        any = true;
+    }
+    if program.is_none_or(|p| p.stage == crate::native::HwStage::Ps)
+        && super::no_live_quads_excepted(h)
+    {
+        push_tag!(18);
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -1080,5 +1087,60 @@ mod tests {
             }
         }
         rows.clear();
+    }
+
+    #[test]
+    fn tag18_scopes_no_live_quads_except_to_listed_pixel_shaders_only() {
+        use super::super::{NoLiveQuads, TEST_NO_LIVE_QUADS_OVERRIDE};
+
+        const LISTED: u64 = 0x5630_e9f8_8a7b_f24d;
+        const OTHER: u64 = 0x55e5_2a40_b5d7_9b20;
+        let mut ps = cs_program(false, [1, 1, 1]);
+        ps.stage = crate::native::HwStage::Ps;
+        ps.io = crate::native::StageIo::None;
+        let cs = cs_program(false, [64, 1, 1]);
+
+        let prev = TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| o.replace(None));
+
+        // Empty exception list on Intel Windows: tag 18 is never emitted (zero cache key change).
+        TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| {
+            *o.borrow_mut() = Some((NoLiveQuads::ByHost, Vec::new(), false, true));
+        });
+        let mut tags = Vec::new();
+        let d_empty = rules_digest(LISTED, Some(&ps), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&18), "empty except must not emit tag 18: {tags:?}");
+        assert_eq!(d_empty, NO_RULES);
+
+        // Non-empty exception list on Intel Windows: ONLY the listed PS gets tag 18.
+        TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| {
+            *o.borrow_mut() = Some((NoLiveQuads::ByHost, vec![LISTED], false, true));
+        });
+        tags.clear();
+        let d_listed = rules_digest(LISTED, Some(&ps), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&18), "listed PS must emit tag 18: {tags:?}");
+        assert_ne!(d_listed, NO_RULES);
+
+        tags.clear();
+        let d_other = rules_digest(OTHER, Some(&ps), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&18), "unlisted PS must not emit tag 18: {tags:?}");
+        assert_eq!(d_other, NO_RULES);
+
+        tags.clear();
+        let d_cs = rules_digest(LISTED, Some(&cs), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&18), "non-PS stage must not emit tag 18: {tags:?}");
+        assert_eq!(d_cs, NO_RULES);
+
+        // Non-Intel host with ByHost (NO_LIVE_QUADS off): tag 18 is not emitted even if list non-empty.
+        TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| {
+            *o.borrow_mut() = Some((NoLiveQuads::ByHost, vec![LISTED], false, false));
+        });
+        tags.clear();
+        let d_nv = rules_digest(LISTED, Some(&ps), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&18), "inactive NO_LIVE_QUADS must not emit tag 18: {tags:?}");
+        assert_eq!(d_nv, NO_RULES);
+
+        TEST_NO_LIVE_QUADS_OVERRIDE.with(|o| {
+            *o.borrow_mut() = prev;
+        });
     }
 }

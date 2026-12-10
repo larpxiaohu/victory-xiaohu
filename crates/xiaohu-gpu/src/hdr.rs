@@ -22,14 +22,25 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR10 output was opted in via `VICTORY_HDR=1`, `XIAOHU_HDR=1`, or `DARNER_HDR=1`.
+/// The value of the first of `XIAOHU_<name>`, `VICTORY_<name>`,
+/// `DARNER_<name>` that is set and not blank: the `XIAOHU_` name (the one
+/// the F1 menu and the launcher write) decides, so an `XIAOHU_HDR=0` saved
+/// from the menu turns HDR off even with an older `VICTORY_HDR=1` around.
+fn first_set(name: &str) -> Option<String> {
+    first_set_in(name, |k| std::env::var(k).ok())
+}
+
+fn first_set_in(name: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["XIAOHU_", "VICTORY_", "DARNER_"]
+        .iter()
+        .find_map(|prefix| get(&format!("{prefix}{name}")).filter(|v| !v.trim().is_empty()))
+}
+
+/// Whether HDR10 output was opted in via `XIAOHU_HDR=1` (or `VICTORY_HDR=1`,
+/// `DARNER_HDR=1`; the first set of the three decides, [`first_set`]).
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("XIAOHU_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
-    })
+    *ON.get_or_init(|| first_set("HDR").is_some_and(|v| asked_on(&v)))
 }
 
 /// Whether a `XIAOHU_HDR` value asks for HDR10: `1`, the spaces around it
@@ -45,19 +56,58 @@ pub fn hdr_active() -> bool {
 }
 
 /// SDR UI paper white brightness in nits on an HDR10 output
-/// (`VICTORY_HDR_PAPER_WHITE` / `XIAOHU_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// (`XIAOHU_HDR_PAPER_WHITE` / `VICTORY_HDR_PAPER_WHITE`, 80..=500, default 150).
 pub fn paper_white() -> f32 {
     static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("VICTORY_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("XIAOHU_HDR_PAPER_WHITE"))
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
+    *NITS.get_or_init(|| paper_white_of(first_set("HDR_PAPER_WHITE").as_deref()))
+}
+
+fn paper_white_of(value: Option<&str>) -> f32 {
+    value
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(150.0)
+        .clamp(80.0, 500.0)
+}
+
+/// A peak brightness asked for (`XIAOHU_HDR_MAX_NITS`), 200..=10000 nits;
+/// `None` (the display's own) for unset, `auto` or not a number.
+fn max_nits_of(value: Option<&str>) -> Option<f32> {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|n| n.clamp(200.0, 10_000.0))
+}
+
+/// What Windows says of the display the game shows on, read once.
+#[derive(Clone, Copy)]
+struct Display {
+    hdr: bool,
+    color_space: i32,
+    min: f32,
+    max: f32,
+    max_full: f32,
+}
+
+fn display() -> Option<Display> {
+    static DISPLAY: OnceLock<Option<Display>> = OnceLock::new();
+    *DISPLAY.get_or_init(|| {
+        output_desc().map(|d| Display {
+            hdr: d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            color_space: d.ColorSpace.0,
+            min: d.MinLuminance,
+            max: d.MaxLuminance,
+            max_full: d.MaxFullFrameLuminance,
+        })
     })
+}
+
+/// Whether Windows HDR is on for the display (`Some(false)`: SDR mode, so
+/// `XIAOHU_HDR=1` would present SDR; `None`: no display could be asked).
+/// One DXGI query, made on the first call and kept: for the F1 menu's
+/// "unavailable" note, whether or not HDR was asked for.
+pub fn windows_hdr_on() -> Option<bool> {
+    display().map(|d| d.hdr)
 }
 
 fn desc1(output: &IDXGIOutput) -> Option<DXGI_OUTPUT_DESC1> {
@@ -117,45 +167,28 @@ pub fn display_info() -> Option<[f32; 3]> {
         if !hdr_enabled() {
             return None;
         }
-        let Some(d) = output_desc() else {
+        let Some(d) = display() else {
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
             return None;
         };
         tracing::info!(
-            color_space = d.ColorSpace.0,
-            min_nits = d.MinLuminance,
-            max_nits = d.MaxLuminance,
-            max_full_nits = d.MaxFullFrameLuminance,
+            color_space = d.color_space,
+            min_nits = d.min,
+            max_nits = d.max,
+            max_full_nits = d.max_full,
             "HDR display output queried via DXGI"
         );
-        if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+        if !d.hdr {
             tracing::warn!(
-                color_space = d.ColorSpace.0,
+                color_space = d.color_space,
                 "HDR: Windows display is not in HDR mode; falling back to SDR"
             );
             return None;
         }
-        let override_max = std::env::var("VICTORY_HDR_MAX_NITS")
-            .or_else(|_| std::env::var("XIAOHU_HDR_MAX_NITS"))
-            .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .map(|n| n.clamp(200.0, 10_000.0));
-        let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
-            d.MinLuminance
-        } else {
-            0.001
-        };
-        let mut max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
-            d.MaxLuminance
-        } else {
-            1000.0
-        };
-        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
-            d.MaxFullFrameLuminance
-        } else {
-            max
-        };
+        let override_max = max_nits_of(first_set("HDR_MAX_NITS").as_deref());
+        let min = if d.min > 0.0 && d.min.is_finite() { d.min } else { 0.001 };
+        let mut max = if d.max > 100.0 && d.max.is_finite() { d.max } else { 1000.0 };
+        let mut max_full = if d.max_full > 100.0 && d.max_full.is_finite() { d.max_full } else { max };
         if let Some(m) = override_max {
             max = m;
             max_full = max_full.min(m);
@@ -186,7 +219,37 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 
 #[cfg(test)]
 mod tests {
-    use super::{asked_on, pick_output};
+    use super::{asked_on, first_set_in, max_nits_of, paper_white_of, pick_output};
+
+    #[test]
+    fn the_xiaohu_name_decides_over_older_aliases() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())
+        };
+        // The menu's Off beats an older VICTORY_HDR=1.
+        let got = first_set_in("HDR", env(&[("XIAOHU_HDR", "0"), ("VICTORY_HDR", "1")]));
+        assert_eq!(got.as_deref(), Some("0"));
+        // A blank XIAOHU_ value is as unset: the alias counts.
+        let got = first_set_in("HDR", env(&[("XIAOHU_HDR", " "), ("VICTORY_HDR", "1")]));
+        assert_eq!(got.as_deref(), Some("1"));
+        let got = first_set_in("HDR_MAX_NITS", env(&[("DARNER_HDR_MAX_NITS", "600")]));
+        assert_eq!(got.as_deref(), Some("600"));
+        assert_eq!(first_set_in("HDR", env(&[])), None);
+    }
+
+    #[test]
+    fn brightness_values_parse_and_clamp() {
+        assert_eq!(paper_white_of(None), 150.0);
+        assert_eq!(paper_white_of(Some("200")), 200.0);
+        assert_eq!(paper_white_of(Some(" 40 ")), 80.0);
+        assert_eq!(paper_white_of(Some("9000")), 500.0);
+        assert_eq!(paper_white_of(Some("bright")), 150.0);
+        assert_eq!(max_nits_of(None), None);
+        assert_eq!(max_nits_of(Some("auto")), None);
+        assert_eq!(max_nits_of(Some("1000")), Some(1000.0));
+        assert_eq!(max_nits_of(Some("50")), Some(200.0));
+        assert_eq!(max_nits_of(Some("20000")), Some(10_000.0));
+    }
 
     #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {

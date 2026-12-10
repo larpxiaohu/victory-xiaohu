@@ -96,12 +96,25 @@ pub fn filled(table: u64, layout: u64) {
 /// The layout of the calling thread's last fill, if it filled the table at
 /// `table`, which the thread binds now: the note is taken. A table with a
 /// note is a table just filled, whatever was bound at its address before.
+#[inline]
 pub(crate) fn noted(table: u64) -> Option<u64> {
-    let (at, layout) = NOTE.get();
-    (at == table && layout != 0).then(|| {
-        NOTE.set((0, 0));
-        layout
-    })
+    if crate::perf_flags::list_state_unlocked() {
+        NOTE.with(|cell| {
+            let (at, layout) = cell.get();
+            if at == table && layout != 0 {
+                cell.set((0, 0));
+                Some(layout)
+            } else {
+                None
+            }
+        })
+    } else {
+        let (at, layout) = NOTE.get();
+        (at == table && layout != 0).then(|| {
+            NOTE.set((0, 0));
+            layout
+        })
+    }
 }
 
 /// What describes `table`, bound with no fill of the calling thread's
@@ -166,7 +179,16 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
 /// and identical `(index | class << CLASS_SHIFT)` entries to `expected_entries`
 /// without clearing or rebuilding a `Vec<u32>`. Returns `false` if any entry is
 /// out of range or differs, so the caller can fall back to [`entries`].
+#[inline]
 pub(crate) fn matches_transient_layout(layout: u64, expected_count: u32, expected_entries: &[u32]) -> bool {
+    if crate::perf_flags::tablefill_simd() {
+        matches_transient_layout_fast(layout, expected_count, expected_entries)
+    } else {
+        matches_transient_layout_legacy(layout, expected_count, expected_entries)
+    }
+}
+
+fn matches_transient_layout_legacy(layout: u64, expected_count: u32, expected_entries: &[u32]) -> bool {
     if layout == 0 {
         return false;
     }
@@ -186,22 +208,144 @@ pub(crate) fn matches_transient_layout(layout: u64, expected_count: u32, expecte
     }
     const SHAPE: u32 = INDEX | 3 << CLASS_SHIFT;
     let mut at = layout + 24;
-    let mut idx = 0usize;
+    let mut offset = 0usize;
     for (class, n) in runs {
+        let n = n as usize;
         let class_bits = class << CLASS_SHIFT;
-        for _ in 0..n {
+        let slice = &expected_entries[offset..offset + n];
+        for &exp in slice {
             // SAFETY: as above, the layout's words.
             let word = unsafe { (at as *const u32).read_unaligned() };
             at += 4;
             let k = word >> 16 & 0x3FF;
-            if k >= count {
+            if k >= count || (exp & SHAPE) != (k | class_bits) {
                 return false;
             }
-            if (expected_entries[idx] & SHAPE) != (k | class_bits) {
-                return false;
-            }
-            idx += 1;
         }
+        offset += n;
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn avx2_available() -> bool {
+    if cfg!(target_feature = "avx2") {
+        return true;
+    }
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn match_run_avx2(
+    words_ptr: *const u32,
+    exp_ptr: *const u32,
+    n: usize,
+    count: u32,
+    class_bits: u32,
+) -> bool {
+    use std::arch::x86_64::*;
+    const SHAPE: u32 = INDEX | 3 << CLASS_SHIFT;
+    let mut i = 0usize;
+    if n >= 8 {
+        let v_mask = _mm256_set1_epi32(0x3FF);
+        let v_count = _mm256_set1_epi32(count as i32);
+        let v_class = _mm256_set1_epi32(class_bits as i32);
+        let v_shape = _mm256_set1_epi32(SHAPE as i32);
+        while i + 8 <= n {
+            let w = unsafe { _mm256_loadu_si256(words_ptr.add(i).cast()) };
+            let e = unsafe { _mm256_loadu_si256(exp_ptr.add(i).cast()) };
+            let k = _mm256_and_si256(_mm256_srli_epi32::<16>(w), v_mask);
+            let in_range = _mm256_cmpgt_epi32(v_count, k);
+            let got = _mm256_or_si256(k, v_class);
+            let want = _mm256_and_si256(e, v_shape);
+            let ok = _mm256_and_si256(in_range, _mm256_cmpeq_epi32(want, got));
+            if _mm256_movemask_epi8(ok) != -1 {
+                return false;
+            }
+            i += 8;
+        }
+    }
+    if i + 4 <= n {
+        let v_mask = _mm_set1_epi32(0x3FF);
+        let v_count = _mm_set1_epi32(count as i32);
+        let v_class = _mm_set1_epi32(class_bits as i32);
+        let v_shape = _mm_set1_epi32(SHAPE as i32);
+        let w = unsafe { _mm_loadu_si128(words_ptr.add(i).cast()) };
+        let e = unsafe { _mm_loadu_si128(exp_ptr.add(i).cast()) };
+        let k = _mm_and_si128(_mm_srli_epi32::<16>(w), v_mask);
+        let in_range = _mm_cmpgt_epi32(v_count, k);
+        let got = _mm_or_si128(k, v_class);
+        let want = _mm_and_si128(e, v_shape);
+        let ok = _mm_and_si128(in_range, _mm_cmpeq_epi32(want, got));
+        if _mm_movemask_epi8(ok) != 0xFFFF {
+            return false;
+        }
+        i += 4;
+    }
+    while i < n {
+        let word = unsafe { words_ptr.add(i).read_unaligned() };
+        let k = (word >> 16) & 0x3FF;
+        let exp = unsafe { *exp_ptr.add(i) };
+        if k >= count || (exp & SHAPE) != (k | class_bits) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn matches_transient_layout_fast(layout: u64, expected_count: u32, expected_entries: &[u32]) -> bool {
+    if layout == 0 {
+        return false;
+    }
+    // Single 8-byte unaligned load covering +8..+16:
+    //   +8..+10: u16 count, +11: u8 n_srv, +13: u8 n_uav, +15: u8 n_cbv.
+    // SAFETY: a layout the title's fill names, title data live while used.
+    let hdr = unsafe { ((layout + 8) as *const u64).read_unaligned() };
+    let count = (hdr & 0xFFFF) as u32;
+    if count != expected_count {
+        return false;
+    }
+    let n_srv = ((hdr >> 24) & 0xFF) as usize;
+    let n_uav = ((hdr >> 40) & 0xFF) as usize;
+    let n_cbv = ((hdr >> 56) & 0xFF) as usize;
+    if n_srv + n_uav + n_cbv != expected_entries.len() {
+        return false;
+    }
+    const SHAPE: u32 = INDEX | 3 << CLASS_SHIFT;
+    let words_base = (layout + 24) as *const u32;
+    let exp_base = expected_entries.as_ptr();
+    let runs = [(SRV << CLASS_SHIFT, n_srv), (UAV << CLASS_SHIFT, n_uav), (CBV << CLASS_SHIFT, n_cbv)];
+    let mut idx = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = avx2_available();
+    for (class_bits, n) in runs {
+        if n == 0 {
+            continue;
+        }
+        // SAFETY: `idx + n <= expected_entries.len()` and layout holds `total` words from `+24`.
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && n >= 4 {
+            if !unsafe { match_run_avx2(words_base.add(idx), exp_base.add(idx), n, count, class_bits) } {
+                return false;
+            }
+            idx += n;
+            continue;
+        }
+        for i in 0..n {
+            // SAFETY: within `expected_entries` and the layout's word run.
+            let word = unsafe { words_base.add(idx + i).read_unaligned() };
+            let k = (word >> 16) & 0x3FF;
+            let exp = unsafe { *exp_base.add(idx + i) };
+            if k >= count || (exp & SHAPE) != (k | class_bits) {
+                return false;
+            }
+        }
+        idx += n;
     }
     true
 }
@@ -299,6 +443,7 @@ fn persistent() -> Option<&'static Persistent> {
 }
 
 /// The count of writes into persistent table `i` so far.
+#[inline]
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
 }
@@ -419,6 +564,7 @@ const TOGETHER: u32 = 256;
 /// additions each); and only where a report is printed (a diagnostics
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
+#[inline]
 pub(crate) fn add(n: N, by: u64) {
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
@@ -575,5 +721,115 @@ mod tests {
 
         let oob = make_layout(4, &[0, 9], &[], &[]);
         assert!(!matches_transient_layout(oob.as_ptr() as u64, 4, &[0, 9]));
+    }
+
+    #[test]
+    fn cpuf_matches_transient_layout_simd_matches_legacy_and_bench() {
+        let make_layout = |count: u16, srvs: &[u16], uavs: &[u16], cbvs: &[u16]| -> Vec<u8> {
+            let total = srvs.len() + uavs.len() + cbvs.len();
+            let mut bytes = vec![0u8; 24 + total * 4];
+            bytes[8..10].copy_from_slice(&count.to_le_bytes());
+            bytes[11] = srvs.len() as u8;
+            bytes[13] = uavs.len() as u8;
+            bytes[15] = cbvs.len() as u8;
+            let mut at = 24;
+            for &slot in srvs.iter().chain(uavs).chain(cbvs) {
+                let word = (u32::from(slot) << 16) | 0xA5A5;
+                bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                at += 4;
+            }
+            bytes
+        };
+
+        // Differential coverage across 0..=36 entries (scalar, SSE2 4-wide, AVX2 8-wide + tails).
+        for total in [0usize, 1, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 36] {
+            let n_srv = total * 2 / 3;
+            let n_uav = (total - n_srv) / 2;
+            let n_cbv = total - n_srv - n_uav;
+            let srvs: Vec<u16> = (0..n_srv).map(|i| (i * 3) as u16).collect();
+            let uavs: Vec<u16> = (0..n_uav).map(|i| (i * 2 + 1) as u16).collect();
+            let cbvs: Vec<u16> = (0..n_cbv).map(|i| (i + 5) as u16).collect();
+            let count = (total * 3 + 16) as u16;
+            let layout = make_layout(count, &srvs, &uavs, &cbvs);
+            let ptr = layout.as_ptr() as u64;
+            let mut parsed = Vec::new();
+            let got_count = entries(Described::Transient(ptr), &mut parsed).unwrap();
+            assert_eq!(got_count, u32::from(count));
+            // Set high tag bits above SHAPE to verify masking matches legacy.
+            let tagged: Vec<u32> = parsed.iter().enumerate().map(|(i, &e)| e | ((i as u32 & 0xFF) << 20)).collect();
+            assert_eq!(
+                matches_transient_layout_legacy(ptr, got_count, &tagged),
+                matches_transient_layout_fast(ptr, got_count, &tagged)
+            );
+            assert!(matches_transient_layout_fast(ptr, got_count, &tagged));
+            // Flip each position individually and confirm exact agreement.
+            for pos in 0..tagged.len() {
+                let mut mutated = tagged.clone();
+                mutated[pos] ^= 1;
+                assert_eq!(
+                    matches_transient_layout_legacy(ptr, got_count, &mutated),
+                    matches_transient_layout_fast(ptr, got_count, &mutated)
+                );
+                assert!(!matches_transient_layout_fast(ptr, got_count, &mutated));
+            }
+            // Count mismatch & len mismatch & null layout.
+            assert!(!matches_transient_layout_fast(ptr, got_count + 1, &tagged));
+            if !tagged.is_empty() {
+                assert!(!matches_transient_layout_fast(ptr, got_count, &tagged[..tagged.len() - 1]));
+            }
+            assert!(!matches_transient_layout_fast(0, got_count, &tagged));
+        }
+
+        // Out-of-range slot k >= count inside an AVX2 vector lane.
+        let srvs_oob: Vec<u16> = vec![0, 1, 2, 3, 4, 5, 6, 99, 8, 9];
+        let oob = make_layout(16, &srvs_oob, &[], &[]);
+        let exp_oob: Vec<u32> = srvs_oob.iter().map(|&s| u32::from(s) | (SRV << CLASS_SHIFT)).collect();
+        assert_eq!(
+            matches_transient_layout_legacy(oob.as_ptr() as u64, 16, &exp_oob),
+            matches_transient_layout_fast(oob.as_ptr() as u64, 16, &exp_oob)
+        );
+        assert!(!matches_transient_layout_fast(oob.as_ptr() as u64, 16, &exp_oob));
+
+        // Microbenchmark: 16-entry and 32-entry layouts.
+        for &(n_srv, n_uav, n_cbv) in &[(10usize, 2usize, 4usize), (24, 4, 4)] {
+            let srvs: Vec<u16> = (0..n_srv).map(|i| i as u16).collect();
+            let uavs: Vec<u16> = (0..n_uav).map(|i| (n_srv + i) as u16).collect();
+            let cbvs: Vec<u16> = (0..n_cbv).map(|i| (n_srv + n_uav + i) as u16).collect();
+            let count = (n_srv + n_uav + n_cbv + 4) as u16;
+            let layout = make_layout(count, &srvs, &uavs, &cbvs);
+            let ptr = layout.as_ptr() as u64;
+            let mut exp = Vec::new();
+            let c = entries(Described::Transient(ptr), &mut exp).unwrap();
+            let iters = 300_000usize;
+            let t0 = std::time::Instant::now();
+            let mut acc_old = 0usize;
+            for _ in 0..iters {
+                acc_old += usize::from(matches_transient_layout_legacy(
+                    std::hint::black_box(ptr),
+                    std::hint::black_box(c),
+                    std::hint::black_box(&exp),
+                ));
+            }
+            let dt_old = t0.elapsed();
+            let t1 = std::time::Instant::now();
+            let mut acc_new = 0usize;
+            for _ in 0..iters {
+                acc_new += usize::from(matches_transient_layout_fast(
+                    std::hint::black_box(ptr),
+                    std::hint::black_box(c),
+                    std::hint::black_box(&exp),
+                ));
+            }
+            let dt_new = t1.elapsed();
+            assert_eq!(acc_old, iters);
+            assert_eq!(acc_new, iters);
+            eprintln!(
+                "BENCH_CPUF tablefill::matches_transient_layout ({} entries, {iters} calls): old={:.2} ns/call new={:.2} ns/call speedup={:.2}x",
+                n_srv + n_uav + n_cbv,
+                dt_old.as_nanos() as f64 / iters as f64,
+                dt_new.as_nanos() as f64 / iters as f64,
+                dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
+            );
+        }
     }
 }

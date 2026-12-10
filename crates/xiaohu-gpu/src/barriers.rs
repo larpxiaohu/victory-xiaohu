@@ -82,6 +82,7 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
     D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -1224,6 +1225,123 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    // On a list of the compute type (`crate::queues::compute_typed`): the
+    // layouts, syncs and accesses a compute queue takes ([`compute_global`],
+    // [`compute_texture`]).
+    // SAFETY: a plain query of a live list.
+    if crate::queues::compute_typed() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        let globals: Vec<Global> = globals.iter().map(|&g| compute_global(g)).collect();
+        let textures: Vec<Texture> = textures.iter().map(|&t| compute_texture(t)).collect();
+        record_as_given(list7, &globals, &textures);
+        return;
+    }
+    record_as_given(list7, globals, textures);
+}
+
+/// The D3D12_BARRIER_SYNC bits a compute queue takes: ALL, compute and ray
+/// tracing shading, copies, execute-indirect, the ray tracing structures'
+/// builds, copies and postbuild info, unordered access clears, and the
+/// split flag.
+const SYNC_ON_COMPUTE: u32 =
+    SYNC_ALL | SYNC_COMPUTE_SHADING | 0x100 | SYNC_COPY | SYNC_EXECUTE_INDIRECT | 0x4000 | 0x8000 | 0x80_0000 | 0x100_0000 | 0x8000_0000;
+
+/// The D3D12_BARRIER_ACCESS bits of the graphics stages alone: vertex and
+/// index buffers, render target, depth write and read, stream output,
+/// resolve destination and source, shading rate source.
+const ACCESS_GRAPHICS: u32 = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x100 | 0x1000 | 0x2000 | 0x1_0000;
+
+/// A barrier's sync on a list of the compute type: as it is if a compute
+/// queue takes every bit of it, else ALL (on a compute queue every stage
+/// of it: the same work waits, or more), with the split flag kept. NONE
+/// stays NONE.
+pub(crate) fn compute_sync(sync: u32) -> u32 {
+    if sync & !SYNC_ON_COMPUTE == 0 { sync } else { SYNC_ALL | (sync & 0x8000_0000) }
+}
+
+/// A barrier's access on a list of the compute type: the bits of the
+/// graphics stages left out (none of them is on that queue), COMMON (any
+/// access) where nothing is left; NO_ACCESS and COMMON as they are.
+fn compute_access(access: u32) -> u32 {
+    if access == ACCESS_NO_ACCESS || access == ACCESS_COMMON {
+        return access;
+    }
+    match access & !ACCESS_GRAPHICS {
+        0 => ACCESS_COMMON,
+        kept => kept,
+    }
+}
+
+/// A texture layout on a list of the compute type: the direct queue's own
+/// layouts (COMMON, GENERIC_READ, UNORDERED_ACCESS, SHADER_RESOURCE,
+/// COPY_SOURCE, COPY_DEST: 18 to 23) as the compute queue's (24 to 29),
+/// which [`side`] makes of the compute queue's for the lists of a direct
+/// host queue. Every other layout as it is.
+fn compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_DIRECT_COMMON..=23 => layout + (LAYOUT_COMPUTE_COMMON - LAYOUT_DIRECT_COMMON),
+        _ => layout,
+    }
+}
+
+/// Whether a compute queue takes no barrier into or out of `layout`: the
+/// layouts of the graphics stages (render target, depth write and read,
+/// resolve source and destination, shading rate source). Counted where a
+/// list of the compute type names one ([`compute_texture`]).
+fn graphics_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_RENDER_TARGET
+            | LAYOUT_DEPTH_STENCIL_WRITE
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_RESOLVE_DEST
+            | LAYOUT_SHADING_RATE_SOURCE
+    )
+}
+
+/// A global barrier on a list of the compute type ([`compute_sync`]); an
+/// access pair with a bit of the graphics stages becomes COMMON to COMMON
+/// (any access before and after: a global barrier with COMMON on one side
+/// has it on both, [`Global::global_takes`]).
+pub(crate) fn compute_global(g: Global) -> Global {
+    let sync = [compute_sync(g.sync[0]), compute_sync(g.sync[1])];
+    let access = if (g.access[0] | g.access[1]) & ACCESS_GRAPHICS != 0
+        && g.access[0] != ACCESS_NO_ACCESS
+        && g.access[1] != ACCESS_NO_ACCESS
+    {
+        [ACCESS_COMMON, ACCESS_COMMON]
+    } else {
+        [compute_access(g.access[0]), compute_access(g.access[1])]
+    };
+    Global { sync, access }
+}
+
+/// Texture barriers on lists of the compute type that name a layout of the
+/// graphics stages ([`graphics_layout`]): passed as they are (the title
+/// records none there; said once).
+static GRAPHICS_ON_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A texture barrier on a list of the compute type: its syncs
+/// ([`compute_sync`]), accesses ([`compute_access`]) and layouts
+/// ([`compute_layout`]).
+fn compute_texture(mut t: Texture) -> Texture {
+    if graphics_layout(t.layout[0]) || graphics_layout(t.layout[1]) {
+        if GRAPHICS_ON_COMPUTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                before = t.layout[0],
+                after = t.layout[1],
+                "host queues: a texture barrier of a graphics layout on a compute-type list (XIAOHU_COMPUTE_QUEUE; said once)"
+            );
+        }
+    }
+    t.sync = t.sync.map(compute_sync);
+    t.access = t.access.map(compute_access);
+    t.layout = t.layout.map(compute_layout);
+    t
+}
+
+/// [`record`], the barriers as they are.
+fn record_as_given(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1461,7 +1579,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         if mode == SwitchMode::On {
             if !read.textures.is_empty() {
-                list.stated_batch(&read.copies, &read.textures, &read.says);
+                if crate::perf_flags::bind_tls_hoist()
+                    && read.twins.is_empty()
+                    && read.copies.len() == read.textures.len()
+                    && read.says.iter().enumerate().all(|(i, &(at, _))| at == i)
+                {
+                    list.stated_batch_owned(&mut read.copies, &read.textures, &read.says);
+                } else {
+                    list.stated_batch(&read.copies, &read.textures, &read.says);
+                }
             }
         } else {
             for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
@@ -2053,6 +2179,95 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_sync_keeps_compute_bits_and_widens_graphics_stages_to_all() {
+        // A compute queue takes these as they are.
+        for s in [SYNC_NONE, SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING | SYNC_COPY]
+        {
+            assert_eq!(compute_sync(s), s, "{s:#x}");
+        }
+        // Graphics stages (and ALL_SHADING, NON_PIXEL_SHADING, RESOLVE): every stage.
+        for s in [SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL, 0x2, 0x4, 0x8, 0x10, 0x40, 0x400, 0x2000, SYNC_ALL_SHADING | SYNC_COPY] {
+            assert_eq!(compute_sync(s), SYNC_ALL, "{s:#x}");
+        }
+        // The split flag stays.
+        assert_eq!(compute_sync(SYNC_ALL_SHADING | 0x8000_0000), SYNC_ALL | 0x8000_0000);
+    }
+
+    #[test]
+    fn compute_access_drops_graphics_bits() {
+        assert_eq!(compute_access(ACCESS_NO_ACCESS), ACCESS_NO_ACCESS);
+        assert_eq!(compute_access(ACCESS_COMMON), ACCESS_COMMON);
+        assert_eq!(compute_access(ACCESS_UNORDERED_ACCESS), ACCESS_UNORDERED_ACCESS);
+        assert_eq!(compute_access(ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE), ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+        // Render target alone: any access.
+        assert_eq!(compute_access(0x8), ACCESS_COMMON);
+        // Depth read with a shader read: the shader read.
+        assert_eq!(compute_access(0x40 | ACCESS_SHADER_RESOURCE), ACCESS_SHADER_RESOURCE);
+    }
+
+    #[test]
+    fn compute_layout_maps_direct_queue_layouts_to_compute_queue_ones() {
+        let pairs = [
+            (LAYOUT_DIRECT_COMMON, LAYOUT_COMPUTE_COMMON),
+            (LAYOUT_DIRECT_GENERIC_READ, LAYOUT_COMPUTE_GENERIC_READ),
+            (LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_COMPUTE_UNORDERED_ACCESS),
+            (LAYOUT_DIRECT_SHADER_RESOURCE, LAYOUT_COMPUTE_SHADER_RESOURCE),
+            (22, LAYOUT_COMPUTE_COPY_SOURCE),
+            (23, LAYOUT_COMPUTE_COPY_DEST),
+        ];
+        for (direct, compute) in pairs {
+            assert_eq!(compute_layout(direct), compute);
+        }
+        for same in [LAYOUT_UNDEFINED, LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE,
+            LAYOUT_COPY_SOURCE, LAYOUT_COPY_DEST, LAYOUT_COMPUTE_COMMON, LAYOUT_COMPUTE_UNORDERED_ACCESS]
+        {
+            assert_eq!(compute_layout(same), same, "{same}");
+        }
+        // What side() makes of the compute queue's COMMON goes back to it.
+        let (layout, ..) = side(LAYOUT_COMPUTE_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, false);
+        assert_eq!(compute_layout(layout), LAYOUT_COMPUTE_COMMON);
+    }
+
+    #[test]
+    fn compute_global_is_unchanged_for_compute_barriers_and_valid_for_graphics_ones() {
+        // The title's common buffer barriers between dispatches: ALL_SHADING widened to ALL, accesses kept.
+        let uav = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        assert_eq!(compute_global(uav), Global { sync: [SYNC_ALL, SYNC_ALL], access: uav.access });
+        // Already a compute queue's: as it is.
+        for g in [FULL, UAV_WAIT, Wait::ClampAfter.global(), Wait::CopyBefore.global(), Wait::CopyAfter.global()] {
+            assert_eq!(compute_global(g), g);
+        }
+        // Depth stages before (the ambient stand-in's wait): ALL, any access.
+        let depth = Global { sync: [SYNC_DEPTH_STENCIL | SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        assert_eq!(compute_global(depth), Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        // A graphics access on one side: COMMON on both, as a global barrier takes it.
+        let rt = Global { sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING], access: [0x8, ACCESS_SHADER_RESOURCE] };
+        let made = compute_global(rt);
+        assert_eq!(made.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(made.global_takes());
+        // Single-sided NONE halves keep NONE and NO_ACCESS.
+        let end = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_NONE], access: [ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS] };
+        assert_eq!(compute_global(end), end);
+    }
+
+    #[test]
+    fn compute_texture_maps_each_side() {
+        let t = Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING | SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_DIRECT_COMMON, LAYOUT_GENERIC_READ],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        let m = compute_texture(t);
+        assert_eq!(m.sync, [SYNC_ALL, SYNC_COMPUTE_SHADING | SYNC_COPY]);
+        assert_eq!(m.access, t.access);
+        assert_eq!(m.layout, [LAYOUT_COMPUTE_COMMON, LAYOUT_GENERIC_READ]);
+        assert_eq!(m.sub, WHOLE);
+    }
 
     /// The wait is ahead of the one program, on an Intel adapter, unless asked otherwise.
     #[test]

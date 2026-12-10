@@ -120,12 +120,20 @@ fn card_heap_size_for_profile(len: u64, env_override: Option<u64>, card12: bool)
 /// 12 GB Series X profile, overridable via `XIAOHU_CARD_HEAP_MB`).
 fn heap_size_for(kind: Kind, len: u64) -> u64 {
     if kind != Kind::Card {
-        let total = total_physical_ram();
-        let base = if total > 0 && total < SMALL_RAM_THRESHOLD {
-            PC_HEAP_SMALL_RAM
-        } else {
-            HEAP
-        };
+        static PC_BLOCK: OnceLock<u64> = OnceLock::new();
+        let base = *PC_BLOCK.get_or_init(|| {
+            let small = std::env::var("XIAOHU_SMALL_PC_HEAPS").as_deref() == Ok("1");
+            let total = total_physical_ram();
+            let block = if small {
+                32 << 20
+            } else if total > 0 && total < SMALL_RAM_THRESHOLD {
+                PC_HEAP_SMALL_RAM
+            } else {
+                HEAP
+            };
+            tracing::info!(small, mib = block >> 20, "PC heap block size (XIAOHU_SMALL_PC_HEAPS)");
+            block
+        });
         base.max(len)
     } else {
         card_heap_size_for_profile(len, card_heap_override(), crate::cardmem::card12_profile())

@@ -94,6 +94,39 @@ fn mfg_asked() -> bool {
         || xiaohu_hle::mfg::enabled()
 }
 
+/// The frame generator asked for at start, when it is one that is not DLSS:
+/// `XIAOHU_FRAME_GENERATOR` / `VICTORY_FRAME_GENERATOR`, else the menu's
+/// `VICTORY_MENU_FG_TYPE` (`fsr`/`fsr3`/`fsr4`/`2` = FSR, `mvfg`/`vfg`/`3` =
+/// MVFG). `None` for DLSS, automatic or unset.
+fn generator_not_dlss() -> Option<&'static str> {
+    let named = ["XIAOHU_FRAME_GENERATOR", "VICTORY_FRAME_GENERATOR", "VICTORY_MENU_FG_TYPE"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+    not_dlss(named.as_deref())
+}
+
+fn not_dlss(generator: Option<&str>) -> Option<&'static str> {
+    match generator?.trim().to_ascii_lowercase().as_str() {
+        "fsr" | "fsr3" | "fsr4" | "2" => Some("FSR"),
+        "mvfg" | "vfg" | "3" => Some("MVFG"),
+        _ => None,
+    }
+}
+
+/// Since 3.1.11: with MFG Unlocker asked for but a generator other than DLSS
+/// chosen (FSR, MVFG), the external unlocker is not loaded and Streamline is
+/// not picked: the unlocker only opens DLSS frame generation, and Streamline's
+/// swap chain then paced every present for a generator it did not run (3.1.9:
+/// MVFG on an RTX 3070 showed no generated frames, with DLSS-G's frame timer
+/// resets in the log). `XIAOHU_MFG_ANY_GENERATOR=1` brings the 3.1.9-3.1.10
+/// behaviour back (for an A/B).
+fn mfg_any_generator() -> bool {
+    ["XIAOHU_MFG_ANY_GENERATOR", "VICTORY_MFG_ANY_GENERATOR"].iter().any(|k| {
+        std::env::var(k)
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `XIAOHU_MFG_UNLOCKER_DLL` / `VICTORY_MFG_UNLOCKER_DLL`
 /// alone when set, else the `mfg` folders, falling back to a `winmm.dll` proxy
@@ -253,6 +286,17 @@ pub fn load_mfg() {
         .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
         || std::env::var_os("VICTORY_FG_BACKEND")
             .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !backend_named
+        && beside_proxy.is_none()
+        && !mfg_any_generator()
+        && let Some(generator) = generator_not_dlss()
+    {
+        tracing::info!(
+            generator,
+            "MFG Unlocker not loaded and Streamline not picked: the frame generator is {generator}, which the unlocker does not open (XIAOHU_MFG_ANY_GENERATOR=1 loads it anyway)"
+        );
+        return;
+    }
     let streamline = xiaohu_hle::slfg::find_runtime();
     let has_proxy = dll.is_some() || beside_proxy.is_some();
     let choice = fg_choice(true, backend_named, streamline.is_ok(), has_proxy);
@@ -804,6 +848,19 @@ mod fg_choice_tests {
         assert_eq!(fg_choice(true, false, false, true), FgChoice { streamline: false, warn: Some(Missing::Streamline) });
         assert_eq!(fg_choice(true, false, true, false), FgChoice { streamline: false, warn: Some(Missing::Proxy) });
         assert_eq!(fg_choice(true, false, false, false), FgChoice { streamline: false, warn: Some(Missing::Both) });
+    }
+
+    #[test]
+    fn only_fsr_and_mvfg_count_as_not_dlss() {
+        for g in ["fsr", "FSR3", " fsr4 ", "2"] {
+            assert_eq!(not_dlss(Some(g)), Some("FSR"), "{g}");
+        }
+        for g in ["mvfg", "VFG", "3"] {
+            assert_eq!(not_dlss(Some(g)), Some("MVFG"), "{g}");
+        }
+        for g in [None, Some(""), Some("auto"), Some("dlss"), Some("1"), Some("other")] {
+            assert_eq!(not_dlss(g), None, "{g:?}");
+        }
     }
 
     #[test]

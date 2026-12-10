@@ -81,6 +81,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
   3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
 
+### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
+- **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
+- **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool xiaohu gives it (`rcx`, 2 GiB in v1.3.0 and v1.3.1-rc.2). Seen on Series X at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
+- **Fix:** Fixed on the v1.3.1 release line from v1.3.1-rc.3: the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
+
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
 - **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_scale = 1.0`).
@@ -94,16 +99,19 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** Truncated or zero-filled `.rpf` files (often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf` from a paused/resumed torrent download that still shows the right file size).
 - **Fix:** Run a **Force Recheck** in your torrent client on the game folder to repair corrupted blocks.
 
-### `+0x2279daa` — Crashes Shortly After the World Appears on 6 GB GPUs (e.g. RTX 3050 6 GB Laptop)
-- **Exact Cause:** The title's per-frame streaming pressure check (`xmem_stream_pressure_frame_update_q`) hit an unrecoverable streaming-pool deadlock: `g_mem_stream_pool_used` remained pinned at `g_mem_stream_pool_budget` with zero evictable objects for 3+ stalled frames while a streaming-pause or blocking load was active. On 6 GB cards (`<= 6,500 MB` VRAM), the automatic 8 GB/6 GB low-memory profile forces `XIAOHU_STREAM_BUDGET=1500`, shrinking the Series S streaming pool from `3,977 MB` down to `1,500 MB` (and scaling all 10 category budgets to 37.7%) — below Series S's ~2,130–2,180 MB non-evictable working set.
-- **Fix:**
-  1. Open a Command Prompt in the program folder before launching **`PLAY_FRAMEGEN.cmd`** and raise the streaming pool budget above the title's working set:
-     ```cmd
-     set XIAOHU_STREAM_BUDGET=2500
-     PLAY_FRAMEGEN.cmd
-     ```
-     *(Or set `XIAOHU_STREAM_BUDGET=2500` in `victory-settings.txt`, or `stream_budget = 2500` in `options.ini`.)*
-  2. Keep **Ray Tracing OFF** and **Series S** (Mode 3) on 6 GB cards so total VRAM stays within the 6 GB card's budget alongside the 2,500 MB stream pool.
+### `+0x4dcbc9d` — Crashes About 15 Seconds After Launch (`Frame: 82`)
+- **Registers:** `rax = 0x17fb0`, `rbx = 0x50`, `rsi = r8 = 0x6c0`
+- **Exact Cause:** The game could not set up your default playback device (it uses Windows spatial audio, `ISpatialAudioClient`, on it) and went on without an audio output. In that mode its audio mix takes the audio stream lock and returns without giving it back (a bug in the game that a console never reaches). The audio thread then waits on that lock forever, nothing empties the effect command buffers the game fills every tick, and the game breaks when one is full.
+- **Fix:** Fixed in xiaohu: the game's early return now goes through its own unlocking exit, so the game keeps running. It has no sound while it has no output, and the log says so (`audio: the title found no audio output it could use`); it may stay silent until the playback device changes or you restart the game. What may help: on the one PC where this was seen, the default playback device had never had its spatial sound set, and setting it once (**Settings → System → Sound → your device → Spatial sound → Windows Sonic for Headphones**, then back to **Off** if you like) made the game's setup succeed from then on. Which step of the setup failed there is not known.
+
+### `+0x2279daa` — Crashes Shortly After the World Appears or at a Scripted Streaming Wait (6–8 GB GPUs)
+- **Seen on:** 6 GB and 8 GB cards (e.g. RTX 3050 6 GB Laptop), or with the streaming budget lowered well below the title's (one report also ran `series-x.cmd` on an 8 GB card).
+- **Exact Cause:** The title's own streaming deadlock check (`xmem_stream_pressure_frame_update_q`). The game is paused for a scripted prestream or blocking load while its stream pool (`g_mem_stream_pool_used`) is pinned at `g_mem_stream_pool_budget` with zero evictable objects for 3+ stalled frames, and the title breaks. The pool is full because its budget is far below what the title is sized for (~3,977 MB on Series S, ~6,000 MB on Series X; Series S's non-evictable working set is ~2,130–2,180 MB). On cards with less than 10 GiB of dedicated VRAM, xiaohu lowers it automatically, and a low manual `stream_budget` (or `XIAOHU_STREAM_BUDGET=1500`) can lower it further.
+- **What helps (likely, not certain):**
+  1. Remove any low manual `stream_budget` from `Xiaohu\options.ini` (set it to `default`) or raise `XIAOHU_STREAM_BUDGET=2500` in `victory-settings.txt` / before launching **`PLAY_FRAMEGEN.cmd`** on 6 GB cards so the pool stays above the title's working set.
+  2. On 6–8 GB cards keep **Ray Tracing OFF**, use **Series S** (`series-s.cmd`, not `series-x.cmd`), and lower **Texture Detail** in `F10` to save VRAM, rather than lowering `stream_budget`.
+  3. If it still happens and the card has room (the `card memory` line in `play.log` shows its use below its budget), raise `stream_budget` a few hundred MB above the automatic value at a time.
+  4. On 16 GB RAM PCs, give Windows a page file of 16 GB or more on an SSD (one report was nearly out of commit at the crash).
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).

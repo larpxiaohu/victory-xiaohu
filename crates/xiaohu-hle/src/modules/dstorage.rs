@@ -557,6 +557,60 @@ mod buffer_pool {
             Self { buf, used: needed }
         }
 
+        /// Acquires a buffer with at least `needed` bytes of uninitialized capacity
+        /// (`len == 0`) so callers like `zlib_rs::Inflate::decompress_uninit` can
+        /// populate it without zero-filling freshly allocated or grown buffers.
+        pub(super) fn take_uninit(needed: usize) -> Self {
+            let (budget, max_single) = pressure_limits();
+            if budget > 0 && needed > 0 && needed <= max_single {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.trim(budget, max_single);
+                pool.last_used = Some(Instant::now());
+                let max_fit = needed.saturating_mul(2).max(ONE_MIB);
+                let best = pool
+                    .spares
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.capacity() >= needed && v.capacity() <= max_fit)
+                    .min_by_key(|(_, v)| v.capacity())
+                    .map(|(i, _)| i);
+                if let Some(idx) = best {
+                    let mut buf = pool.spares.swap_remove(idx);
+                    pool.bytes = pool.bytes.saturating_sub(buf.capacity());
+                    drop(pool);
+                    buf.clear();
+                    return Self { buf, used: 0 };
+                }
+            }
+            let alloc = if budget > 0 && needed <= max_single {
+                round_cap(needed)
+            } else {
+                needed
+            };
+            Self {
+                buf: Vec::with_capacity(alloc),
+                used: 0,
+            }
+        }
+
+        #[inline]
+        pub(super) fn spare_capacity_mut(&mut self, needed: usize) -> &mut [std::mem::MaybeUninit<u8>] {
+            debug_assert!(self.buf.is_empty() && self.buf.capacity() >= needed);
+            &mut self.buf.spare_capacity_mut()[..needed]
+        }
+
+        /// Marks the first `len` bytes as initialized and live.
+        ///
+        /// # Safety
+        /// `len <= self.buf.capacity()` and the first `len` bytes must have been initialized.
+        #[inline]
+        pub(super) unsafe fn assume_init(&mut self, len: usize) {
+            debug_assert!(len <= self.buf.capacity());
+            // SAFETY: caller guarantees `0..len` are initialized and within capacity.
+            unsafe { self.buf.set_len(len) };
+            self.used = len;
+        }
+
         #[inline]
         pub(super) fn truncate(&mut self, len: usize) {
             self.used = self.used.min(len);
@@ -1314,7 +1368,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -1323,16 +1377,16 @@ struct Lane {
     closed: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: requests point into title memory and our own objects; file sources
+// and status arrays count their references atomically, and title buffers stay
+// valid until the title has seen them complete.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -1496,6 +1550,23 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// `XIAOHU_DSTORAGE_WAKE_FAST` (or `VICTORY_DSTORAGE_WAKE_FAST`, default ON):
+/// skip `Condvar::notify_all()` when `idle_workers == 0`, avoiding unnecessary
+/// wake syscalls and lock contention when all workers are already active.
+#[inline]
+fn dstorage_wake_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_DSTORAGE_WAKE_FAST")
+            .or_else(|_| std::env::var("VICTORY_DSTORAGE_WAKE_FAST"))
+            .ok();
+        !matches!(
+            val.as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, priority: i32) {
     xiaohu_core::threads::hint_background();
@@ -1506,6 +1577,7 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
         // decompression does not starve gameplay/render threads.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
     }
+    let wake_fast = dstorage_wake_fast();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -1538,16 +1610,28 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
         // memory goes with it.
         if let Some(into) = job.into.take() {
             let staging = std::mem::take(&mut job.staging);
-            let wake = staging > 0 && scheduler.lock().release_staged(staging);
-            if wake {
+            let wake_idle = if staging > 0 {
+                let mut g = scheduler.lock();
+                if g.release_staged(staging) {
+                    if wake_fast { g.idle_workers } else { usize::MAX }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if wake_idle > 0 {
                 scheduler.work.notify_all();
             }
             xiaohu_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // Release the file handle before taking the scheduler lock and before
+        // `Lanes::finish` publishes status completion.
+        job.request.release_file();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
+        if std::mem::take(&mut lanes.starved) && (!wake_fast || lanes.idle_workers > 0) {
             scheduler.work.notify_all();
         }
         if lanes.finished_waiters > 0 {
@@ -1705,7 +1789,7 @@ impl Lanes {
         let now = Stamp::now();
         let lpt = self.lpt;
         let sort_segment =
-            |reads: &mut VecDeque<(u64, Request, Stamp, Option<Destination>)>, from: usize| {
+            |reads: &mut VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>, from: usize| {
                 if lpt && reads.len() - from > 1 {
                     let slice = reads.make_contiguous();
                     slice[from..].sort_by_key(|(_, r, _, _)| std::cmp::Reverse(read_cost(r)));
@@ -1809,6 +1893,7 @@ fn close_lane(id: u64) {
         return;
     };
     let mut dropped = Vec::new();
+    let mut dropped_requests = Vec::new();
     let mut lanes = scheduler.lock();
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1818,6 +1903,7 @@ fn close_lane(id: u64) {
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, into) = command {
             destinations.remove(r.address_destination());
+            dropped_requests.push(r);
             if let Some(into) = into {
                 dropped.push(into);
             }
@@ -1825,6 +1911,7 @@ fn close_lane(id: u64) {
     }
     for (_, r, _, into) in lane.reads.drain(..) {
         destinations.remove(r.address_destination());
+        dropped_requests.push(r);
         if let Some(into) = into {
             dropped.push(into);
         }
@@ -1843,6 +1930,7 @@ fn close_lane(id: u64) {
         scheduler.finished.notify_all();
     }
     drop(lanes);
+    drop(dropped_requests);
     for into in dropped {
         xiaohu_gpu::mips::landed(into, false);
     }
@@ -1876,6 +1964,52 @@ impl Request {
     /// (not with `PAGE_DESTINATION`).
     fn address_destination(&self) -> Option<(usize, usize)> {
         (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
+    }
+
+    /// Our file object for a file-backed request (`None` for memory sources,
+    /// unsupported options that never dereference `source`, or null).
+    fn file_source(&self) -> Option<*mut Instance<File>> {
+        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+            .then(|| self.source.cast_mut().cast())
+    }
+}
+
+/// A queued read request, holding a reference on its file source (if any) so
+/// releasing an `IDStorageFile` after enqueueing cannot free it while the
+/// request is still queued or running.
+struct QueuedRequest {
+    request: Request,
+}
+
+impl QueuedRequest {
+    fn new(request: Request) -> Self {
+        if let Some(file) = request.file_source() {
+            add_ref_instance(file);
+        }
+        Self { request }
+    }
+
+    /// Releases the held file reference early (outside the scheduler lock and
+    /// before status completion is published).
+    fn release_file(&mut self) {
+        if let Some(file) = self.request.file_source() {
+            self.request.source = std::ptr::null();
+            release(file);
+        }
+    }
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        self.release_file();
+    }
+}
+
+impl std::ops::Deref for QueuedRequest {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
     }
 }
 
@@ -1911,7 +2045,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`xiaohu_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRequest, Option<Destination>),
     Status(Status),
 }
 
@@ -1945,7 +2079,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| xiaohu_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2219,12 +2353,31 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .id
         .as_ref()
+}
+
+/// `XIAOHU_INFLATE_FAST` / `VICTORY_INFLATE_FAST` (default ON; `=0` restores
+/// zero-initialized staging buffers and multi-step `NoFlush` loop): uses
+/// single-shot `InflateFlush::Finish` and `decompress_uninit` for intermediate
+/// buffers so cold bursts skip zero-filling before inflate.
+fn inflate_fast_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_off = |k: &str| {
+            std::env::var(k).is_ok_and(|v| {
+                matches!(
+                    v.trim(),
+                    "0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO"
+                )
+            })
+        };
+        !(is_off("XIAOHU_INFLATE_FAST") || is_off("VICTORY_INFLATE_FAST"))
+    })
 }
 
 /// A compressed request's source as the last stage takes it: read, and
@@ -2232,7 +2385,16 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = buffer_pool::PooledBuf::take(request.intermediate_size as usize);
+        let needed = request.intermediate_size as usize;
+        if inflate_fast_enabled() {
+            let mut packed = buffer_pool::PooledBuf::take_uninit(needed);
+            let n = inflate_uninit(&source, packed.spare_capacity_mut(needed))
+                .map_err(|hr| fail(request, hr, "zlib"))?;
+            // SAFETY: `inflate_uninit` wrote exactly `n <= needed` initialized bytes.
+            unsafe { packed.assume_init(n) };
+            return Ok(SourceBytes::Pooled(packed));
+        }
+        let mut packed = buffer_pool::PooledBuf::take(needed);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
         return Ok(SourceBytes::Pooled(packed));
@@ -2289,15 +2451,79 @@ fn unpack(
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = xiaohu_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || {
+        if inflate_fast_enabled() {
+            // SAFETY: `[u8]` and `[MaybeUninit<u8>]` have identical layout and
+            // `inflate_into_uninit` only writes initialized bytes.
+            let uninit = unsafe {
+                std::slice::from_raw_parts_mut(
+                    out.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                    out.len(),
+                )
+            };
+            inflate_into_uninit(source, uninit)
+        } else {
+            inflate_into(source, out)
+        }
+    })
+}
+
+fn inflate_uninit(source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Result<usize, HRESULT> {
+    let _zone = xiaohu_tracy::zone!("dstorage: inflate");
+    stats::timed(Phase::Inflate, || inflate_into_uninit(source, out))
+}
+
+thread_local! {
+    static DSTORAGE_INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
+        std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+}
+
+fn inflate_into_uninit(
+    source: &[u8],
+    out: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<usize, HRESULT> {
+    DSTORAGE_INFLATE.with_borrow_mut(|state| {
+        state.reset(true);
+        let out_len = out.len();
+        let mut scratch = [std::mem::MaybeUninit::uninit(); 1];
+        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        let status = if source.len() <= u32::MAX as usize && dest.len() <= u32::MAX as usize {
+            state.decompress_uninit(source, dest, zlib_rs::InflateFlush::Finish)
+        } else {
+            let (mut in_pos, mut out_pos) = (0usize, 0usize);
+            loop {
+                match state.decompress_uninit(
+                    &source[in_pos..],
+                    &mut dest[out_pos..],
+                    zlib_rs::InflateFlush::NoFlush,
+                ) {
+                    Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+                    Ok(zlib_rs::Status::Ok) => {
+                        let next_in = state.total_in() as usize;
+                        let next_out = state.total_out() as usize;
+                        if next_in == in_pos && next_out == out_pos {
+                            break Ok(zlib_rs::Status::BufError);
+                        }
+                        in_pos = next_in;
+                        out_pos = next_out;
+                    }
+                    other => break other,
+                }
+            }
+        };
+        let written = state.total_out() as usize;
+        match status {
+            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
+            other => {
+                tracing::debug!(?other, "dstorage: zlib stream");
+                Err(INVALID_DATA)
+            }
+        }
+    })
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
-    }
-    INFLATE.with_borrow_mut(|state| {
+    DSTORAGE_INFLATE.with_borrow_mut(|state| {
         state.reset(true);
         // `Inflate::decompress` cannot distinguish a valid empty stream from
         // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
@@ -2511,7 +2737,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let use_overlapped = reader.is_none() && state.overlapped;
@@ -3137,8 +3364,8 @@ mod queue_tests {
         }
     }
 
-    fn test_request(tag: u64, options: u64, source_size: u32, destination_size: u32) -> Request {
-        Request {
+    fn test_request(tag: u64, options: u64, source_size: u32, destination_size: u32) -> QueuedRequest {
+        QueuedRequest::new(Request {
             options,
             destination: std::ptr::null_mut(),
             _page_offset: 0,
@@ -3149,7 +3376,7 @@ mod queue_tests {
             intermediate_size: 0,
             tag,
             name: std::ptr::null(),
-        }
+        })
     }
 
     fn push_status(lane: &mut Lane, array: Array, index: u32) {
@@ -3374,7 +3601,7 @@ mod queue_tests {
             for item in 0..4 {
                 let mut request = test_req(16, 0);
                 request.tag = (batch * 4 + item) as u64;
-                lane.unsubmitted.push(Command::Read(request, None));
+                lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), None));
             }
             if id == 1 {
                 let held = *capacity.get_or_insert(lane.unsubmitted.capacity());
@@ -3420,9 +3647,9 @@ mod queue_tests {
         lanes.lanes.insert(1, Lane::new(0, 8));
         for _ in 0..3 {
             let lane = lanes.lanes.get_mut(&1).unwrap();
-            lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
             lane.unsubmitted.push(test_status(array, 0));
-            lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
             lane.unsubmitted.push(test_status(array, 1));
             lanes.submit(1);
             assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 3);
@@ -3462,7 +3689,7 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(test_req(source_size, 0), None));
+            .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
     }
 
@@ -3809,5 +4036,293 @@ mod queue_tests {
         );
         xiaohu_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn inflate_fast_matches_legacy_and_validates_errors() {
+        let compress = |raw: &[u8]| -> Vec<u8> {
+            let mut out = vec![0u8; zlib_rs::compress_bound(raw.len())];
+            let (packed, rc) = zlib_rs::compress_slice(&mut out, raw, zlib_rs::DeflateConfig::new(6));
+            assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+            packed.to_vec()
+        };
+        for len in [0usize, 1, 17, 4096, 65536, 512 * 1024] {
+            let raw: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+                .collect();
+            let packed = compress(&raw);
+            // Exact size
+            let mut leg = vec![0xCCu8; len];
+            let mut fast = buffer_pool::PooledBuf::take_uninit(len);
+            let n_leg = inflate_into(&packed, &mut leg).unwrap();
+            let n_fast = inflate_into_uninit(&packed, fast.spare_capacity_mut(len)).unwrap();
+            unsafe { fast.assume_init(n_fast) };
+            assert_eq!(n_leg, len);
+            assert_eq!(n_fast, len);
+            assert_eq!(&leg[..], &raw[..]);
+            assert_eq!(&fast[..], &raw[..]);
+            // Oversized destination (under-filled)
+            let mut leg_big = vec![0xCCu8; len + 64];
+            let mut fast_big = buffer_pool::PooledBuf::take_uninit(len + 64);
+            assert_eq!(inflate_into(&packed, &mut leg_big).unwrap(), len);
+            let n_fb = inflate_into_uninit(&packed, fast_big.spare_capacity_mut(len + 64)).unwrap();
+            unsafe { fast_big.assume_init(n_fb) };
+            assert_eq!(n_fb, len);
+            assert_eq!(&fast_big[..], &raw[..]);
+            // Undersized destination must fail identically
+            if len > 0 {
+                let mut leg_small = vec![0u8; len - 1];
+                let mut fast_small = buffer_pool::PooledBuf::take_uninit(len - 1);
+                assert_eq!(inflate_into(&packed, &mut leg_small), Err(INVALID_DATA));
+                assert_eq!(
+                    inflate_into_uninit(&packed, fast_small.spare_capacity_mut(len - 1)),
+                    Err(INVALID_DATA)
+                );
+            }
+            // Corrupt Adler-32 trailer must fail identically
+            let mut corrupt = packed.clone();
+            if let Some(last) = corrupt.last_mut() {
+                *last ^= 0xFF;
+            }
+            let mut leg_c = vec![0u8; len];
+            let mut fast_c = buffer_pool::PooledBuf::take_uninit(len);
+            assert_eq!(inflate_into(&corrupt, &mut leg_c), Err(INVALID_DATA));
+            assert_eq!(
+                inflate_into_uninit(&corrupt, fast_c.spare_capacity_mut(len)),
+                Err(INVALID_DATA)
+            );
+            // Truncated stream must fail identically
+            let trunc = &packed[..packed.len() - 1];
+            assert_eq!(inflate_into(trunc, &mut leg_c), Err(INVALID_DATA));
+            assert_eq!(
+                inflate_into_uninit(trunc, fast_c.spare_capacity_mut(len)),
+                Err(INVALID_DATA)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_dstorage_inflate_before_after_ns_per_mb() {
+        use std::hint::black_box;
+        const REPEATS: usize = 15;
+        for &(label, size, iters) in &[
+            ("dstorage inflate 64 KiB", 64usize << 10, 500usize),
+            ("dstorage inflate 1 MiB", 1usize << 20, 40usize),
+            ("dstorage inflate 4 MiB", 4usize << 20, 12usize),
+        ] {
+            let mut raw = vec![0u8; size];
+            for (i, b) in raw.iter_mut().enumerate() {
+                // Mix of repetitive texture-like runs and entropy (~2.5x compression).
+                *b = if (i & 63) < 40 {
+                    ((i >> 6) & 0xff) as u8
+                } else {
+                    (i.wrapping_mul(1664525).wrapping_add(1013904223) >> 24) as u8
+                };
+            }
+            let mut comp_buf = vec![0u8; zlib_rs::compress_bound(raw.len())];
+            let (packed, rc) =
+                zlib_rs::compress_slice(&mut comp_buf, &raw, zlib_rs::DeflateConfig::new(6));
+            assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+            let packed = packed.to_vec();
+            let mb = size as f64 / (1024.0 * 1024.0);
+
+            // Warm destination (streams directly into pre-allocated buffer)
+            let mut out = vec![0u8; size];
+            let mut run_warm = |fast: bool| -> f64 {
+                let mut v = [0f64; REPEATS];
+                for s in v.iter_mut() {
+                    let t = Instant::now();
+                    for _ in 0..iters {
+                        if fast {
+                            let uninit = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    out.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                                    out.len(),
+                                )
+                            };
+                            let n = inflate_into_uninit(black_box(&packed), black_box(uninit)).unwrap();
+                            black_box(n);
+                        } else {
+                            let n = inflate_into(black_box(&packed), black_box(&mut out)).unwrap();
+                            black_box(n);
+                        }
+                    }
+                    *s = (t.elapsed().as_secs_f64() * 1e9 / iters as f64) / mb;
+                }
+                v.sort_by(f64::total_cmp);
+                v[REPEATS / 2]
+            };
+            let old_warm = run_warm(false);
+            let new_warm = run_warm(true);
+
+            // Cold buffer alloc + inflate (models fresh intermediate buffer burst)
+            let run_cold = |fast: bool| -> f64 {
+                let mut v = [0f64; REPEATS];
+                for s in v.iter_mut() {
+                    let t = Instant::now();
+                    for _ in 0..iters {
+                        if fast {
+                            let mut buf: Vec<u8> = Vec::with_capacity(size);
+                            let n = inflate_into_uninit(
+                                black_box(&packed),
+                                &mut buf.spare_capacity_mut()[..size],
+                            )
+                            .unwrap();
+                            unsafe { buf.set_len(n) };
+                            black_box(buf);
+                        } else {
+                            let mut buf = vec![0u8; size];
+                            let n = inflate_into(black_box(&packed), black_box(&mut buf)).unwrap();
+                            buf.truncate(n);
+                            black_box(buf);
+                        }
+                    }
+                    *s = (t.elapsed().as_secs_f64() * 1e9 / iters as f64) / mb;
+                }
+                v.sort_by(f64::total_cmp);
+                v[REPEATS / 2]
+            };
+            let old_cold = run_cold(false);
+            let new_cold = run_cold(true);
+            eprintln!(
+                "{label:<26} warm: {old_warm:9.0} -> {new_warm:9.0} ns/MB ({:.2}x) | cold: {old_cold:9.0} -> {new_cold:9.0} ns/MB ({:.2}x)",
+                old_warm / new_warm,
+                old_cold / new_cold
+            );
+        }
+    }
+
+    fn open_file_for_test(path: &std::path::Path) -> *mut Instance<File> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), S_OK);
+        raw.cast()
+    }
+
+    #[test]
+    fn file_read_completes_after_title_releases_file_handle() {
+        let path = std::env::temp_dir().join(format!("xiaohu-dstorage-file-addref-{}", std::process::id()));
+        let expected: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(3).wrapping_add(7)).collect();
+        std::fs::write(&path, &expected).unwrap();
+
+        let file = open_file_for_test(&path);
+        // SAFETY: newly created file with refcount 1.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+        let q = queue_for_test();
+        let array = status_array_for_test(1);
+        let mut out = [0u8; 32];
+        let req = Request {
+            options: 0,
+            destination: out.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: out.len() as u32,
+            source: file.cast(),
+            offset: 16,
+            source_size: out.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &req);
+        // SAFETY: queue now holds a second reference on `file`.
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+
+        // Title drops its own reference immediately after enqueueing, before Submit.
+        assert_eq!(release::<File>(file), 1);
+
+        enqueue_status(q, array, 0);
+        submit(q);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !is_complete(array, 0) {
+            assert!(std::time::Instant::now() < deadline, "file read did not complete in time");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert_eq!(status_result(array, 0), S_OK);
+        assert_eq!(&out[..], &expected[16..48]);
+        // `open_file` opens without `FILE_SHARE_DELETE`; immediate removal proves
+        // the worker released the last `IDStorageFile` reference and closed its
+        // OS handles before publishing status completion.
+        std::fs::remove_file(&path).unwrap();
+
+        release(array);
+        release(q);
+    }
+
+    #[test]
+    fn closing_queue_and_closed_enqueue_release_file_reference() {
+        let path = std::env::temp_dir().join(format!("xiaohu-dstorage-file-close-{}", std::process::id()));
+        std::fs::write(&path, [0x5Au8; 64]).unwrap();
+        let file = open_file_for_test(&path);
+
+        let make_req = |options: u64, source_size: u32| Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: source_size,
+            source: file.cast(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+
+        // 1. Unsubmitted file read dropped by `close(q)` releases its reference.
+        let q1 = queue_for_test();
+        enqueue_request(q1, &make_req(0, 16));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+        close(q1);
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        release(q1);
+
+        // 2. Submitted-but-unstarted file read dropped by `close(q)` releases its reference.
+        let q2 = queue_for_test();
+        let scheduler = scheduler().unwrap();
+        let source_size = {
+            let mut lanes = scheduler.lock();
+            lanes.staged += 1;
+            u32::try_from(lanes.staging.max(1)).unwrap_or(u32::MAX)
+        };
+        enqueue_request(q2, &make_req(0, source_size));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
+        {
+            let mut lanes = scheduler.lock();
+            // SAFETY: test holds `q2` until `release(q2)`.
+            let q_id = unsafe { (*q2).state.id };
+            lanes.submit(q_id);
+            assert_eq!(lanes.lanes[&q_id].reads.len(), 1);
+        }
+        close(q2);
+        {
+            let mut lanes = scheduler.lock();
+            lanes.staged -= 1;
+            scheduler.work.notify_all();
+        }
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        release(q2);
+
+        // 3. Enqueueing onto an already-closed queue releases its reference immediately.
+        let q3 = queue_for_test();
+        close(q3);
+        enqueue_request(q3, &make_req(0, 16));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+
+        // 4. Memory-source and unsupported-option requests do not touch `file`'s refcount.
+        let q4 = queue_for_test();
+        enqueue_request(q4, &make_req(MEMORY_SOURCE, 16));
+        enqueue_request(q4, &make_req(PAGE_DESTINATION, 16));
+        enqueue_request(q4, &make_req(1 << 23, 16));
+        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
+        close(q4);
+        release(q3);
+        release(q4);
+
+        assert_eq!(release::<File>(file), 0);
+        std::fs::remove_file(&path).unwrap();
     }
 }

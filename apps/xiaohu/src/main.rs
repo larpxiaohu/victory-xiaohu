@@ -24,6 +24,7 @@ mod run;
 mod save_import;
 mod shader;
 mod subrender;
+mod subrender_async;
 mod translate;
 mod ziplogs;
 

@@ -141,6 +141,12 @@ void splat(float2 pos, uint key, float4 v)
     for (int j = 0; j < 4; ++j)
     {
         const int2 q = f + int2(j & 1, j >> 1);
+#ifdef MVFG_EXACT_SPLAT
+        // A centre landing has no coverage in the next texel on that axis.
+        // Both scatter passes must elect and write the same footprint.
+        if (((j & 1) != 0 && pos.x == float(f.x)) || ((j >> 1) != 0 && pos.y == float(f.y)))
+            continue;
+#endif
         if (q.x < 0 || q.y < 0 || q.x >= int(rsz.x) || q.y >= int(rsz.y))
             continue;
         const uint i = uint(q.y) * rsz.x + uint(q.x);

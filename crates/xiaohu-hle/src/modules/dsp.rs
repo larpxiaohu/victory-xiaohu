@@ -17,7 +17,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -48,6 +48,23 @@ fn convolve_enabled() -> bool {
             .or_else(|_| std::env::var("XIAOHU_DSP_CONVOLVE"))
             .ok();
         !matches!(v.as_deref().map(str::trim), Some("0"))
+    })
+}
+
+/// Pure waste removal switch (`XIAOHU_DSP_CONV_FAST` / `VICTORY_DSP_CONV_FAST`,
+/// default ON): batches 4 active convolution partitions per AVX2+FMA pass with
+/// 2x bin unrolling and zero-initialized first batch, producing bit-identical
+/// IEEE-754 `f32` output in the exact same ascending-partition FMA order.
+fn dsp_conv_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("XIAOHU_DSP_CONV_FAST")
+            .or_else(|_| std::env::var("VICTORY_DSP_CONV_FAST"))
+            .ok();
+        !matches!(
+            v.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
     })
 }
 
@@ -167,6 +184,147 @@ unsafe fn fft_stage_avx2(
     }
 }
 
+/// Switch: `XIAOHU_DSP_CONV_TILED` (also `VICTORY_DSP_CONV_TILED`), default ON.
+/// Pure waste removal: 32-bin register-tiled AVX2+FMA complex MAC keeping `yr`/`yi`
+/// in YMM registers across all active partitions in identical summation order;
+/// bit-identical IEEE-754 output.
+fn conv_tiled_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("XIAOHU_DSP_CONV_TILED")
+            .or_else(|_| std::env::var("VICTORY_DSP_CONV_TILED"))
+            .ok();
+        !v.as_deref().is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        })
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mac_all_bins_avx2_tiled(
+    yr: &mut [f32; HALF_BINS],
+    yi: &mut [f32; HALF_BINS],
+    x_re: &[f32],
+    x_im: &[f32],
+    h_re: &[f32],
+    h_im: &[f32],
+    active: &[(usize, usize)],
+) {
+    use std::arch::x86_64::*;
+    let xr_base = x_re.as_ptr();
+    let xi_base = x_im.as_ptr();
+    let hr_base = h_re.as_ptr();
+    let hi_base = h_im.as_ptr();
+    let yr_ptr = yr.as_mut_ptr();
+    let yi_ptr = yi.as_mut_ptr();
+
+    // Stream 4 active partitions per pass sequentially over 0..HALF_BINS:
+    // avoids 4 KiB L1D set-associativity conflict thrashing (HALF_BINS * 4 == 4096 B),
+    // cuts `yr`/`yi` L1 load/store traffic by 4x, and skips `yr`/`yi` zeroing on chunk 0.
+    let mut first = true;
+    let mut idx = 0usize;
+    while idx + 4 <= active.len() {
+        let (x0, h0) = active[idx];
+        let (x1, h1) = active[idx + 1];
+        let (x2, h2) = active[idx + 2];
+        let (x3, h3) = active[idx + 3];
+        let mut bin = 0usize;
+        while bin < HALF_BINS {
+            // SAFETY: `HALF_BINS == 1024`, multiple of 8; every offset + HALF_BINS <= slice.len().
+            unsafe {
+                let mut yrv = if first {
+                    _mm256_setzero_ps()
+                } else {
+                    _mm256_loadu_ps(yr_ptr.add(bin))
+                };
+                let mut yiv = if first {
+                    _mm256_setzero_ps()
+                } else {
+                    _mm256_loadu_ps(yi_ptr.add(bin))
+                };
+
+                let xr0 = _mm256_loadu_ps(xr_base.add(x0 + bin));
+                let xi0 = _mm256_loadu_ps(xi_base.add(x0 + bin));
+                let hr0 = _mm256_loadu_ps(hr_base.add(h0 + bin));
+                let hi0 = _mm256_loadu_ps(hi_base.add(h0 + bin));
+                yrv = _mm256_fmadd_ps(xr0, hr0, yrv);
+                yrv = _mm256_fnmadd_ps(xi0, hi0, yrv);
+                yiv = _mm256_fmadd_ps(xr0, hi0, yiv);
+                yiv = _mm256_fmadd_ps(xi0, hr0, yiv);
+
+                let xr1 = _mm256_loadu_ps(xr_base.add(x1 + bin));
+                let xi1 = _mm256_loadu_ps(xi_base.add(x1 + bin));
+                let hr1 = _mm256_loadu_ps(hr_base.add(h1 + bin));
+                let hi1 = _mm256_loadu_ps(hi_base.add(h1 + bin));
+                yrv = _mm256_fmadd_ps(xr1, hr1, yrv);
+                yrv = _mm256_fnmadd_ps(xi1, hi1, yrv);
+                yiv = _mm256_fmadd_ps(xr1, hi1, yiv);
+                yiv = _mm256_fmadd_ps(xi1, hr1, yiv);
+
+                let xr2 = _mm256_loadu_ps(xr_base.add(x2 + bin));
+                let xi2 = _mm256_loadu_ps(xi_base.add(x2 + bin));
+                let hr2 = _mm256_loadu_ps(hr_base.add(h2 + bin));
+                let hi2 = _mm256_loadu_ps(hi_base.add(h2 + bin));
+                yrv = _mm256_fmadd_ps(xr2, hr2, yrv);
+                yrv = _mm256_fnmadd_ps(xi2, hi2, yrv);
+                yiv = _mm256_fmadd_ps(xr2, hi2, yiv);
+                yiv = _mm256_fmadd_ps(xi2, hr2, yiv);
+
+                let xr3 = _mm256_loadu_ps(xr_base.add(x3 + bin));
+                let xi3 = _mm256_loadu_ps(xi_base.add(x3 + bin));
+                let hr3 = _mm256_loadu_ps(hr_base.add(h3 + bin));
+                let hi3 = _mm256_loadu_ps(hi_base.add(h3 + bin));
+                yrv = _mm256_fmadd_ps(xr3, hr3, yrv);
+                yrv = _mm256_fnmadd_ps(xi3, hi3, yrv);
+                yiv = _mm256_fmadd_ps(xr3, hi3, yiv);
+                yiv = _mm256_fmadd_ps(xi3, hr3, yiv);
+
+                _mm256_storeu_ps(yr_ptr.add(bin), yrv);
+                _mm256_storeu_ps(yi_ptr.add(bin), yiv);
+            }
+            bin += 8;
+        }
+        first = false;
+        idx += 4;
+    }
+    while idx < active.len() {
+        let (x0, h0) = active[idx];
+        let mut bin = 0usize;
+        while bin < HALF_BINS {
+            // SAFETY: same as above.
+            unsafe {
+                let mut yrv = if first {
+                    _mm256_setzero_ps()
+                } else {
+                    _mm256_loadu_ps(yr_ptr.add(bin))
+                };
+                let mut yiv = if first {
+                    _mm256_setzero_ps()
+                } else {
+                    _mm256_loadu_ps(yi_ptr.add(bin))
+                };
+                let xr0 = _mm256_loadu_ps(xr_base.add(x0 + bin));
+                let xi0 = _mm256_loadu_ps(xi_base.add(x0 + bin));
+                let hr0 = _mm256_loadu_ps(hr_base.add(h0 + bin));
+                let hi0 = _mm256_loadu_ps(hi_base.add(h0 + bin));
+                yrv = _mm256_fmadd_ps(xr0, hr0, yrv);
+                yrv = _mm256_fnmadd_ps(xi0, hi0, yrv);
+                yiv = _mm256_fmadd_ps(xr0, hi0, yiv);
+                yiv = _mm256_fmadd_ps(xi0, hr0, yiv);
+                _mm256_storeu_ps(yr_ptr.add(bin), yrv);
+                _mm256_storeu_ps(yi_ptr.add(bin), yiv);
+            }
+            bin += 8;
+        }
+        first = false;
+        idx += 1;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn mac_bins_avx2(
@@ -201,6 +359,74 @@ unsafe fn mac_bins_avx2(
             _mm256_storeu_ps(yr.as_mut_ptr().add(bin), yrv);
             _mm256_storeu_ps(yi.as_mut_ptr().add(bin), yiv);
         }
+        bin += 8;
+    }
+}
+
+/// Packed AoSoA-8 AVX2+FMA complex MAC (`XIAOHU_DSP_CONV_FAST`):
+/// Each partition is stored as 128 consecutive 64-byte cache-line blocks of
+/// `[re0..re7, im0..im7]` (`2 * HALF_BINS` floats). Pairing `re` and `im` in
+/// the same 64-byte cache line cuts input memory streams from 4 to 2, eliminates
+/// 4 KB L1d set-aliasing between real and imaginary arrays, and keeps the exact
+/// per-bin FMA order of [`mac_bins_avx2`] (bit-identical `f32::to_bits()`).
+/// When `FIRST` is true, starts from `0.0` in registers without zeroing or
+/// loading `yr`/`yi`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mac_bins_avx2_ri<const FIRST: bool>(
+    yr: &mut [f32; HALF_BINS],
+    yi: &mut [f32; HALF_BINS],
+    x_ri: &[f32],
+    h_ri: &[f32],
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(
+        HALF_BINS.is_multiple_of(8)
+            && x_ri.len() == 2 * HALF_BINS
+            && h_ri.len() == 2 * HALF_BINS
+    );
+    let yr_ptr = yr.as_mut_ptr();
+    let yi_ptr = yi.as_mut_ptr();
+    let x_ptr = x_ri.as_ptr();
+    let h_ptr = h_ri.as_ptr();
+    let mut bin = 0usize;
+    while bin < HALF_BINS {
+        let ri = bin * 2;
+        // SAFETY: `x_ri` and `h_ri` have length `2 * HALF_BINS = 2048` and `bin + 8 <= HALF_BINS`.
+        unsafe {
+            let xrv = _mm256_loadu_ps(x_ptr.add(ri));
+            let xiv = _mm256_loadu_ps(x_ptr.add(ri + 8));
+            let hrv = _mm256_loadu_ps(h_ptr.add(ri));
+            let hiv = _mm256_loadu_ps(h_ptr.add(ri + 8));
+            let (mut yrv, mut yiv) = if FIRST {
+                (_mm256_setzero_ps(), _mm256_setzero_ps())
+            } else {
+                (
+                    _mm256_loadu_ps(yr_ptr.add(bin)),
+                    _mm256_loadu_ps(yi_ptr.add(bin)),
+                )
+            };
+            yrv = _mm256_fmadd_ps(xrv, hrv, yrv);
+            yrv = _mm256_fnmadd_ps(xiv, hiv, yrv);
+            yiv = _mm256_fmadd_ps(xrv, hiv, yiv);
+            yiv = _mm256_fmadd_ps(xiv, hrv, yiv);
+            _mm256_storeu_ps(yr_ptr.add(bin), yrv);
+            _mm256_storeu_ps(yi_ptr.add(bin), yiv);
+        }
+        bin += 8;
+    }
+}
+
+/// Packs split `re`/`im` arrays of length `HALF_BINS` into AoSoA-8
+/// `[re0..re7, im0..im7]` cache-line layout (`2 * HALF_BINS` floats).
+#[inline]
+fn pack_ri8(re: &[f32], im: &[f32], dst: &mut [f32]) {
+    debug_assert!(re.len() == HALF_BINS && im.len() == HALF_BINS && dst.len() == 2 * HALF_BINS);
+    let mut bin = 0usize;
+    while bin < HALF_BINS {
+        let d = bin * 2;
+        dst[d..d + 8].copy_from_slice(&re[bin..bin + 8]);
+        dst[d + 8..d + 16].copy_from_slice(&im[bin..bin + 8]);
         bin += 8;
     }
 }
@@ -393,15 +619,18 @@ struct Scratch {
     im: [f32; REAL_FFT_M],
     yr: [f32; HALF_BINS],
     yi: [f32; HALF_BINS],
+    active: Vec<(usize, usize)>,
 }
 
 struct ConvolutionState {
     h_re: Vec<f32>,
     h_im: Vec<f32>,
+    h_ri: Vec<f32>,
     h_nonzero: Vec<bool>,
     num_partitions: usize,
     x_re: Vec<f32>,
     x_im: Vec<f32>,
+    x_ri: Vec<f32>,
     x_nonzero: Vec<bool>,
     ring_head: usize,
     quiet: usize,
@@ -430,6 +659,7 @@ impl ConvolutionState {
         }
         let mut h_re = vec![0.0f32; num_partitions * HALF_BINS];
         let mut h_im = vec![0.0f32; num_partitions * HALF_BINS];
+        let mut h_ri = vec![0.0f32; num_partitions * 2 * HALF_BINS];
         let mut h_nonzero = vec![false; num_partitions];
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
@@ -444,15 +674,22 @@ impl ConvolutionState {
                 h_im[base + b] = i;
                 nz |= r != 0.0 || i != 0.0;
             }
+            pack_ri8(
+                &h_re[base..base + HALF_BINS],
+                &h_im[base..base + HALF_BINS],
+                &mut h_ri[p * 2 * HALF_BINS..(p + 1) * 2 * HALF_BINS],
+            );
             h_nonzero[p] = nz;
         }
         Some(Self {
             h_re,
             h_im,
+            h_ri,
             h_nonzero,
             num_partitions,
             x_re: vec![0.0f32; num_partitions * HALF_BINS],
             x_im: vec![0.0f32; num_partitions * HALF_BINS],
+            x_ri: vec![0.0f32; num_partitions * 2 * HALF_BINS],
             x_nonzero: vec![false; num_partitions],
             ring_head: 0,
             quiet: usize::MAX,
@@ -461,11 +698,16 @@ impl ConvolutionState {
                 im: [0.0; REAL_FFT_M],
                 yr: [0.0; HALF_BINS],
                 yi: [0.0; HALF_BINS],
+                active: Vec::with_capacity(num_partitions),
             }),
         })
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        self.process_with(input, output, gains, conv_tiled_enabled(), dsp_conv_fast());
+    }
+
+    fn process_with(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2], tiled: bool, fast: bool) {
         // Treat subnormals and decaying tails below -300 dBFS as silent so
         // quiet reverb tails hit the fast silent-bypass instead of running
         // 2048-point CPU FFT convolution on denormal noise.
@@ -473,11 +715,20 @@ impl ConvolutionState {
         self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
         let head = self.ring_head;
         let head_offset = head * HALF_BINS;
+        let head_ri_offset = head * 2 * HALF_BINS;
         let fft = fast_fft();
+        #[cfg(target_arch = "x86_64")]
+        let use_fast = fft.has_avx2_fma && fast;
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_fast = { let _ = fast; false };
         if silent {
             if self.x_nonzero[head] {
-                self.x_re[head_offset..head_offset + HALF_BINS].fill(0.0);
-                self.x_im[head_offset..head_offset + HALF_BINS].fill(0.0);
+                if use_fast {
+                    self.x_ri[head_ri_offset..head_ri_offset + 2 * HALF_BINS].fill(0.0);
+                } else {
+                    self.x_re[head_offset..head_offset + HALF_BINS].fill(0.0);
+                    self.x_im[head_offset..head_offset + HALF_BINS].fill(0.0);
+                }
                 self.x_nonzero[head] = false;
             }
             if self.quiet >= self.num_partitions {
@@ -486,47 +737,128 @@ impl ConvolutionState {
                 return;
             }
         } else {
-            fft.real_forward_2048(
-                input,
-                &mut self.scratch.re,
-                &mut self.scratch.im,
-                &mut self.x_re[head_offset..head_offset + HALF_BINS],
-                &mut self.x_im[head_offset..head_offset + HALF_BINS],
-            );
+            if use_fast {
+                // Use `scratch.yr`/`scratch.yi` as temporary split FFT output
+                // before packing into AoSoA-8 `x_ri` (overwritten by MAC below).
+                fft.real_forward_2048(
+                    input,
+                    &mut self.scratch.re,
+                    &mut self.scratch.im,
+                    &mut self.scratch.yr,
+                    &mut self.scratch.yi,
+                );
+                pack_ri8(
+                    &self.scratch.yr,
+                    &self.scratch.yi,
+                    &mut self.x_ri[head_ri_offset..head_ri_offset + 2 * HALF_BINS],
+                );
+            } else {
+                fft.real_forward_2048(
+                    input,
+                    &mut self.scratch.re,
+                    &mut self.scratch.im,
+                    &mut self.x_re[head_offset..head_offset + HALF_BINS],
+                    &mut self.x_im[head_offset..head_offset + HALF_BINS],
+                );
+            }
             self.x_nonzero[head] = true;
         }
 
-        self.scratch.yr.fill(0.0);
-        self.scratch.yi.fill(0.0);
+        // XIAOHU_DSP_CONV_FAST (AoSoA-8 x_ri/h_ri) first, then XIAOHU_DSP_CONV_TILED
+        // (tiled over x_re/x_im), then the per-partition loop; each is bit-identical.
         let mut any_term = false;
-        for k in 0..self.num_partitions {
-            if !self.h_nonzero[k] {
-                continue;
-            }
-            let slot = (head + self.num_partitions - k) % self.num_partitions;
-            if !self.x_nonzero[slot] {
-                continue;
-            }
-            any_term = true;
-            let x_off = slot * HALF_BINS;
-            let h_off = k * HALF_BINS;
-            let xr = &self.x_re[x_off..x_off + HALF_BINS];
-            let xi = &self.x_im[x_off..x_off + HALF_BINS];
-            let hr = &self.h_re[h_off..h_off + HALF_BINS];
-            let hi = &self.h_im[h_off..h_off + HALF_BINS];
+        #[cfg(target_arch = "x86_64")]
+        let use_tiled = !use_fast && tiled && fft.has_avx2_fma;
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_tiled = false;
+        if use_fast {
             #[cfg(target_arch = "x86_64")]
-            if fft.has_avx2_fma {
-                // SAFETY: `has_avx2_fma` checked via `is_x86_feature_detected!`.
-                unsafe {
-                    mac_bins_avx2(&mut self.scratch.yr, &mut self.scratch.yi, xr, xi, hr, hi);
+            {
+                const STRIDE: usize = 2 * HALF_BINS;
+                let mut first = true;
+                let np = self.num_partitions;
+                for k in 0..np {
+                    if !self.h_nonzero[k] {
+                        continue;
+                    }
+                    let slot = if head >= k { head - k } else { head + np - k };
+                    if !self.x_nonzero[slot] {
+                        continue;
+                    }
+                    let x_off = slot * STRIDE;
+                    let h_off = k * STRIDE;
+                    let x_slice = &self.x_ri[x_off..x_off + STRIDE];
+                    let h_slice = &self.h_ri[h_off..h_off + STRIDE];
+                    // SAFETY: `has_avx2_fma` checked via `is_x86_feature_detected!`.
+                    unsafe {
+                        if first {
+                            mac_bins_avx2_ri::<true>(&mut self.scratch.yr, &mut self.scratch.yi, x_slice, h_slice);
+                            first = false;
+                        } else {
+                            mac_bins_avx2_ri::<false>(&mut self.scratch.yr, &mut self.scratch.yi, x_slice, h_slice);
+                        }
+                    }
                 }
-                continue;
+                any_term = !first;
             }
-            for b in 0..HALF_BINS {
-                self.scratch.yr[b] += xr[b] * hr[b] - xi[b] * hi[b];
-                self.scratch.yi[b] += xr[b] * hi[b] + xi[b] * hr[b];
+        } else if use_tiled {
+            self.scratch.active.clear();
+            let n = self.num_partitions;
+            let mut slot = head;
+            for k in 0..n {
+                if self.h_nonzero[k] && self.x_nonzero[slot] {
+                    self.scratch.active.push((slot * HALF_BINS, k * HALF_BINS));
+                }
+                slot = if slot == 0 { n - 1 } else { slot - 1 };
             }
-        }
+            if !self.scratch.active.is_empty() {
+                any_term = true;
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: `has_avx2_fma` checked above; all offsets in `active` are valid partition bases.
+                unsafe {
+                    mac_all_bins_avx2_tiled(
+                        &mut self.scratch.yr,
+                        &mut self.scratch.yi,
+                        &self.x_re,
+                        &self.x_im,
+                        &self.h_re,
+                        &self.h_im,
+                        &self.scratch.active,
+                    );
+                }
+            }
+        } else {
+            self.scratch.yr.fill(0.0);
+            self.scratch.yi.fill(0.0);
+            for k in 0..self.num_partitions {
+                if !self.h_nonzero[k] {
+                    continue;
+                }
+                let slot = (head + self.num_partitions - k) % self.num_partitions;
+                if !self.x_nonzero[slot] {
+                    continue;
+                }
+                any_term = true;
+                let x_off = slot * HALF_BINS;
+                let h_off = k * HALF_BINS;
+                let xr = &self.x_re[x_off..x_off + HALF_BINS];
+                let xi = &self.x_im[x_off..x_off + HALF_BINS];
+                let hr = &self.h_re[h_off..h_off + HALF_BINS];
+                let hi = &self.h_im[h_off..h_off + HALF_BINS];
+                #[cfg(target_arch = "x86_64")]
+                if fft.has_avx2_fma {
+                    // SAFETY: `has_avx2_fma` checked via `is_x86_feature_detected!`.
+                    unsafe {
+                        mac_bins_avx2(&mut self.scratch.yr, &mut self.scratch.yi, xr, xi, hr, hi);
+                    }
+                    continue;
+                }
+                for b in 0..HALF_BINS {
+                    self.scratch.yr[b] += xr[b] * hr[b] - xi[b] * hi[b];
+                    self.scratch.yi[b] += xr[b] * hi[b] + xi[b] * hr[b];
+                }
+            }
+        };
 
         self.ring_head = (head + 1) % self.num_partitions;
         if !any_term {
@@ -597,17 +929,84 @@ pub struct StreamDesc {
 /// The status block a stream's owner polls.
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
+    submitted: AtomicU32,
+    completed: AtomicU32,
     reserved: u32,
     result: HRESULT,
+}
+
+struct BlockJob {
+    mode: u32,
+    convolution: std::sync::Arc<std::sync::Mutex<ConvolutionState>>,
+    input: Box<[f32; BLOCK_SIZE]>,
+    output: usize,
+    gains: [f32; 2],
+    status: std::sync::Arc<Status>,
+    ticket: u32,
+    recycle: std::sync::mpsc::SyncSender<Box<[f32; BLOCK_SIZE]>>,
+}
+
+fn spawn_block_worker() -> Option<std::sync::mpsc::Sender<BlockJob>> {
+    let (tx, rx) = std::sync::mpsc::channel::<BlockJob>();
+    std::thread::Builder::new()
+        .name("xiaohu-dsp".into())
+        .spawn(move || {
+            for job in rx {
+                super::placement::apply_audio_float_mode(job.mode);
+                // SAFETY: caller retains the output buffer until the completed
+                // ticket is published below.
+                let output =
+                    unsafe { std::slice::from_raw_parts_mut(job.output as *mut f32, BLOCK_SIZE) };
+                job.convolution
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .process(&*job.input, output, job.gains);
+                job.status.completed.store(job.ticket, Ordering::Release);
+                let _ = job.recycle.send(job.input);
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+fn dsp_ahead_enabled() -> bool {
+    let is_one = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+    is_one("XIAOHU_DSP_AHEAD") || is_one("VICTORY_DSP_AHEAD")
+}
+
+fn block_worker() -> Option<&'static std::sync::mpsc::Sender<BlockJob>> {
+    static TX: OnceLock<Option<std::sync::mpsc::Sender<BlockJob>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        if !dsp_ahead_enabled() {
+            return None;
+        }
+        spawn_block_worker()
+    })
+    .as_ref()
+}
+
+struct Ahead {
+    tx: std::sync::mpsc::Sender<BlockJob>,
+    convolution: std::sync::Arc<std::sync::Mutex<ConvolutionState>>,
+    input: Option<Box<[f32; BLOCK_SIZE]>>,
+    recycle: std::sync::mpsc::SyncSender<Box<[f32; BLOCK_SIZE]>>,
+    done: std::sync::mpsc::Receiver<Box<[f32; BLOCK_SIZE]>>,
+}
+
+impl Ahead {
+    fn wait(&mut self) {
+        if self.input.is_none() {
+            self.input = Some(self.done.recv().expect("DSP worker exited"));
+        }
+    }
 }
 
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
-    status: Box<Status>,
+    status: std::sync::Arc<Status>,
+    ahead: Option<Ahead>,
     convolution: Option<ConvolutionState>,
 }
 
@@ -721,21 +1120,37 @@ pub extern "system" fn XDspActivate(
             }
         }
     }
+    let mut convolution = convolve_enabled()
+        .then(|| ConvolutionState::from_desc(desc))
+        .flatten();
+    let ahead = if convolution.is_some() && reverb_enabled() {
+        block_worker().map(|tx| {
+            let (recycle, done) = std::sync::mpsc::sync_channel(1);
+            Ahead {
+                tx: tx.clone(),
+                convolution: std::sync::Arc::new(std::sync::Mutex::new(
+                    convolution.take().unwrap(),
+                )),
+                input: Some(Box::new([0.0; BLOCK_SIZE])),
+                recycle,
+                done,
+            }
+        })
+    } else {
+        None
+    };
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
         channels: desc.channels,
-        status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
+        status: std::sync::Arc::new(Status {
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
             reserved: 0,
             result: S_OK,
         }),
-        convolution: if convolve_enabled() {
-            ConvolutionState::from_desc(desc)
-        } else {
-            None
-        },
+        ahead,
+        convolution,
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -750,7 +1165,10 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
         return E_INVALIDARG;
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
-    let stream = unsafe { Box::from_raw(stream) };
+    let mut stream = unsafe { Box::from_raw(stream) };
+    if let Some(ahead) = &mut stream.ahead {
+        ahead.wait();
+    }
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
     dsp.active.fetch_sub(1, Ordering::AcqRel);
@@ -769,6 +1187,36 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let status = &stream.status;
+    let next = status.submitted.load(Ordering::Relaxed).wrapping_add(1);
+    if let Some(ahead) = &mut stream.ahead {
+        ahead.wait();
+        if !command.input.is_null() && !command.output.is_null() {
+            let mut input = ahead.input.take().unwrap();
+            // SAFETY: mono 1024-sample convolution stream; copy before returning
+            // the input buffer to the submitter.
+            unsafe {
+                std::ptr::copy_nonoverlapping(command.input, input.as_mut_ptr(), BLOCK_SIZE);
+            }
+            status.submitted.store(next, Ordering::Release);
+            let job = BlockJob {
+                mode: super::placement::audio_float_mode(),
+                convolution: ahead.convolution.clone(),
+                input,
+                output: command.output as usize,
+                gains: command.gains,
+                status: status.clone(),
+                ticket: next,
+                recycle: ahead.recycle.clone(),
+            };
+            ahead.tx.send(job).expect("DSP worker exited");
+            if !ticket.is_null() {
+                // SAFETY: optional out parameter.
+                unsafe { ticket.write(next) };
+            }
+            return S_OK;
+        }
+    }
     if !command.output.is_null() {
         if let Some(conv) = stream.convolution.as_mut()
             && !command.input.is_null()
@@ -792,16 +1240,8 @@ pub extern "system" fn XDspSubmitCommand(
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads; the
-    // release fence ensures output samples are visible before `completed`.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        fence(Ordering::Release);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    status.submitted.store(next, Ordering::Relaxed);
+    status.completed.store(next, Ordering::Release);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -898,6 +1338,40 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_input_is_silence() {
+        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        ir[FFT_SIZE + 2 * 7] = 0.5;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut dirty = ConvolutionState::from_desc(&desc).unwrap();
+        let mut clean = ConvolutionState::from_desc(&desc).unwrap();
+
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = 1.0;
+        input[100] = 0.25;
+        let mut bad = input.clone();
+        bad[7] = f32::NAN;
+        bad[8] = f32::INFINITY;
+        bad[9] = f32::NEG_INFINITY;
+        let zeros = vec![0.0f32; BLOCK_SIZE];
+        let (mut a, mut b) = (vec![0.0f32; BLOCK_SIZE], vec![0.0f32; BLOCK_SIZE]);
+        // The block itself, then the blocks it stays in (the ring, for the
+        // second partition).
+        let blocks = [
+            (&bad, &input),
+            (&zeros, &zeros),
+            (&zeros, &zeros),
+            (&zeros, &zeros),
+        ];
+        for (block, (d, c)) in blocks.into_iter().enumerate() {
+            dirty.process(d, &mut a, [1.0, 1.0]);
+            clean.process(c, &mut b, [1.0, 1.0]);
+            assert!(a.iter().all(|s| s.is_finite()), "block {block}: not finite");
+            assert_eq!(a, b, "block {block}");
+        }
+    }
+
+    #[test]
     fn spectrum_ring_delays_by_partition() {
         let mut ir = vec![0.0f32; 2 * FFT_SIZE];
         ir[FFT_SIZE + 2 * 4] = 1.0;
@@ -989,14 +1463,189 @@ mod tests {
 
             // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
             let status = unsafe { &*status_ptr };
-            assert_eq!(status.submitted, 1);
-            assert_eq!(status.completed, 1);
+            assert_eq!(status.submitted.load(Ordering::Acquire), 1);
+            assert_eq!(status.completed.load(Ordering::Acquire), 1);
             assert_eq!(status.result, S_OK);
 
             assert_eq!(XDspDeactivate(stream), S_OK);
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn convolution_submission_matches_inline_pcm_through_teardown() {
+        let mut mem = vec![0u8; 0x10000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(mem.as_mut_ptr().cast(), 0x10000, 1, 1, 1, &mut dsp),
+            S_OK
+        );
+        let mut ir = vec![0.0; FFT_SIZE];
+        ir[8] = 1.0;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut reference = ConvolutionState::from_desc(&desc).unwrap();
+        let mut status = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let mut inputs = vec![0.0f32; BLOCK_SIZE];
+        let mut expected = vec![[0.0; BLOCK_SIZE]; 8];
+        let mut outputs = expected.clone();
+        for (index, (out, reference_out)) in outputs.iter_mut().zip(&mut expected).enumerate() {
+            inputs.rotate_left(1);
+            inputs[index] = 0.75;
+            let gains = [0.1, 0.8];
+            if convolve_enabled() {
+                if reverb_enabled() {
+                    reference.process(&inputs, reference_out, gains);
+                } else {
+                    dry_passthrough(&inputs, reference_out, gains);
+                }
+            }
+            let cmd = Command {
+                gains,
+                input: inputs.as_ptr(),
+                output: out.as_mut_ptr(),
+                reserved: 0,
+            };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+            assert_eq!(ticket, index as u32 + 1);
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+        for (actual, expected) in outputs.iter().flatten().zip(expected.iter().flatten()) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn ahead_convolution_matches_inline_pcm_bits() {
+        let mut mem = vec![0u8; 0x10000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(mem.as_mut_ptr().cast(), 0x10000, 1, 1, 1, &mut dsp),
+            S_OK
+        );
+        let mut ir = vec![0.0; FFT_SIZE];
+        ir[8] = 1.0;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut reference = ConvolutionState::from_desc(&desc).unwrap();
+        let mut status = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // SAFETY: `stream` is live and idle immediately after activation.
+        if let Some(conv) = unsafe { (*stream).convolution.take() } {
+            let tx = spawn_block_worker().expect("spawn dsp worker");
+            let (recycle, done) = std::sync::mpsc::sync_channel(1);
+            unsafe {
+                (*stream).ahead = Some(Ahead {
+                    tx,
+                    convolution: std::sync::Arc::new(std::sync::Mutex::new(conv)),
+                    input: Some(Box::new([0.0; BLOCK_SIZE])),
+                    recycle,
+                    done,
+                });
+            }
+        }
+        let mut inputs = vec![0.0f32; BLOCK_SIZE];
+        let mut expected = vec![[0.0; BLOCK_SIZE]; 8];
+        let mut outputs = expected.clone();
+        for (index, (out, reference_out)) in outputs.iter_mut().zip(&mut expected).enumerate() {
+            inputs.rotate_left(1);
+            inputs[index] = 0.75;
+            let gains = [0.1, 0.8];
+            if convolve_enabled() {
+                reference.process(&inputs, reference_out, gains);
+            }
+            let cmd = Command {
+                gains,
+                input: inputs.as_ptr(),
+                output: out.as_mut_ptr(),
+                reserved: 0,
+            };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+            assert_eq!(ticket, index as u32 + 1);
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+        for (actual, expected) in outputs.iter().flatten().zip(expected.iter().flatten()) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_dsp_ahead_submit_ms_per_frame() {
+        let mut mem = vec![0u8; 0x10000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(mem.as_mut_ptr().cast(), 0x10000, 1, 4, 4, &mut dsp),
+            S_OK
+        );
+        // 8-partition IR typical of game reverb tail (~170 ms at 48 kHz).
+        let mut ir = vec![0.0f32; 8 * FFT_SIZE];
+        for p in 0..8 {
+            ir[p * FFT_SIZE + 8] = 0.5f32.powi(p as i32);
+        }
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut status_in = std::ptr::null();
+        let mut s_in = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_in, &mut s_in), S_OK);
+        let mut status_ah = std::ptr::null();
+        let mut s_ah = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ah, &mut s_ah), S_OK);
+        // SAFETY: `s_ah` is live and idle.
+        if let Some(conv) = unsafe { (*s_ah).convolution.take() } {
+            let tx = spawn_block_worker().expect("spawn dsp worker");
+            let (recycle, done) = std::sync::mpsc::sync_channel(1);
+            unsafe {
+                (*s_ah).ahead = Some(Ahead {
+                    tx,
+                    convolution: std::sync::Arc::new(std::sync::Mutex::new(conv)),
+                    input: Some(Box::new([0.0; BLOCK_SIZE])),
+                    recycle,
+                    done,
+                });
+            }
+        }
+        let input: Vec<f32> = (0..BLOCK_SIZE).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+        let mut out_in = vec![0.0f32; BLOCK_SIZE];
+        let mut out_ah = vec![0.0f32; BLOCK_SIZE];
+        let cmd_in = Command { gains: [0.2, 0.8], input: input.as_ptr(), output: out_in.as_mut_ptr(), reserved: 0 };
+        let cmd_ah = Command { gains: [0.2, 0.8], input: input.as_ptr(), output: out_ah.as_mut_ptr(), reserved: 0 };
+        // ~4 blocks/frame across active reverb buses at 30 fps (48 kHz / 1024 / 30 ≈ 1.56 blocks/bus/frame).
+        const BLOCKS_PER_FRAME: usize = 4;
+        const FRAMES: usize = 200;
+        let t0 = std::time::Instant::now();
+        for _ in 0..(FRAMES * BLOCKS_PER_FRAME) {
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(s_in, &cmd_in, &mut ticket), S_OK);
+        }
+        let inline_ms = t0.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
+        // Measure submit-only title-thread cost when spaced by normal audio frame work (~100 us).
+        let mut ahead_submit_ns = 0u128;
+        for _ in 0..(FRAMES * BLOCKS_PER_FRAME) {
+            // Wait until previous block completed as happens between audio ticks.
+            // SAFETY: live stream status.
+            let st = unsafe { &*status_ah };
+            while st.completed.load(Ordering::Acquire) != st.submitted.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let mut ticket = 0;
+            let ts = std::time::Instant::now();
+            assert_eq!(XDspSubmitCommand(s_ah, &cmd_ah, &mut ticket), S_OK);
+            ahead_submit_ns += ts.elapsed().as_nanos();
+        }
+        let ahead_ms = (ahead_submit_ns as f64 / 1e6) / FRAMES as f64;
+        assert_eq!(XDspDeactivate(s_in), S_OK);
+        assert_eq!(XDspDeactivate(s_ah), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+        println!(
+            "BENCH dsp_ahead ({BLOCKS_PER_FRAME} blocks/frame, 8 partitions): inline={inline_ms:.4} ms/frame ahead_title_submit={ahead_ms:.4} ms/frame saved={:.4} ms/frame",
+            inline_ms - ahead_ms
+        );
     }
 
     #[test]
@@ -1032,5 +1681,288 @@ mod tests {
         assert!(output.iter().all(|&s| s == 0.0));
         assert!(!conv.x_nonzero[0]);
         assert_eq!(conv.quiet, 1);
+    }
+
+    #[test]
+    fn hot10_dsp_convolution_tiled_bit_identical_and_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Verify bit-identical IEEE-754 output across varied partition counts and ring wrap.
+        for num_parts in [1usize, 7, 32, 64] {
+            let mut ir = vec![0.0f32; num_parts * FFT_SIZE];
+            for p in 0..num_parts {
+                if p % 5 == 3 {
+                    continue; // sparse zero partition
+                }
+                for b in 0..HALF_BINS {
+                    let t = (p * HALF_BINS + b) as f32 * 0.0137;
+                    ir[p * FFT_SIZE + 2 * b] = t.sin() * 0.25 / (p + 1) as f32;
+                    ir[p * FFT_SIZE + 2 * b + 1] = t.cos() * 0.25 / (p + 1) as f32;
+                }
+            }
+            let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut c_old = ConvolutionState::from_desc(&desc).unwrap();
+            let mut c_new = ConvolutionState::from_desc(&desc).unwrap();
+            let mut out_old = vec![0.0f32; BLOCK_SIZE];
+            let mut out_new = vec![0.0f32; BLOCK_SIZE];
+            let mut c_fast = ConvolutionState::from_desc(&desc).unwrap();
+            let mut out_fast = vec![0.0f32; BLOCK_SIZE];
+            for blk in 0..(num_parts + 4).min(20) {
+                let input: Vec<f32> = (0..BLOCK_SIZE)
+                    .map(|i| ((blk * 131 + i) as f32 * 0.031).sin() * 0.4)
+                    .collect();
+                c_old.process_with(&input, &mut out_old, [0.3, 0.7], false, false);
+                c_new.process_with(&input, &mut out_new, [0.3, 0.7], true, false);
+                let bits_old: Vec<u32> = out_old.iter().map(|v| v.to_bits()).collect();
+                let bits_new: Vec<u32> = out_new.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(bits_old, bits_new, "bit mismatch parts={num_parts} blk={blk}");
+                // XIAOHU_DSP_CONV_FAST path (AoSoA-8) against the same legacy output.
+                c_fast.process_with(&input, &mut out_fast, [0.3, 0.7], false, true);
+                let bits_fast: Vec<u32> = out_fast.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(bits_old, bits_fast, "fast-path bit mismatch parts={num_parts} blk={blk}");
+            }
+        }
+
+        // Microbenchmark 64-partition reverb convolution (steady-state filled ring).
+        let num_parts = 64usize;
+        let mut ir = vec![0.0f32; num_parts * FFT_SIZE];
+        for p in 0..num_parts {
+            for b in 0..HALF_BINS {
+                let t = (p * HALF_BINS + b) as f32 * 0.011;
+                ir[p * FFT_SIZE + 2 * b] = t.sin() * 0.1;
+                ir[p * FFT_SIZE + 2 * b + 1] = t.cos() * 0.1;
+            }
+        }
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut c_old = ConvolutionState::from_desc(&desc).unwrap();
+        let mut c_new = ConvolutionState::from_desc(&desc).unwrap();
+        let input: Vec<f32> = (0..BLOCK_SIZE).map(|i| (i as f32 * 0.02).sin() * 0.5).collect();
+        let mut out = vec![0.0f32; BLOCK_SIZE];
+        // Prime all 64 ring partitions.
+        for _ in 0..num_parts {
+            c_old.process_with(&input, &mut out, [0.5, 0.5], false, false);
+            c_new.process_with(&input, &mut out, [0.5, 0.5], true, false);
+        }
+
+        let iters = 2_000usize;
+        let t0 = Instant::now();
+        let mut acc_old = 0u64;
+        for _ in 0..iters {
+            c_old.process_with(black_box(&input), &mut out, [0.4, 0.6], false, false);
+            acc_old = acc_old.wrapping_add(black_box(out[512].to_bits() as u64));
+        }
+        let old_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t1 = Instant::now();
+        let mut acc_new = 0u64;
+        for _ in 0..iters {
+            c_new.process_with(black_box(&input), &mut out, [0.4, 0.6], true, false);
+            acc_new = acc_new.wrapping_add(black_box(out[512].to_bits() as u64));
+        }
+        let new_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        assert_eq!(acc_old, acc_new);
+        eprintln!(
+            "hot10 bench dsp::ConvolutionState::process (64 parts): old={old_ns:.1} ns/call -> fast={new_ns:.1} ns/call ({:.2}x)",
+            old_ns / new_ns.max(0.01)
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hot4_dsp_conv_fast_bit_identical_and_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let fft = fast_fft();
+        if !fft.has_avx2_fma {
+            return;
+        }
+        // Verify exact bit-for-bit (`to_bits()`) equality between batched
+        // `mac_bins_avx2_k` and legacy per-partition `mac_bins_avx2` across
+        // all remainder sizes (1, 2, 3, 4, 5, 7, 16, 64, 128) and sparse masks.
+        for &np in &[1usize, 2, 3, 4, 5, 7, 16, 64, 128] {
+            let mut x_re = vec![0.0f32; np * HALF_BINS];
+            let mut x_im = vec![0.0f32; np * HALF_BINS];
+            let mut h_re = vec![0.0f32; np * HALF_BINS];
+            let mut h_im = vec![0.0f32; np * HALF_BINS];
+            let mut rng = 0x1234_5678_9ABC_DEF0u64 ^ (np as u64);
+            let mut next_f32 = || -> f32 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                ((rng & 0xFFFF) as f32 / 32768.0) - 1.0
+            };
+            for i in 0..(np * HALF_BINS) {
+                x_re[i] = next_f32();
+                x_im[i] = next_f32();
+                h_re[i] = next_f32();
+                h_im[i] = next_f32();
+            }
+            let h_nz: Vec<bool> = (0..np).map(|k| k % 5 != 3).collect();
+            let x_nz: Vec<bool> = (0..np).map(|k| k % 7 != 4).collect();
+            let head = np / 2;
+
+            // Legacy path
+            let mut yr_old = [0.0f32; HALF_BINS];
+            let mut yi_old = [0.0f32; HALF_BINS];
+            for k in 0..np {
+                if !h_nz[k] {
+                    continue;
+                }
+                let slot = (head + np - k) % np;
+                if !x_nz[slot] {
+                    continue;
+                }
+                let x_off = slot * HALF_BINS;
+                let h_off = k * HALF_BINS;
+                unsafe {
+                    mac_bins_avx2(
+                        &mut yr_old,
+                        &mut yi_old,
+                        &x_re[x_off..x_off + HALF_BINS],
+                        &x_im[x_off..x_off + HALF_BINS],
+                        &h_re[h_off..h_off + HALF_BINS],
+                        &h_im[h_off..h_off + HALF_BINS],
+                    );
+                }
+            }
+
+            // Fast AoSoA-8 batched path (dirty initial buffer to prove `FIRST = true` overwrites cleanly)
+            const STRIDE: usize = 2 * HALF_BINS;
+            let mut x_ri = vec![0.0f32; np * STRIDE];
+            let mut h_ri = vec![0.0f32; np * STRIDE];
+            for p in 0..np {
+                pack_ri8(
+                    &x_re[p * HALF_BINS..(p + 1) * HALF_BINS],
+                    &x_im[p * HALF_BINS..(p + 1) * HALF_BINS],
+                    &mut x_ri[p * STRIDE..(p + 1) * STRIDE],
+                );
+                pack_ri8(
+                    &h_re[p * HALF_BINS..(p + 1) * HALF_BINS],
+                    &h_im[p * HALF_BINS..(p + 1) * HALF_BINS],
+                    &mut h_ri[p * STRIDE..(p + 1) * STRIDE],
+                );
+            }
+            let mut yr_new = [12345.0f32; HALF_BINS];
+            let mut yi_new = [-98765.0f32; HALF_BINS];
+            let mut first = true;
+            for k in 0..np {
+                if !h_nz[k] {
+                    continue;
+                }
+                let slot = if head >= k { head - k } else { head + np - k };
+                if !x_nz[slot] {
+                    continue;
+                }
+                let x_off = slot * STRIDE;
+                let h_off = k * STRIDE;
+                unsafe {
+                    if first {
+                        mac_bins_avx2_ri::<true>(
+                            &mut yr_new,
+                            &mut yi_new,
+                            &x_ri[x_off..x_off + STRIDE],
+                            &h_ri[h_off..h_off + STRIDE],
+                        );
+                        first = false;
+                    } else {
+                        mac_bins_avx2_ri::<false>(
+                            &mut yr_new,
+                            &mut yi_new,
+                            &x_ri[x_off..x_off + STRIDE],
+                            &h_ri[h_off..h_off + STRIDE],
+                        );
+                    }
+                }
+            }
+            if first {
+                yr_new.fill(0.0);
+                yi_new.fill(0.0);
+            }
+            for b in 0..HALF_BINS {
+                assert_eq!(yr_old[b].to_bits(), yr_new[b].to_bits(), "yr bit mismatch np={np} bin={b}");
+                assert_eq!(yi_old[b].to_bits(), yi_new[b].to_bits(), "yi bit mismatch np={np} bin={b}");
+            }
+        }
+
+        // Microbench on 32-partition (L2) and 128-partition (L3) convolution MAC.
+        const STRIDE: usize = 2 * HALF_BINS;
+        for (np, iters) in [(32usize, 8_000usize), (128usize, 2_000usize)] {
+            let x_re = vec![0.25f32; np * HALF_BINS];
+            let x_im = vec![-0.125f32; np * HALF_BINS];
+            let h_re = vec![0.5f32; np * HALF_BINS];
+            let h_im = vec![0.0625f32; np * HALF_BINS];
+            let mut x_ri = vec![0.0f32; np * STRIDE];
+            let mut h_ri = vec![0.0f32; np * STRIDE];
+            for p in 0..np {
+                pack_ri8(
+                    &x_re[p * HALF_BINS..(p + 1) * HALF_BINS],
+                    &x_im[p * HALF_BINS..(p + 1) * HALF_BINS],
+                    &mut x_ri[p * STRIDE..(p + 1) * STRIDE],
+                );
+                pack_ri8(
+                    &h_re[p * HALF_BINS..(p + 1) * HALF_BINS],
+                    &h_im[p * HALF_BINS..(p + 1) * HALF_BINS],
+                    &mut h_ri[p * STRIDE..(p + 1) * STRIDE],
+                );
+            }
+            let mut yr = [0.0f32; HALF_BINS];
+            let mut yi = [0.0f32; HALF_BINS];
+
+            let t_old = Instant::now();
+            for _ in 0..iters {
+                yr.fill(0.0);
+                yi.fill(0.0);
+                for k in 0..np {
+                    let off = k * HALF_BINS;
+                    unsafe {
+                        mac_bins_avx2(
+                            &mut yr,
+                            &mut yi,
+                            &x_re[off..off + HALF_BINS],
+                            &x_im[off..off + HALF_BINS],
+                            &h_re[off..off + HALF_BINS],
+                            &h_im[off..off + HALF_BINS],
+                        );
+                    }
+                }
+                black_box(yr[0]);
+            }
+            let dt_old = t_old.elapsed();
+
+            let t_new = Instant::now();
+            for _ in 0..iters {
+                for g in 0..np {
+                    let off = g * STRIDE;
+                    unsafe {
+                        if g == 0 {
+                            mac_bins_avx2_ri::<true>(
+                                &mut yr,
+                                &mut yi,
+                                &x_ri[off..off + STRIDE],
+                                &h_ri[off..off + STRIDE],
+                            );
+                        } else {
+                            mac_bins_avx2_ri::<false>(
+                                &mut yr,
+                                &mut yi,
+                                &x_ri[off..off + STRIDE],
+                                &h_ri[off..off + STRIDE],
+                            );
+                        }
+                    }
+                }
+                black_box(yr[0]);
+            }
+            let dt_new = t_new.elapsed();
+
+            eprintln!(
+                "BENCH_HOT4 dsp_conv_fast (np={np}, {iters} blocks): old={:.2} us/block new={:.2} us/block speedup={:.2}x",
+                dt_old.as_nanos() as f64 / (iters as f64 * 1000.0),
+                dt_new.as_nanos() as f64 / (iters as f64 * 1000.0),
+                dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
+            );
+        }
     }
 }

@@ -238,12 +238,11 @@ fn use_async_thread() -> bool {
 }
 
 pub fn init() {
-    let filter = std::env::var("XIAOHU_LOG")
-        .or_else(|_| std::env::var("VICTORY_LOG"))
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let filter = filter(
+        std::env::var("XIAOHU_LOG").ok(),
+        std::env::var("VICTORY_LOG").ok(),
+        std::env::var("RUST_LOG").ok(),
+    );
 
     let file = log_file_env().and_then(|p| open_log_file(&p));
 
@@ -306,9 +305,33 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
         .try_init();
 }
 
+/// The filter `XIAOHU_LOG`'s value asks for, else `VICTORY_LOG`'s, else
+/// `RUST_LOG`'s, else [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps
+/// it (`set XIAOHU_LOG=info && ...` stores `"info "`, which the filter would
+/// read as a target named `info `), and an empty value is as unset (the
+/// filter reads it as no level at all, not even errors).
+fn filter(xiaohu: Option<String>, victory: Option<String>, rust: Option<String>) -> EnvFilter {
+    [xiaohu, victory, rust]
+        .into_iter()
+        .flatten()
+        .map(|v| v.trim().to_owned())
+        .find(|v| !v.is_empty())
+        .and_then(|v| EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(xiaohu: Option<&str>, victory: Option<&str>, rust: Option<&str>) -> String {
+        filter(
+            xiaohu.map(str::to_owned),
+            victory.map(str::to_owned),
+            rust.map(str::to_owned),
+        )
+        .to_string()
+    }
 
     #[test]
     fn utc_stamp_formats_known_epoch() {
@@ -339,5 +362,38 @@ mod tests {
             .collect();
         assert_eq!(remaining.len(), 9);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_value_is_as_unset() {
+        assert_eq!(read(Some(""), None, None), DEFAULT);
+        assert_eq!(read(Some("  "), None, None), DEFAULT);
+        assert_eq!(read(Some(""), Some("  "), Some("warn")), "warn");
+        assert_eq!(read(Some(""), Some("debug"), Some("warn")), "debug");
+        let off = filter(Some(String::new()), None, None).max_level_hint();
+        assert_ne!(
+            off,
+            Some(LevelFilter::OFF),
+            "an empty XIAOHU_LOG must not silence every line"
+        );
+    }
+
+    #[test]
+    fn the_spaces_cmd_keeps_are_not_part_of_the_filter() {
+        assert_eq!(read(Some("info "), None, None), "info");
+        assert_eq!(
+            read(Some("xiaohu_loader=trace,info "), None, None),
+            "xiaohu_loader=trace,info"
+        );
+        assert_eq!(read(None, Some(" warn "), None), "warn");
+        assert_eq!(read(None, None, Some(" debug\r")), "debug");
+    }
+
+    #[test]
+    fn xiaohu_log_wins_over_victory_and_rust_log() {
+        assert_eq!(read(Some("warn"), Some("debug"), Some("trace")), "warn");
+        assert_eq!(read(None, Some("debug"), Some("trace")), "debug");
+        assert_eq!(read(None, None, Some("trace")), "trace");
+        assert_eq!(read(None, None, None), DEFAULT);
     }
 }

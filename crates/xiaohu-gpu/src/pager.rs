@@ -302,6 +302,27 @@ fn budget_from(from: u8) -> &'static str {
         _ => "the title's own",
     }
 }
+static LIVE_BUDGET: OnceLock<bool> = OnceLock::new();
+static LOCAL_EXCESS: AtomicU64 = AtomicU64::new(0);
+
+/// Publish raw local excess without querying DXGI under the title's lock.
+pub(crate) fn sample_local_budget(raw: Option<[u64; 4]>) {
+    if LIVE_BUDGET.get() == Some(&true) {
+        let excess = raw.filter(|r| r[0] != 0).map_or(0, |r| r[1].saturating_sub(r[0]));
+        LOCAL_EXCESS.store(excess, Relaxed);
+    }
+}
+
+// Guest pager bytes include host memory too. Bound the correction to half
+// the launch ceiling since guest allocations are not a residency count.
+fn admission_budget(ceiling: u64, excess: u64, floor: u64) -> u64 {
+    if excess == 0 {
+        return ceiling;
+    }
+    let minimum = ceiling.div_ceil(2).max(floor).next_multiple_of(PAGE as u64);
+    (ceiling.saturating_sub(excess) & !(PAGE as u64 - 1)).max(minimum).min(ceiling)
+}
+
 /// The budget the launch asked for (`xiaohu run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. When opt-in `XIAOHU_AUTO_STREAM_BUDGET=1` is set, the launch
@@ -327,6 +348,11 @@ fn budget_from(from: u8) -> &'static str {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
+    LIVE_BUDGET.get_or_init(|| {
+        let enabled = std::env::var("XIAOHU_LIVE_STREAM_BUDGET").as_deref() == Ok("1");
+        tracing::info!(enabled, "streamed memory: XIAOHU_LIVE_STREAM_BUDGET");
+        enabled
+    });
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let (asked, source, from) = if asked != 0 {
         (asked, "--stream-budget", BUDGET_ASKED)
@@ -817,7 +843,7 @@ impl State {
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, budget: u64) -> Option<usize> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -831,7 +857,7 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
+        if t.used() >= budget {
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -954,7 +980,14 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    let ceiling = t.budget();
+    let excess = LOCAL_EXCESS.load(Relaxed);
+    let budget = if excess == 0 {
+        ceiling
+    } else {
+        admission_budget(ceiling, excess, stream_budget_floor_bytes().unwrap_or(0))
+    };
+    if t.used().wrapping_add(total) > budget {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -969,7 +1002,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(&t, slots_for(s), gpu, budget)
         } else {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -1414,6 +1447,17 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn live_stream_admission_tracks_pressure() {
+        const MIB: u64 = 1 << 20;
+        let ceiling = 4000 * MIB;
+        assert_eq!(admission_budget(ceiling, 0, 0), ceiling);
+        assert_eq!(admission_budget(ceiling, 1429 * MIB, 0), 2571 * MIB);
+        assert_eq!(admission_budget(ceiling, u64::MAX, 0), 2000 * MIB);
+        assert_eq!(admission_budget(ceiling, 1, 0), ceiling - PAGE as u64);
+        assert_eq!(admission_budget(ceiling, u64::MAX, 3000 * MIB), 3000 * MIB);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {

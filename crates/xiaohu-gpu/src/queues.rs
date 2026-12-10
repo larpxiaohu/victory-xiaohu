@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -80,6 +82,70 @@ pub(crate) const COMPUTE: usize = 1;
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+
+/// The type host queue [`COMPUTE`] is made with: [`COMPUTE_TYPE`], or a
+/// compute queue with [`compute_typed`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    let _ = skip_ordered_flights();
+    if compute_typed() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { COMPUTE_TYPE }
+}
+
+/// `XIAOHU_COMPUTE_QUEUE=compute` (also `1`, `on`; alias
+/// `VICTORY_COMPUTE_QUEUE`), default off: host queue [`COMPUTE`] is a
+/// compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), which a card runs
+/// beside its graphics queue (a second direct queue it runs in turn with
+/// the first). The lists of the title's compute queues are then host lists
+/// of the compute type, their preludes and lists behind too
+/// (`crate::host::HostList::is_compute`), and their barriers are given the
+/// layouts and syncs a compute queue takes (`crate::barriers`
+/// `compute_side`). It only matters where the title uses its compute queues
+/// (its async compute: with its own five recording threads,
+/// `XIAOHU_SUBRENDER_WORKERS=5`). Not with [`one`] queue or a timing run
+/// (`crate::host::late` off), where every submission runs on the graphics
+/// queue. The host copies in the card's memory are not made with it
+/// (`crate::shadow`): their compare is a direct list of its own.
+pub(crate) fn compute_typed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = match std::env::var("XIAOHU_COMPUTE_QUEUE_TYPE") {
+            Ok(value) => parse_compute_queue(Some(&value)),
+            Err(_) => parse_compute_queue(std::env::var("XIAOHU_COMPUTE_QUEUE").ok().as_deref())
+                || parse_compute_queue(std::env::var("VICTORY_COMPUTE_QUEUE").ok().as_deref()),
+        };
+        let on = asked && !one() && crate::host::late();
+        if asked {
+            tracing::info!(
+                on,
+                "host queues: the title's compute queues on a compute-type host queue (XIAOHU_COMPUTE_QUEUE_TYPE){}",
+                if on { "" } else { ": not taken (one queue or a timing run)" }
+            );
+        }
+        on
+    })
+}
+
+/// Keep the full flight scan in diagnostics builds for the unordered-pair counters.
+pub(crate) fn skip_ordered_flights() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !cfg!(feature = "diagnostics")
+            && std::env::var("XIAOHU_COMPUTE_SKIP_ORDERED").as_deref() == Ok("1");
+        tracing::info!(on, "host queues: skip resource scans for ordered flights (XIAOHU_COMPUTE_SKIP_ORDERED)");
+        on
+    })
+}
+
+/// Whether a value of `XIAOHU_COMPUTE_QUEUE` asks for a compute-type host
+/// queue ([`compute_typed`]).
+fn parse_compute_queue(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "compute" | "1" | "on" | "true" | "yes"))
+}
+
+/// Whether a title list of `kind` (`D3D12_COMMAND_LIST_TYPE`: 2 compute)
+/// is recorded into host lists of the compute type ([`compute_typed`]).
+pub(crate) fn compute_list(kind: u32) -> bool {
+    kind == 2 && compute_typed()
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -269,6 +335,50 @@ pub(crate) fn untold_textures(queue: usize, found: [u32; 2], waited: bool) {
 
 /// The graphics queue was told to wait for [`WHY_UNTOLD`] by a send of the
 /// layer's of `kind` (a `SEND_` place; diagnostics).
+/// `XIAOHU_COMPUTE_WAITS=narrow` (alias `VICTORY_COMPUTE_WAITS`), default
+/// off: a send of the layer's to the graphics queue goes behind the compute
+/// flights in the air only where one names what it writes or says nothing
+/// of what it touches ([`send_waits`]), not behind every one. What the
+/// sends write are bytes and textures the title wrote on the CPU since the
+/// flights were submitted; a flight that reads them through a view picked
+/// from a heap would race with the title's own writes on the console as
+/// well. The tile mappings taken out ([`SEND_TILES`]) always wait. Without
+/// it a graphics submission with any send waited for all compute work, so
+/// nothing of the title's compute queues ran beside graphics.
+pub(crate) fn narrow_sends() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_narrow(std::env::var("XIAOHU_COMPUTE_WAITS").ok().as_deref())
+            || parse_narrow(std::env::var("VICTORY_COMPUTE_WAITS").ok().as_deref());
+        if on {
+            tracing::info!("host queues: the layer's sends wait only for compute flights that name what they write (XIAOHU_COMPUTE_WAITS=narrow)");
+        }
+        on
+    })
+}
+
+fn parse_narrow(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "narrow" | "1" | "on" | "true" | "yes"))
+}
+
+/// Whether a send of `kind` (a `SEND_` place) goes behind the compute
+/// flights in the air: always, unless [`narrow_sends`] (`narrow`) and no
+/// flight names what it writes or is silent on what it touches (`named`)
+/// and it is not a tile mapping taken out.
+pub(crate) fn send_waits(kind: usize, named: bool, narrow: bool) -> bool {
+    named || !narrow || kind == SEND_TILES
+}
+
+/// Sends that went to the graphics queue with no wait for the compute
+/// flights in the air ([`send_waits`]), by kind: said at 1, 2, 4, 8...
+pub(crate) fn narrowed_send(kind: usize) {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(kind, "host queues: sends with no wait for compute flights (XIAOHU_COMPUTE_WAITS=narrow), since the start: {n}");
+    }
+}
+
 pub(crate) fn untold_send(kind: usize) {
     #[cfg(feature = "diagnostics")]
     UNTOLD_SENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -457,7 +567,37 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{SEND_COPIES, SEND_OBJECT_TEXTURES, SEND_READBACK, SEND_TILES, parse_compute_queue, parse_narrow, parse_one_queue, send_waits};
+
+    #[test]
+    fn sends_wait_for_compute_flights_unless_narrowed_and_unnamed() {
+        for kind in [SEND_READBACK, SEND_OBJECT_TEXTURES, SEND_COPIES, SEND_TILES] {
+            // Off: always, as before.
+            assert!(send_waits(kind, false, false));
+            assert!(send_waits(kind, true, false));
+            // Narrow: a flight that names what the send writes still orders it.
+            assert!(send_waits(kind, true, true));
+        }
+        assert!(!send_waits(SEND_READBACK, false, true));
+        assert!(!send_waits(SEND_OBJECT_TEXTURES, false, true));
+        // Tile mappings taken out always wait.
+        assert!(send_waits(SEND_TILES, false, true));
+        assert!(parse_narrow(Some(" narrow ")));
+        assert!(!parse_narrow(None));
+        assert!(!parse_narrow(Some("all")));
+    }
+
+    #[test]
+    fn compute_queue_switch_is_off_unless_asked() {
+        assert!(!parse_compute_queue(None));
+        assert!(!parse_compute_queue(Some("")));
+        assert!(!parse_compute_queue(Some("0")));
+        assert!(!parse_compute_queue(Some("direct")));
+        assert!(parse_compute_queue(Some("compute")));
+        assert!(parse_compute_queue(Some(" Compute \r\n")));
+        assert!(parse_compute_queue(Some("1")));
+        assert!(parse_compute_queue(Some("on")));
+    }
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {

@@ -1,0 +1,20 @@
+[package]
+edition = "2024"
+rust-version = "1.88.0"
+name = "opus-pure"
+version = "0.2.4"
+description = "Pure-Rust Opus audio codec (RFC 6716) with Ogg encapsulation (RFC 7845)"
+license = "BSD-3-Clause"
+publish = false
+
+[features]
+probe = []
+
+[lib]
+name = "opus_pure"
+path = "src/lib.rs"
+bench = false
+
+[dependencies]
+
+[dev-dependencies]

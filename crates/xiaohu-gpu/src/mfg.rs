@@ -113,11 +113,27 @@ pub(crate) fn resolve_enabled(
 /// Whether the MFG unlocker is enabled via `XIAOHU_MFG_UNLOCKER`, `VICTORY_MFG_UNLOCKER`,
 /// or the F1 menu / `settings.ini` setting (`1`, `true`, `on`, or `yes`).
 pub fn enabled() -> bool {
-    resolve_enabled(
-        std::env::var("XIAOHU_MFG_UNLOCKER").ok().as_deref(),
-        std::env::var("VICTORY_MFG_UNLOCKER").ok().as_deref(),
-        asked(),
-    )
+    if crate::perf_flags::env_cache_fast() {
+        static ENV_OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let env_override = *ENV_OVERRIDE.get_or_init(|| {
+            let x = std::env::var("XIAOHU_MFG_UNLOCKER").ok();
+            if let Some(v) = x.as_deref().filter(|s| !s.trim().is_empty()) {
+                return Some(parse_enabled(Some(v)));
+            }
+            let vic = std::env::var("VICTORY_MFG_UNLOCKER").ok();
+            if let Some(v) = vic.as_deref().filter(|s| !s.trim().is_empty()) {
+                return Some(parse_enabled(Some(v)));
+            }
+            None
+        });
+        env_override.unwrap_or_else(|| asked().unwrap_or(false))
+    } else {
+        resolve_enabled(
+            std::env::var("XIAOHU_MFG_UNLOCKER").ok().as_deref(),
+            std::env::var("VICTORY_MFG_UNLOCKER").ok().as_deref(),
+            asked(),
+        )
+    }
 }
 
 pub(crate) fn pending_ada_unlock_with(

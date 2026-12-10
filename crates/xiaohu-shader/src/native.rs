@@ -460,10 +460,98 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
+/// `XIAOHU_INFLATE_FAST` / `VICTORY_INFLATE_FAST` (default ON; `=0` restores
+/// per-call `Inflate::new` and zero-filled resizing): reuses a thread-local
+/// `zlib_rs::Inflate` state and writes into uninitialized `Vec` spare capacity.
+fn inflate_fast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_off = |k: &str| {
+            std::env::var(k).is_ok_and(|v| {
+                matches!(
+                    v.trim(),
+                    "0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO"
+                )
+            })
+        };
+        !(is_off("XIAOHU_INFLATE_FAST") || is_off("VICTORY_INFLATE_FAST"))
+    })
+}
+
 /// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
 /// truncated, corrupt, under-filled, or oversized streams without eagerly
 /// allocating the full declared size up front.
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
+    if inflate_fast_enabled() {
+        inflate_zlib_exact_fast(source, expected)
+    } else {
+        inflate_zlib_exact_legacy(source, expected)
+    }
+}
+
+fn inflate_zlib_exact_fast(source: &[u8], expected: usize) -> Option<Vec<u8>> {
+    thread_local! {
+        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
+            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+    }
+    INFLATE.with_borrow_mut(|state| {
+        state.reset(true);
+        if expected == 0 {
+            let mut extra = [std::mem::MaybeUninit::uninit(); 1];
+            let status = state
+                .decompress_uninit(source, &mut extra, zlib_rs::InflateFlush::Finish)
+                .ok()?;
+            return (status == zlib_rs::Status::StreamEnd && state.total_out() == 0)
+                .then_some(Vec::new());
+        }
+        let init_cap = expected.min(source.len().saturating_mul(8).max(4096));
+        let mut out: Vec<u8> = Vec::with_capacity(init_cap);
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        loop {
+            if out_pos == expected {
+                let mut extra = [std::mem::MaybeUninit::uninit(); 1];
+                let status = state
+                    .decompress_uninit(&source[in_pos..], &mut extra, zlib_rs::InflateFlush::Finish)
+                    .ok()?;
+                return (status == zlib_rs::Status::StreamEnd
+                    && state.total_out() as usize == expected)
+                    .then_some(out);
+            }
+            if out_pos == out.capacity() {
+                let next_cap = out.capacity().saturating_mul(2).min(expected);
+                out.reserve_exact(next_cap - out.len());
+            }
+            let room = (expected - out_pos).min(out.capacity() - out_pos);
+            let flush = if out_pos + room == expected
+                && source.len() - in_pos <= u32::MAX as usize
+                && room <= u32::MAX as usize
+            {
+                zlib_rs::InflateFlush::Finish
+            } else {
+                zlib_rs::InflateFlush::NoFlush
+            };
+            let spare = &mut out.spare_capacity_mut()[..room];
+            let status = state.decompress_uninit(&source[in_pos..], spare, flush).ok()?;
+            let next_in = state.total_in() as usize;
+            let next_out = state.total_out() as usize;
+            debug_assert!(next_out >= out_pos && next_out <= out_pos + room);
+            // SAFETY: `decompress_uninit` initialized `next_out - out_pos` bytes into `spare`.
+            unsafe { out.set_len(next_out) };
+            match status {
+                zlib_rs::Status::StreamEnd => {
+                    return (next_out == expected).then_some(out);
+                }
+                zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
+                    in_pos = next_in;
+                    out_pos = next_out;
+                }
+                zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
+            }
+        }
+    })
+}
+
+fn inflate_zlib_exact_legacy(source: &[u8], expected: usize) -> Option<Vec<u8>> {
     let mut state = zlib_rs::Inflate::new(true, 15);
     let mut out = Vec::new();
     let (mut in_pos, mut out_pos) = (0usize, 0usize);
@@ -725,4 +813,92 @@ fn le32(entry: &[u8], at: usize) -> u32 {
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::*;
+
+    #[test]
+    fn inflate_zlib_exact_fast_matches_legacy_and_rejects_bad_streams() {
+        let compress = |raw: &[u8]| -> Vec<u8> {
+            let mut buf = vec![0u8; zlib_rs::compress_bound(raw.len())];
+            let (packed, rc) =
+                zlib_rs::compress_slice(&mut buf, raw, zlib_rs::DeflateConfig::new(6));
+            assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+            packed.to_vec()
+        };
+        // Includes high-ratio compressible payload (>8x) to exercise multi-step growth.
+        let payloads: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x42],
+            (0..8192).map(|i| (i * 17) as u8).collect(),
+            vec![0x5Au8; 128 * 1024],
+            (0..65536).map(|i| ((i >> 2) ^ (i & 31)) as u8).collect(),
+        ];
+        for raw in payloads {
+            let packed = compress(&raw);
+            let leg = inflate_zlib_exact_legacy(&packed, raw.len());
+            let fast = inflate_zlib_exact_fast(&packed, raw.len());
+            assert_eq!(leg.as_deref(), Some(raw.as_slice()));
+            assert_eq!(fast, leg);
+            // Wrong expected size (both too small and too large) must be rejected identically.
+            if !raw.is_empty() {
+                assert_eq!(inflate_zlib_exact_legacy(&packed, raw.len() - 1), None);
+                assert_eq!(inflate_zlib_exact_fast(&packed, raw.len() - 1), None);
+            }
+            assert_eq!(inflate_zlib_exact_legacy(&packed, raw.len() + 1), None);
+            assert_eq!(inflate_zlib_exact_fast(&packed, raw.len() + 1), None);
+            // Truncated stream must be rejected.
+            let trunc = &packed[..packed.len() - 1];
+            assert_eq!(inflate_zlib_exact_legacy(trunc, raw.len()), None);
+            assert_eq!(inflate_zlib_exact_fast(trunc, raw.len()), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_native_inflate_before_after() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const REPEATS: usize = 15;
+        for &(label, size, iters) in &[
+            ("shader XBCH 8 KiB", 8usize << 10, 4000usize),
+            ("shader XBCH 64 KiB", 64usize << 10, 600usize),
+            ("shader XBCH 256 KiB", 256usize << 10, 150usize),
+        ] {
+            let raw: Vec<u8> = (0..size)
+                .map(|i| if (i & 31) < 22 { ((i >> 5) & 0xff) as u8 } else { (i * 131) as u8 })
+                .collect();
+            let mut buf = vec![0u8; zlib_rs::compress_bound(raw.len())];
+            let (packed, rc) =
+                zlib_rs::compress_slice(&mut buf, &raw, zlib_rs::DeflateConfig::new(6));
+            assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+            let packed = packed.to_vec();
+            let mb = size as f64 / (1024.0 * 1024.0);
+            let run = |fast: bool| -> f64 {
+                let mut v = [0f64; REPEATS];
+                for s in v.iter_mut() {
+                    let t = Instant::now();
+                    for _ in 0..iters {
+                        let out = if fast {
+                            inflate_zlib_exact_fast(black_box(&packed), size).unwrap()
+                        } else {
+                            inflate_zlib_exact_legacy(black_box(&packed), size).unwrap()
+                        };
+                        black_box(out);
+                    }
+                    *s = (t.elapsed().as_secs_f64() * 1e9 / iters as f64) / mb;
+                }
+                v.sort_by(f64::total_cmp);
+                v[REPEATS / 2]
+            };
+            let old = run(false);
+            let new = run(true);
+            eprintln!(
+                "{label:<22} {old:9.0} -> {new:9.0} ns/MB ({:.2}x)",
+                old / new
+            );
+        }
+    }
 }

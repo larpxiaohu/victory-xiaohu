@@ -9,8 +9,8 @@
 //! is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
-//! bytes in two pools of the layer's, by what they may hold
+//! built by `build.rs`), behind the functions here: fixed-size heaps
+//! in three pools of the layer's, by what they may hold
 //! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
 //! one size), and a piece taken back when the host destroys the texture
 //! placed in it (the piece is the texture's private data).
@@ -45,7 +45,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn xiaohu_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn xiaohu_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, prioritize: i32, heaps: *mut *mut c_void) -> HRESULT;
     fn xiaohu_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -63,10 +63,19 @@ unsafe extern "C" {
 
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+fn block_bytes() -> u64 {
+    if std::env::var("XIAOHU_SMALL_TEXTURE_HEAPS").as_deref() == Ok("1") {
+        32 << 20
+    } else {
+        64 << 20
+    }
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
-struct Allocator(*mut c_void);
+struct Allocator {
+    raw: *mut c_void,
+    block: u64,
+}
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
 unsafe impl Send for Allocator {}
@@ -85,16 +94,21 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    xiaohu_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
+                    let block = block_bytes();
+                    let prioritize = std::env::var("XIAOHU_PLACED_TARGET_PRIORITY").as_deref() == Ok("1")
+                        && crate::residency::enabled();
+                    tracing::info!(prioritize, "placed textures: XIAOHU_PLACED_TARGET_PRIORITY");
+                    xiaohu_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, i32::from(prioritize), &mut allocator).ok()?;
+                    Ok(Allocator { raw: allocator, block })
                 })()
             };
             match made {
                 Ok(allocator) => {
                     tracing::info!(
+                        small_texture_heaps = allocator.block == (32 << 20),
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        allocator.block >> 20
                     );
                     Some(allocator)
                 }
@@ -120,12 +134,13 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(allocator.block);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
+        let _trace = crate::slowtrace::Kind::Allocator.enter();
         xiaohu_d3d12ma_texture(
-            allocator.0,
+            allocator.raw,
             host.device.as_raw(),
             desc,
             state.0,
@@ -172,7 +187,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { xiaohu_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    unsafe { xiaohu_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
     Some([heaps, taken])
 }
 
@@ -184,8 +199,8 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        xiaohu_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        xiaohu_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+        xiaohu_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
+        xiaohu_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
     Some([count, pooled, all])
 }

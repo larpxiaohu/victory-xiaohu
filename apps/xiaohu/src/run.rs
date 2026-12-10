@@ -301,6 +301,10 @@ pub fn run(
     xiaohu_hle::modules::d3d12x::stacks_at_stall(xiaohu_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // The stack sampler also in release builds (profiling the shipped program): does nothing unless
+    // XIAOHU_STACKS / VICTORY_STACKS lists times.
+    #[cfg(not(feature = "diagnostics"))]
+    xiaohu_loader::dump_stacks_on_schedule();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;

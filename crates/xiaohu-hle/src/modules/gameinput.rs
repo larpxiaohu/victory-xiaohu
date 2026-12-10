@@ -497,16 +497,40 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// Diagnostics: F7 captures the next frame with its targets
+/// The diagnostics keys: F7 (frame capture), F8 (pass recorder).
+#[cfg(any(test, feature = "diagnostics"))]
+const RECORD_KEYS: [u8; 2] = [0x76, 0x77];
+
+/// The keys left once the diagnostics keys in use (`taken`, in the order
+/// of [`RECORD_KEYS`]) are taken out.
+#[cfg(any(test, feature = "diagnostics"))]
+fn without_record_keys(mut keys: Vec<KeyState>, taken: [bool; 2]) -> Vec<KeyState> {
+    keys.retain(|k| !RECORD_KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
+    keys
+}
+
+/// Which diagnostics keys are in use, in the order of [`RECORD_KEYS`]:
+/// F7 while frames are captured, F8 while the pass recorder is on.
+#[cfg(any(test, feature = "diagnostics"))]
+fn record_keys_taken() -> [bool; 2] {
+    #[cfg(feature = "diagnostics")]
+    let recorder = xiaohu_gpu::passrec::on();
+    #[cfg(not(feature = "diagnostics"))]
+    let recorder = false;
+    [xiaohu_gpu::capture::on(), recorder]
+}
+
+/// Diagnostics: F7, while frames are captured (`XIAOHU_CAPTURE`,
+/// `xiaohu_gpu::capture::on`), captures the next frame with its targets
 /// (`xiaohu_gpu::capture::key`); F8, while the pass recorder is on
 /// (`xiaohu_gpu::passrec`), starts or stops its continuous recording. The
-/// title is not given a key taken here.
+/// title and the settings menu are not given a key taken here; a key not
+/// in use stays theirs (F7 also switches the first-person view).
 #[cfg(feature = "diagnostics")]
-fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const KEYS: [u8; 2] = [0x76, 0x77];
+fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, xiaohu_gpu::passrec::on()];
-    for (i, key) in KEYS.into_iter().enumerate() {
+    let taken = record_keys_taken();
+    for (i, key) in RECORD_KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
         }
@@ -519,8 +543,7 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
             }
         }
     }
-    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
-    keys
+    without_record_keys(keys, taken)
 }
 
 /// Extracts the settings-menu action bitmask, digital gamepad button bitmask
@@ -693,6 +716,32 @@ fn held_at_menu((pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Op
     }
 }
 
+#[cfg(test)]
+#[test]
+fn f7_switches_first_person_unless_frame_capture_is_on() {
+    use crate::settings as menu;
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let first_person = |keys: Vec<KeyState>| menu_poll_state(&[None; PADS], &keys).0 & menu::FIRST_PERSON;
+    // No capture folder, recorder off: F7 and F8 are left alone, and F7
+    // reaches the first-person switch.
+    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [false, false]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76, 0x77, b'W']);
+    assert_eq!(first_person(kept), menu::FIRST_PERSON);
+    // Capturing: F7 is the capture key's alone.
+    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [true, false]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x77, b'W']);
+    assert_eq!(first_person(kept), 0);
+    // Recorder on: only F8 is taken.
+    let kept = without_record_keys(vec![key(0x76), key(0x77)], [false, true]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76]);
+    // What record_keys takes: F7 only with a capture folder, so with
+    // XIAOHU_CAPTURE unset (as in CI) F7 reaches the first-person switch.
+    let capturing = std::env::var_os("XIAOHU_CAPTURE").is_some();
+    assert_eq!(record_keys_taken()[0], capturing);
+    if !capturing {
+        assert_eq!(first_person(without_record_keys(vec![key(0x76)], record_keys_taken())), menu::FIRST_PERSON);
+    }
+}
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -936,6 +985,37 @@ fn now() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+/// `XIAOHU_GAMEINPUT_FAST` (or `VICTORY_GAMEINPUT_FAST`, default ON): O(1)
+/// pointer-arithmetic `Hub::index`, single device-index lookup per
+/// `current_reading`, and zero-heap-alloc / zero-`MapVirtualKeyW` fallback key
+/// sampling in `current_reading`. Pure waste removal; bit-identical readings.
+#[inline]
+fn gameinput_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_GAMEINPUT_FAST")
+            .or_else(|_| std::env::var("VICTORY_GAMEINPUT_FAST"))
+            .ok();
+        !matches!(
+            val.as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
+#[inline]
+fn device_index_fast(devices: &[Device; DEVICES], device: *const Device) -> Option<usize> {
+    let base = devices.as_ptr() as usize;
+    let ptr = device as usize;
+    let stride = size_of::<Device>();
+    let diff = ptr.wrapping_sub(base);
+    if diff < DEVICES * stride && diff % stride == 0 {
+        Some(diff / stride)
+    } else {
+        None
+    }
+}
+
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
@@ -1089,7 +1169,11 @@ impl Hub {
         }
     }
 
+    #[inline]
     fn index(&self, device: *const Device) -> Option<usize> {
+        if gameinput_fast() {
+            return device_index_fast(&self.devices, device);
+        }
         self.devices.iter().position(|d| std::ptr::eq(d, device))
     }
 }
@@ -1311,19 +1395,29 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Current, hub.index(device));
+    let fast = gameinput_fast();
+    let dev_idx = if device.is_null() {
+        None
+    } else {
+        hub.index(device)
+    };
+    stats::call(stats::Call::Current, dev_idx);
     let mut state = hub.state();
     if fast_input()
         && kind & GAMEPAD_KIND != 0
         && mouse::mnk_enabled()
         && !crate::settings::is_open()
         && !xiaohu_gpu::pipeline::holding_input()
-        && (device.is_null() || hub.index(device) == Some(FALLBACK))
+        && (device.is_null() || dev_idx == Some(FALLBACK))
     {
         let ts = now();
         state.refresh_fallback_at(&hub.devices, hub.one_pad, ts, || {
-            let keys = host::keys();
-            fallback(&keys)
+            if fast {
+                host::with_fallback_keys(fallback)
+            } else {
+                let keys = host::keys();
+                fallback(&keys)
+            }
         });
     }
     let newest = |i: usize| {
@@ -1338,7 +1432,7 @@ extern "system" fn current_reading(
             .filter_map(newest)
             .max_by_key(|r| r.timestamp)
     } else {
-        match hub.index(device) {
+        match dev_idx {
             None => return fail(out, E_INVALIDARG),
             Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
             Some(i) => newest(i),
@@ -1346,11 +1440,11 @@ extern "system" fn current_reading(
     };
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
-        device = ?hub.index(device),
+        device = ?dev_idx,
         sequence = found.map(|r| r.sequence),
         "input: current reading"
     );
-    counted(&state, hub.index(device), found, true);
+    counted(&state, dev_idx, found, true);
     let seen = if mouse::mnk_enabled() {
         found.and_then(|r| match r.value {
             Value::Pad(p) => Some((hub.index(r.device)?, p)),
@@ -2066,6 +2160,46 @@ mod host {
         key_states(held)
     }
 
+    /// Stack-allocated fallback key query for `current_reading`: `fallback()`
+    /// inspects only `virtual_key`, so `MapVirtualKeyW` and heap `Vec`
+    /// allocation are skipped for up to 32 simultaneous held keys.
+    pub(super) fn with_fallback_keys<R>(f: impl FnOnce(&[KeyState]) -> R) -> R {
+        if !focused() {
+            return f(&[]);
+        }
+        const INLINE: usize = 32;
+        let mut stack = [KeyState::default(); INLINE];
+        let mut n = 0usize;
+        let mut spill: Vec<KeyState> = Vec::new();
+        for vk in 0x08..=0xFE_u8 {
+            if (0x10..=0x12).contains(&vk) {
+                continue;
+            }
+            // SAFETY: plain key-state query.
+            if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                let ks = KeyState {
+                    virtual_key: vk,
+                    ..Default::default()
+                };
+                if n < INLINE {
+                    stack[n] = ks;
+                    n += 1;
+                } else {
+                    if spill.is_empty() {
+                        spill.reserve(INLINE + 8);
+                        spill.extend_from_slice(&stack);
+                    }
+                    spill.push(ks);
+                }
+            }
+        }
+        if spill.is_empty() {
+            f(&stack[..n])
+        } else {
+            f(&spill)
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2176,5 +2310,50 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod cpug_tests {
+    use super::*;
+
+    #[test]
+    fn cpug_hub_index_pointer_math_matches_linear_and_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        for i in 0..DEVICES {
+            let ptr = &devices[i] as *const Device;
+            assert_eq!(device_index_fast(&devices, ptr), Some(i));
+            // Misaligned interior pointer must return None.
+            let misaligned = (ptr as usize + 1) as *const Device;
+            assert_eq!(device_index_fast(&devices, misaligned), None);
+        }
+        assert_eq!(device_index_fast(&devices, std::ptr::null()), None);
+        let past_end = unsafe { devices.as_ptr().add(DEVICES) };
+        assert_eq!(device_index_fast(&devices, past_end), None);
+        let before = (devices.as_ptr() as usize).saturating_sub(size_of::<Device>()) as *const Device;
+        assert_eq!(device_index_fast(&devices, before), None);
+
+        let iters = 500_000usize;
+        let ptrs: [*const Device; DEVICES] = std::array::from_fn(|i| &devices[i] as *const Device);
+        let t0 = Instant::now();
+        for i in 0..iters {
+            let p = black_box(ptrs[i % DEVICES]);
+            black_box(devices.iter().position(|d| std::ptr::eq(d, p)));
+        }
+        let linear_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t1 = Instant::now();
+        for i in 0..iters {
+            let p = black_box(ptrs[i % DEVICES]);
+            black_box(device_index_fast(&devices, p));
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        eprintln!(
+            "bench_cpug_hub_index: linear={linear_ns:.2} ns/call -> ptr_math={fast_ns:.2} ns/call ({:.2}x)",
+            linear_ns / fast_ns.max(0.01)
+        );
     }
 }

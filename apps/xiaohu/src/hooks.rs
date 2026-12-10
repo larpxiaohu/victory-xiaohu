@@ -1323,10 +1323,135 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[repr(align(128))]
+struct PaddedBlockLock(std::sync::Mutex<()>);
+
+/// Per-block locks for `global_table_bound` (`XIAOHU_GLOBAL_TABLE_PER_BLOCK_LOCK`).
+/// Covers up to 127 independent blocks with zero false sharing plus slot 127
+/// for any overflow index (the title has 62 global shader blocks).
+const GLOBAL_TABLE_LOCK_SLOTS: usize = 128;
+static GLOBAL_TABLE_BLOCK_LOCKS: [PaddedBlockLock; GLOBAL_TABLE_LOCK_SLOTS] =
+    [const { PaddedBlockLock(std::sync::Mutex::new(())) }; GLOBAL_TABLE_LOCK_SLOTS];
+
+fn global_table_per_block_lock_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var_os("XIAOHU_GLOBAL_TABLE_PER_BLOCK_LOCK")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("VICTORY_GLOBAL_TABLE_PER_BLOCK_LOCK").filter(|v| !v.is_empty()));
+        let on = raw.as_deref().and_then(|v| v.to_str()).map(str::trim).is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        });
+        tracing::info!(
+            on,
+            "perf: per-block lock and double-check in global_table_bound (XIAOHU_GLOBAL_TABLE_PER_BLOCK_LOCK)"
+        );
+        on
+    })
+}
+
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
+    /// This thread is inside a bind that holds the legacy global lock (a block's
+    /// setter may bind another block).
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bitmask of per-block locks (`0..128`) currently held by this thread.
+    static GLOBAL_TABLE_HELD_MASK: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn global_table_is_written(index: usize) -> bool {
+    index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+}
+
+#[inline]
+fn global_table_bound_per_block<R>(
+    index: usize,
+    is_written: impl Fn(usize) -> bool,
+    run_original: impl FnOnce() -> R,
+) -> R {
+    if is_written(index) {
+        return run_original();
+    }
+    let slot = index.min(GLOBAL_TABLE_LOCK_SLOTS - 1);
+    let bit = 1u128 << slot;
+    let held_mask = GLOBAL_TABLE_HELD_MASK.get();
+    if held_mask & bit != 0 {
+        return run_original();
+    }
+    let lock = &GLOBAL_TABLE_BLOCK_LOCKS[slot].0;
+    let guard = match lock.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if held_mask == 0 {
+                let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if waited.is_power_of_two() {
+                    tracing::debug!(
+                        "global tables: a frame's first bind found another thread in block {index} {waited} times so \
+                         far, of {} first binds",
+                        GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+                    );
+                }
+                Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                // Nested bind while holding another block lock: strict ascending
+                // order guarantees zero AB-BA deadlock; descending contended
+                // slots do a bounded yield wait for `written` or `try_lock`.
+                let highest_held = (127 - held_mask.leading_zeros()) as usize;
+                if slot > highest_held {
+                    Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
+                } else {
+                    let mut acquired = None;
+                    for _ in 0..64 {
+                        if is_written(index) {
+                            return run_original();
+                        }
+                        match lock.try_lock() {
+                            Ok(g) => {
+                                acquired = Some(g);
+                                break;
+                            }
+                            Err(std::sync::TryLockError::Poisoned(e)) => {
+                                acquired = Some(e.into_inner());
+                                break;
+                            }
+                            Err(std::sync::TryLockError::WouldBlock) => std::thread::yield_now(),
+                        }
+                    }
+                    acquired
+                }
+            }
+        }
+    };
+    // Double-check after acquiring the per-block lock: if the previous holder
+    // just finished rewriting `block` and set `written[index] = 1`, release the
+    // lock immediately before running the bind-only `original()` call so waiting
+    // recording threads do not form a convoy.
+    if is_written(index) {
+        drop(guard);
+        return run_original();
+    }
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    struct MaskGuard(u128);
+    impl Drop for MaskGuard {
+        fn drop(&mut self) {
+            GLOBAL_TABLE_HELD_MASK.set(self.0);
+        }
+    }
+    let _mask_guard = MaskGuard(held_mask);
+    if guard.is_some() {
+        GLOBAL_TABLE_HELD_MASK.set(held_mask | bit);
+    }
+    let result = run_original();
+    drop(_mask_guard);
+    drop(guard);
+    result
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1350,9 +1475,10 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if global_table_per_block_lock_on() {
+        return global_table_bound_per_block(index, global_table_is_written, || original(context, block));
+    }
+    let written = global_table_is_written(index);
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
@@ -1590,9 +1716,14 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
     // SAFETY: the lock the title passed, alive for this call.
     let l = unsafe { lock_at(lock) };
     xiaohu_hle::wcheap::unlocking(l);
-    xiaohu_hle::texevents::unlocking(Some(l.mode));
+    let set_tex_mode = !xiaohu_hle::texevents::texevents_fast() || l.resource.is_none_or(|r| r.is_texture());
+    if set_tex_mode {
+        xiaohu_hle::texevents::unlocking(Some(l.mode));
+    }
     let result = original(lock);
-    xiaohu_hle::texevents::unlocking(None);
+    if set_tex_mode {
+        xiaohu_hle::texevents::unlocking(None);
+    }
     result
 }
 
@@ -2691,18 +2822,35 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         xiaohu_hle::texevents::video_skipped(VideoSkip::SetIndex);
         return result;
     }
-    let mut present = Vec::with_capacity(planes);
-    for plane in 0..planes {
-        // SAFETY: as above: the set's planes, 16 bytes each.
-        let (buffer, allocate) = unsafe {
-            let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
-            (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
-        };
-        if allocate != 0 && buffer != 0 {
-            present.push((plane as u32, buffer as usize));
+    if xiaohu_hle::texevents::texevents_fast() && planes <= 8 {
+        let mut present = [(0u32, 0usize); 8];
+        let mut n = 0usize;
+        for plane in 0..planes {
+            // SAFETY: as above: the set's planes, 16 bytes each.
+            let (buffer, allocate) = unsafe {
+                let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
+                (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
+            };
+            if allocate != 0 && buffer != 0 {
+                present[n] = (plane as u32, buffer as usize);
+                n += 1;
+            }
         }
+        xiaohu_hle::texevents::video_written(pager_windows(), player as usize, set, &present[..n]);
+    } else {
+        let mut present = Vec::with_capacity(planes);
+        for plane in 0..planes {
+            // SAFETY: as above: the set's planes, 16 bytes each.
+            let (buffer, allocate) = unsafe {
+                let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
+                (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
+            };
+            if allocate != 0 && buffer != 0 {
+                present.push((plane as u32, buffer as usize));
+            }
+        }
+        xiaohu_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     }
-    xiaohu_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     result
 }
 
@@ -3097,5 +3245,182 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+
+    #[test]
+    fn cpui_global_table_per_block_lock_correctness_and_microbench() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        // 1. Mutual exclusion per block + double-check prevents duplicate writes on same block.
+        const BLOCKS: usize = 62;
+        let written: Arc<Vec<AtomicBool>> = Arc::new((0..BLOCKS).map(|_| AtomicBool::new(false)).collect());
+        let active_writers: Arc<Vec<AtomicUsize>> = Arc::new((0..BLOCKS).map(|_| AtomicUsize::new(0)).collect());
+        let write_counts: Arc<Vec<AtomicUsize>> = Arc::new((0..BLOCKS).map(|_| AtomicUsize::new(0)).collect());
+        let start_barrier = Arc::new(Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let w = Arc::clone(&written);
+            let act = Arc::clone(&active_writers);
+            let cnt = Arc::clone(&write_counts);
+            let bar = Arc::clone(&start_barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for step in 0..BLOCKS {
+                    let b = (step + tid * 3) % BLOCKS;
+                    super::global_table_bound_per_block(
+                        b,
+                        |idx| w[idx].load(Ordering::Acquire),
+                        || {
+                            if !w[b].load(Ordering::Acquire) {
+                                let prev = act[b].fetch_add(1, Ordering::AcqRel);
+                                assert_eq!(prev, 0, "concurrent rewrite on block {b}");
+                                // Simulate setter work.
+                                std::hint::black_box(b.wrapping_mul(17));
+                                cnt[b].fetch_add(1, Ordering::Relaxed);
+                                w[b].store(true, Ordering::Release);
+                                act[b].fetch_sub(1, Ordering::AcqRel);
+                            }
+                            b as u64
+                        },
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        for b in 0..BLOCKS {
+            assert!(written[b].load(Ordering::Acquire));
+            assert_eq!(write_counts[b].load(Ordering::Relaxed), 1, "block {b} rewritten != 1");
+        }
+
+        // 2. Nested re-entrancy (same block + ascending + descending) must never deadlock.
+        let nested_written = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+        let is_w = |idx: usize| nested_written[idx].load(Ordering::Acquire);
+        let r = super::global_table_bound_per_block(10, |_| is_w(1), || {
+            // Same block re-entrancy
+            super::global_table_bound_per_block(10, |_| is_w(1), || 1u64);
+            // Ascending block
+            super::global_table_bound_per_block(20, |_| is_w(2), || {
+                nested_written[2].store(true, Ordering::Release);
+                2u64
+            });
+            // Descending block
+            super::global_table_bound_per_block(5, |_| is_w(0), || {
+                nested_written[0].store(true, Ordering::Release);
+                3u64
+            });
+            nested_written[1].store(true, Ordering::Release);
+            42u64
+        });
+        assert_eq!(r, 42);
+        assert!(nested_written.iter().all(|b| b.load(Ordering::Acquire)));
+
+        // 3. 8-thread contention microbenchmark: 8 persistent threads x 80 frames x 16 blocks
+        //    (each first bind does ~2 us of setter work, subsequent binds do ~0.3 us bind work).
+        const FRAMES: usize = 80;
+        const THREADS: usize = 8;
+        const TEST_BLOCKS: usize = 16;
+
+        fn spin_ns(ns: u64) {
+            let t = Instant::now();
+            while (t.elapsed().as_nanos() as u64) < ns {
+                std::hint::spin_loop();
+            }
+        }
+
+        // Legacy single global lock (no double-check)
+        let legacy_lock = Arc::new(std::sync::Mutex::new(()));
+        let w_legacy: Arc<Vec<AtomicBool>> = Arc::new((0..TEST_BLOCKS).map(|_| AtomicBool::new(false)).collect());
+        let bar_start = Arc::new(Barrier::new(THREADS));
+        let bar_end = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        {
+            let mut hs = Vec::new();
+            for tid in 0..THREADS {
+                let w = Arc::clone(&w_legacy);
+                let l = Arc::clone(&legacy_lock);
+                let bs = Arc::clone(&bar_start);
+                let be = Arc::clone(&bar_end);
+                hs.push(std::thread::spawn(move || {
+                    for _ in 0..FRAMES {
+                        if tid == 0 {
+                            for b in w.iter() {
+                                b.store(false, Ordering::Release);
+                            }
+                        }
+                        bs.wait();
+                        for k in 0..TEST_BLOCKS {
+                            let b = (k + tid * 2) % TEST_BLOCKS;
+                            if w[b].load(Ordering::Acquire) {
+                                spin_ns(300);
+                                continue;
+                            }
+                            let _g = l.lock().unwrap();
+                            if !w[b].load(Ordering::Acquire) {
+                                spin_ns(2_000);
+                                w[b].store(true, Ordering::Release);
+                            }
+                            spin_ns(300);
+                        }
+                        be.wait();
+                    }
+                }));
+            }
+            for h in hs {
+                h.join().unwrap();
+            }
+        }
+        let legacy_us_per_frame = t0.elapsed().as_secs_f64() * 1e6 / FRAMES as f64;
+
+        // Per-block lock + double-check
+        let w_fast: Arc<Vec<AtomicBool>> = Arc::new((0..TEST_BLOCKS).map(|_| AtomicBool::new(false)).collect());
+        let bar_start2 = Arc::new(Barrier::new(THREADS));
+        let bar_end2 = Arc::new(Barrier::new(THREADS));
+        let t1 = Instant::now();
+        {
+            let mut hs = Vec::new();
+            for tid in 0..THREADS {
+                let w = Arc::clone(&w_fast);
+                let bs = Arc::clone(&bar_start2);
+                let be = Arc::clone(&bar_end2);
+                hs.push(std::thread::spawn(move || {
+                    for _ in 0..FRAMES {
+                        if tid == 0 {
+                            for b in w.iter() {
+                                b.store(false, Ordering::Release);
+                            }
+                        }
+                        bs.wait();
+                        for k in 0..TEST_BLOCKS {
+                            let b = (k + tid * 2) % TEST_BLOCKS;
+                            super::global_table_bound_per_block(
+                                b,
+                                |idx| w[idx].load(Ordering::Acquire),
+                                || {
+                                    if !w[b].load(Ordering::Acquire) {
+                                        spin_ns(2_000);
+                                        w[b].store(true, Ordering::Release);
+                                    }
+                                    spin_ns(300);
+                                },
+                            );
+                        }
+                        be.wait();
+                    }
+                }));
+            }
+            for h in hs {
+                h.join().unwrap();
+            }
+        }
+        let fast_us_per_frame = t1.elapsed().as_secs_f64() * 1e6 / FRAMES as f64;
+        eprintln!(
+            "CPUI_BENCH global_table_per_block_lock (8T x {TEST_BLOCKS} blocks/f): legacy={legacy_us_per_frame:.1} us/f fast={fast_us_per_frame:.1} us/f ({:.2}x)",
+            legacy_us_per_frame / fast_us_per_frame.max(0.01)
+        );
     }
 }

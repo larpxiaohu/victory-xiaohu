@@ -637,6 +637,7 @@ fn look() -> (Option<Figures>, u64) {
         l.pressure_checked = Some(now);
     }
     let raw = host.video_memory();
+    crate::pager::sample_local_budget(raw);
     let (shared_budget, shared_used) = match raw {
         Some([raw_system, used, sb, su]) => {
             let system = l.smoother.push(raw_system);
@@ -869,7 +870,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(pooled.checked_div(blocks).unwrap_or(0)),
             mb(all.saturating_sub(pooled))
         )
     });

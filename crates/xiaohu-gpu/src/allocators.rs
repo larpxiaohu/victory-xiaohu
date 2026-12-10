@@ -21,7 +21,7 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -61,12 +61,83 @@ fn per_list() -> bool {
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+/// For compute lists: the lists of the title's compute queues where the
+/// host queue for them is a compute queue (`crate::queues::compute_typed`).
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
+    [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_COMPUTE];
+
+const PACKED_RECORDING: u32 = 1 << 30;
+const PACKED_TAKEN: u32 = 1 << 31;
+
+/// Lock-free lease/recording/taken state (`XIAOHU_ALLOCATORS_LOCKFREE`).
+/// `packed` layout: bit 31 = `taken`, bit 30 = `recording`, bits 0..30 = `leases`.
+struct AllocState {
+    packed: AtomicU32,
+    frame: AtomicU64,
+}
+
+impl AllocState {
+    const fn new() -> Self {
+        Self { packed: AtomicU32::new(0), frame: AtomicU64::new(0) }
+    }
+
+    #[inline]
+    fn set_taken(&self, taken: bool) {
+        self.packed.store(if taken { PACKED_TAKEN } else { 0 }, Ordering::Release);
+    }
+
+    /// Claims the allocator for recording if not already recording.
+    /// Returns `Some(true)` if claimed in a new frame, `Some(false)` if same frame,
+    /// or `None` if another list is currently recording on it.
+    #[inline]
+    fn claim(&self, frame: u64) -> Option<bool> {
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            if cur & PACKED_RECORDING != 0 {
+                return None;
+            }
+            let next = (cur + 1) | PACKED_RECORDING;
+            match self.packed.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    let new_frame = self.frame.load(Relaxed) != frame;
+                    if new_frame {
+                        self.frame.store(frame, Relaxed);
+                    }
+                    return Some(new_frame);
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn closed(&self) {
+        self.packed.fetch_and(!PACKED_RECORDING, Ordering::Release);
+    }
+
+    /// Releases one lease (and clears `recording` if still set). Returns `true`
+    /// iff this call dropped the final reference (`leases == 0 && !taken`).
+    #[inline]
+    fn drop_lease(&self, was_recording: bool) -> bool {
+        let sub = 1u32 | if was_recording { PACKED_RECORDING } else { 0 };
+        let prev = self.packed.fetch_sub(sub, Ordering::AcqRel);
+        prev - sub == 0
+    }
+
+    /// Clears `taken`. Returns `true` iff no leases remain (`leases == 0`).
+    #[inline]
+    fn let_go_taken(&self) -> bool {
+        let prev = self.packed.fetch_and(!PACKED_TAKEN, Ordering::AcqRel);
+        (prev & !PACKED_TAKEN) == 0
+    }
+}
 
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    atomic_state: AllocState,
     state: Mutex<State>,
 }
 
@@ -100,30 +171,46 @@ impl Drop for Pooled {
 /// What a list holds of the allocator it was opened on, until its recording
 /// is done with: dropped, it gives the allocator back.
 pub(crate) struct Lease {
-    pooled: Arc<Pooled>,
+    pooled: Option<Arc<Pooled>>,
     /// The list is recording (opened and not closed yet).
     recording: AtomicBool,
 }
 
 impl Lease {
     /// The list was closed: the allocator may take another list.
+    #[inline]
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            let pooled = self.pooled.as_ref().expect("live lease");
+            if crate::perf_flags::allocators_lockfree() {
+                pooled.atomic_state.closed();
+            } else {
+                lock(pooled).recording = false;
+            }
         }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.pooled);
-        if *self.recording.get_mut() {
-            state.recording = false;
-        }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
-            free(self.pooled.clone());
+        let Some(pooled) = self.pooled.take() else {
+            return;
+        };
+        let was_recording = *self.recording.get_mut();
+        if crate::perf_flags::allocators_lockfree() {
+            if pooled.atomic_state.drop_lease(was_recording) {
+                free(pooled);
+            }
+        } else {
+            let mut state = lock(&pooled);
+            if was_recording {
+                state.recording = false;
+            }
+            state.leases -= 1;
+            if state.leases == 0 && !state.taken {
+                drop(state);
+                free(pooled);
+            }
         }
     }
 }
@@ -133,11 +220,11 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
 /// Allocators waiting for their off-thread `ID3D12CommandAllocator::Reset`, by kind.
-static TO_RESET: (Mutex<[Vec<Arc<Pooled>>; 2]>, Condvar) =
-    (Mutex::new([Vec::new(), Vec::new()]), Condvar::new());
+static TO_RESET: (Mutex<[Vec<Arc<Pooled>>; 3]>, Condvar) =
+    (Mutex::new([Vec::new(), Vec::new(), Vec::new()]), Condvar::new());
 static RESET_STARTED: Once = Once::new();
 
 /// Resets one allocator no lease and no thread holds.
@@ -156,19 +243,31 @@ fn ensure_reset_worker() {
             .name("xiaohu-alloc-reset".into())
             .spawn(|| {
                 let (lock, cv) = &TO_RESET;
+                let reuse_bufs = crate::perf_flags::allocators_lockfree();
+                let mut batches: [Vec<Arc<Pooled>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                let mut ready: [Vec<Arc<Pooled>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
                 loop {
-                    let batches = {
+                    {
                         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while q[DIRECT].is_empty() && q[COPY].is_empty() {
+                        while q.iter().all(Vec::is_empty) {
                             q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
-                        [std::mem::take(&mut q[DIRECT]), std::mem::take(&mut q[COPY])]
-                    };
+                        if reuse_bufs {
+                            std::mem::swap(&mut batches[DIRECT], &mut q[DIRECT]);
+                            std::mem::swap(&mut batches[COPY], &mut q[COPY]);
+                            std::mem::swap(&mut batches[COMPUTE], &mut q[COMPUTE]);
+                        } else {
+                            batches = [
+                                std::mem::take(&mut q[DIRECT]),
+                                std::mem::take(&mut q[COPY]),
+                                std::mem::take(&mut q[COMPUTE]),
+                            ];
+                        }
+                    }
                     let _zone = xiaohu_tracy::zone!("allocators: background reset");
-                    let mut ready: [Vec<Arc<Pooled>>; 2] = [Vec::new(), Vec::new()];
-                    for (kind, batch) in batches.into_iter().enumerate() {
-                        ready[kind].reserve(batch.len());
-                        for pooled in batch {
+                    for kind in 0..3 {
+                        ready[kind].reserve(batches[kind].len());
+                        for pooled in batches[kind].drain(..) {
                             reset_one(&pooled);
                             ready[kind].push(pooled);
                         }
@@ -176,6 +275,7 @@ fn ensure_reset_worker() {
                     let mut free = crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE");
                     free[DIRECT].extend(ready[DIRECT].drain(..));
                     free[COPY].extend(ready[COPY].drain(..));
+                    free[COMPUTE].extend(ready[COMPUTE].drain(..));
                 }
             });
         if let Err(e) = spawned {
@@ -197,7 +297,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -231,15 +331,36 @@ impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for kind in &mut self.by_kind {
-            drain_preserving_capacity(kind, |pooled| {
-                let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    drop(state);
-                    free(pooled);
-                }
-            });
+        if crate::perf_flags::allocators_lockfree() {
+            let (q_lock, cv) = &TO_RESET;
+            let mut q_guard = None;
+            for kind in &mut self.by_kind {
+                drain_preserving_capacity(kind, |pooled| {
+                    if pooled.atomic_state.let_go_taken() {
+                        let q = q_guard.get_or_insert_with(|| {
+                            ensure_reset_worker();
+                            crate::lockzone::lock_zone!(q_lock, "wait: alloc TO_RESET", "hold: alloc TO_RESET")
+                        });
+                        let k = pooled.kind;
+                        q[k].push(pooled);
+                    }
+                });
+            }
+            if q_guard.is_some() {
+                drop(q_guard);
+                cv.notify_one();
+            }
+        } else {
+            for kind in &mut self.by_kind {
+                drain_preserving_capacity(kind, |pooled| {
+                    let mut state = lock(&pooled);
+                    state.taken = false;
+                    if state.leases == 0 {
+                        drop(state);
+                        free(pooled);
+                    }
+                });
+            }
         }
     }
 }
@@ -251,7 +372,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -292,14 +413,24 @@ fn open_with<T>(
                 Ok(p)
             })?
     };
-    let lease = Lease { pooled, recording: AtomicBool::new(true) };
+    let lease = Lease { pooled: Some(pooled), recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
-    let made = with(&lease.pooled.allocator)?;
+    let made = with(&lease.pooled.as_ref().expect("live lease").allocator)?;
     Ok((lease, made))
 }
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
+#[inline]
 fn claim(pooled: &Pooled, frame: u64) -> bool {
+    if crate::perf_flags::allocators_lockfree() {
+        let Some(new_frame) = pooled.atomic_state.claim(frame) else {
+            return false;
+        };
+        if new_frame {
+            COUNTS[USED].fetch_add(1, Relaxed);
+        }
+        return true;
+    }
     let mut state = lock(pooled);
     if state.recording {
         return false;
@@ -336,11 +467,15 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
                 // SAFETY: plain object creation.
                 let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
                 COUNTS[ALIVE].fetch_add(1, Relaxed);
-                Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+                Arc::new(Pooled { allocator, kind, atomic_state: AllocState::new(), state: Mutex::default() })
             }
         }
     };
-    lock(&pooled).taken = taken;
+    if crate::perf_flags::allocators_lockfree() {
+        pooled.atomic_state.set_taken(taken);
+    } else {
+        lock(&pooled).taken = taken;
+    }
     Ok(pooled)
 }
 
@@ -419,4 +554,128 @@ pub(crate) fn log(frames: f64) {
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );
+}
+
+#[cfg(test)]
+mod cpuf_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn cpuf_alloc_state_lockfree_matches_mutex_and_bench() {
+        // Basic state transitions: claim, double-claim rejected, closed, drop_lease, let_go_taken.
+        let s = AllocState::new();
+        s.set_taken(true);
+        assert_eq!(s.claim(1), Some(true));
+        assert_eq!(s.claim(1), None);
+        s.closed();
+        assert_eq!(s.claim(1), Some(false));
+        assert_eq!(s.claim(2), None);
+        // Drop still-recording lease while taken=true and leases=2 -> leases=1, not freed.
+        assert!(!s.drop_lease(true));
+        // Now recording is false, can claim again.
+        assert_eq!(s.claim(2), Some(true));
+        s.closed();
+        // Drop both leases while taken=true -> still not freed.
+        assert!(!s.drop_lease(false));
+        assert!(!s.drop_lease(false));
+        // let_go_taken with leases=0 -> freed!
+        assert!(s.let_go_taken());
+
+        // Per-list (taken=false): drop_lease frees immediately.
+        s.set_taken(false);
+        assert_eq!(s.claim(3), Some(true));
+        assert!(s.drop_lease(true));
+
+        // Concurrent race: Lease::drop vs Taken::let_go across 50,000 cycles.
+        // Exactly ONE side must observe free==true on every cycle.
+        let cycles = 50_000usize;
+        let state = Arc::new(AllocState::new());
+        let frees = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|sc| {
+            let s2 = Arc::clone(&state);
+            let f2 = Arc::clone(&frees);
+            let r2 = Arc::clone(&ready);
+            let d2 = Arc::clone(&done);
+            sc.spawn(move || {
+                for c in 1..=cycles {
+                    while r2.load(Ordering::Acquire) < c {
+                        std::hint::spin_loop();
+                    }
+                    if s2.drop_lease(false) {
+                        f2.fetch_add(1, Ordering::Relaxed);
+                    }
+                    d2.store(c, Ordering::Release);
+                }
+            });
+            for c in 1..=cycles {
+                state.set_taken(true);
+                assert!(state.claim(c as u64).is_some());
+                state.closed();
+                ready.store(c, Ordering::Release);
+                if state.let_go_taken() {
+                    frees.fetch_add(1, Ordering::Relaxed);
+                }
+                while done.load(Ordering::Acquire) < c {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        assert_eq!(frees.load(Ordering::Relaxed), cycles, "each cycle must free exactly once");
+
+        // Microbenchmark: Mutex<State> vs lock-free AllocState (claim + closed + drop_lease).
+        let iters = 400_000u64;
+        let mu = Mutex::new(State { taken: true, ..State::default() });
+        let t0 = std::time::Instant::now();
+        let mut old_acc = 0u64;
+        for f in 1..=iters {
+            {
+                let mut st = mu.lock().unwrap();
+                if !st.recording {
+                    st.recording = true;
+                    st.leases += 1;
+                    if st.frame != f {
+                        st.frame = f;
+                        old_acc += 1;
+                    }
+                }
+            }
+            {
+                let mut st = mu.lock().unwrap();
+                st.recording = false;
+            }
+            {
+                let mut st = mu.lock().unwrap();
+                st.leases -= 1;
+                if st.leases == 0 && !st.taken {
+                    old_acc += 1;
+                }
+            }
+        }
+        let dt_old = t0.elapsed();
+
+        let lf = AllocState::new();
+        lf.set_taken(true);
+        let t1 = std::time::Instant::now();
+        let mut new_acc = 0u64;
+        for f in 1..=iters {
+            if let Some(nf) = lf.claim(std::hint::black_box(f)) {
+                new_acc += u64::from(nf);
+            }
+            lf.closed();
+            if lf.drop_lease(false) {
+                new_acc += 1;
+            }
+        }
+        let dt_new = t1.elapsed();
+        assert_eq!(old_acc, new_acc);
+        eprintln!(
+            "BENCH_CPUF allocators::claim+closed+drop ({iters} cycles): old={:.2} ns/cycle new={:.2} ns/cycle speedup={:.2}x",
+            dt_old.as_nanos() as f64 / iters as f64,
+            dt_new.as_nanos() as f64 / iters as f64,
+            dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
+        );
+    }
 }

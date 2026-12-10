@@ -190,19 +190,30 @@ fn home_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
     if let Some(home) = home_override_with(&env) {
         return Ok(home);
     }
-    let base = env("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env("XDG_CACHE_HOME").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-        .or_else(|| {
-            env("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".cache"))
-        })
-        .context(
-            "cannot determine a user directory; set VICTORY_HOME or XIAOHU_CACHE_DIR and XIAOHU_DATA_DIR",
-        )?;
+    let base = default_base(
+        env("LOCALAPPDATA").as_deref(),
+        env("XDG_CACHE_HOME").as_deref(),
+        env("HOME").as_deref(),
+    )
+    .context(
+        "cannot determine a user directory; set VICTORY_HOME or XIAOHU_CACHE_DIR and XIAOHU_DATA_DIR",
+    )?;
     Ok(base.join("victory"))
+}
+
+/// The folder [`home_dir_with`] is under: `LOCALAPPDATA`, else
+/// `XDG_CACHE_HOME`, else `.cache` in `HOME`. A value that is empty or not
+/// absolute is as unset (the XDG base directory rule), so the folders are
+/// never made relative to whatever folder xiaohu was started in.
+fn default_base(
+    local: Option<&OsStr>,
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(local)
+        .or_else(|| absolute(xdg))
+        .or_else(|| absolute(home).map(|h| h.join(".cache")))
 }
 
 fn default_dir_with(name: &str, env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
@@ -599,6 +610,8 @@ pub fn resolve_settings_updates(
         ("VICTORY_AMD_GLASS_PREPASS", "XIAOHU_AMD_GLASS_PREPASS"),
         ("VICTORY_AMD_HEAP_INDEX_SPLIT", "XIAOHU_AMD_HEAP_INDEX_SPLIT"),
         ("VICTORY_AMD_HEAP_FIRST_LANE", "XIAOHU_AMD_HEAP_FIRST_LANE"),
+        ("VICTORY_NO_LIVE_QUADS", "XIAOHU_NO_LIVE_QUADS"),
+        ("VICTORY_NO_LIVE_QUADS_EXCEPT", "XIAOHU_NO_LIVE_QUADS_EXCEPT"),
         ("VICTORY_AMD_NO_LIVE_QUADS", "XIAOHU_AMD_NO_LIVE_QUADS"),
         ("VICTORY_AMD_COHERENT_VIEWS", "XIAOHU_AMD_COHERENT_VIEWS"),
         ("VICTORY_AMD_BVH_FENCES", "XIAOHU_AMD_BVH_FENCES"),
@@ -1477,6 +1490,50 @@ mod pipeline_dir_tests {
         std::fs::write(&file, b"").expect("the scratch file");
         assert!(cache_dir_at(&file.join("pipelines")).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An empty `XDG_CACHE_HOME` (exported blank by some session scripts)
+    /// or `LOCALAPPDATA` is as unset, and a relative one is ignored, as the
+    /// XDG base directory rule asks: the folders must not land relative to
+    /// the current folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_or_relative_base_folder_is_as_unset() {
+        let home = env("/home/u");
+        let cache = Some(PathBuf::from("/home/u/.cache"));
+        assert_eq!(default_base(None, env(""), home), cache);
+        assert_eq!(default_base(env(""), None, home), cache);
+        assert_eq!(default_base(env(""), env(""), home), cache);
+        assert_eq!(default_base(None, env("cache"), home), cache);
+        assert_eq!(default_base(None, None, env("")), None);
+        assert_eq!(
+            default_base(None, env("/xdg"), home),
+            Some(PathBuf::from("/xdg"))
+        );
+        assert_eq!(
+            default_base(env("/local"), env("/xdg"), home),
+            Some(PathBuf::from("/local"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_or_relative_base_folder_is_as_unset_windows() {
+        let home = env(r"D:\users\u");
+        let cache = Some(PathBuf::from(r"D:\users\u\.cache"));
+        assert_eq!(default_base(None, env(""), home), cache);
+        assert_eq!(default_base(env(""), None, home), cache);
+        assert_eq!(default_base(env(""), env(""), home), cache);
+        assert_eq!(default_base(env(r"relative\local"), env("cache"), home), cache);
+        assert_eq!(default_base(None, None, env("")), None);
+        assert_eq!(
+            default_base(None, env(r"D:\xdg"), home),
+            Some(PathBuf::from(r"D:\xdg"))
+        );
+        assert_eq!(
+            default_base(env(r"D:\local"), env(r"D:\xdg"), home),
+            Some(PathBuf::from(r"D:\local"))
+        );
     }
 
     #[test]

@@ -207,6 +207,33 @@ pub fn set_fps_cap(fps: Option<f64>) {
     FPS_CAP_NS.store(ns, Ordering::Relaxed);
 }
 
+fn skip_missed_cap_wait() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("VICTORY_SKIP_MISSED_CAP_WAIT")
+            .or_else(|_| std::env::var("XIAOHU_SKIP_MISSED_CAP_WAIT"))
+            .is_ok_and(|value| value.trim() == "1");
+        tracing::info!(enabled, "present pacing: skip missed FPS cap wait");
+        enabled
+    })
+}
+
+fn cap_deadline(
+    previous: Option<Instant>,
+    now: Instant,
+    interval: Duration,
+    skip_missed: bool,
+) -> Instant {
+    if let Some(previous) = previous {
+        let due = previous + interval;
+        if due > now {
+            return due;
+        }
+    }
+    // Re-anchor at arrival so a long stall cannot authorize a catch-up burst.
+    if skip_missed { now } else { now + interval }
+}
+
 /// Optional present-side monotonic FPS-cap pacer (hybrid sleep + short spin finish).
 /// No-op in one relaxed atomic load when no FPS cap is active.
 pub fn pace_fps_cap() {
@@ -217,10 +244,7 @@ pub fn pace_fps_cap() {
     let target = {
         let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let deadline = match *next {
-            Some(prev) if prev + interval > now => prev + interval,
-            _ => now + interval,
-        };
+        let deadline = cap_deadline(*next, now, interval, skip_missed_cap_wait());
         *next = Some(deadline);
         deadline
     };
@@ -319,6 +343,7 @@ pub(crate) extern "system" fn set_interval(
     period: u32,
     flags: u32,
 ) -> HRESULT {
+    skip_missed_cap_wait();
     let asked_by_title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
@@ -1383,6 +1408,21 @@ pub mod fg_telemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cap_deadline_after_miss() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(25);
+        let due = start + interval;
+        assert_eq!(cap_deadline(None, start, interval, true), start);
+        assert_eq!(cap_deadline(Some(start), start, interval, true), due);
+        for arrival in [due, due + Duration::from_micros(1), due + interval * 8] {
+            let deadline = cap_deadline(Some(start), arrival, interval, true);
+            assert_eq!(deadline, arrival);
+            assert_eq!(cap_deadline(Some(deadline), arrival, interval, true), arrival + interval);
+            assert_eq!(cap_deadline(Some(start), arrival, interval, false), arrival + interval);
+        }
+    }
 
     #[test]
     fn parse_ms_and_fps_cap_validate_bounds() {

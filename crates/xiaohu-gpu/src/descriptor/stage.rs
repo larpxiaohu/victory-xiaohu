@@ -235,10 +235,18 @@ pub(crate) fn use_region(
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
         framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
     });
-    if made.is_err() {
+    if made.is_ok() {
+        STAGE_BASE.store(base, Relaxed);
+        STAGE_SLOTS.store(slots, Release);
+    } else {
         tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
     }
 }
+
+/// Lock-free mirror of `(REGION.base, REGION.slots)` for `numbered`
+/// (`XIAOHU_BIND_TLS_HOIST`), eliminating `OnceLock::get` + `Heap` deref.
+static STAGE_BASE: AtomicU32 = AtomicU32::new(0);
+static STAGE_SLOTS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether `heap` is the view heap that holds the staged views.
 pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
@@ -251,7 +259,17 @@ fn heap() -> Option<&'static Heap> {
 
 /// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
 /// bits per slot); none outside the region.
+#[inline]
 pub(crate) fn numbered(index: u32) -> Option<usize> {
+    if crate::perf_flags::bind_tls_hoist() {
+        let slots = STAGE_SLOTS.load(Acquire);
+        if slots == 0 {
+            return None;
+        }
+        let base = STAGE_BASE.load(Relaxed);
+        let n = index.wrapping_sub(base);
+        return (n < slots).then_some(n as usize);
+    }
     let heap = heap()?;
     index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
 }
@@ -362,14 +380,24 @@ impl FrameSet {
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::perf_flags::desc_make_fast() && inner.slots.is_empty() {
+            inner.slots.reserve(64);
+            inner.framed.reserve(64);
+        }
         inner.slots.push(slot);
-        if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
-        {
-            inner.resources.push(resource);
+        let mut drop_outside = None;
+        if let Some(resource) = resource {
+            if !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw()) {
+                inner.resources.push(resource);
+            } else if crate::perf_flags::desc_make_fast() {
+                drop_outside = Some(resource);
+            }
         }
         inner.framed.push(framed.clone());
-        (framed, inner.framed.len() as u32 - 1)
+        let pos = inner.framed.len() as u32 - 1;
+        drop(inner);
+        drop(drop_outside);
+        (framed, pos)
     }
 
     /// The slots it has.
@@ -395,20 +423,21 @@ impl Drop for FrameSet {
 }
 
 /// A view of per-frame memory in a slot of a set ([`FrameSet`]).
+#[repr(C)]
 pub(crate) struct Framed {
-    view: View,
     /// Its staging slot, and the slot's index in its heap.
     slot: u32,
     index: u32,
+    /// The host copy it reads, resolved at its making after `stamp` was
+    /// taken (as [`Kept::resolved`]). Kept in cache line 0 ahead of `view`.
+    resolved: Option<Resolved>,
     /// The view's memory: a change told that meets it makes the view again.
     range: (u64, u64),
     /// [`SEQ`] when its making began.
     stamp: u64,
-    /// The host copy it reads, resolved at its making after `stamp` was
-    /// taken (as [`Kept::resolved`]).
-    resolved: Option<Resolved>,
     #[cfg(feature = "diagnostics")]
     why: u8,
+    view: View,
 }
 
 /// The count of lists made live, the live lists, and what ended and waits
@@ -418,17 +447,80 @@ pub(crate) struct Framed {
 /// lock first, the other sees what it did. It is taken once per live list
 /// at each end of its life, and once per staged view or set that ends;
 /// what is given back is dropped after it is let go.
+/// Sorted set of live command-list serials in [`Order`]: uses a monotonic
+/// `VecDeque<u64>` under `XIAOHU_STAGE_LIVE_AND_SHARD_FAST` (O(1) `push_back`
+/// on `begin` and O(1) `pop_front` on FIFO `end`, zero BTree node allocs) or
+/// `BTreeSet<u64>` when disabled.
+struct LiveSet {
+    deque: VecDeque<u64>,
+    btree: BTreeSet<u64>,
+}
+
+impl LiveSet {
+    const fn new() -> Self {
+        Self {
+            deque: VecDeque::new(),
+            btree: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, serial: u64) {
+        if crate::perf_flags::stage_live_and_shard_fast() {
+            if self.deque.back().is_none_or(|&last| serial > last) {
+                self.deque.push_back(serial);
+            } else if let Err(pos) = self.deque.binary_search(&serial) {
+                self.deque.insert(pos, serial);
+            }
+        } else {
+            self.btree.insert(serial);
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, serial: &u64) {
+        if crate::perf_flags::stage_live_and_shard_fast() {
+            if self.deque.front() == Some(serial) {
+                self.deque.pop_front();
+            } else if let Ok(pos) = self.deque.binary_search(serial) {
+                self.deque.remove(pos);
+            }
+        } else {
+            self.btree.remove(serial);
+        }
+    }
+
+    #[inline]
+    fn first(&self) -> Option<&u64> {
+        if crate::perf_flags::stage_live_and_shard_fast() {
+            self.deque.front()
+        } else {
+            self.btree.first()
+        }
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    #[inline]
+    fn len(&self) -> usize {
+        if crate::perf_flags::stage_live_and_shard_fast() {
+            self.deque.len()
+        } else {
+            self.btree.len()
+        }
+    }
+}
+
 struct Order {
     /// The last serial given (0: none yet).
     serial: u64,
     /// The serials of the live lists.
-    live: BTreeSet<u64>,
+    live: LiveSet,
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: LiveSet::new(), ended: VecDeque::new() });
 
 impl Order {
     /// Stamps and records `ended` under `ORDER`, returning any entries whose
@@ -529,6 +621,25 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     let_go(ready);
 }
 
+/// Effective drop work of `ready`: when `XIAOHU_STAGE_REAP_WEIGHTED` is on
+/// (default ON), each `Ended::Set` counts `1 + inner.framed.len()` so a large
+/// per-frame set (hundreds of `Arc<Framed>` drops and `null_for_retired` D3D12
+/// writes) offloads to `xiaohu-drop` instead of stalling `xiaohu-land`.
+#[inline]
+fn let_go_weight(ready: &[Ended]) -> usize {
+    if crate::perf_flags::stage_reap_weighted() {
+        ready
+            .iter()
+            .map(|e| match e {
+                Ended::Kept(_) => 1,
+                Ended::Set(inner) => 1 + inner.framed.len(),
+            })
+            .sum()
+    } else {
+        ready.len()
+    }
+}
+
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
@@ -537,7 +648,7 @@ fn let_go(ready: Vec<Ended>) {
         return;
     }
     let _z = xiaohu_tracy::zone!("stage: let_go");
-    if ready.len() >= REAPED_FROM {
+    if let_go_weight(&ready) >= REAPED_FROM {
         crate::host::drop_later(ready);
     } else {
         drop(ready);
@@ -563,7 +674,30 @@ pub(crate) struct Live(u64);
 impl Live {
     /// Its serial, given now if it is not live: the next of the count, its
     /// place among the live lists taken under the same lock.
+    #[inline]
     pub(crate) fn begin(&mut self) -> u64 {
+        if crate::perf_flags::stage_live_and_shard_fast() {
+            if self.0 != 0 {
+                return self.0;
+            }
+            return self.begin_cold();
+        }
+        self.begin_legacy()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn begin_cold(&mut self) -> u64 {
+        let mut order = crate::lockzone::lock_zone!(&ORDER, "wait: stage ORDER", "hold: stage ORDER");
+        order.serial += 1;
+        self.0 = order.serial;
+        let serial = self.0;
+        order.live.insert(serial);
+        serial
+    }
+
+    #[inline(never)]
+    fn begin_legacy(&mut self) -> u64 {
         if self.0 == 0 {
             let mut order = crate::lockzone::lock_zone!(&ORDER, "wait: stage ORDER", "hold: stage ORDER");
             order.serial += 1;
@@ -628,7 +762,7 @@ pub(crate) fn changed(start: u64, end: u64) {
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
-    if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = entry_made(i) {
                 let key = e.key.load(Acquire);
@@ -642,7 +776,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         count_n(N::Searched, searched);
     }
     // The same for the entries of placed textures and mip handles.
-    if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
             if let Some(e) = PLACED_TABLE.made(i) {
                 let key = e.key.load(Acquire);
@@ -662,7 +796,7 @@ pub(crate) fn changed(start: u64, end: u64) {
     // Once a view: one met already was counted by the change that met it.
     // (After the count, as above. Nothing is dropped here: the index lets
     // go of a view only where its map does.)
-    if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         let (looked, searched) = ranged.meeting(start, end, |_, kept| {
             if !kept.met.swap(true, AcqRel) {
                 moved_now();
@@ -791,26 +925,28 @@ impl Hasher for KeyHasher {
 }
 
 /// A kept view: a record's staged view, the one all threads name.
+/// Hot read-only fields (`key`, `staged`, `resolved`, `is_nothing`, `is_buffer_only`)
+/// are packed into cache line 0 ahead of `view: View` (`XIAOHU_STAGE_KEPT_LAYOUT`).
+#[repr(C)]
 pub(crate) struct Kept {
-    staged: Staged,
-    view: View,
     /// The record's words (generation above, `i` below).
     key: u64,
-    /// The addresses whose changes the view is made again for ([`range`]).
-    range: Option<(u64, u64)>,
-    /// [`SEQ`] when its making began: every change up to it was there for
-    /// the making to see.
-    stamp: u64,
-    /// Kept by address ([`SHARED`]): a change told since its making met
-    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
-    /// answers no more.
-    met: AtomicBool,
+    staged: Staged,
     /// Of a buffer view: the host copy it reads, resolved at its making
     /// after `stamp` was taken. It stands while the view answers. It holds
     /// the copy no longer than `staged` holds the copy's buffer (a window
     /// outside buffers goes only when nothing holds either,
     /// `crate::shadow::let_go_idle`).
     resolved: Option<Resolved>,
+    /// Precomputed `of_nothing(&view)` so `readable` skips touching cold `view`.
+    is_nothing: bool,
+    /// Precomputed flag: `view` is a resolved buffer-only view (not nothing,
+    /// not a texture, `placed_texture` is `None`), allowing `readable` to stay
+    /// in cache line 0 (`XIAOHU_STAGE_KEPT_LAYOUT`).
+    is_buffer_only: bool,
+    /// Precomputed `super::host::is_texture_view(&view)` in cache line 0 so
+    /// `State::list_entry_decoded` avoids touching cold `view` (`XIAOHU_LIST_ENTRY_FAST`).
+    is_texture: bool,
     /// Of a texture view: what a use of it finds it to be
     /// (`super::host::TextureUse`), found at its making after `stamp` was
     /// taken and after its host view was made. It stands while the view
@@ -820,8 +956,18 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
+    /// The addresses whose changes the view is made again for ([`range`]).
+    range: Option<(u64, u64)>,
+    /// [`SEQ`] when its making began: every change up to it was there for
+    /// the making to see.
+    stamp: u64,
+    /// Kept by address ([`SHARED`]): a change told since its making met
+    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
+    /// answers no more.
+    met: AtomicBool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+    view: View,
 }
 
 impl Drop for Kept {
@@ -839,24 +985,26 @@ impl Drop for Kept {
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
-/// their first use.
+/// their first use. Hot lock-free fields (`key`, `view`, `used`) sit contiguous
+/// in the first 24 bytes ahead of the cold mutation mutex (`XIAOHU_STAGE_KEPT_LAYOUT`).
+#[repr(C)]
 #[derive(Default)]
 struct Entry {
     /// The record words it answers and its slot: the generation (with
     /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.
     key: AtomicU64,
-    /// The frame of its last use plus one (written at most once a frame,
-    /// [`touch`]); 0: it holds no view.
-    used: AtomicU64,
-    /// Its kept view, made and let go under this lock.
-    kept: Mutex<Option<Arc<Kept>>>,
     /// Where `kept` is, for a bind to read with no lock ([`kept_answering`]):
     /// stored before the key that names its slot, and cleared or replaced
     /// before the view is let go ([`retire`]); null none.
     view: AtomicPtr<Kept>,
+    /// The frame of its last use plus one (written at most once a frame,
+    /// [`touch`]); 0: it holds no view.
+    used: AtomicU64,
     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
+    /// Its kept view, made and let go under this lock.
+    kept: Mutex<Option<Arc<Kept>>>,
 }
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
@@ -904,34 +1052,78 @@ fn answers(key: u64, generation: u32) -> bool {
 
 /// The ranges of the kept views that have one, for [`changed`]: by the
 /// view's id (`K`, whose default is its least value) what is kept with it
-/// and the range, and by the bit length of the range's size the (start, id)
-/// pairs in order, so a change looks in each size only at the starts that
-/// can reach it.
-struct Ranged<K, T> {
-    by_id: HashMap<K, (T, u64, u64), BuildHasherDefault<KeyHasher>>,
-    by_start: Vec<BTreeSet<(u64, K)>>,
-    /// Per class, the blocks of 2^class bytes a range of the class touches
-    /// (two at most: it is shorter than a block), each with the number of
-    /// ranges that touch it. A change that touches none of them meets no
-    /// range of the class, and the class's starts are not searched for it:
-    /// most changes meet nothing, and a search of every class at each was
-    /// what a change cost.
-    near: HashMap<(usize, u64), u32, BuildHasherDefault<KeyHasher>>,
+/// and the range, indexed by size class and block so changes only touch
+/// ranges that can reach them.
+enum Ranged<K, T> {
+    Legacy(RangedLegacy<K, T>),
+    Fast(RangedFast<K, T>),
 }
 
 impl<K, T> Default for Ranged<K, T> {
     fn default() -> Self {
-        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default() }
+        if crate::perf_flags::stage_ranged_fast() {
+            Self::Fast(RangedFast::default())
+        } else {
+            Self::Legacy(RangedLegacy::default())
+        }
     }
 }
 
 impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
+    fn insert(&mut self, id: K, with: T, from: u64, to: u64) -> Option<T> {
+        match self {
+            Self::Legacy(r) => r.insert(id, with, from, to),
+            Self::Fast(r) => r.insert(id, with, from, to),
+        }
+    }
+
+    fn remove(&mut self, id: K) -> Option<T> {
+        match self {
+            Self::Legacy(r) => r.remove(id),
+            Self::Fast(r) => r.remove(id),
+        }
+    }
+
+    fn meeting(&mut self, start: u64, end: u64, f: impl FnMut(K, &T)) -> (u64, u64) {
+        match self {
+            Self::Legacy(r) => r.meeting(start, end, f),
+            Self::Fast(r) => r.meeting(start, end, f),
+        }
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn len(&self) -> usize {
+        match self {
+            Self::Legacy(r) => r.len(),
+            Self::Fast(r) => r.len(),
+        }
+    }
+}
+
+struct RangedLegacy<K, T> {
+    by_id: HashMap<K, (T, u64, u64), BuildHasherDefault<KeyHasher>>,
+    by_start: Vec<BTreeSet<(u64, K)>>,
+    /// Per class, the blocks of 2^class bytes a range of the class touches
+    /// (two at most: it is shorter than a block), each with the number of
+    /// ranges that touch it.
+    near: HashMap<(usize, u64), u32, BuildHasherDefault<KeyHasher>>,
+}
+
+impl<K, T> Default for RangedLegacy<K, T> {
+    fn default() -> Self {
+        RangedLegacy { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default() }
+    }
+}
+
+impl<K: Copy + Ord + std::hash::Hash + Default, T> RangedLegacy<K, T> {
     /// A range of this class is shorter than 2^class bytes.
+    #[inline]
     fn class(from: u64, to: u64) -> usize {
         (u64::BITS - to.saturating_sub(from).max(1).leading_zeros()) as usize
     }
 
     /// The first and the last of `class`'s blocks that `[from, to)` touches.
+    #[inline]
     fn blocks(class: usize, from: u64, to: u64) -> (u64, u64) {
         let block = |at: u64| at.checked_shr(class as u32).unwrap_or(0);
         (block(from), block(to.saturating_sub(1).max(from)))
@@ -973,16 +1165,12 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
     /// `f` for the ids whose range meets `[start, end)`, with what is kept
     /// with them; the number of ids looked at, and of classes searched.
     fn meeting(&self, start: u64, end: u64, mut f: impl FnMut(K, &T)) -> (u64, u64) {
-        /// A change over more of a class's blocks than this is not asked
-        /// block by block: the class's starts are searched.
         const FEW: u64 = 4;
         let (mut looked, mut searched) = (0, 0);
         for (class, starts) in self.by_start.iter().enumerate() {
             if starts.is_empty() {
                 continue;
             }
-            // (A range that meets the change shares an address with it, so
-            // a block of the class: one counted in `near`.)
             let (first, last) = Self::blocks(class, start, end);
             if last - first < FEW && (first..=last).all(|block| !self.near.contains_key(&(class, block))) {
                 continue;
@@ -1001,7 +1189,221 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         (looked, searched)
     }
 
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", test))]
+    fn len(&self) -> usize {
+        self.by_id.len()
+    }
+}
+
+/// Inline single-ID bucket for `RangedFast::near_ids` (zero heap allocation
+/// for blocks containing one range).
+enum SmallIds<K> {
+    One(K),
+    Many(Vec<K>),
+}
+
+impl<K: Copy + Eq> SmallIds<K> {
+    #[inline]
+    fn push(&mut self, id: K) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, id]),
+            Self::Many(v) => v.push(id),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: K) -> bool {
+        match self {
+            Self::One(first) => *first == id,
+            Self::Many(v) => {
+                if let Some(pos) = v.iter().position(|&x| x == id) {
+                    v.swap_remove(pos);
+                }
+                v.is_empty()
+            }
+        }
+    }
+}
+
+/// Block-bucketed `Ranged` index (`XIAOHU_STAGE_RANGED_FAST`): eliminates
+/// `BTreeSet<(u64, K)>` node allocations and rebalancing on every `insert` and
+/// `remove`, updates unchanged ranges in place in 1 hash lookup, skips empty
+/// size classes via a `u128` bitmask, serves narrow `meeting` queries directly
+/// from `near_ids` buckets, and builds a lazy sorted `Vec` only on rare wide
+/// queries (`last - first >= FEW`).
+struct RangedFast<K, T> {
+    by_id: HashMap<K, (T, u64, u64), BuildHasherDefault<KeyHasher>>,
+    near_ids: HashMap<(usize, u64), SmallIds<K>, BuildHasherDefault<KeyHasher>>,
+    class_counts: [u32; 65],
+    non_empty: u128,
+    wide_sorted: Vec<Vec<(u64, K)>>,
+    wide_dirty: u128,
+}
+
+impl<K, T> Default for RangedFast<K, T> {
+    fn default() -> Self {
+        Self {
+            by_id: HashMap::default(),
+            near_ids: HashMap::default(),
+            class_counts: [0; 65],
+            non_empty: 0,
+            wide_sorted: Vec::new(),
+            wide_dirty: 0,
+        }
+    }
+}
+
+impl<K: Copy + Ord + std::hash::Hash + Default, T> RangedFast<K, T> {
+    #[inline]
+    fn block_of(class: usize, at: u64) -> u64 {
+        at.checked_shr(class as u32).unwrap_or(0)
+    }
+
+    #[inline]
+    fn add_to_blocks(&mut self, id: K, from: u64, to: u64) {
+        let class = RangedLegacy::<K, T>::class(from, to);
+        let (first, last) = RangedLegacy::<K, T>::blocks(class, from, to);
+        for block in first..=last {
+            match self.near_ids.entry((class, block)) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(SmallIds::One(id));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().push(id);
+                }
+            }
+        }
+        self.class_counts[class] += 1;
+        self.non_empty |= 1u128 << class;
+        self.wide_dirty |= 1u128 << class;
+    }
+
+    #[inline]
+    fn remove_from_blocks(&mut self, id: K, from: u64, to: u64) {
+        let class = RangedLegacy::<K, T>::class(from, to);
+        let (first, last) = RangedLegacy::<K, T>::blocks(class, from, to);
+        for block in first..=last {
+            if let std::collections::hash_map::Entry::Occupied(mut o) = self.near_ids.entry((class, block))
+                && o.get_mut().remove(id)
+            {
+                o.remove();
+            }
+        }
+        self.class_counts[class] -= 1;
+        if self.class_counts[class] == 0 {
+            self.non_empty &= !(1u128 << class);
+            if let Some(w) = self.wide_sorted.get_mut(class) {
+                w.clear();
+            }
+        }
+        self.wide_dirty |= 1u128 << class;
+    }
+
+    fn insert(&mut self, id: K, with: T, from: u64, to: u64) -> Option<T> {
+        match self.by_id.entry(id) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let entry = o.get_mut();
+                if entry.1 == from && entry.2 == to {
+                    return Some(std::mem::replace(&mut entry.0, with));
+                }
+                let (old_with, old_from, old_to) = o.insert((with, from, to));
+                self.remove_from_blocks(id, old_from, old_to);
+                self.add_to_blocks(id, from, to);
+                Some(old_with)
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((with, from, to));
+                self.add_to_blocks(id, from, to);
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, id: K) -> Option<T> {
+        let (with, from, to) = self.by_id.remove(&id)?;
+        self.remove_from_blocks(id, from, to);
+        Some(with)
+    }
+
+    fn meeting(&mut self, start: u64, end: u64, mut f: impl FnMut(K, &T)) -> (u64, u64) {
+        const FEW: u64 = 4;
+        let (mut looked, mut searched) = (0, 0);
+        let mut mask = self.non_empty;
+        while mask != 0 {
+            let class = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (first, last) = RangedLegacy::<K, T>::blocks(class, start, end);
+            if last - first < FEW {
+                let mut hit_any = false;
+                for block in first..=last {
+                    let Some(bucket) = self.near_ids.get(&(class, block)) else {
+                        continue;
+                    };
+                    if !hit_any {
+                        hit_any = true;
+                        searched += 1;
+                    }
+                    let mut visit = |id: K| {
+                        if let Some((with, from, to)) = self.by_id.get(&id) {
+                            // A range spanning two adjacent blocks `[b0, b0 + 1]`
+                            // appears in both; visit it once on `block == first` or
+                            // on its starting block `b0 == block`.
+                            if block > first && Self::block_of(class, *from) != block {
+                                return;
+                            }
+                            looked += 1;
+                            if *from < end && start < *to {
+                                f(id, with);
+                            }
+                        }
+                    };
+                    match bucket {
+                        SmallIds::One(id) => visit(*id),
+                        SmallIds::Many(ids) => {
+                            for &id in ids {
+                                visit(id);
+                            }
+                        }
+                    }
+                }
+            } else {
+                searched += 1;
+                if self.wide_dirty & (1u128 << class) != 0 {
+                    if self.wide_sorted.len() <= class {
+                        self.wide_sorted.resize_with(class + 1, Vec::new);
+                    }
+                    let wide = &mut self.wide_sorted[class];
+                    wide.clear();
+                    for (&id, &(_, from, to)) in &self.by_id {
+                        if RangedLegacy::<K, T>::class(from, to) == class {
+                            wide.push((from, id));
+                        }
+                    }
+                    wide.sort_unstable();
+                    self.wide_dirty &= !(1u128 << class);
+                }
+                let reach = 1u64.checked_shl(class as u32).map_or(u64::MAX, |b| b - 1);
+                let min_from = start.saturating_sub(reach);
+                if let Some(wide) = self.wide_sorted.get(class) {
+                    let lo = wide.partition_point(|&(from, _)| from < min_from);
+                    for &(from, id) in &wide[lo..] {
+                        if from >= end {
+                            break;
+                        }
+                        looked += 1;
+                        if let Some((with, _, to)) = self.by_id.get(&id)
+                            && start < *to
+                        {
+                            f(id, with);
+                        }
+                    }
+                }
+            }
+        }
+        (looked, searched)
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
     fn len(&self) -> usize {
         self.by_id.len()
     }
@@ -1093,8 +1495,146 @@ pub(crate) fn left(start: u64, end: u64) {
 /// hash. A record's map is locked while its view is made, so it is made
 /// once.
 const SHARDS: usize = 64;
+const SHARED_FLAT_MAX: usize = 16;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+
+/// Per-shard map for [`SHARED`]: cache-line-aligned to eliminate cross-thread
+/// false sharing, and backed by a tiny contiguous `Vec<(u64, Arc<Kept>)>`
+/// up to [`SHARED_FLAT_MAX`] entries (avg ~3.9/shard in steady play) under
+/// `XIAOHU_STAGE_LIVE_AND_SHARD_FAST` before spilling to `Map`.
+enum SharedBucket {
+    Empty,
+    Flat(Vec<(u64, Arc<Kept>)>),
+    Map(Map<Arc<Kept>>),
+}
+
+impl SharedBucket {
+    const fn empty() -> Self {
+        Self::Empty
+    }
+
+    #[inline]
+    fn get(&self, key: &u64) -> Option<&Arc<Kept>> {
+        match self {
+            Self::Empty => None,
+            Self::Flat(v) => v.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Self::Map(m) => m.get(key),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, val: Arc<Kept>) -> Option<Arc<Kept>> {
+        if !crate::perf_flags::stage_live_and_shard_fast() {
+            if matches!(self, Self::Empty) {
+                *self = Self::Map(Map::default());
+            }
+            if let Self::Flat(v) = self {
+                let mut m = Map::with_capacity_and_hasher(v.len() + 1, BuildHasherDefault::default());
+                for (k, existing) in v.drain(..) {
+                    m.insert(k, existing);
+                }
+                *self = Self::Map(m);
+            }
+            if let Self::Map(m) = self {
+                return m.insert(key, val);
+            }
+        }
+        match self {
+            Self::Empty => {
+                let mut v = Vec::with_capacity(8);
+                v.push((key, val));
+                *self = Self::Flat(v);
+                None
+            }
+            Self::Flat(v) => {
+                for (k, existing) in v.iter_mut() {
+                    if *k == key {
+                        return Some(std::mem::replace(existing, val));
+                    }
+                }
+                if v.len() < SHARED_FLAT_MAX {
+                    v.push((key, val));
+                    return None;
+                }
+                let mut m = Map::with_capacity_and_hasher(v.len() * 2, BuildHasherDefault::default());
+                for (k, existing) in v.drain(..) {
+                    m.insert(k, existing);
+                }
+                let prev = m.insert(key, val);
+                *self = Self::Map(m);
+                prev
+            }
+            Self::Map(m) => m.insert(key, val),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &u64) -> Option<Arc<Kept>> {
+        match self {
+            Self::Empty => None,
+            Self::Flat(v) => v
+                .iter()
+                .position(|(k, _)| k == key)
+                .map(|idx| v.swap_remove(idx).1),
+            Self::Map(m) => m.remove(key),
+        }
+    }
+
+    fn drain_idle(&mut self, now: u64, gone: &mut Vec<Arc<Kept>>) {
+        match self {
+            Self::Empty => {}
+            Self::Flat(v) => {
+                let mut i = 0;
+                while i < v.len() {
+                    if v[i].1.used.load(Relaxed) + IDLE_FRAMES < now {
+                        gone.push(v.swap_remove(i).1);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            Self::Map(m) => {
+                let idle: Vec<u64> = m
+                    .iter()
+                    .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                    .map(|(key, _)| *key)
+                    .collect();
+                gone.extend(idle.iter().filter_map(|key| m.remove(key)));
+            }
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Flat(v) => v.len(),
+            Self::Map(m) => m.len(),
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn for_each_value(&self, mut f: impl FnMut(&Arc<Kept>)) {
+        match self {
+            Self::Empty => {}
+            Self::Flat(v) => {
+                for (_, k) in v {
+                    f(k);
+                }
+            }
+            Self::Map(m) => {
+                for k in m.values() {
+                    f(k);
+                }
+            }
+        }
+    }
+}
+
+#[repr(align(64))]
+struct SharedShard(Mutex<SharedBucket>);
+
+static SHARED: [SharedShard; SHARDS] = [const { SharedShard(Mutex::new(SharedBucket::empty())) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1109,10 +1649,11 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
 }
 
 /// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
+#[inline]
+fn shard(key: u64) -> &'static Mutex<SharedBucket> {
     let mut h = KeyHasher::default();
     h.write_u64(key);
-    &SHARED[(h.finish() >> 40) as usize % SHARDS]
+    &SHARED[(h.finish() >> 40) as usize & (SHARDS - 1)].0
 }
 
 /// Diagnostics: where the memory `[start, end)` of a placed buffer view
@@ -1248,9 +1789,14 @@ pub(crate) fn probe(r: &Record) -> Option<Probe> {
 #[inline]
 pub(crate) fn resolve_probed(probe: &Probe, r: &Record, live: &Live, touch_used: bool) -> Option<Taken> {
     debug_assert!(live.serial() != 0, "a staged view resolved for a list not live");
+    let fast_layout = crate::perf_flags::stage_kept_layout();
     match &probe.kind {
         ProbeKind::Kept { entry, key } => {
-            let kept = kept_answering(entry, *key, r.generation, None)?;
+            let kept = if fast_layout {
+                kept_answering_probed(entry, *key, r.generation, None)?
+            } else {
+                kept_answering(entry, *key, r.generation, None)?
+            };
             if touch_used {
                 touch(&entry.used, now());
             }
@@ -1259,7 +1805,11 @@ pub(crate) fn resolve_probed(probe: &Probe, r: &Record, live: &Live, touch_used:
         ProbeKind::Carried(c) => take_carried(c),
         ProbeKind::PlacedEntry { entry, key, generation } => {
             let words = u64::from(r.generation) << 32 | u64::from(r.i);
-            let kept = kept_answering(entry, *key, *generation, Some(words))?;
+            let kept = if fast_layout {
+                kept_answering_probed(entry, *key, *generation, Some(words))?
+            } else {
+                kept_answering(entry, *key, *generation, Some(words))?
+            };
             if touch_used {
                 touch(&entry.used, now());
             }
@@ -1280,6 +1830,7 @@ struct Carried {
 /// The words a record carries for a view of per-frame memory: its staging
 /// slot, its set's serial (two words), its place in the set, and a check of
 /// them all with the record's own.
+#[inline]
 fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
     let words = [c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position];
     let mut h = KeyHasher::default();
@@ -1316,6 +1867,7 @@ const BYTES: u32 = 0xFFFF_FD00;
 
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
+#[inline]
 fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
     carried_words(r, &Carried { index: 0, slot: len, serial: at, position: BYTES })
 }
@@ -1402,6 +1954,16 @@ fn live_ref<'a, T>(p: *const T) -> &'a T {
     unsafe { &*p }
 }
 
+/// Cache-line-0 summary of a [`Taken`] view for `draw::readable`
+/// (`XIAOHU_STAGE_KEPT_LAYOUT`): avoids touching the cold 128-byte `View` field
+/// on staged buffer views and null views.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) enum FastBuffer<'a> {
+    Nothing,
+    Buffer(&'a Arc<crate::shadow::Shadow>, u64, u64),
+    Fallback,
+}
+
 impl Taken {
     fn kept(kept: &Arc<Kept>, found: Found, made: bool) -> Self {
         Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made }
@@ -1409,6 +1971,44 @@ impl Taken {
 
     fn framed(framed: *const Framed, found: Found, made: bool) -> Self {
         Taken { shows: Shows::Framed(framed), found, made }
+    }
+
+    /// Cache-line-0 check for `draw::readable` (`XIAOHU_STAGE_KEPT_LAYOUT`).
+    #[inline]
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn fast_buffer_answer(&self) -> FastBuffer<'_> {
+        match &self.shows {
+            Shows::Kept(k) => {
+                let k: &Kept = live_ref(*k);
+                if k.is_nothing {
+                    return FastBuffer::Nothing;
+                }
+                if k.is_buffer_only
+                    && let Some((copy, at, len)) = &k.resolved
+                {
+                    return FastBuffer::Buffer(copy, *at, *len);
+                }
+                FastBuffer::Fallback
+            }
+            Shows::Framed(f) => {
+                let f: &Framed = live_ref(*f);
+                if let Some((copy, at, len)) = &f.resolved {
+                    FastBuffer::Buffer(copy, *at, *len)
+                } else {
+                    FastBuffer::Fallback
+                }
+            }
+        }
+    }
+
+    /// Cache-line-0 texture check (`XIAOHU_LIST_ENTRY_FAST`): avoids touching
+    /// the cold 128-byte `Kept::view` field on staged fallback.
+    #[inline]
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(_) => false,
+        }
     }
 
     /// The slot's index in the shader-visible view heap, which a list
@@ -1572,6 +2172,23 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
     }
     let kept = e.view.load(Acquire).cast_const();
     (!kept.is_null() && kept_answers(live_ref(kept), key, generation, words)).then_some(kept)
+}
+
+/// Fast path for [`resolve_probed`]: `probe()` already verified
+/// `answers(key, generation)`, so only `staged.index` and `Kept::key` (both in
+/// cache line 0) need checking (`XIAOHU_STAGE_KEPT_LAYOUT`).
+#[inline]
+fn kept_answering_probed(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
+    let kept = e.view.load(Acquire).cast_const();
+    if kept.is_null() {
+        return None;
+    }
+    let k = live_ref(kept);
+    let key_ok = match words {
+        Some(w) => k.key == w,
+        None => (k.key >> 32) as u32 == generation,
+    };
+    (k.staged.index == key as u32 && key_ok).then_some(kept)
 }
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
@@ -1747,45 +2364,124 @@ fn is_other(view: &View) -> bool {
     matches!(view, View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_))
 }
 
+/// Seqlock-protected bounding box of `crate::regions::graphics_heap()` so
+/// `take_placed` skips `MINE` TLS + mutex lock for placed textures and
+/// addresses outside the graphics heap (`XIAOHU_BIND_TLS_HOIST`).
+static HEAP_BOUNDS_LOCK: Mutex<()> = Mutex::new(());
+static HEAP_BOUNDS_SEQ: AtomicU64 = AtomicU64::new(0);
+static HEAP_BOUNDS_TOLD: AtomicU64 = AtomicU64::new(u64::MAX);
+static HEAP_BOUNDS_LO: AtomicU64 = AtomicU64::new(u64::MAX);
+static HEAP_BOUNDS_HI: AtomicU64 = AtomicU64::new(0);
+
+fn publish_graphics_heap_bounds(told: u64, runs: &[(u64, u64)]) {
+    let _g = HEAP_BOUNDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut lo, mut hi) = (u64::MAX, 0u64);
+    for &(start, end) in runs {
+        lo = lo.min(start);
+        hi = hi.max(end);
+    }
+    let seq = HEAP_BOUNDS_SEQ.load(Relaxed);
+    HEAP_BOUNDS_SEQ.store(seq.wrapping_add(1), Release);
+    HEAP_BOUNDS_TOLD.store(told, Relaxed);
+    HEAP_BOUNDS_LO.store(lo, Relaxed);
+    HEAP_BOUNDS_HI.store(hi, Relaxed);
+    HEAP_BOUNDS_SEQ.store(seq.wrapping_add(2), Release);
+}
+
+/// Returns `true` if `address` is provably outside the current graphics heap
+/// bounding box without acquiring `MINE` TLS or its mutex.
+#[inline]
+fn address_outside_graphics_heap_fast(address: u64) -> bool {
+    let seq1 = HEAP_BOUNDS_SEQ.load(Acquire);
+    if seq1 == 0 || (seq1 & 1) != 0 {
+        return false;
+    }
+    let told = HEAP_BOUNDS_TOLD.load(Relaxed);
+    let lo = HEAP_BOUNDS_LO.load(Relaxed);
+    let hi = HEAP_BOUNDS_HI.load(Relaxed);
+    std::sync::atomic::fence(Acquire);
+    if HEAP_BOUNDS_SEQ.load(Relaxed) != seq1 {
+        return false;
+    }
+    told == crate::regions::told() && (address < lo || address >= hi)
+}
+
 /// The staged view of placed record `i`, `generation` that carries no slot
 /// (or one its set has no more): of per-frame memory, the binding thread's
 /// own view in its set, else a kept view of placed memory; found, or with
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
-    let framed = with_mine(|m| {
-        m.begin();
-        let address = super::placed_address(i, generation)?;
-        if !within(&m.heap, address, address + 1) {
-            return None;
+    let framed = if crate::perf_flags::bind_tls_hoist() {
+        match super::placed_address(i, generation) {
+            None => None,
+            Some(address) if address_outside_graphics_heap_fast(address) => None,
+            Some(address) => with_mine(|m| {
+                m.begin();
+                if !within(&m.heap, address, address + 1) {
+                    return None;
+                }
+                let heap = heap()?;
+                if let Some(f) = m.fallback.get(&key)
+                    && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+                {
+                    count(N::FallbackFound);
+                    return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
+                }
+                if !make {
+                    return Some(Got::Gone);
+                }
+                let view = view_at(i, generation)?;
+                let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
+                if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+                    return None;
+                }
+                Some(match m.frame(heap, view, range) {
+                    Ok((framed, _)) => {
+                        count(N::FallbackMade);
+                        let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
+                        m.fallback.insert(key, framed);
+                        Got::Staged(taken)
+                    }
+                    Err(got) => got,
+                })
+            }),
         }
-        let heap = heap()?;
-        if let Some(f) = m.fallback.get(&key)
-            && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
-        {
-            count(N::FallbackFound);
-            return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
-        }
-        if !make {
-            return Some(Got::Gone);
-        }
-        // Made again in another slot if a change met it (the old one stays
-        // its set's until the set goes).
-        let view = view_at(i, generation)?;
-        let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
-        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
-            return None;
-        }
-        Some(match m.frame(heap, view, range) {
-            Ok((framed, _)) => {
-                count(N::FallbackMade);
-                let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
-                m.fallback.insert(key, framed);
-                Got::Staged(taken)
+    } else {
+        with_mine(|m| {
+            m.begin();
+            let address = super::placed_address(i, generation)?;
+            if !within(&m.heap, address, address + 1) {
+                return None;
             }
-            Err(got) => got,
+            let heap = heap()?;
+            if let Some(f) = m.fallback.get(&key)
+                && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+            {
+                count(N::FallbackFound);
+                return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
+            }
+            if !make {
+                return Some(Got::Gone);
+            }
+            // Made again in another slot if a change met it (the old one stays
+            // its set's until the set goes).
+            let view = view_at(i, generation)?;
+            let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
+            if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+                return None;
+            }
+            Some(match m.frame(heap, view, range) {
+                Ok((framed, _)) => {
+                    count(N::FallbackMade);
+                    let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
+                    m.fallback.insert(key, framed);
+                    Got::Staged(taken)
+                }
+                Err(got) => got,
+            })
         })
-    });
+    };
     if let Some(got) = framed {
         return got;
     }
@@ -1793,7 +2489,6 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     // frames, by address.)
     let now = now();
     let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
-    let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
         if !found.met.load(Acquire) {
@@ -1872,7 +2567,12 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
+    let (made_view, prefound) = if crate::perf_flags::desc_make_fast() {
+        super::host::make_with_buffer_for_stage(&view, at)
+    } else {
+        (super::host::make(&view, at), None)
+    };
+    let resource = match made_view {
         Some((resource, shift)) => {
             let stride_word = super::host::view_stride_word(&view);
             let shift = super::host::shift_for_stride(shift, stride_word);
@@ -1928,9 +2628,16 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // for a view that begins past its buffer's end, found by its own
     // range).
     let resolved = match range {
-        Some((start, end)) if buffer => super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len)),
+        Some((start, end)) if buffer => {
+            let found = if crate::perf_flags::desc_make_fast() {
+                super::host::buffer_copy_by_with(&view, prefound)
+            } else {
+                super::host::buffer_copy_by(&view)
+            };
+            found
+                .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
+                .map(|((copy, at, len), _)| (copy.shared(), at, len))
+        }
         _ => None,
     };
     // Of a texture view, what a use of it finds it to be, as `readable`
@@ -1950,16 +2657,25 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    let is_nothing = of_nothing(&view);
+    let is_texture = super::host::is_texture_view(&view);
+    let is_buffer_only = !is_nothing
+        && resolved.is_some()
+        && texture.is_none()
+        && (matches!(&view, View::Placed(_, r, _) if r[0] == BUFFER) || !is_texture);
     Ok(Arc::new(Kept {
-        staged,
-        view,
         key,
+        staged,
+        resolved,
+        is_nothing,
+        is_buffer_only,
+        is_texture,
+        texture,
         range,
         stamp,
         met: AtomicBool::new(false),
-        resolved,
-        texture,
         used: AtomicU64::new(0),
+        view,
     }))
 }
 
@@ -1974,6 +2690,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
 /// [`PLACED_TABLE`], and its record carries that ([`named`]; its host view
 /// is made at its first use). Zero words for any other view, or one not
 /// made (no staging region yet, no slot free, refused).
+#[inline]
 pub(crate) fn bytes_words_for(i: u32, generation: u32, at: u64, len: u32) -> [u32; 5] {
     ways::add(Way::Bytes);
     bytes_words(&Record { i, generation, carried: [0; 5] }, at, len)
@@ -2093,6 +2810,7 @@ impl Mine {
         if told != self.heap_told {
             self.heap_told = told;
             self.heap = crate::regions::graphics_heap();
+            publish_graphics_heap_bounds(told, &self.heap);
         }
     }
 
@@ -2126,7 +2844,12 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let (made_view, prefound) = if crate::perf_flags::desc_make_fast() {
+            super::host::make_with_buffer_for_stage(&view, cpu(heap, slot))
+        } else {
+            (super::host::make(&view, cpu(heap, slot)), None)
+        };
+        let Some((resource, shift)) = made_view else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -2145,9 +2868,13 @@ impl Mine {
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
         // As for a kept view ([`make_kept`]).
-        let resolved = super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len));
+        let resolved = (if crate::perf_flags::desc_make_fast() {
+            super::host::buffer_copy_by_with(&view, prefound)
+        } else {
+            super::host::buffer_copy_by(&view)
+        })
+        .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
+        .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let framed = Framed {
             view,
             slot,
@@ -2391,13 +3118,9 @@ pub(crate) fn sweep() {
             // (Retired and let go after the locks, batched with table sweeps.)
             let mut gone: Vec<Arc<Kept>> = Vec::new();
             let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                let idle: Vec<u64> = shared
-                    .iter()
-                    .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
-                    .map(|(key, _)| *key)
-                    .collect();
-                gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+            {
+                let mut bucket = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                bucket.drain_idle(now, &mut gone);
                 if gone.iter().any(|view| view.range.is_some())
                     && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                 {
@@ -2457,13 +3180,9 @@ pub(crate) fn sweep() {
             // (Retired and let go after the locks.)
             let mut gone: Vec<Arc<Kept>> = Vec::new();
             let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                let idle: Vec<u64> = shared
-                    .iter()
-                    .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
-                    .map(|(key, _)| *key)
-                    .collect();
-                gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+            {
+                let mut bucket = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                bucket.drain_idle(now, &mut gone);
                 if gone.iter().any(|view| view.range.is_some())
                     && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                 {
@@ -2532,6 +3251,7 @@ pub(crate) mod ways {
     /// A thread's counts go to the totals after this many.
     pub(crate) const TOGETHER: u32 = 256;
 
+    #[inline]
     pub(crate) fn add(way: Way) {
         if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
             return;
@@ -2723,14 +3443,12 @@ pub(crate) fn line(frames: f64) {
         let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
         let mut in_pieces = 0u32;
         for shared in &SHARED {
-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                views.extend(shared.values().map(|k| {
-                    let texture = super::host::is_texture_view(&k.view);
-                    let unordered = matches!(k.view, View::Placed(true, ..));
-                    let copy = k.resolved.as_ref().map(|(copy, ..)| [copy.window(), copy.owned(), copy.fed()]);
-                    (texture, unordered, k.range.map(|r| r.0), copy.unwrap_or([false; 3]))
-                }));
-            }
+            shared.0.lock().unwrap_or_else(|e| e.into_inner()).for_each_value(|k| {
+                let texture = super::host::is_texture_view(&k.view);
+                let unordered = matches!(k.view, View::Placed(true, ..));
+                let copy = k.resolved.as_ref().map(|(copy, ..)| [copy.window(), copy.owned(), copy.fed()]);
+                views.push((texture, unordered, k.range.map(|r| r.0), copy.unwrap_or([false; 3])));
+            });
         }
         let [mut textures, mut unordered, mut in_buffer, mut window, mut owned, mut fed, mut unresolved] = [0u32; 7];
         for (texture, is_unordered, at, [is_window, is_owned, is_fed]) in &views {
@@ -2755,7 +3473,7 @@ pub(crate) fn line(frames: f64) {
     let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let placed: usize =
-        SHARED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+        SHARED.iter().map(|m| m.0.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
         (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
     });
@@ -2850,6 +3568,7 @@ mod tests {
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
+            key,
             staged: Staged {
                 slot: 0,
                 index: 0,
@@ -2857,14 +3576,16 @@ mod tests {
                 #[cfg(feature = "diagnostics")]
                 why: 0,
             },
-            view: View::Constant(0, 256),
-            key,
+            resolved: None,
+            is_nothing: false,
+            is_buffer_only: false,
+            is_texture: false,
+            texture: None,
             range,
             stamp: 0,
             met: AtomicBool::new(false),
-            resolved: None,
-            texture: None,
             used: AtomicU64::new(0),
+            view: View::Constant(0, 256),
         })
     }
 
@@ -2939,7 +3660,7 @@ mod tests {
         }
         // After sweeping `PAGES - 1`, cursor wrapped cleanly to 0.
         assert_eq!(cursor.load(Relaxed), 0);
-        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.len()), 0);
 
         // Repopulate page 0 and page 3: next sweep starts at 0 again and cleans them.
         put_entry(&table, &ranged, 0, 10, 2, None);
@@ -2977,7 +3698,7 @@ mod tests {
         assert!(retired.len() >= REAPED_FROM);
 
         // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec >= REAPED_FROM.
-        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
+        let mut order = Order { serial: 5, live: LiveSet::new(), ended: VecDeque::new() };
         // While a live list exists, the batch waits together.
         order.live.insert(5);
         let ready_while_live = order.retire_batch(retired);
@@ -3016,7 +3737,7 @@ mod tests {
         for p in 0..ALLOC_PAGES {
             init_page(&old_table, p);
         }
-        let old_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
+        let old_order = Mutex::new(Order { serial: 1, live: LiveSet::new(), ended: VecDeque::new() });
         let mut old_samples = Vec::with_capacity(ROUNDS);
         let mut old_allocs = 0usize;
         let mut old_bytes = 0usize;
@@ -3075,7 +3796,7 @@ mod tests {
             init_page(&new_table, p);
         }
         let cursor = AtomicUsize::new(0);
-        let new_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
+        let new_order = Mutex::new(Order { serial: 1, live: LiveSet::new(), ended: VecDeque::new() });
         let mut new_samples = Vec::with_capacity(ROUNDS);
         let mut new_allocs = 0usize;
         let mut new_bytes = 0usize;
@@ -3111,6 +3832,88 @@ mod tests {
             "synthetic_ab_stage_sweep ({ROUNDS} rounds, {ALLOC_PAGES} alloc pages x {EXPIRED_PER_PAGE} expired): \
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
+        );
+    }
+
+    #[test]
+    fn hot2a_stage_bounds_and_numbered_checks() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Verify seqlock graphics-heap bounding box rejects out-of-range addresses
+        // and never rejects in-range addresses.
+        let told = crate::regions::told();
+        publish_graphics_heap_bounds(told, &[(0x2_0000_0000, 0x2_4000_0000), (0x3_0000_0000, 0x3_1000_0000)]);
+        assert!(address_outside_graphics_heap_fast(0x1_0000_0000));
+        assert!(!address_outside_graphics_heap_fast(0x2_0000_0000));
+        assert!(!address_outside_graphics_heap_fast(0x2_8000_0000)); // between runs: conservative false -> falls through to with_mine
+        assert!(!address_outside_graphics_heap_fast(0x3_0FFF_FFFF));
+        assert!(address_outside_graphics_heap_fast(0x3_1000_0000));
+
+        // Microbench: outside-heap fast check vs with_mine TLS+Mutex.
+        let iters = 200_000usize;
+        let t_old = Instant::now();
+        let mut hits_old = 0usize;
+        for _ in 0..iters {
+            let addr = black_box(0x1_0000_0000u64);
+            let inside = with_mine(|m| within(&m.heap, addr, addr + 1));
+            hits_old += usize::from(inside);
+        }
+        let dt_old = t_old.elapsed();
+
+        let t_new = Instant::now();
+        let mut hits_new = 0usize;
+        for _ in 0..iters {
+            let addr = black_box(0x1_0000_0000u64);
+            let outside = address_outside_graphics_heap_fast(addr);
+            hits_new += usize::from(!outside);
+        }
+        let dt_new = t_new.elapsed();
+        assert_eq!(hits_old, 0);
+        assert_eq!(hits_new, 0);
+        eprintln!(
+            "BENCH_HOT2A stage_take_placed_outside_heap ({iters} calls): old_with_mine={:.2} ns/call new_fast_bounds={:.2} ns/call speedup={:.1}x",
+            dt_old.as_nanos() as f64 / iters as f64,
+            dt_new.as_nanos() as f64 / iters as f64,
+            dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
+        );
+    }
+
+    #[test]
+    fn hot3a_stage_entry_and_kept_cache_line_layout() {
+        use std::mem::offset_of;
+        // Entry: key, view, used must sit contiguously in bytes 0..24.
+        assert_eq!(offset_of!(Entry, key), 0);
+        assert_eq!(offset_of!(Entry, view), 8);
+        assert_eq!(offset_of!(Entry, used), 16);
+        // Kept: key, staged, resolved, is_nothing, is_buffer_only must sit in cache line 0 (< 64 B).
+        assert_eq!(offset_of!(Kept, key), 0);
+        assert!(offset_of!(Kept, staged) < 64);
+        assert!(offset_of!(Kept, resolved) < 64);
+        assert!(offset_of!(Kept, is_buffer_only) < 64);
+        assert!(offset_of!(Kept, is_texture) < 64);
+        // Framed: slot, index, resolved must sit in cache line 0 ahead of cold View.
+        assert_eq!(offset_of!(Framed, slot), 0);
+        assert_eq!(offset_of!(Framed, index), 4);
+        assert!(offset_of!(Framed, resolved) < 64);
+
+        // Verify `kept_answering_probed` matches `kept_answering` for matching & mismatched keys.
+        let entry = Entry::default();
+        let kept = fake_kept((7u64 << 32) | 42, None);
+        entry.view.store(Arc::as_ptr(&kept).cast_mut(), Release);
+        let good_key = (7u64 << 32) | 0; // generation=7, index=0
+        assert_eq!(
+            kept_answering_probed(&entry, good_key, 7, None),
+            kept_answering(&entry, good_key, 7, None)
+        );
+        assert!(kept_answering_probed(&entry, good_key, 7, None).is_some());
+        assert_eq!(
+            kept_answering_probed(&entry, good_key, 8, None),
+            kept_answering(&entry, good_key, 8, None)
+        );
+        assert_eq!(
+            kept_answering_probed(&entry, good_key | 1, 7, None),
+            kept_answering(&entry, good_key | 1, 7, None)
         );
     }
 
@@ -3169,5 +3972,265 @@ mod tests {
         live.end();
         assert_eq!(*heap.free.lock().unwrap(), [0, 1]);
         assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
+    }
+
+    #[test]
+    fn cpud_live_and_shard_checks_and_benches() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. Verify SharedShard cache-line alignment.
+        assert_eq!(std::mem::align_of::<SharedShard>(), 64);
+
+        // 2. Differential check of LiveSet (monotonic VecDeque) vs BTreeSet across
+        //    FIFO, out-of-order, and duplicate inserts/removes.
+        let mut ls = LiveSet::new();
+        let mut bt = BTreeSet::new();
+        for s in 1u64..=60 {
+            ls.insert(s);
+            bt.insert(s);
+            assert_eq!(ls.first(), bt.first());
+            assert_eq!(ls.len(), bt.len());
+        }
+        // Out-of-order remove from middle and front.
+        for s in [1u64, 2, 15, 30, 3, 60, 4, 15] {
+            ls.remove(&s);
+            bt.remove(&s);
+            assert_eq!(ls.first(), bt.first());
+            assert_eq!(ls.len(), bt.len());
+        }
+        // Out-of-order insert + duplicate insert.
+        for s in [5u64, 15, 100, 100, 25] {
+            ls.insert(s);
+            bt.insert(s);
+            assert_eq!(ls.first(), bt.first());
+            assert_eq!(ls.len(), bt.len());
+        }
+
+        // 3. Differential check of SharedBucket (`Empty` -> `Flat` -> `Map` spill -> `remove` -> `drain_idle`).
+        let mut bucket = SharedBucket::empty();
+        let mut ref_map: Map<Arc<Kept>> = Map::default();
+        for k in 1u64..=24 {
+            let kept = fake_kept(k * 17, None);
+            kept.used.store(k, Relaxed);
+            assert_eq!(bucket.insert(k * 17, kept.clone()).is_some(), ref_map.insert(k * 17, kept).is_some());
+            assert_eq!(bucket.get(&(k * 17)).map(|a| a.key), ref_map.get(&(k * 17)).map(|a| a.key));
+        }
+        assert!(matches!(bucket, SharedBucket::Map(_)));
+        assert_eq!(bucket.remove(&(5 * 17)).map(|a| a.key), ref_map.remove(&(5 * 17)).map(|a| a.key));
+        let mut gone = Vec::new();
+        bucket.drain_idle(15, &mut gone);
+        assert!(gone.iter().all(|k| k.used.load(Relaxed) + IDLE_FRAMES < 15));
+
+        // 4. Microbench: `Live::begin` inline (`self.0 != 0`) vs `#[inline(never)]` `begin_legacy`.
+        let mut live = Live(42);
+        let l_iters = 2_000_000usize;
+        let t_l_old = Instant::now();
+        let mut l_old = 0u64;
+        for _ in 0..l_iters {
+            l_old = l_old.wrapping_add(black_box(&mut live).begin_legacy());
+        }
+        let dt_l_old = t_l_old.elapsed();
+        let t_l_new = Instant::now();
+        let mut l_new = 0u64;
+        for _ in 0..l_iters {
+            l_new = l_new.wrapping_add(black_box(&mut live).begin());
+        }
+        let dt_l_new = t_l_new.elapsed();
+        assert_eq!(l_old, l_new);
+        eprintln!(
+            "BENCH_CPUD stage_live_begin ({l_iters} calls): old_ool={:.2} ns/call new_inline={:.2} ns/call speedup={:.2}x",
+            dt_l_old.as_nanos() as f64 / l_iters as f64,
+            dt_l_new.as_nanos() as f64 / l_iters as f64,
+            dt_l_old.as_secs_f64() / dt_l_new.as_secs_f64().max(1e-9),
+        );
+
+        // 5. Microbench: `SharedBucket::Flat` (4 entries, real game avg ~3.9/shard) vs `SharedBucket::Map`.
+        let keys = [0x1001_0001u64, 0x2002_0002, 0x3003_0003, 0x4004_0004];
+        let mut flat = SharedBucket::empty();
+        let mut map = Map::default();
+        for &k in &keys {
+            let kept = fake_kept(k, None);
+            flat.insert(k, kept.clone());
+            map.insert(k, kept);
+        }
+        let map_bucket = SharedBucket::Map(map);
+        let s_iters = 1_000_000usize;
+        let t_s_old = Instant::now();
+        let mut s_old = 0u64;
+        for i in 0..s_iters {
+            let k = black_box(keys[i & 3]);
+            if let Some(found) = map_bucket.get(&k) {
+                s_old = s_old.wrapping_add(found.key);
+            }
+        }
+        let dt_s_old = t_s_old.elapsed();
+        let t_s_new = Instant::now();
+        let mut s_new = 0u64;
+        for i in 0..s_iters {
+            let k = black_box(keys[i & 3]);
+            if let Some(found) = flat.get(&k) {
+                s_new = s_new.wrapping_add(found.key);
+            }
+        }
+        let dt_s_new = t_s_new.elapsed();
+        assert_eq!(s_old, s_new);
+        eprintln!(
+            "BENCH_CPUD stage_shared_bucket_4entries ({s_iters} calls): old_map={:.2} ns/call new_flat={:.2} ns/call speedup={:.2}x",
+            dt_s_old.as_nanos() as f64 / s_iters as f64,
+            dt_s_new.as_nanos() as f64 / s_iters as f64,
+            dt_s_old.as_secs_f64() / dt_s_new.as_secs_f64().max(1e-9),
+        );
+    }
+
+    #[test]
+    fn cpui_ranged_fast_matches_legacy_and_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut legacy = RangedLegacy::<u32, u32>::default();
+        let mut fast = RangedFast::<u32, u32>::default();
+
+        // Deterministic PRNG for differential testing across narrow + wide ranges,
+        // same-range updates, range moves, removals, and boundary queries.
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for step in 0..2_000u32 {
+            let op = (next() >> 56) % 10;
+            let id = ((next() >> 32) as u32) % 256;
+            if op < 6 {
+                let shift = ((next() >> 24) % 24) as u32;
+                let base = (next() & 0x3FFF_FFFF) << 4;
+                let len = (1u64 << shift).saturating_add((next() & 0xFF) << 4);
+                let to = base.saturating_add(len);
+                let g = step + 1;
+                assert_eq!(legacy.insert(id, g, base, to), fast.insert(id, g, base, to));
+                if op == 5 {
+                    // Same-range update fast path
+                    assert_eq!(legacy.insert(id, g + 1000, base, to), fast.insert(id, g + 1000, base, to));
+                }
+            } else if op < 8 {
+                assert_eq!(legacy.remove(id), fast.remove(id));
+            } else {
+                // Mix narrow and wide queries
+                let wide = op == 9;
+                let q_start = (next() & 0x3FFF_FFFF) << 4;
+                let q_len = if wide { 1u64 << 26 } else { (next() & 0xFFFF) + 1 };
+                let q_end = q_start.saturating_add(q_len);
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                legacy.meeting(q_start, q_end, |k, &v| a.push((k, v)));
+                fast.meeting(q_start, q_end, |k, &v| b.push((k, v)));
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b, "step={step} q=[{q_start:#x}, {q_end:#x}) wide={wide}");
+            }
+        }
+
+        // Edge case: huge range (class 64) and adjacent block boundary spans.
+        let mut l2 = RangedLegacy::<u32, u32>::default();
+        let mut f2 = RangedFast::<u32, u32>::default();
+        for (id, a, b) in [(1, 0, u64::MAX), (2, 4000, 4200), (3, 4096, 4200), (4, 4095, 4097)] {
+            l2.insert(id, id * 10, a, b);
+            f2.insert(id, id * 10, a, b);
+        }
+        for (qs, qe) in [(0, 10), (4090, 4100), (4096, 4097), (4000, 8192), (0, u64::MAX)] {
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            l2.meeting(qs, qe, |k, &v| a.push((k, v)));
+            f2.meeting(qs, qe, |k, &v| b.push((k, v)));
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "edge q=[{qs}, {qe})");
+        }
+
+        // Microbenchmark: 4,000 existing ranges + 40,000 inserts (50% new/moved, 50% same-range refresh).
+        const BASE_N: u32 = 4_000;
+        const OPS: u32 = 40_000;
+        let mut bl = RangedLegacy::<u32, u32>::default();
+        let mut bf = RangedFast::<u32, u32>::default();
+        for i in 0..BASE_N {
+            let from = 0x10_0000_0000u64 + u64::from(i) * 4096;
+            let to = from + 1024 + u64::from(i & 7) * 512;
+            bl.insert(i, 1, from, to);
+            bf.insert(i, 1, from, to);
+        }
+
+        let t0 = Instant::now();
+        for op in 0..OPS {
+            let id = op % BASE_N;
+            let from = 0x10_0000_0000u64
+                + u64::from(id) * 4096
+                + if op & 1 == 0 { 0 } else { u64::from((op / BASE_N) & 3) * 64 };
+            let to = from + 1024 + u64::from(id & 7) * 512;
+            black_box(bl.insert(id, op, from, to));
+        }
+        let legacy_ns = t0.elapsed().as_nanos() as f64 / OPS as f64;
+
+        let t1 = Instant::now();
+        for op in 0..OPS {
+            let id = op % BASE_N;
+            let from = 0x10_0000_0000u64
+                + u64::from(id) * 4096
+                + if op & 1 == 0 { 0 } else { u64::from((op / BASE_N) & 3) * 64 };
+            let to = from + 1024 + u64::from(id & 7) * 512;
+            black_box(bf.insert(id, op, from, to));
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / OPS as f64;
+        eprintln!(
+            "CPUI_BENCH stage_ranged_insert (4k table, 40k ops): legacy={legacy_ns:.1} ns/call fast={fast_ns:.1} ns/call ({:.2}x)",
+            legacy_ns / fast_ns.max(0.01)
+        );
+    }
+
+    #[test]
+    fn cpuj_stage_reap_weighted_unit_check_and_microbench() {
+        let make_framed = |n: usize| -> Ended {
+            let mut framed = Vec::with_capacity(n);
+            for slot in 0..n as u32 {
+                framed.push(Arc::new(Framed {
+                    slot,
+                    index: slot,
+                    resolved: None,
+                    range: (0, 64),
+                    stamp: 0,
+                    #[cfg(feature = "diagnostics")]
+                    why: 0,
+                    view: View::Shader(0, None),
+                }));
+            }
+            Ended::Set(SetInner { slots: Vec::new(), resources: Vec::new(), framed })
+        };
+        let small = vec![make_framed(1)];
+        let large = vec![make_framed(64)];
+        assert_eq!(let_go_weight(&small), 2);
+        assert!(let_go_weight(&small) < REAPED_FROM);
+        assert_eq!(let_go_weight(&large), 65);
+        assert!(let_go_weight(&large) >= REAPED_FROM);
+
+        // Microbench inline drop of a 256-Framed Ended::Set vs weight check + offload eligibility
+        const ROUNDS: usize = 200;
+        let t0 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            let ready = vec![make_framed(256)];
+            drop(ready);
+        }
+        let inline_ns = t0.elapsed().as_nanos() as f64 / ROUNDS as f64;
+
+        let sample = vec![make_framed(256)];
+        let t1 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..ROUNDS {
+            acc += std::hint::black_box(let_go_weight(&sample));
+        }
+        let check_ns = t1.elapsed().as_nanos() as f64 / ROUNDS as f64;
+        std::hint::black_box(acc);
+        eprintln!(
+            "CPUJ_BENCH stage_reap_weighted (256 Framed set): inline_drop={inline_ns:.1} ns/set -> weight_check={check_ns:.1} ns/set"
+        );
     }
 }

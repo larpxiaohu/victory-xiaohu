@@ -51,14 +51,15 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{IN_FLIGHT_SLOTS, InFlightTable, Made, Piece, RawPiece, Staging, Want};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,18 +184,44 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer.
+#[path = "heapfeed_lanes.rs"]
+mod lanes;
+
+/// A copy queued: `len` bytes from `offset` of upload buffer (either
+/// `buffer` for standalone / legacy cuts, or arena `arena` resolved once per
+/// submission in [`TakenFeed`]), to offset `at` of the card buffer.
 pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: Option<ID3D12Resource>,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
-    /// [`Staging::taken`] decrements `waiting` once per cut.
+    /// [`Staging::taken_n`] decrements `waiting` once per cut.
     pieces: u32,
+    /// Global monotonic sequence number used to merge per-thread TLS lane
+    /// entries with direct `FEED` entries in exact chronological order.
+    seq: u64,
+}
+
+/// Drained fed-heap batch for one submission: arena `ID3D12Resource` handles
+/// are cloned at most once per arena per submission instead of once per cut.
+pub(crate) struct TakenFeed {
+    pub(crate) queued: Vec<Queued>,
+    pub(crate) arenas: Vec<Option<ID3D12Resource>>,
+    pub(crate) to: ID3D12Resource,
+}
+
+impl TakenFeed {
+    #[inline]
+    fn source<'a>(&'a self, q: &'a Queued) -> &'a ID3D12Resource {
+        if let Some(ref buf) = q.buffer {
+            buf
+        } else {
+            let idx = q.arena.expect("queued entry has buffer or arena");
+            self.arenas[idx].as_ref().expect("arena buffer cloned for submission")
+        }
+    }
 }
 
 /// The card buffer and what it is of.
@@ -206,18 +233,23 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes and
-/// queues its copy under it, so the copies are queued in the order the
-/// bytes were taken, whatever threads announce.
-///
-/// The lock protects what the feed holds; the host's calls that make memory
-/// (upload memory, `crate::staging`) are made with no lock held, since every
-/// submission takes this lock ([`send`]). Where a range needs upload memory
-/// not yet made, the announcement lets the lock go, has it made, takes the
-/// lock again and goes on from that range ([`written`], [`fill`]).
+static IN_FLIGHT: InFlightTable = InFlightTable::new();
+
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// In-flight unlocked copies (`XIAOHU_FEED_COPY_UNLOCKED=1`): `(from, to, snapshot)`.
+    snapshots: Vec<(usize, usize, Arc<Snapshot>)>,
+    /// Bitmask of [`IN_FLIGHT`] slots claimed under `FEED` (`XIAOHU_FEED_SLOTS`).
+    active_slots: u64,
+    /// True if any entry in `queued` came from per-thread TLS lanes (so
+    /// `take_for_send` verifies/restores global `seq` ordering outside `FEED`).
+    has_tls_entries: bool,
+    /// Per-event (count, bytes) accumulated under `FEED` without atomic RMWs
+    /// when `XIAOHU_HEAPFEED_FAST=1`, drained into [`COUNTS`] by [`line`].
+    event_counts: [u64; 2 * EVENTS],
+    /// Refused (count, bytes) accumulated under `FEED` when `XIAOHU_HEAPFEED_FAST=1`.
+    refused_counts: [u64; 2],
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -238,6 +270,11 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    snapshots: Vec::new(),
+    active_slots: 0,
+    has_tls_entries: false,
+    event_counts: [0; 2 * EVENTS],
+    refused_counts: [0; 2],
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -264,6 +301,128 @@ pub fn transient_pool(range: (usize, usize)) {
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("XIAOHU_HEAP_CHECK").is_some_and(|v| v == "1"))
+}
+
+#[derive(Default)]
+struct Snapshot {
+    ready: Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl Snapshot {
+    fn finish(&self) {
+        *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.wake.notify_all();
+    }
+
+    fn wait(&self) {
+        let ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.wake.wait_while(ready, |r| !*r).unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+/// `XIAOHU_FEED_COPY_UNLOCKED=1` (or `VICTORY_FEED_COPY_UNLOCKED=1`, default OFF):
+/// reserve >=64 KiB non-split upload cuts under `FEED`, perform the memory copy
+/// unlocked, and synchronize overlapping writes / `cards_own` / drains via `Snapshot`.
+fn copy_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_one = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+        is_one("XIAOHU_FEED_COPY_UNLOCKED") || is_one("VICTORY_FEED_COPY_UNLOCKED")
+    })
+}
+
+/// `XIAOHU_HEAP_EVENT_BATCH` (or `VICTORY_HEAP_EVENT_BATCH`, default ON): pure
+/// waste removal — batch multi-range hook announcements into one `FEED` lock
+/// with pre-lock range coalescing and pre-size `feed.queued` outside `FEED`.
+pub fn heap_event_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_HEAP_EVENT_BATCH")
+            .or_else(|_| std::env::var("VICTORY_HEAP_EVENT_BATCH"))
+            .ok();
+        !matches!(val.as_deref().map(str::trim), Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO"))
+    })
+}
+
+/// `XIAOHU_HEAPFEED_FAST` (or `VICTORY_HEAPFEED_FAST`, default ON): pure waste
+/// removal inside `FEED` — skip per-cut arena `ID3D12Resource` COM `AddRef`/
+/// `Release`/`QueryInterface` (cloning each referenced arena buffer once per
+/// submission in `take_for_send`) and accumulate per-event counts in plain
+/// `Feed` fields instead of `lock xadd` atomics under `FEED`.
+fn heapfeed_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_HEAPFEED_FAST")
+            .or_else(|_| std::env::var("VICTORY_HEAPFEED_FAST"))
+            .ok();
+        match val.as_deref().map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => true,
+        }
+    })
+}
+
+/// `XIAOHU_FEED_SLOTS` (or `VICTORY_FEED_SLOTS`): zero-allocation 64-slot
+/// unlocked copy table for non-split cuts >= threshold (4 KiB when `=1`, or
+/// explicit byte threshold >= 256). Automatically active at 4 KiB when
+/// `XIAOHU_FEED_TLS_LANES` is on unless explicitly set to `0`.
+fn feed_slots_threshold() -> Option<usize> {
+    static THRESH: OnceLock<Option<usize>> = OnceLock::new();
+    *THRESH.get_or_init(|| {
+        let val = std::env::var("XIAOHU_FEED_SLOTS")
+            .or_else(|_| std::env::var("VICTORY_FEED_SLOTS"))
+            .ok();
+        match val.as_deref().map(str::trim) {
+            Some("0") => None,
+            Some("1") => Some(4 * 1024),
+            Some(s) if !s.is_empty() => s.parse::<usize>().ok().filter(|&n| n >= 256),
+            _ => lanes::enabled().then_some(lanes::TLS_MAX_COPY),
+        }
+    })
+}
+
+/// `XIAOHU_TRIM_FEED_CLOCK` (or `VICTORY_TRIM_FEED_CLOCK`): skip per-announcement
+/// `Instant::now()` / `elapsed()` when `XIAOHU_CARD_TIMES` is off. Pure waste
+/// removal in plain release builds (default ON there, because `HELD_US` is only
+/// logged at `DEBUG` level which release caps to `INFO`); default OFF in
+/// diagnostics builds unless set to `1`.
+fn trim_feed_clock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_TRIM_FEED_CLOCK")
+            .or_else(|_| std::env::var("VICTORY_TRIM_FEED_CLOCK"))
+            .ok();
+        match val.as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => !cfg!(feature = "diagnostics"),
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+struct FeedConfig {
+    on: bool,
+    time_lock: bool,
+    fast: bool,
+    slots_thresh: Option<usize>,
+    copy_unlocked: bool,
+    batch: bool,
+}
+
+#[inline]
+fn feed_config() -> FeedConfig {
+    static CFG: OnceLock<FeedConfig> = OnceLock::new();
+    *CFG.get_or_init(|| FeedConfig {
+        on: on(),
+        time_lock: !trim_feed_clock() || crate::cardzones::times(),
+        fast: heapfeed_fast(),
+        slots_thresh: feed_slots_threshold(),
+        copy_unlocked: copy_unlocked(),
+        batch: heap_event_batch(),
+    })
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -362,20 +521,49 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    fn push_queued(&mut self, buffer: Option<ID3D12Resource>, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        let tls_on = lanes::enabled();
+        let seq = if tls_on { lanes::next_seq() } else { 0 };
         if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
+            && (!tls_on || prev.seq.wrapping_add(1) == seq)
             && let Some(merged_len) =
                 can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
         {
             prev.len = merged_len;
             prev.pieces += 1;
+            prev.seq = seq;
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1, seq });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn record_event(&mut self, event: Event, bytes: u64, fast: bool) {
+        if fast {
+            self.event_counts[2 * event as usize] += 1;
+            self.event_counts[2 * event as usize + 1] += bytes;
+        } else {
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, bytes);
+        }
+    }
+
+    #[inline]
+    fn record_refused(&mut self, first: bool, bytes: u64, fast: bool) {
+        if fast {
+            if first {
+                self.refused_counts[0] += 1;
+            }
+            self.refused_counts[1] += bytes;
+        } else {
+            if first {
+                count(REFUSED, 1);
+            }
+            count(REFUSED + 1, bytes);
         }
     }
 
@@ -386,8 +574,26 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        self.queue_with_fast(start, from, to, made, heapfeed_fast())
+    }
+
+    #[inline]
+    fn queue_with_fast(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        fast: bool,
+    ) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let (buffer, offset, data, arena) = if fast {
+            let RawPiece { own, offset, data, arena } = self.staging.cut_from_raw(len, made)?;
+            (own, offset, data, arena)
+        } else {
+            let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+            (Some(buffer), offset, data, arena)
+        };
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -648,7 +854,21 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
-    if len == 0 || !on() {
+    let trim_fast = crate::perf_flags::heapfeed_trim_fast();
+    let (time_lock, fast, slots_thresh, use_snapshots) = if trim_fast {
+        let cfg = feed_config();
+        if len == 0 || !cfg.on {
+            return;
+        }
+        (cfg.time_lock, cfg.fast, cfg.slots_thresh, cfg.copy_unlocked)
+    } else {
+        if len == 0 || !on() {
+            return;
+        }
+        (!trim_feed_clock() || crate::cardzones::times(), heapfeed_fast(), feed_slots_threshold(), copy_unlocked())
+    };
+    // Small announcements go to this thread's lane (XIAOHU_FEED_TLS_LANES).
+    if len <= lanes::TLS_MAX_COPY && lanes::try_write_one(address, len, event) {
         return;
     }
     let end = address.saturating_add(len);
@@ -665,7 +885,6 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -674,41 +893,157 @@ pub fn written(address: usize, len: usize, event: Event) {
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        if from < to && feed.active_slots != 0 {
+            if let Some((slot_idx, slot_gen)) = IN_FLIGHT.reap_and_find_overlap(&mut feed.active_slots, from, to) {
+                drop(feed);
+                IN_FLIGHT.wait_slot(slot_idx, slot_gen);
+                continue;
+            }
+        }
+        if let Some(min_bytes) = slots_thresh
+            && from < to
+        {
+            #[cfg(feature = "diagnostics")]
+            let check = feed.model.is_some();
+            #[cfg(not(feature = "diagnostics"))]
+            let check = false;
+            if !check
+                && to.saturating_sub(from) >= min_bytes
+                && !feed.cards_own.iter().any(|&(a, b)| a < to && from < b)
+            {
+                let cut = if fast {
+                    feed.staging
+                        .cut_from_raw((to - from) as u64, &mut made)
+                        .map(|p| (p.own, p.offset, p.data, p.arena))
+                } else {
+                    feed.staging
+                        .cut_from((to - from) as u64, &mut made)
+                        .map(|p| (Some(p.buffer), p.offset, p.data, p.arena))
+                };
+                if let Ok((buffer, offset, data, arena)) = cut {
+                    let held = time_lock.then(std::time::Instant::now);
+                    if let Some((slot_idx, slot_gen)) = IN_FLIGHT.claim(&mut feed.active_slots, from, to) {
+                        feed.push_queued(buffer, offset, arena, (from - start) as u64, (to - from) as u64);
+                        feed.record_event(event, (to - from) as u64, fast);
+                        drop(feed);
+                        if let Some(held) = held {
+                            count(HELD_US, held.elapsed().as_micros() as u64);
+                        }
+                        drop(made.take());
+                        take(from, data, to - from);
+                        IN_FLIGHT.finish(slot_idx, slot_gen);
+                        return;
+                    }
+                    // All 64 in-flight slots busy: complete the already-cut piece under FEED.
+                    take(from, data, to - from);
+                    feed.push_queued(buffer, offset, arena, (from - start) as u64, (to - from) as u64);
+                    feed.record_event(event, (to - from) as u64, fast);
+                    drop(feed);
+                    if let Some(held) = held {
+                        count(HELD_US, held.elapsed().as_micros() as u64);
+                    }
+                    drop(made.take());
+                    return;
+                }
+            }
+        }
+        if use_snapshots && from < to {
+            if !feed.snapshots.is_empty() {
+                let overlap: Vec<Arc<Snapshot>> = feed
+                    .snapshots
+                    .iter()
+                    .filter(|(a, b, _)| *a < to && from < *b)
+                    .map(|(_, _, job)| job.clone())
+                    .collect();
+                if !overlap.is_empty() {
+                    drop(feed);
+                    for job in overlap {
+                        job.wait();
+                    }
+                    continue;
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            let check = feed.model.is_some();
+            #[cfg(not(feature = "diagnostics"))]
+            let check = false;
+            // Small or split announcements retain the direct path. Publish the reserved
+            // cut before unlocking, so a racing drain includes it and waits for its bytes.
+            if !check
+                && to.saturating_sub(from) >= 64 * 1024
+                && !feed.cards_own.iter().any(|&(a, b)| a < to && from < b)
+                && let Ok(piece) = feed.staging.cut_from((to - from) as u64, &mut made)
+            {
+                let held = time_lock.then(std::time::Instant::now);
+                let job = Arc::new(Snapshot::default());
+                feed.snapshots.push((from, to, job.clone()));
+                feed.push_queued(Some(piece.buffer), piece.offset, piece.arena, (from - start) as u64, (to - from) as u64);
+                feed.record_event(event, (to - from) as u64, fast);
+                drop(feed);
+                if let Some(held) = held {
+                    count(HELD_US, held.elapsed().as_micros() as u64);
+                }
+                drop(made.take());
+                take(from, piece.data, to - from);
+                job.finish();
+                self::feed().snapshots.retain(|(_, _, entry)| !Arc::ptr_eq(entry, &job));
+                return;
+            }
+        }
+        let held = time_lock.then(std::time::Instant::now);
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
-            let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+            if trim_fast
+                && (feed.cards_own.is_empty()
+                    || to <= feed.cards_own[0].0
+                    || from >= feed.cards_own[feed.cards_own.len() - 1].1)
+            {
+                match feed.queue_with_fast(start, from, to, &mut made, fast) {
                     Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
+                        feed.record_event(event, (to - from) as u64, fast);
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                            follow.stated(from, to, event, model, start);
                         }
                     }
                     Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                        wanted = Some((want, from));
                     }
                 }
-            }
-            // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
-            if kept < passed {
-                if !refused {
-                    count(REFUSED, 1);
-                    refused = true;
+            } else {
+                let pieces = outside(from, to, &feed.cards_own);
+                let mut kept = 0;
+                for (a, b) in pieces {
+                    match feed.queue_with_fast(start, a, b, &mut made, fast) {
+                        Ok(()) => {
+                            kept += b - a;
+                            feed.record_event(event, (b - a) as u64, fast);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
+                    }
                 }
-                count(REFUSED + 1, (passed - kept) as u64);
+                // The card's own bytes passed over in this section.
+                let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+                if kept < passed {
+                    let first = !refused;
+                    refused = true;
+                    feed.record_refused(first, (passed - kept) as u64, fast);
+                }
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -720,6 +1055,307 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         at = a;
+    }
+}
+
+/// Sorts and merges contiguous or overlapping half-open ranges `[from, to)`
+/// in-place, returning the number of coalesced ranges.
+pub(crate) fn coalesce_ranges(ranges: &mut [(usize, usize)]) -> usize {
+    let n = ranges.len();
+    if n <= 1 {
+        return n;
+    }
+    // Insertion sort: `n <= 32`, zero allocations, fast when already nearly sorted.
+    for i in 1..n {
+        let key = ranges[i];
+        let mut j = i;
+        while j > 0 && ranges[j - 1].0 > key.0 {
+            ranges[j] = ranges[j - 1];
+            j -= 1;
+        }
+        ranges[j] = key;
+    }
+    let mut out = 0usize;
+    for i in 1..n {
+        let (a, b) = ranges[i];
+        if a <= ranges[out].1 {
+            if b > ranges[out].1 {
+                ranges[out].1 = b;
+            }
+        } else {
+            out += 1;
+            ranges[out] = (a, b);
+        }
+    }
+    out + 1
+}
+
+/// Batched form of [`written`]: filters ranges lock-free against the fed heap,
+/// coalesces contiguous/overlapping ranges, and acquires `FEED` once for the
+/// whole chunk (reserving any eligible `XIAOHU_FEED_SLOTS` unlocked copies in
+/// that same lock section). Falls back to per-range [`written`] when
+/// `XIAOHU_HEAP_EVENT_BATCH=0`.
+pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
+    let trim_fast = crate::perf_flags::heapfeed_trim_fast();
+    let (cfg_on, cfg_batch, time_lock, fast, slots_thresh, use_snapshots) = if trim_fast {
+        let cfg = feed_config();
+        (cfg.on, cfg.batch, cfg.time_lock, cfg.fast, cfg.slots_thresh, cfg.copy_unlocked)
+    } else {
+        (
+            on(),
+            heap_event_batch(),
+            !trim_feed_clock() || crate::cardzones::times(),
+            heapfeed_fast(),
+            feed_slots_threshold(),
+            copy_unlocked(),
+        )
+    };
+    if ranges.is_empty() || !cfg_on {
+        return;
+    }
+    if ranges.len() == 1 || !cfg_batch {
+        for &(address, len) in ranges {
+            if len > 0 {
+                written(address, len, event);
+            }
+        }
+        return;
+    }
+    const BATCH_CHUNK: usize = 32;
+    if ranges.len() > BATCH_CHUNK {
+        for chunk in ranges.chunks(BATCH_CHUNK) {
+            written_batch(chunk, event);
+        }
+        return;
+    }
+    let (r_start, r_stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let mut buf = [(0usize, 0usize); BATCH_CHUNK];
+    let mut n = 0usize;
+    for &(address, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let end = address.saturating_add(len);
+        if r_stop != 0 && (address >= r_stop || end <= r_start) {
+            continue;
+        }
+        buf[n] = (address, end);
+        n += 1;
+    }
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        written(buf[0].0, buf[0].1 - buf[0].0, event);
+        return;
+    }
+    let m = coalesce_ranges(&mut buf[..n]);
+    if m == 1 {
+        written(buf[0].0, buf[0].1 - buf[0].0, event);
+        return;
+    }
+    if lanes::try_write_batch(&buf[..m], event) {
+        return;
+    }
+
+    let mut idx = 0usize;
+    let mut at_override: Option<usize> = None;
+    let mut made: Option<Made> = None;
+    let mut refused_cur = false;
+
+    while idx < m {
+        let mut unlocked_jobs: [std::mem::MaybeUninit<(usize, *mut u8, usize, usize, u64)>; BATCH_CHUNK] =
+            [const { std::mem::MaybeUninit::uninit() }; BATCH_CHUNK];
+        let mut unlocked_n = 0usize;
+        let mut wanted: Option<(Want, usize, usize)> = None;
+
+        let mut feed = feed();
+        let Some(heap) = &feed.heap else {
+            drop(feed);
+            drop(made);
+            let mut dropped_bytes = 0u64;
+            for &(a, b) in &buf[idx..m] {
+                dropped_bytes += (b - a) as u64;
+            }
+            count(DROPPED, (m - idx) as u64);
+            count(DROPPED + 1, dropped_bytes);
+            return;
+        };
+        let (heap_start, heap_end) = (heap.start, heap.end);
+
+        // Wait unlocked if any remaining range overlaps an in-flight slot.
+        if feed.active_slots != 0 {
+            let mut wait_slot = None;
+            for (k, &(a, b)) in buf[idx..m].iter().enumerate() {
+                let from = if k == 0 { at_override.unwrap_or(a) } else { a }.max(heap_start);
+                let to = b.min(heap_end);
+                if from < to
+                    && let Some(hit) = IN_FLIGHT.reap_and_find_overlap(&mut feed.active_slots, from, to)
+                {
+                    wait_slot = Some(hit);
+                    break;
+                }
+            }
+            if let Some((slot_idx, slot_gen)) = wait_slot {
+                drop(feed);
+                IN_FLIGHT.wait_slot(slot_idx, slot_gen);
+                continue;
+            }
+        }
+
+        // Wait unlocked if any remaining range overlaps a legacy unlocked snapshot.
+        if use_snapshots && !feed.snapshots.is_empty() {
+            let mut overlap: Vec<Arc<Snapshot>> = Vec::new();
+            for &(sa, sb, ref job) in &feed.snapshots {
+                let hits = buf[idx..m].iter().enumerate().any(|(k, &(a, b))| {
+                    let from = if k == 0 { at_override.unwrap_or(a) } else { a }.max(heap_start);
+                    let to = b.min(heap_end);
+                    from < to && sa < to && from < sb
+                });
+                if hits {
+                    overlap.push(job.clone());
+                }
+            }
+            if !overlap.is_empty() {
+                drop(feed);
+                for job in overlap {
+                    job.wait();
+                }
+                continue;
+            }
+        }
+
+        #[cfg(feature = "diagnostics")]
+        let check = feed.model.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let check = false;
+
+        let held = time_lock.then(std::time::Instant::now);
+        while idx < m {
+            let (raw_a, raw_b) = buf[idx];
+            let from = at_override.take().unwrap_or(raw_a).max(heap_start);
+            let to = raw_b.min(heap_end);
+            if from >= to {
+                idx += 1;
+                refused_cur = false;
+                continue;
+            }
+            if let Some(min_bytes) = slots_thresh
+                && !check
+                && to - from >= min_bytes
+                && unlocked_n < BATCH_CHUNK
+                && !feed.cards_own.iter().any(|&(a, b)| a < to && from < b)
+            {
+                let cut = if fast {
+                    feed.staging
+                        .cut_from_raw((to - from) as u64, &mut made)
+                        .map(|p| (p.own, p.offset, p.data, p.arena))
+                } else {
+                    feed.staging
+                        .cut_from((to - from) as u64, &mut made)
+                        .map(|p| (Some(p.buffer), p.offset, p.data, p.arena))
+                };
+                match cut {
+                    Ok((buffer, offset, data, arena)) => {
+                        if let Some((slot_idx, slot_gen)) = IN_FLIGHT.claim(&mut feed.active_slots, from, to) {
+                            feed.push_queued(buffer, offset, arena, (from - heap_start) as u64, (to - from) as u64);
+                            feed.record_event(event, (to - from) as u64, fast);
+                            unlocked_jobs[unlocked_n].write((from, data, to - from, slot_idx, slot_gen));
+                            unlocked_n += 1;
+                            idx += 1;
+                            refused_cur = false;
+                            continue;
+                        }
+                        // All 64 slots busy: finish inline under FEED.
+                        take(from, data, to - from);
+                        feed.push_queued(buffer, offset, arena, (from - heap_start) as u64, (to - from) as u64);
+                        feed.record_event(event, (to - from) as u64, fast);
+                        idx += 1;
+                        refused_cur = false;
+                        continue;
+                    }
+                    Err(want) => {
+                        wanted = Some((want, idx, from));
+                        break;
+                    }
+                }
+            }
+            if trim_fast
+                && (feed.cards_own.is_empty()
+                    || to <= feed.cards_own[0].0
+                    || from >= feed.cards_own[feed.cards_own.len() - 1].1)
+            {
+                match feed.queue_with_fast(heap_start, from, to, &mut made, fast) {
+                    Ok(()) => {
+                        feed.record_event(event, (to - from) as u64, fast);
+                        #[cfg(feature = "diagnostics")]
+                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                            follow.stated(from, to, event, model, heap_start);
+                        }
+                        idx += 1;
+                        refused_cur = false;
+                        continue;
+                    }
+                    Err(want) => {
+                        wanted = Some((want, idx, from));
+                        break;
+                    }
+                }
+            }
+            let pieces = outside(from, to, &feed.cards_own);
+            let mut kept = 0usize;
+            let mut cut_want: Option<(Want, usize)> = None;
+            for (a, b) in pieces {
+                match feed.queue_with_fast(heap_start, a, b, &mut made, fast) {
+                    Ok(()) => {
+                        kept += b - a;
+                        feed.record_event(event, (b - a) as u64, fast);
+                        #[cfg(feature = "diagnostics")]
+                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                            follow.stated(a, b, event, model, heap_start);
+                        }
+                    }
+                    Err(want) => {
+                        cut_want = Some((want, a));
+                        break;
+                    }
+                }
+            }
+            let passed = cut_want.as_ref().map_or(to, |w| w.1) - from;
+            if kept < passed {
+                let first = !refused_cur;
+                refused_cur = true;
+                feed.record_refused(first, (passed - kept) as u64, fast);
+            }
+            if let Some((want, a)) = cut_want {
+                wanted = Some((want, idx, a));
+                break;
+            }
+            idx += 1;
+            refused_cur = false;
+        }
+        drop(feed);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
+        drop(made.take());
+        for job in &unlocked_jobs[..unlocked_n] {
+            // SAFETY: slots `0..unlocked_n` were initialized with `.write(...)` above.
+            let (src, dst, len, slot_idx, slot_gen) = unsafe { job.assume_init() };
+            take(src, dst, len);
+            IN_FLIGHT.finish(slot_idx, slot_gen);
+        }
+        if let Some((want, next_idx, next_at)) = wanted {
+            match want.make() {
+                Some(m) => made = Some(m),
+                None => {
+                    no_upload_memory();
+                    return;
+                }
+            }
+            idx = next_idx;
+            at_override = Some(next_at);
+        }
     }
 }
 
@@ -749,7 +1385,30 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    lanes::begin_cards_own_update();
+    lanes::drain_all_into_feed(true);
+    let mut slot_wait = [(0usize, 0u64); IN_FLIGHT_SLOTS];
+    loop {
+        let mut feed = feed();
+        let active_n = if feed.active_slots != 0 {
+            IN_FLIGHT.collect_active(&mut feed.active_slots, &mut slot_wait)
+        } else {
+            0
+        };
+        if feed.snapshots.is_empty() && active_n == 0 {
+            lanes::finish_cards_own_update(&joined);
+            feed.cards_own = joined;
+            return;
+        }
+        let waiting: Vec<Arc<Snapshot>> = feed.snapshots.iter().map(|(_, _, job)| job.clone()).collect();
+        drop(feed);
+        for &(idx, epoch) in &slot_wait[..active_n] {
+            IN_FLIGHT.wait_slot(idx, epoch);
+        }
+        for job in waiting {
+            job.wait();
+        }
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1640,7 +2299,16 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    lanes::drain_all_into_feed(false);
+    let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    if heapfeed_fast() {
+        let mut f = feed();
+        for i in 0..(2 * EVENTS) {
+            c[i] += std::mem::take(&mut f.event_counts[i]);
+        }
+        c[REFUSED] += std::mem::take(&mut f.refused_counts[0]);
+        c[REFUSED + 1] += std::mem::take(&mut f.refused_counts[1]);
+    }
     if !made() {
         return;
     }
@@ -1665,7 +2333,7 @@ pub(crate) fn line(frames: f64) {
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {}; reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -1689,7 +2357,11 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
+        if trim_feed_clock() && !crate::cardzones::times() {
+            "unmeasured".to_owned()
+        } else {
+            format!("{:.0} microseconds", n(c[HELD_US]))
+        },
         n(c[FAULTED]),
     );
     lie_line(frames);
@@ -1710,8 +2382,8 @@ const LIE_CLOSE: u64 = 4096;
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
-    let mut order: Vec<&Queued> = queued.iter().collect();
+fn lie(taken: &TakenFeed) {
+    let mut order: Vec<&Queued> = taken.queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
     (counts[0], counts[1]) = (1, order.len() as u64);
@@ -1724,7 +2396,8 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    let same_buf = taken.source(q).as_raw() == taken.source(r).as_raw();
+                    counts[4] += u64::from(same_buf && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1765,11 +2438,12 @@ fn lie_line(frames: f64) {
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire)
+    QUEUED.load(Ordering::Acquire) || lanes::any_dirty()
 }
 
 /// Invokes `on_taken(arena)` once per original staging cut represented by
 /// `queued` (accounting for coalesced [`Queued::pieces`]).
+#[cfg(test)]
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
@@ -1783,24 +2457,131 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// Previous drained `feed.queued` length so the next submission pre-sizes the
+/// replacement `Vec` outside `FEED` (eliminates 7–8 `RtlReAllocateHeap` calls
+/// while holding `FEED`).
+static LAST_QUEUED_CAP: AtomicUsize = AtomicUsize::new(256);
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+pub(crate) fn take_for_send(number: u64) -> Option<TakenFeed> {
+    lanes::drain_all_into_feed(false);
+    let mut slot_wait = [(0usize, 0u64); IN_FLIGHT_SLOTS];
+    let fresh = if heap_event_batch() {
+        Vec::with_capacity(LAST_QUEUED_CAP.load(Ordering::Relaxed).clamp(64, 8192))
+    } else {
+        Vec::new()
+    };
+    let (mut queued, has_tls, arenas, to, snapshots, active_n) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
+        let has_tls = std::mem::take(&mut feed.has_tls_entries);
         if feed.queued.is_empty() {
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        let queued = std::mem::replace(&mut feed.queued, fresh);
+        if heap_event_batch() {
+            LAST_QUEUED_CAP.store(queued.len().next_power_of_two().clamp(64, 8192), Ordering::Relaxed);
+        }
+        let mut arenas: Vec<Option<ID3D12Resource>> = vec![None; feed.staging.arena_slots()];
+        for q in &queued {
+            if let Some(i) = q.arena {
+                if q.buffer.is_none() && arenas[i].is_none() {
+                    arenas[i] = Some(feed.staging.arena_buffer(i).clone());
+                }
+                feed.staging.taken_n(Some(i), q.pieces, number);
+            }
+        }
+        let to = feed.heap.as_ref()?.shadow.buffer.clone();
+        let snapshots: Vec<Arc<Snapshot>> = feed.snapshots.iter().map(|(_, _, job)| job.clone()).collect();
+        let active_n = if feed.active_slots != 0 {
+            IN_FLIGHT.collect_active(&mut feed.active_slots, &mut slot_wait)
+        } else {
+            0
+        };
+        (queued, has_tls, arenas, to, snapshots, active_n)
     };
-    if crate::cardzones::times() {
-        lie(&queued);
+    if has_tls && queued.len() > 1 && queued.windows(2).any(|w| w[0].seq > w[1].seq) {
+        queued.sort_unstable_by_key(|q| q.seq);
     }
-    Some((queued, buffer))
+    for &(idx, epoch) in &slot_wait[..active_n] {
+        IN_FLIGHT.wait_slot(idx, epoch);
+    }
+    for job in snapshots {
+        job.wait();
+    }
+    let taken = TakenFeed { queued, arenas, to };
+    if crate::cardzones::times() {
+        lie(&taken);
+    }
+    Some(taken)
+}
+
+/// Between successive endpoints the last still-active writer owns every byte.
+pub(super) fn last_writers(spans: impl Iterator<Item = (u64, u64)>) -> Vec<(usize, u64, u64)> {
+    let mut endpoints = Vec::new();
+    for (i, (start, len)) in spans.enumerate() {
+        if len != 0 {
+            endpoints.extend([(start, i, true), (start + len, i, false)]);
+        }
+    }
+    endpoints.sort_unstable();
+    let mut live = std::collections::BTreeSet::new();
+    let mut result: Vec<(usize, u64, u64)> = Vec::new();
+    let mut prev = 0;
+    for (at, i, begin) in endpoints {
+        if prev < at
+            && let Some(&owner) = live.last()
+        {
+            if let Some((index, _, end)) = result.last_mut()
+                && *index == owner
+                && *end == prev
+            {
+                *end = at;
+            } else {
+                result.push((owner, prev, at));
+            }
+        }
+        if begin {
+            live.insert(i);
+        } else {
+            live.remove(&i);
+        }
+        prev = at;
+    }
+    result
+}
+
+/// Appends fed-heap copy references into `out`; when `XIAOHU_HEAP_COPY_COMPACT=1`
+/// (or `VICTORY_HEAP_COPY_COMPACT=1`, default OFF) and copies overlap, collapses
+/// overwritten bytes to the last writer per span.
+pub(crate) fn append_copies<'a>(out: &mut Vec<CopyRef<'a>>, taken: &'a TakenFeed) {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    let compact = *COMPACT.get_or_init(|| {
+        let is_one = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+        is_one("XIAOHU_HEAP_COPY_COMPACT") || is_one("VICTORY_HEAP_COPY_COMPACT")
+    });
+    let queued = &taken.queued;
+    let to = &taken.to;
+    let mut append = |q: &'a Queued, at, len| {
+        out.push(CopyRef {
+            class: CopyClass::Heap,
+            to,
+            from: taken.source(q),
+            offset: q.offset + (at - q.at),
+            at,
+            len,
+        });
+    };
+    if compact && queued.windows(2).any(|w| w[1].at < w[0].at + w[0].len) {
+        for (i, at, end) in last_writers(queued.iter().map(|q| (q.at, q.len))) {
+            append(&queued[i], at, end - at);
+        }
+    } else {
+        for q in queued {
+            append(q, q.at, q.len);
+        }
+    }
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1808,28 +2589,22 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = take_for_send(number) else {
+    let Some(taken) = take_for_send(number) else {
         return;
     };
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
+    // Borrow both destination (`&taken.to`) and source (`taken.source(q)`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
-        .iter()
-        .map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
+    let mut copies = Vec::with_capacity(taken.queued.len());
+    append_copies(&mut copies, &taken);
     host.copy_send_refs(number, &copies);
+    drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+    for q in taken.queued {
+        if q.arena.is_none()
+            && let Some(buf) = q.buffer
+        {
+            crate::host::retire(buf);
         }
     }
 }
@@ -1837,6 +2612,191 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_completion_publishes_to_every_waiter() {
+        let job = Snapshot::default();
+        let bytes = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    job.wait();
+                    assert_eq!(bytes.load(Ordering::Relaxed), 1234);
+                });
+            }
+            bytes.store(1234, Ordering::Relaxed);
+            job.finish();
+        });
+        job.wait();
+    }
+
+    #[test]
+    fn compact_replays_last_byte_from_the_correct_source_offset() {
+        let mut seed = 17u32;
+        for n in 0..128 {
+            let mut spans = Vec::new();
+            let mut expected = [None; 96];
+            for i in 0..n {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let at = (seed >> 8) as usize % 64;
+                let len = (seed >> 16) as usize % 33;
+                spans.push((at as u64, len as u64));
+                for off in 0..len {
+                    expected[at + off] = Some((i, off));
+                }
+            }
+            let mut got = [None; 96];
+            for (i, start, end) in last_writers(spans.iter().copied()) {
+                for at in start..end {
+                    assert!(got[at as usize].is_none());
+                    got[at as usize] = Some((i, (at - spans[i].0) as usize));
+                }
+            }
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_heapfeed_hot_items_ms_per_frame() {
+        // 1) XIAOHU_TRIM_FEED_CLOCK: ~7,500 announcements/frame * 2 Instant::now() calls.
+        const CALLS_PER_FRAME: usize = 7_500;
+        const FRAMES: usize = 400;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..(FRAMES * CALLS_PER_FRAME) {
+            let held = std::time::Instant::now();
+            std::hint::black_box(&held);
+            acc = acc.wrapping_add(held.elapsed().as_micros() as u64);
+        }
+        std::hint::black_box(acc);
+        let clock_ms = t0.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
+        println!(
+            "BENCH trim_feed_clock ({CALLS_PER_FRAME} calls/frame): qpc_overhead={clock_ms:.4} ms/frame -> 0.0000 ms/frame (saved={clock_ms:.4} ms/frame)"
+        );
+
+        // 2) XIAOHU_FEED_COPY_UNLOCKED: 4 threads doing ~6,400 x 2.5 KiB small copies + 100 x 130 KiB big copies/frame.
+        let src = vec![0x5Au8; 16 << 20];
+        let mut dst_locked = vec![0u8; 32 << 20];
+        let mut dst_unlocked = vec![0u8; 32 << 20];
+        const CONT_FRAMES: usize = 40;
+        const SMALL_PER_THREAD: usize = 1600;
+        const BIG_PER_THREAD: usize = 25;
+        const SMALL_LEN: usize = 2560;
+        const BIG_LEN: usize = 131_072;
+
+        let lock = Mutex::new(0usize);
+        let dst_ptr = dst_locked.as_mut_ptr() as usize;
+        let t_lock = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for tid in 0..4usize {
+                let src = &src;
+                let lock = &lock;
+                s.spawn(move || {
+                    for _ in 0..CONT_FRAMES {
+                        for k in 0..SMALL_PER_THREAD {
+                            let mut pos = lock.lock().unwrap();
+                            let off = (*pos) % (16 << 20);
+                            *pos = pos.wrapping_add(SMALL_LEN);
+                            // SAFETY: disjoint slices inside 32 MiB buffer.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    src.as_ptr().add((tid * 4096 + k * 64) % (8 << 20)),
+                                    (dst_ptr as *mut u8).add(off),
+                                    SMALL_LEN,
+                                );
+                            }
+                            drop(pos);
+                            if k % (SMALL_PER_THREAD / BIG_PER_THREAD) == 0 {
+                                let mut pos = lock.lock().unwrap();
+                                let off = (*pos) % (16 << 20);
+                                *pos = pos.wrapping_add(BIG_LEN);
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src.as_ptr().add((tid * BIG_LEN) % (8 << 20)),
+                                        (dst_ptr as *mut u8).add(off),
+                                        BIG_LEN,
+                                    );
+                                }
+                                drop(pos);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let locked_ms = t_lock.elapsed().as_secs_f64() * 1000.0 / CONT_FRAMES as f64;
+
+        let lock2 = Mutex::new(0usize);
+        let snaps: Mutex<Vec<(usize, usize, Arc<Snapshot>)>> = Mutex::new(Vec::new());
+        let dst_ptr2 = dst_unlocked.as_mut_ptr() as usize;
+        let t_un = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for tid in 0..4usize {
+                let src = &src;
+                let lock2 = &lock2;
+                let snaps = &snaps;
+                s.spawn(move || {
+                    for _ in 0..CONT_FRAMES {
+                        for k in 0..SMALL_PER_THREAD {
+                            let mut pos = lock2.lock().unwrap();
+                            let off = (*pos) % (16 << 20);
+                            *pos = pos.wrapping_add(SMALL_LEN);
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    src.as_ptr().add((tid * 4096 + k * 64) % (8 << 20)),
+                                    (dst_ptr2 as *mut u8).add(off),
+                                    SMALL_LEN,
+                                );
+                            }
+                            drop(pos);
+                            if k % (SMALL_PER_THREAD / BIG_PER_THREAD) == 0 {
+                                let off = {
+                                    let mut pos = lock2.lock().unwrap();
+                                    let off = (*pos) % (16 << 20);
+                                    *pos = pos.wrapping_add(BIG_LEN);
+                                    off
+                                };
+                                let job = Arc::new(Snapshot::default());
+                                snaps.lock().unwrap().push((tid * BIG_LEN, tid * BIG_LEN + BIG_LEN, job.clone()));
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src.as_ptr().add((tid * BIG_LEN) % (8 << 20)),
+                                        (dst_ptr2 as *mut u8).add(off),
+                                        BIG_LEN,
+                                    );
+                                }
+                                job.finish();
+                                snaps.lock().unwrap().retain(|(_, _, e)| !Arc::ptr_eq(e, &job));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let unlocked_ms = t_un.elapsed().as_secs_f64() * 1000.0 / CONT_FRAMES as f64;
+        println!(
+            "BENCH feed_copy_unlocked (4 threads, 6400x2.5KiB + 100x128KiB/frame): locked={locked_ms:.4} ms/frame unlocked={unlocked_ms:.4} ms/frame saved={:.4} ms/frame",
+            locked_ms - unlocked_ms
+        );
+
+        // 3) XIAOHU_HEAP_COPY_COMPACT: ~9 sends/frame with overlapping spans.
+        let mut spans: Vec<(u64, u64)> = (0..256).map(|i| (i * 4096, 4096)).collect();
+        spans.extend((0..256).map(|i| (i * 4096 + 1024, 2048)));
+        let t_cmp = std::time::Instant::now();
+        let mut out_len = 0usize;
+        for _ in 0..(FRAMES * 9) {
+            let res = last_writers(std::hint::black_box(&spans).iter().copied());
+            out_len += res.len();
+        }
+        std::hint::black_box(out_len);
+        let compact_cpu_ms = t_cmp.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
+        let old_bytes: u64 = spans.iter().map(|s| s.1).sum();
+        let new_bytes: u64 = last_writers(spans.iter().copied()).iter().map(|&(_, a, b)| b - a).sum();
+        println!(
+            "BENCH heap_copy_compact (9 sends/frame x 512 overlapping spans): cpu_cost={compact_cpu_ms:.4} ms/frame bytes={old_bytes}->{new_bytes}"
+        );
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
@@ -2166,6 +3126,384 @@ mod tests {
         println!(
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
+        );
+    }
+
+    #[test]
+    fn in_flight_slots_overlap_and_drain_stress() {
+        // Multi-threaded stress test verifying that `InFlightTable` never drops a wakeup,
+        // never suffers ABA on rapid slot reuse, and always orders overlapping writes and drains.
+        struct State {
+            active: u64,
+            queued: Vec<(usize, usize, u8)>,
+        }
+        let table = Arc::new(InFlightTable::new());
+        let mu = Arc::new(Mutex::new(State { active: 0, queued: Vec::new() }));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut threads = Vec::new();
+        for tid in 0..4usize {
+            let t = Arc::clone(&table);
+            let m = Arc::clone(&mu);
+            threads.push(std::thread::spawn(move || {
+                for iter in 0..2000usize {
+                    // Intentionally reuse a small set of overlapping ranges.
+                    let base = (iter % 8) * 1024;
+                    let len = 1024 + ((tid + iter) % 3) * 512;
+                    let (from, to) = (base, base + len);
+                    let (slot_idx, slot_epoch) = loop {
+                        let mut g = m.lock().unwrap();
+                        if g.active != 0
+                            && let Some((idx, epoch)) = t.reap_and_find_overlap(&mut g.active, from, to)
+                        {
+                            drop(g);
+                            t.wait_slot(idx, epoch);
+                            continue;
+                        }
+                        if let Some((idx, epoch)) = t.claim(&mut g.active, from, to) {
+                            g.queued.push((from, to, tid as u8));
+                            break (idx, epoch);
+                        }
+                        drop(g);
+                        std::thread::yield_now();
+                    };
+                    // Simulate brief unlocked copy work.
+                    if iter & 15 == 0 {
+                        std::thread::yield_now();
+                    }
+                    t.finish(slot_idx, slot_epoch);
+                }
+            }));
+        }
+
+        // Concurrent drainer mirroring `take_for_send` / `cards_own`.
+        let drainer = {
+            let t = Arc::clone(&table);
+            let m = Arc::clone(&mu);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut total_drained = 0usize;
+                let mut buf = [(0usize, 0u64); IN_FLIGHT_SLOTS];
+                while !stop.load(Ordering::Acquire) {
+                    let (n, qlen) = {
+                        let mut g = m.lock().unwrap();
+                        let qlen = g.queued.len();
+                        g.queued.clear();
+                        let n = if g.active != 0 { t.collect_active(&mut g.active, &mut buf) } else { 0 };
+                        (n, qlen)
+                    };
+                    for &(idx, epoch) in &buf[..n] {
+                        t.wait_slot(idx, epoch);
+                    }
+                    total_drained += qlen;
+                    if qlen == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                let mut g = m.lock().unwrap();
+                total_drained += g.queued.len();
+                g.queued.clear();
+                let n = t.collect_active(&mut g.active, &mut buf);
+                drop(g);
+                for &(idx, epoch) in &buf[..n] {
+                    t.wait_slot(idx, epoch);
+                }
+                total_drained
+            })
+        };
+
+        for th in threads {
+            th.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        let drained = drainer.join().unwrap();
+        assert_eq!(drained, 4 * 2000);
+        // Reap any remaining completed bits and verify zero active slots remain.
+        let mut buf = [(0usize, 0u64); IN_FLIGHT_SLOTS];
+        let mut g = mu.lock().unwrap();
+        assert_eq!(table.collect_active(&mut g.active, &mut buf), 0);
+        assert_eq!(g.active, 0);
+    }
+
+    #[test]
+    fn bench_heapfeed_slots_vs_locked_and_snapshot_wc() {
+        use std::time::Instant;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc, VirtualFree,
+        };
+
+        // Mirrors real-game contention: 4 threads doing 6,400 x 92 B drawpacket writes
+        // + 100 x 128 KiB transient releases per frame into hardware Write-Combining memory.
+        const FRAMES: usize = 8;
+        const SMALL_PER_THREAD: usize = 1600;
+        const LARGE_PER_THREAD: usize = 25;
+        const SMALL_LEN: usize = 92;
+        const LARGE_LEN: usize = 128 * 1024;
+        const ARENA_BYTES: usize = 16 * 1024 * 1024;
+
+        let src = Arc::new(vec![0x3Cu8; LARGE_LEN + 4096]);
+        // SAFETY: OS virtual allocation for WC upload arena simulation.
+        let wc = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                ARENA_BYTES,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE | PAGE_WRITECOMBINE,
+            )
+        } as usize;
+        assert_ne!(wc, 0);
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            LockedLegacy,
+            LockedPlainCount,
+            Snapshot64k,
+            Slots(usize),
+        }
+
+        let run = |mode: Mode| -> f64 {
+            struct Mock {
+                used: usize,
+                active: u64,
+                snapshots: Vec<(usize, usize, Arc<Snapshot>)>,
+                counts: [u64; 2],
+                queued: Vec<(usize, usize)>,
+            }
+            let atomic_counts: Arc<[AtomicU64; 2]> = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+            let mu = Arc::new(Mutex::new(Mock {
+                used: 0,
+                active: 0,
+                snapshots: Vec::new(),
+                counts: [0; 2],
+                queued: Vec::with_capacity(8192),
+            }));
+            let table = Arc::new(InFlightTable::new());
+            let t0 = Instant::now();
+            for _ in 0..FRAMES {
+                {
+                    let mut g = mu.lock().unwrap();
+                    g.used = 0;
+                    g.queued.clear();
+                }
+                std::thread::scope(|s| {
+                    for tid in 0..4usize {
+                        let mu = Arc::clone(&mu);
+                        let table = Arc::clone(&table);
+                        let src = Arc::clone(&src);
+                        let atomic_counts = Arc::clone(&atomic_counts);
+                        s.spawn(move || {
+                            let mut large_done = 0usize;
+                            for i in 0..(SMALL_PER_THREAD + LARGE_PER_THREAD) {
+                                let is_large = i % 65 == 0 && large_done < LARGE_PER_THREAD;
+                                let len = if is_large {
+                                    large_done += 1;
+                                    LARGE_LEN
+                                } else {
+                                    SMALL_LEN
+                                };
+                                let from = tid * 0x10_0000 + i * 256;
+                                let to = from + len;
+                                match mode {
+                                    Mode::LockedLegacy => {
+                                        let mut g = mu.lock().unwrap();
+                                        let off = g.used;
+                                        g.used += len.next_multiple_of(16);
+                                        let dst = (wc + off) as *mut u8;
+                                        crate::safecopy::copy_known(src.as_ptr(), dst, len);
+                                        g.queued.push((off, len));
+                                        atomic_counts[0].fetch_add(1, Ordering::Relaxed);
+                                        atomic_counts[1].fetch_add(len as u64, Ordering::Relaxed);
+                                    }
+                                    Mode::LockedPlainCount => {
+                                        let mut g = mu.lock().unwrap();
+                                        let off = g.used;
+                                        g.used += len.next_multiple_of(16);
+                                        let dst = (wc + off) as *mut u8;
+                                        crate::safecopy::copy_known(src.as_ptr(), dst, len);
+                                        g.queued.push((off, len));
+                                        g.counts[0] += 1;
+                                        g.counts[1] += len as u64;
+                                    }
+                                    Mode::Snapshot64k => {
+                                        loop {
+                                            let mut g = mu.lock().unwrap();
+                                            if !g.snapshots.is_empty() {
+                                                let ov: Vec<_> = g
+                                                    .snapshots
+                                                    .iter()
+                                                    .filter(|(a, b, _)| *a < to && from < *b)
+                                                    .map(|(_, _, j)| j.clone())
+                                                    .collect();
+                                                if !ov.is_empty() {
+                                                    drop(g);
+                                                    for j in ov {
+                                                        j.wait();
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                            let off = g.used;
+                                            g.used += len.next_multiple_of(16);
+                                            let dst = (wc + off) as *mut u8;
+                                            if len >= 64 * 1024 {
+                                                let job = Arc::new(Snapshot::default());
+                                                g.snapshots.push((from, to, job.clone()));
+                                                g.queued.push((off, len));
+                                                g.counts[0] += 1;
+                                                g.counts[1] += len as u64;
+                                                drop(g);
+                                                crate::safecopy::copy_known(src.as_ptr(), dst, len);
+                                                job.finish();
+                                                mu.lock().unwrap().snapshots.retain(|(_, _, e)| !Arc::ptr_eq(e, &job));
+                                            } else {
+                                                crate::safecopy::copy_known(src.as_ptr(), dst, len);
+                                                g.queued.push((off, len));
+                                                g.counts[0] += 1;
+                                                g.counts[1] += len as u64;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    Mode::Slots(thresh) => {
+                                        loop {
+                                            let mut g = mu.lock().unwrap();
+                                            if g.active != 0
+                                                && let Some((idx, epoch)) =
+                                                    table.reap_and_find_overlap(&mut g.active, from, to)
+                                            {
+                                                drop(g);
+                                                table.wait_slot(idx, epoch);
+                                                continue;
+                                            }
+                                            let off = g.used;
+                                            g.used += len.next_multiple_of(16);
+                                            let dst = (wc + off) as *mut u8;
+                                            if len >= thresh
+                                                && let Some((idx, epoch)) = table.claim(&mut g.active, from, to)
+                                            {
+                                                g.queued.push((off, len));
+                                                g.counts[0] += 1;
+                                                g.counts[1] += len as u64;
+                                                drop(g);
+                                                crate::safecopy::copy_known(src.as_ptr(), dst, len);
+                                                table.finish(idx, epoch);
+                                            } else {
+                                                crate::safecopy::copy_known(src.as_ptr(), dst, len);
+                                                g.queued.push((off, len));
+                                                g.counts[0] += 1;
+                                                g.counts[1] += len as u64;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            t0.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64
+        };
+
+        let ms_legacy = run(Mode::LockedLegacy);
+        let ms_plain = run(Mode::LockedPlainCount);
+        let ms_snap = run(Mode::Snapshot64k);
+        let ms_slots_64k = run(Mode::Slots(64 * 1024));
+        let ms_slots_4k = run(Mode::Slots(4 * 1024));
+        eprintln!(
+            "bench_heapfeed [WC 4-thr]: locked_legacy={ms_legacy:.4} ms/f, locked_plain={ms_plain:.4} ms/f, snapshot_64k={ms_snap:.4} ms/f, slots_64k={ms_slots_64k:.4} ms/f, slots_4k={ms_slots_4k:.4} ms/f"
+        );
+        // SAFETY: freeing our test allocation.
+        unsafe { VirtualFree(wc as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn coalesce_ranges_merges_adjacent_overlapping_and_preserves_disjoint() {
+        let mut r = [(300, 400), (100, 192), (192, 256), (150, 220), (500, 600), (400, 464)];
+        let m = coalesce_ranges(&mut r);
+        assert_eq!(&r[..m], &[(100, 256), (300, 464), (500, 600)]);
+
+        let mut single = [(64, 156)];
+        assert_eq!(coalesce_ranges(&mut single), 1);
+        assert_eq!(single[0], (64, 156));
+
+        let mut dup = [(10, 50), (10, 50), (20, 40)];
+        let m = coalesce_ranges(&mut dup);
+        assert_eq!(&dup[..m], &[(10, 50)]);
+    }
+
+    #[test]
+    fn hot3b_written_batch_noop_when_unhooked_or_empty() {
+        written_batch(&[], Event::WriteBack);
+        written_batch(&[(0x1000, 0), (0x2000, 0)], Event::WriteBack);
+    }
+
+    #[test]
+    fn cpuf_heapfeed_config_and_outside_bypass_bench() {
+        // Verify non-overlapping fast check agrees with `outside()` on all boundary cases.
+        let cases: &[&[(usize, usize)]] = &[&[], &[(0x2000, 0x3000)], &[(0x2000, 0x3000), (0x5000, 0x6000)]];
+        let queries = [
+            (0x1000, 0x1500),
+            (0x1000, 0x2000),
+            (0x1000, 0x2500),
+            (0x3000, 0x4000),
+            (0x6000, 0x7000),
+            (0x7000, 0x8000),
+        ];
+        for &skip in cases {
+            for &(from, to) in &queries {
+                let fast_disjoint = skip.is_empty() || to <= skip[0].0 || from >= skip[skip.len() - 1].1;
+                let pieces: Vec<(usize, usize)> = outside(from, to, skip).into_iter().collect();
+                if fast_disjoint {
+                    assert_eq!(pieces, vec![(from, to)], "skip={skip:?} q=({from:#x},{to:#x})");
+                }
+            }
+        }
+
+        // Microbenchmark: 6 separate OnceLock config loads + outside() vs packed FeedConfig + bypass.
+        let skip: Vec<(usize, usize)> = vec![(0x8000_0000, 0x8001_0000), (0x8004_0000, 0x8005_0000)];
+        let iters = 500_000usize;
+        let t0 = std::time::Instant::now();
+        let mut old_acc = 0usize;
+        for i in 0..iters {
+            let _cfg = (
+                on(),
+                !trim_feed_clock() || crate::cardzones::times(),
+                heapfeed_fast(),
+                feed_slots_threshold(),
+                copy_unlocked(),
+            );
+            let from = 0x1000_0000 + (i & 0xFFF) * 96;
+            let to = from + 92;
+            for (a, b) in outside(std::hint::black_box(from), std::hint::black_box(to), std::hint::black_box(&skip)) {
+                old_acc = old_acc.wrapping_add(b - a);
+            }
+        }
+        let dt_old = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut new_acc = 0usize;
+        for i in 0..iters {
+            let cfg = feed_config();
+            let _ = std::hint::black_box(cfg.fast);
+            let from = 0x1000_0000 + (i & 0xFFF) * 96;
+            let to = from + 92;
+            let s = std::hint::black_box(skip.as_slice());
+            if s.is_empty() || to <= s[0].0 || from >= s[s.len() - 1].1 {
+                new_acc = new_acc.wrapping_add(to - from);
+            } else {
+                for (a, b) in outside(from, to, s) {
+                    new_acc = new_acc.wrapping_add(b - a);
+                }
+            }
+        }
+        let dt_new = t1.elapsed();
+        assert_eq!(old_acc, new_acc);
+        eprintln!(
+            "BENCH_CPUF heapfeed::written preamble+outside ({iters} calls): old={:.2} ns/call new={:.2} ns/call speedup={:.2}x",
+            dt_old.as_nanos() as f64 / iters as f64,
+            dt_new.as_nanos() as f64 / iters as f64,
+            dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
         );
     }
 }

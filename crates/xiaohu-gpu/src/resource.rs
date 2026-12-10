@@ -160,6 +160,17 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// gives it (`xiaohu-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    let td = texture_desc_of(desc)?;
+    texture::Texture::new(&td).ok()
+}
+
+fn texture_footprint(desc: &ResourceDesc) -> Option<(u64, u64)> {
+    let td = texture_desc_of(desc)?;
+    texture::Texture::footprint(&td).ok()
+}
+
+#[inline]
+fn texture_desc_of(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -180,7 +191,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -190,7 +201,6 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -198,21 +208,32 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
 /// rounded up to the alignment.
 fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
-    if desc.dimension != BUFFER
-        && let Some(t) = texture_layout(desc)
-    {
-        // As the console: the layout's own alignment unless more is asked
-        // (4 KiB for 4 KiB modes, where PC says 64 KiB).
-        // The title keeps these sizes in its texture tables, and its streaming
-        // asserts when they disagree with the streamed layout.
-        let alignment = desc.alignment.max(t.alignment);
-        if !alignment.is_power_of_two() {
-            return None;
+    if desc.dimension != BUFFER {
+        if crate::perf_flags::texture_footprint_fast() {
+            if let Some((size, layout_align)) = texture_footprint(desc) {
+                let alignment = desc.alignment.max(layout_align);
+                if !alignment.is_power_of_two() {
+                    return None;
+                }
+                return Some(AllocationInfo {
+                    size: size.checked_next_multiple_of(alignment)?,
+                    alignment,
+                });
+            }
+        } else if let Some(t) = texture_layout(desc) {
+            // As the console: the layout's own alignment unless more is asked
+            // (4 KiB for 4 KiB modes, where PC says 64 KiB).
+            // The title keeps these sizes in its texture tables, and its streaming
+            // asserts when they disagree with the streamed layout.
+            let alignment = desc.alignment.max(t.alignment);
+            if !alignment.is_power_of_two() {
+                return None;
+            }
+            return Some(AllocationInfo {
+                size: t.size.checked_next_multiple_of(alignment)?,
+                alignment,
+            });
         }
-        return Some(AllocationInfo {
-            size: t.size.checked_next_multiple_of(alignment)?,
-            alignment,
-        });
     }
     let bytes = if desc.dimension == BUFFER {
         desc.width
@@ -1276,7 +1297,7 @@ pub(crate) struct HostTexture {
     /// `HostList::layouts_submitted`, under the submission lock). What the
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
-    layouts: std::sync::Mutex<Layouts>,
+    layouts: LayoutTracker,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// The bytes the host gives it.
@@ -2019,6 +2040,167 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
     unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
 }
 
+/// Sentinel in [`LayoutTracker::uniform`] indicating per-subresource layouts
+/// in `inner.each` (or an active `inner` mutex holder). Valid host layouts are
+/// `0..=u32::MAX` (`u32::MAX` = `LAYOUT_UNDEFINED`).
+const LAYOUT_MIXED: u64 = u64::MAX;
+
+/// Thread-safe texture subresource layout tracker with a lock-free atomic fast
+/// path for uniform (whole-texture) layouts (`XIAOHU_TEXTURE_STATED_FAST`).
+struct LayoutTracker {
+    uniform: std::sync::atomic::AtomicU64,
+    inner: std::sync::Mutex<Layouts>,
+}
+
+impl LayoutTracker {
+    fn new(layout: u32) -> Self {
+        Self {
+            uniform: std::sync::atomic::AtomicU64::new(u64::from(layout)),
+            inner: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+        }
+    }
+
+    #[inline]
+    fn is_whole_range(sub: [u32; 6], [mips, slices, planes]: [u32; 3]) -> bool {
+        if sub[1] == 0 {
+            sub[0] == u32::MAX || (sub[0] == 0 && mips == 1 && slices == 1 && planes == 1)
+        } else {
+            sub[0] == 0 && sub[1] >= mips && sub[2] == 0 && sub[3] >= slices && sub[4] == 0 && sub[5] >= planes
+        }
+    }
+
+    #[inline]
+    fn uniform_layout(&self) -> Option<u32> {
+        let cur = self.uniform.load(std::sync::atomic::Ordering::Acquire);
+        (cur != LAYOUT_MIXED).then_some(cur as u32)
+    }
+
+    fn layouts_fast(&self) -> Vec<([u32; 6], u32)> {
+        if let Some(layout) = self.uniform_layout() {
+            return vec![(crate::barriers::WHOLE, layout)];
+        }
+        let layouts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.uniform.load(std::sync::atomic::Ordering::Acquire);
+        if cur != LAYOUT_MIXED {
+            return vec![(crate::barriers::WHOLE, cur as u32)];
+        }
+        if layouts.each.is_empty() {
+            vec![(crate::barriers::WHOLE, layouts.all)]
+        } else {
+            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+        }
+    }
+
+    fn layouts_legacy(&self) -> Vec<([u32; 6], u32)> {
+        let layouts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            vec![(crate::barriers::WHOLE, layouts.all)]
+        } else {
+            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+        }
+    }
+
+    #[inline]
+    fn stated_fast(&self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let want = u64::from(layout);
+        if Self::is_whole_range(sub, shape) {
+            let mut cur = self.uniform.load(Acquire);
+            while cur != LAYOUT_MIXED {
+                if cur == want {
+                    return;
+                }
+                match self.uniform.compare_exchange_weak(cur, want, AcqRel, Acquire) {
+                    Ok(_) => return,
+                    Err(next) => cur = next,
+                }
+            }
+            // Currently mixed or another thread holds `inner`: collapse under lock.
+            let mut layouts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.uniform.swap(LAYOUT_MIXED, AcqRel);
+            layouts.all = layout;
+            layouts.each.clear();
+            self.uniform.store(want, Release);
+            return;
+        }
+        // Partial subresource transition: no-op if already uniformly in `layout`.
+        if self.uniform.load(Acquire) == want {
+            return;
+        }
+        self.stated_partial_slow(shape, sub, layout);
+    }
+
+    #[cold]
+    fn stated_partial_slow(&self, [mips, slices, planes]: [u32; 3], sub: [u32; 6], layout: u32) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        let mut layouts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = self.uniform.swap(LAYOUT_MIXED, AcqRel);
+        if prev != LAYOUT_MIXED {
+            layouts.all = prev as u32;
+            layouts.each.clear();
+        }
+        if layouts.each.is_empty() {
+            if layouts.all == layout {
+                self.uniform.store(u64::from(layouts.all), Release);
+                return;
+            }
+            let total = (mips * slices * planes) as usize;
+            let fill = layouts.all;
+            layouts.each.resize(total, fill);
+        }
+        if sub[1] == 0 {
+            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+                *l = layout;
+            }
+        } else {
+            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
+                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
+                    }
+                }
+            }
+        }
+        if layouts.each.iter().all(|&l| l == layout) {
+            layouts.all = layout;
+            layouts.each.clear();
+            self.uniform.store(u64::from(layout), Release);
+        }
+    }
+
+    fn stated_legacy(&self, [mips, slices, planes]: [u32; 3], sub: [u32; 6], layout: u32) {
+        let mut layouts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            layouts.all = layout;
+            layouts.each.clear();
+            return;
+        }
+        if layouts.each.is_empty() {
+            if layouts.all == layout {
+                return;
+            }
+            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
+        }
+        if sub[1] == 0 {
+            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+                *l = layout;
+            }
+        } else {
+            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
+                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
+                    }
+                }
+            }
+        }
+        if layouts.each.iter().all(|&l| l == layout) {
+            layouts.all = layout;
+            layouts.each.clear();
+        }
+    }
+}
+
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
@@ -2029,7 +2211,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: LayoutTracker::new(layout),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -2074,46 +2256,21 @@ impl HostTexture {
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if layouts.each.is_empty() {
-            vec![(crate::barriers::WHOLE, layouts.all)]
+        if crate::perf_flags::texture_stated_fast() {
+            self.layouts.layouts_fast()
         } else {
-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+            self.layouts.layouts_legacy()
         }
     }
 
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
+    #[inline]
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        let [mips, slices, planes] = self.shape;
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if sub[1] == 0 && sub[0] == u32::MAX {
-            layouts.all = layout;
-            layouts.each.clear();
-            return;
-        }
-        if layouts.each.is_empty() {
-            if layouts.all == layout {
-                return;
-            }
-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-        }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-                *l = layout;
-            }
+        if crate::perf_flags::texture_stated_fast() {
+            self.layouts.stated_fast(self.shape, sub, layout);
         } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
-            }
-        }
-        if layouts.each.iter().all(|&l| l == layout) {
-            layouts.all = layout;
-            layouts.each.clear();
+            self.layouts.stated_legacy(self.shape, sub, layout);
         }
     }
 
@@ -2367,6 +2524,7 @@ fn host_texture(
     if desc.dimension == BUFFER {
         return None;
     }
+    let _trace = crate::slowtrace::Kind::Texture.enter();
     let host = crate::host::host()?;
     let d = host_desc(desc);
     const TARGET: u32 = 1;
@@ -4450,5 +4608,97 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+
+    #[test]
+    fn cpuf_layout_tracker_matches_legacy_and_bench() {
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let layouts_pool = [0u32, 1, 2, 3, 4, 6, 7, 8, u32::MAX];
+        for shape in [[1, 1, 1], [6, 1, 1], [4, 3, 2]] {
+            let [mips, slices, planes] = shape;
+            let fast = LayoutTracker::new(0);
+            let legacy = LayoutTracker::new(0);
+            for _ in 0..800 {
+                let lay = layouts_pool[(next() as usize) % layouts_pool.len()];
+                let sub = match next() % 5 {
+                    0 => crate::barriers::WHOLE,
+                    1 => [((next() as u32) % (mips * slices * planes + 2)), 0, 0, 0, 0, 0],
+                    2 => [0, mips, 0, slices, 0, planes],
+                    3 => {
+                        let m0 = (next() as u32) % mips;
+                        let mc = 1 + (next() as u32) % (mips - m0);
+                        let s0 = (next() as u32) % slices;
+                        let sc = 1 + (next() as u32) % (slices - s0);
+                        let p0 = (next() as u32) % planes;
+                        let pc = 1 + (next() as u32) % (planes - p0);
+                        [m0, mc, s0, sc, p0, pc]
+                    }
+                    _ => [0, 0, 0, 0, 0, 0],
+                };
+                fast.stated_fast(shape, sub, lay);
+                legacy.stated_legacy(shape, sub, lay);
+                assert_eq!(
+                    fast.layouts_fast(),
+                    legacy.layouts_legacy(),
+                    "mismatch on shape={shape:?} sub={sub:?} lay={lay}"
+                );
+            }
+        }
+
+        // Concurrent stress: 4 threads mixing whole and partial transitions + reads.
+        let shared = std::sync::Arc::new(LayoutTracker::new(0));
+        std::thread::scope(|s| {
+            for tid in 0..4u32 {
+                let t = std::sync::Arc::clone(&shared);
+                s.spawn(move || {
+                    for i in 0..5_000u32 {
+                        let lay = (tid + i) & 7;
+                        match i & 3 {
+                            0 => t.stated_fast([4, 2, 1], crate::barriers::WHOLE, lay),
+                            1 => t.stated_fast([4, 2, 1], [i % 8, 0, 0, 0, 0, 0], lay),
+                            2 => t.stated_fast([4, 2, 1], [0, 4, 0, 2, 0, 1], lay),
+                            _ => {
+                                let v = t.layouts_fast();
+                                assert!(!v.is_empty());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        shared.stated_fast([4, 2, 1], crate::barriers::WHOLE, 6);
+        assert_eq!(shared.uniform_layout(), Some(6));
+        assert_eq!(shared.layouts_fast(), vec![(crate::barriers::WHOLE, 6)]);
+
+        // Microbenchmark: whole + [1,1,1] subresource-0 transitions.
+        let iters = 400_000u32;
+        let legacy = LayoutTracker::new(0);
+        let t0 = std::time::Instant::now();
+        for i in 0..iters {
+            let sub = if i & 1 == 0 { crate::barriers::WHOLE } else { [0, 0, 0, 0, 0, 0] };
+            legacy.stated_legacy([1, 1, 1], std::hint::black_box(sub), std::hint::black_box(i & 7));
+        }
+        let dt_old = t0.elapsed();
+
+        let fast = LayoutTracker::new(0);
+        let t1 = std::time::Instant::now();
+        for i in 0..iters {
+            let sub = if i & 1 == 0 { crate::barriers::WHOLE } else { [0, 0, 0, 0, 0, 0] };
+            fast.stated_fast([1, 1, 1], std::hint::black_box(sub), std::hint::black_box(i & 7));
+        }
+        let dt_new = t1.elapsed();
+        assert_eq!(fast.layouts_fast(), legacy.layouts_legacy());
+        eprintln!(
+            "BENCH_CPUF resource::HostTexture::stated ({iters} calls): old={:.2} ns/call new={:.2} ns/call speedup={:.2}x",
+            dt_old.as_nanos() as f64 / iters as f64,
+            dt_new.as_nanos() as f64 / iters as f64,
+            dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
+        );
     }
 }

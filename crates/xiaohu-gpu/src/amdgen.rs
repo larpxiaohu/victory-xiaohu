@@ -6,6 +6,7 @@
 //! completely unchanged. Setting `XIAOHU_AMD_<NAME>=0` disables a single fix on
 //! AMD; setting `=1` forces it on a non-AMD host for testing.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Discrete AMD Radeon Navi generation, identified by PCI device ID.
@@ -60,15 +61,37 @@ pub(crate) fn is_host_amd_rx9000() -> bool {
     xiaohu_shader::emit::host_is_amd() && generation(host_device_id()) == Some(AmdGen::Rdna4)
 }
 
-/// Parses an AMD-only runtime boolean switch (`XIAOHU_AMD_*` / `VICTORY_AMD_*`).
-pub(crate) fn parse_amd_bool(xiaohu: &str, victory: &str, is_amd: bool) -> bool {
+/// Parses an explicit AMD boolean override (`XIAOHU_AMD_*` / `VICTORY_AMD_*`),
+/// returning `None` when unset or unrecognized so the caller's default applies.
+fn parse_amd_bool_override(xiaohu: &str, victory: &str) -> Option<bool> {
     let raw = std::env::var(xiaohu)
         .ok()
         .or_else(|| std::env::var(victory).ok());
     match raw.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "true" | "on" | "yes") => true,
-        Some("0" | "false" | "off" | "no") => false,
-        _ => is_amd,
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// Parses an AMD-only runtime boolean switch (`XIAOHU_AMD_*` / `VICTORY_AMD_*`).
+pub(crate) fn parse_amd_bool(xiaohu: &str, victory: &str, is_amd: bool) -> bool {
+    parse_amd_bool_override(xiaohu, victory).unwrap_or(is_amd)
+}
+
+#[inline]
+fn cached_amd_bool(
+    cache: &OnceLock<Option<bool>>,
+    xiaohu: &str,
+    victory: &str,
+    default_on: bool,
+) -> bool {
+    if crate::perf_flags::env_cache_fast() {
+        cache
+            .get_or_init(|| parse_amd_bool_override(xiaohu, victory))
+            .unwrap_or(default_on)
+    } else {
+        parse_amd_bool(xiaohu, victory, default_on)
     }
 }
 
@@ -77,7 +100,9 @@ pub(crate) fn parse_amd_bool(xiaohu: &str, victory: &str, is_amd: bool) -> bool 
 /// Explicit `XIAOHU_PRELOAD_THREADS` / `VICTORY_PIPELINE_WORKERS_FORCE` still win.
 /// Default: ON on AMD, OFF on NVIDIA/Intel. Override: `XIAOHU_AMD_WORKER_CAP=0|1`.
 pub(crate) fn amd_worker_cap() -> bool {
-    parse_amd_bool(
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    cached_amd_bool(
+        &OVERRIDE,
         "XIAOHU_AMD_WORKER_CAP",
         "VICTORY_AMD_WORKER_CAP",
         xiaohu_shader::emit::host_is_amd(),
@@ -88,7 +113,9 @@ pub(crate) fn amd_worker_cap() -> bool {
 /// violations on pipeline worker threads and quarantines crashing pipelines.
 /// Default: ON on AMD, OFF on NVIDIA/Intel. Override: `XIAOHU_AMD_COMPILER_GUARD=0|1`.
 pub(crate) fn amd_compiler_guard() -> bool {
-    parse_amd_bool(
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    cached_amd_bool(
+        &OVERRIDE,
         "XIAOHU_AMD_COMPILER_GUARD",
         "VICTORY_AMD_COMPILER_GUARD",
         xiaohu_shader::emit::host_is_amd(),
@@ -99,7 +126,9 @@ pub(crate) fn amd_compiler_guard() -> bool {
 /// with a null view instead of calling `CreateSampler` into a view heap.
 /// Default: ON on all GPUs (w22 port). Override: `XIAOHU_AMD_SAMPLER_GUARD=0|1`.
 pub(crate) fn amd_sampler_guard() -> bool {
-    parse_amd_bool(
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    cached_amd_bool(
+        &OVERRIDE,
         "XIAOHU_AMD_SAMPLER_GUARD",
         "VICTORY_AMD_SAMPLER_GUARD",
         true,
@@ -111,7 +140,9 @@ pub(crate) fn amd_sampler_guard() -> bool {
 /// AMD RDNA 2). Default: ON on AMD, OFF on NVIDIA/Intel.
 /// Override: `XIAOHU_AMD_COMPARE_SPLIT=0|1`.
 pub(crate) fn amd_compare_split() -> bool {
-    parse_amd_bool(
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    cached_amd_bool(
+        &OVERRIDE,
         "XIAOHU_AMD_COMPARE_SPLIT",
         "VICTORY_AMD_COMPARE_SPLIT",
         xiaohu_shader::emit::host_is_amd(),
@@ -211,5 +242,50 @@ mod tests {
         assert_eq!(generation(0x731f), Some(AmdGen::Rdna1)); // RX 5700 XT
         assert_eq!(generation(0x15bf), None); // integrated
         assert_eq!(generation(0x2786), None); // NVIDIA
+    }
+
+    #[test]
+    fn cpuj_env_cache_matches_uncached_and_microbench() {
+        assert_eq!(
+            amd_compare_split(),
+            parse_amd_bool(
+                "XIAOHU_AMD_COMPARE_SPLIT",
+                "VICTORY_AMD_COMPARE_SPLIT",
+                xiaohu_shader::emit::host_is_amd(),
+            )
+        );
+        assert_eq!(
+            amd_sampler_guard(),
+            parse_amd_bool("XIAOHU_AMD_SAMPLER_GUARD", "VICTORY_AMD_SAMPLER_GUARD", true)
+        );
+
+        const N: usize = 20_000;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..N {
+            acc += usize::from(std::hint::black_box(parse_amd_bool(
+                "XIAOHU_AMD_COMPARE_SPLIT",
+                "VICTORY_AMD_COMPARE_SPLIT",
+                false,
+            )));
+        }
+        let uncached_ns = t0.elapsed().as_nanos() as f64 / N as f64;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..N {
+            acc += usize::from(std::hint::black_box(amd_compare_split()));
+        }
+        let cached_ns = t1.elapsed().as_nanos() as f64 / N as f64;
+
+        let t2 = std::time::Instant::now();
+        for _ in 0..N {
+            acc += usize::from(std::hint::black_box(crate::mfg::enabled()));
+        }
+        let mfg_cached_ns = t2.elapsed().as_nanos() as f64 / N as f64;
+
+        eprintln!(
+            "CPUJ_BENCH env_cache_fast: parse_amd_bool={uncached_ns:.1} ns/call -> amd_compare_split={cached_ns:.2} ns/call ({:.1}x), mfg_enabled={mfg_cached_ns:.2} ns/call (acc={acc})",
+            uncached_ns / cached_ns.max(0.01)
+        );
     }
 }

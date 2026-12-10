@@ -25,9 +25,207 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
+
+pub(crate) const IN_FLIGHT_SLOTS: usize = 64;
+const SLOT_FREE: u64 = 0;
+const SLOT_COPYING: u64 = 1;
+const SLOT_WAITERS: u64 = 2;
+const SLOT_STATE_MASK: u64 = 3;
+
+struct InFlightSlot {
+    from: AtomicUsize,
+    to: AtomicUsize,
+    /// Packed `(generation << 2) | state`, where `state` is `SLOT_FREE`,
+    /// `SLOT_COPYING`, or `SLOT_WAITERS`. Generation prevents ABA on waits.
+    state: AtomicU64,
+}
+
+impl InFlightSlot {
+    const fn new() -> Self {
+        Self {
+            from: AtomicUsize::new(0),
+            to: AtomicUsize::new(0),
+            state: AtomicU64::new(SLOT_FREE),
+        }
+    }
+}
+
+/// Zero-allocation 64-slot synchronizer for unlocked staging copies: callers
+/// claim a slot under the staging mutex, perform the copy unlocked, and mark
+/// completion with one atomic swap (touching `wake_mu`/`wake_cv` only when a
+/// waiter actually parked).
+pub(crate) struct InFlightTable {
+    slots: [InFlightSlot; IN_FLIGHT_SLOTS],
+    /// Lock-free mirror of active slot indices so TLS feed lanes can check
+    /// for concurrent large copies with one Acquire load and zero `FEED` lock.
+    active_bits: AtomicU64,
+    wake_mu: Mutex<()>,
+    wake_cv: Condvar,
+}
+
+impl InFlightTable {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [const { InFlightSlot::new() }; IN_FLIGHT_SLOTS],
+            active_bits: AtomicU64::new(0),
+            wake_mu: Mutex::new(()),
+            wake_cv: Condvar::new(),
+        }
+    }
+
+    /// Lock-free check: waits for any active in-flight copy overlapping `[from, to)`.
+    /// Fast path is one Acquire load (`== 0`) when no large unlocked copy is active.
+    #[inline]
+    pub(crate) fn wait_overlapping_lockfree(&self, from: usize, to: usize) {
+        if self.active_bits.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.wait_overlapping_lockfree_slow(from, to);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_overlapping_lockfree_slow(&self, from: usize, to: usize) {
+        loop {
+            let mut bits = self.active_bits.load(Ordering::Acquire);
+            if bits == 0 {
+                return;
+            }
+            let mut waited = false;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let cur = self.slots[idx].state.load(Ordering::Acquire);
+                if (cur & SLOT_STATE_MASK) == SLOT_FREE {
+                    continue;
+                }
+                let s_from = self.slots[idx].from.load(Ordering::Relaxed);
+                let s_to = self.slots[idx].to.load(Ordering::Relaxed);
+                if s_from < to && from < s_to {
+                    self.wait_slot(idx, cur >> 2);
+                    waited = true;
+                    break;
+                }
+            }
+            if !waited {
+                return;
+            }
+        }
+    }
+
+    /// Reaps finished slots from `active_mask` and returns the first still-active
+    /// slot overlapping `[from, to)`, if any. Called under the owner's mutex.
+    #[inline]
+    pub(crate) fn reap_and_find_overlap(&self, active_mask: &mut u64, from: usize, to: usize) -> Option<(usize, u64)> {
+        let mut bits = *active_mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let cur = self.slots[idx].state.load(Ordering::Acquire);
+            if (cur & SLOT_STATE_MASK) == SLOT_FREE {
+                *active_mask &= !(1u64 << idx);
+                continue;
+            }
+            let s_from = self.slots[idx].from.load(Ordering::Relaxed);
+            let s_to = self.slots[idx].to.load(Ordering::Relaxed);
+            if s_from < to && from < s_to {
+                return Some((idx, cur >> 2));
+            }
+        }
+        None
+    }
+
+    /// Reaps finished slots and collects all still-active `(idx, gen)` into `out`.
+    /// Called under the owner's mutex.
+    pub(crate) fn collect_active(&self, active_mask: &mut u64, out: &mut [(usize, u64); IN_FLIGHT_SLOTS]) -> usize {
+        let mut count = 0usize;
+        let mut bits = *active_mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let cur = self.slots[idx].state.load(Ordering::Acquire);
+            if (cur & SLOT_STATE_MASK) == SLOT_FREE {
+                *active_mask &= !(1u64 << idx);
+                continue;
+            }
+            out[count] = (idx, cur >> 2);
+            count += 1;
+        }
+        count
+    }
+
+    /// Claims a free slot for `[from, to)`. Called under the owner's mutex.
+    pub(crate) fn claim(&self, active_mask: &mut u64, from: usize, to: usize) -> Option<(usize, u64)> {
+        if *active_mask == u64::MAX {
+            let mut bits = *active_mask;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if (self.slots[idx].state.load(Ordering::Acquire) & SLOT_STATE_MASK) == SLOT_FREE {
+                    *active_mask &= !(1u64 << idx);
+                }
+            }
+            if *active_mask == u64::MAX {
+                return None;
+            }
+        }
+        let idx = (!*active_mask).trailing_zeros() as usize;
+        let slot = &self.slots[idx];
+        let prev = slot.state.load(Ordering::Relaxed);
+        let next_gen = (prev >> 2).wrapping_add(1);
+        slot.from.store(from, Ordering::Relaxed);
+        slot.to.store(to, Ordering::Relaxed);
+        slot.state.store((next_gen << 2) | SLOT_COPYING, Ordering::Release);
+        self.active_bits.fetch_or(1u64 << idx, Ordering::Release);
+        *active_mask |= 1u64 << idx;
+        Some((idx, next_gen))
+    }
+
+    /// Marks slot `(idx, expected_gen)` complete without acquiring the owner's mutex.
+    /// Only touches `wake_mu`/`wake_cv` if a waiter actually parked on this slot.
+    #[inline]
+    pub(crate) fn finish(&self, idx: usize, expected_gen: u64) {
+        let prev = self.slots[idx]
+            .state
+            .swap((expected_gen << 2) | SLOT_FREE, Ordering::AcqRel);
+        self.active_bits.fetch_and(!(1u64 << idx), Ordering::Release);
+        if (prev & SLOT_STATE_MASK) == SLOT_WAITERS {
+            let _g = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake_cv.notify_all();
+        }
+    }
+
+    /// Waits outside the owner's mutex until slot `idx` finishes generation `expected_gen`.
+    pub(crate) fn wait_slot(&self, idx: usize, expected_gen: u64) {
+        let slot = &self.slots[idx];
+        let cur = slot.state.load(Ordering::Acquire);
+        if (cur >> 2) != expected_gen || (cur & SLOT_STATE_MASK) == SLOT_FREE {
+            return;
+        }
+        let mut guard = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let cur = slot.state.load(Ordering::Acquire);
+            if (cur >> 2) != expected_gen || (cur & SLOT_STATE_MASK) == SLOT_FREE {
+                return;
+            }
+            if (cur & SLOT_STATE_MASK) == SLOT_COPYING
+                && slot
+                    .state
+                    .compare_exchange(cur, (expected_gen << 2) | SLOT_WAITERS, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                continue;
+            }
+            guard = self.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
@@ -44,6 +242,16 @@ pub(crate) struct Piece {
     /// Where the CPU writes it (`buffer`'s mapping at `offset`).
     pub(crate) data: *mut u8,
     /// The arena it was cut from; none for a buffer of its own.
+    pub(crate) arena: Option<usize>,
+}
+
+/// Like [`Piece`], but avoids cloning the arena's `ID3D12Resource` per cut:
+/// arena pieces set `own = None` and `arena = Some(i)`, and the caller clones
+/// each referenced arena buffer once per submission via [`Staging::arena_buffer`].
+pub(crate) struct RawPiece {
+    pub(crate) own: Option<ID3D12Resource>,
+    pub(crate) offset: u64,
+    pub(crate) data: *mut u8,
     pub(crate) arena: Option<usize>,
 }
 
@@ -104,12 +312,33 @@ impl Staging {
     /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
+    #[inline]
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
+        if len > ARENA_PIECE_MOST {
+            return Err(Want { len, own: true, name: self.name, made: self.made });
+        }
+        if crate::perf_flags::heapfeed_trim_fast() {
+            let piece = (len.max(1) + 15) & !15;
+            if let Some(i) = self.current
+                && let Some(a) = self.arenas[i].as_mut()
+                && a.used + piece <= ARENA
+            {
+                let at = a.used;
+                a.used = at + piece;
+                a.usage.waiting += 1;
+                a.usage.idle_since = None;
+                // SAFETY: inside the arena's mapping (`ARENA` bytes).
+                return Ok(Piece {
+                    buffer: a.buffer.clone(),
+                    offset: at,
+                    data: unsafe { a.data.add(at as usize) },
+                    arena: Some(i),
+                });
+            }
+            return self.cut_slow(len, piece);
+        }
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
-            return Err(want(true));
-        }
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
@@ -123,6 +352,21 @@ impl Staging {
             self.arenas[i].as_mut().unwrap().used = 0;
             self.current = Some(i);
         }
+        Ok(self.cut_current(piece))
+    }
+
+    #[cold]
+    fn cut_slow(&mut self, len: u64, piece: u64) -> Result<Piece, Want> {
+        let finished = crate::host::finished();
+        let free = self
+            .arenas
+            .iter()
+            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+        let Some(i) = free else {
+            return Err(Want { len, own: false, name: self.name, made: self.made });
+        };
+        self.arenas[i].as_mut().unwrap().used = 0;
+        self.current = Some(i);
         Ok(self.cut_current(piece))
     }
 
@@ -172,6 +416,100 @@ impl Staging {
         }
     }
 
+    /// Like [`Staging::cut_from`], returning a [`RawPiece`] without COM
+    /// `AddRef` on arena cuts.
+    #[inline]
+    pub(crate) fn cut_from_raw(&mut self, len: u64, made: &mut Option<Made>) -> Result<RawPiece, Want> {
+        if made.is_none() {
+            return self.cut_raw(len);
+        }
+        match made.take().map(|m| self.cut_with_raw(len, m)) {
+            Some(Ok(piece)) => Ok(piece),
+            Some(Err(m)) => {
+                *made = Some(m);
+                self.cut_raw(len)
+            }
+            None => self.cut_raw(len),
+        }
+    }
+
+    #[inline]
+    fn cut_raw(&mut self, len: u64) -> Result<RawPiece, Want> {
+        if len > ARENA_PIECE_MOST {
+            return Err(Want { len, own: true, name: self.name, made: self.made });
+        }
+        if crate::perf_flags::heapfeed_trim_fast() {
+            let piece = (len.max(1) + 15) & !15;
+            if let Some(i) = self.current
+                && let Some(a) = self.arenas[i].as_mut()
+                && a.used + piece <= ARENA
+            {
+                let at = a.used;
+                a.used = at + piece;
+                a.usage.waiting += 1;
+                a.usage.idle_since = None;
+                // SAFETY: inside the arena's mapping (`ARENA` bytes).
+                return Ok(RawPiece { own: None, offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) });
+            }
+            return self.cut_raw_slow(len, piece);
+        }
+        let (name, made) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made };
+        let piece = len.max(1).next_multiple_of(16);
+        if !self.has_room(piece) {
+            let finished = crate::host::finished();
+            let free = self
+                .arenas
+                .iter()
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+            let Some(i) = free else {
+                return Err(want(false));
+            };
+            self.arenas[i].as_mut().unwrap().used = 0;
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_raw(piece))
+    }
+
+    #[cold]
+    fn cut_raw_slow(&mut self, len: u64, piece: u64) -> Result<RawPiece, Want> {
+        let finished = crate::host::finished();
+        let free = self
+            .arenas
+            .iter()
+            .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+        let Some(i) = free else {
+            return Err(Want { len, own: false, name: self.name, made: self.made });
+        };
+        self.arenas[i].as_mut().unwrap().used = 0;
+        self.current = Some(i);
+        Ok(self.cut_current_raw(piece))
+    }
+
+    fn cut_with_raw(&mut self, len: u64, made: Made) -> Result<RawPiece, Made> {
+        if made.own {
+            if made.len < len {
+                return Err(made);
+            }
+            return Ok(RawPiece { own: Some(made.buffer), offset: 0, data: made.data, arena: None });
+        }
+        if len > ARENA_PIECE_MOST {
+            return Err(made);
+        }
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+        if i == self.arenas.len() {
+            self.arenas.push(arena);
+        } else {
+            self.arenas[i] = arena;
+        }
+        let piece = len.max(1).next_multiple_of(16);
+        if !self.has_room(piece) {
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_raw(piece))
+    }
+
     fn has_room(&self, piece: u64) -> bool {
         self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
@@ -189,13 +527,40 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    fn cut_current_raw(&mut self, piece: u64) -> RawPiece {
+        let i = self.current.expect("an arena with room is current");
+        let a = self.arenas[i].as_mut().unwrap();
+        let at = a.used;
+        a.used += piece;
+        a.usage.waiting += 1;
+        a.usage.idle_since = None;
+        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        RawPiece { own: None, offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+    }
+
+    /// The upload resource of arena `index` (guaranteed present while any cut
+    /// from it has `waiting > 0`).
+    pub(crate) fn arena_buffer(&self, index: usize) -> &ID3D12Resource {
+        &self.arenas[index].as_ref().expect("live arena").buffer
+    }
+
+    /// Number of arena slots currently allocated.
+    pub(crate) fn arena_slots(&self) -> usize {
+        self.arenas.len()
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_n(arena, 1, number);
+    }
+
+    /// `pieces` cuts from arena `arena` are taken by submission `number`.
+    pub(crate) fn taken_n(&mut self, arena: Option<usize>, pieces: u32, number: u64) {
         if let Some(i) = arena {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
+            usage.waiting = usage.waiting.saturating_sub(pieces);
             usage.sent_in = usage.sent_in.max(number);
         }
     }
@@ -290,5 +655,30 @@ mod tests {
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
+
+    #[test]
+    fn in_flight_table_overlap_and_wait_roundtrip() {
+        let table = std::sync::Arc::new(InFlightTable::new());
+        let mu = std::sync::Arc::new(Mutex::new(0u64));
+        let (idx, epoch) = {
+            let mut active = mu.lock().unwrap();
+            table.claim(&mut active, 0x1000, 0x2000).unwrap()
+        };
+        {
+            let mut active = mu.lock().unwrap();
+            assert_eq!(table.reap_and_find_overlap(&mut active, 0x1800, 0x2400), Some((idx, epoch)));
+            assert_eq!(table.reap_and_find_overlap(&mut active, 0x2000, 0x3000), None);
+        }
+        let t2 = table.clone();
+        let handle = std::thread::spawn(move || {
+            t2.wait_slot(idx, epoch);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        table.finish(idx, epoch);
+        handle.join().unwrap();
+        let mut active = mu.lock().unwrap();
+        assert_eq!(table.reap_and_find_overlap(&mut active, 0x1000, 0x2000), None);
+        assert_eq!(*active, 0);
     }
 }

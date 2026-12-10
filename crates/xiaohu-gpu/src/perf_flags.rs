@@ -222,6 +222,34 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+/// Default-ON boolean switch supporting both `XIAOHU_*` and `VICTORY_*` names.
+#[inline]
+pub(crate) fn env_bool_alias(cell: &OnceLock<bool>, var: &str, alias: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let primary = std::env::var_os(var);
+        let chosen = primary
+            .as_deref()
+            .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
+            .map(|v| v.to_os_string())
+            .or_else(|| {
+                std::env::var_os(alias)
+                    .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
+            });
+        let on = chosen
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .map(str::trim)
+            .is_none_or(|v| {
+                v != "0"
+                    && !v.eq_ignore_ascii_case("off")
+                    && !v.eq_ignore_ascii_case("false")
+                    && !v.eq_ignore_ascii_case("no")
+            });
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
@@ -397,6 +425,66 @@ pub(crate) fn opt_heap_pass_watch_index() -> bool {
 }
 
 #[inline]
+pub(crate) fn opt_shadow_aug_tree() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_SHADOW_AUG_TREE",
+        "maintain incremental 2-level augmented interval index in shadow::Buffers without full rebuilds",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_regions_span_index() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_REGIONS_SPAN_INDEX",
+        "use sorted disjoint span partition for O(log k) regions::counters lookup",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_pipeline_static_meta() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_PIPELINE_STATIC_META",
+        "precompute static compute/mesh dispatch metadata on HostPipeline",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_indirect_no_arc() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_INDIRECT_NO_ARC",
+        "avoid per-call Arc clones and redundant counter refreshes in ExecuteIndirect",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_fast_dispatch_mesh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_FAST_DISPATCH_MESH",
+        "use cached list7 DispatchMesh, sharded draw counter, and zero-slot input fast path",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_hold_copy_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_HOLD_COPY_WIDE",
+        "use 64-slot XOR-hashed held_lately cache in HostList::hold_copy",
+    )
+}
+
+#[inline]
 fn opt_heap_pass_inc_watch_entry() -> (OptMode, CpuSwitchSource) {
     static MODE: OnceLock<(OptMode, CpuSwitchSource)> = OnceLock::new();
     env_opt_mode_entry(
@@ -524,6 +612,856 @@ fn bind_stage_skip_entry() -> (OptMode, CpuSwitchSource) {
 #[inline]
 pub(crate) fn bind_stage_skip() -> OptMode {
     bind_stage_skip_entry().0
+}
+
+/// O(1) per-list pipeline name recording in `HostList::used_pipeline` /
+/// `State::bind_pso` (deduplicates by string only on cold error/slow-submit
+/// log reads) and single-lock `keep_two` for pipeline + root signature.
+/// Pure waste removal with identical GPU commands and crash logs; default ON.
+#[inline]
+pub(crate) fn bind_pipeline_log_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_BIND_PIPELINE_LOG_FAST",
+        "O(1) per-list pipeline name recording",
+    )
+}
+
+/// Check `State::seen` before `descriptor::read_decoded_record` and
+/// `stage::probe` inside `State::read_entry` for standing `Own::None` staged
+/// entries (`XIAOHU_BIND_READ_SEEN_FAST`, default OFF).
+#[inline]
+pub(crate) fn bind_read_seen_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_BIND_READ_SEEN_FAST",
+        "Seen-first fast path in State::read_entry",
+    )
+}
+
+/// Per-list dynamic-slot SRV cache for card-buffer constant views
+/// (`HostHeap::raw_at` on `Constants::AtCard`, skipping scratch fills;
+/// `XIAOHU_BIND_RAW_CONST_CACHE`, default OFF).
+#[inline]
+pub(crate) fn bind_raw_const_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_BIND_RAW_CONST_CACHE",
+        "per-list card-buffer constant SRV slot cache",
+    )
+}
+
+/// Per-list dynamic-slot SRV cache for confirmed `carried_bytes` fed-heap
+/// entries in `State::view_entry` (`XIAOHU_BIND_BYTE_VIEW_CACHE`, default OFF).
+#[inline]
+pub(crate) fn bind_byte_view_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_BIND_BYTE_VIEW_CACHE",
+        "per-list fed-heap byte-view slot cache",
+    )
+}
+
+/// O(1) `u64` bitmask pre-check in `inspect_built_for_stage` to skip scanning
+/// `built.bytes` when no byte-view slot overlaps `TablePlan`'s slot-view mask.
+/// Pure waste removal with identical output; default ON.
+#[inline]
+pub(crate) fn bind_bytes_mask_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_BIND_BYTES_MASK_FAST",
+        "O(1) bitmask pre-check for built.bytes slot views",
+    )
+}
+
+/// Partition `Picks::published_spans` by immutable `Shadow` flags and hold
+/// `only_held()` heap-pass shadows on `HostList` via one `Arc` batch instead
+/// of ~4,100 per-shadow `Arc::clone` + `copies_held` HashMap inserts + `Arc::drop`s
+/// on recycle, and bound `HostList::named` capacity via `Reuse`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn heap_spans_batch_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_HEAP_SPANS_BATCH_HOLD",
+        "batched Arc hold for only_held heap-pass shadow spans",
+    )
+}
+
+/// Pre-allocate `list::detach` vectors to `lists.len()`, replace per-list heap
+/// `Vec<usize>` `places` with contiguous `Range<usize>`, and skip duplicate
+/// tracking on single-list submissions (paired with boxed `HostList`/`State`).
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn list_detach_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_LIST_DETACH_FAST",
+        "pre-allocated zero-places-alloc list::detach fast path",
+    )
+}
+
+/// Batch dynamic descriptor-slot releases per heap in `draw::State::clear`,
+/// use compile-time capacity thresholds in `Built::reuse`, skip untouched
+/// `SlotTable`s, track populated `persistent_fast` indices sparsely, and avoid
+/// calling `Built::reuse` before dropping overflow pool entries.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn state_clear_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_STATE_CLEAR_FAST",
+        "batched dynamic release and sparse Built reuse in State::clear",
+    )
+}
+
+/// Inline 64-slot `owing0`/`owing_high` bitmask in `Built`, cache-line-0
+/// `TablePlan` fields + `named_bits0` fast path in `reads_any_owed`/`Reads::has`,
+/// and precomputed `Plan::stores`/`stores_by_address`/`has_half_views` so
+/// `State::bind` skips `stage.translated()`/`stage.meta()` `OnceLock` lookups.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn bind_owing_inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_BIND_OWING_INLINE",
+        "inline 64-slot owed bitmask and precomputed stage plan flags",
+    )
+}
+
+/// Single-lock `HostList::keep_pipeline` (combining `pipelines` push with
+/// `keep`/`keep_two` inside `Deferred`) and 4-slot inline `kept_roots` cache
+/// in `draw::State::bind_pso`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn bind_pso_batch_keep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_BIND_PSO_BATCH_KEEP",
+        "single-lock keep_pipeline and inline kept_roots cache in bind_pso",
+    )
+}
+
+/// Hoist hot-path `bindstat` and `CONSTANTS_IN_PLACE` TLS counters onto
+/// `draw::State`, skip redundant `STORES` TLS writes when `stores == true`,
+/// use lock-free `AtomicU32` range checks in `stage::numbered`, reject
+/// non-graphics-heap addresses before `stage::with_mine`, and move single-use
+/// `HostTexture` `Arc`s in `barriers::title_groups`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn bind_tls_hoist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_BIND_TLS_HOIST",
+        "hoist bindstat/stage/STORES TLS accesses and move barrier texture Arcs",
+    )
+}
+
+/// Access `List::state` via `Mutex::get_mut` (zero atomic lock/unlock) on the
+/// single-threaded D3D12 command-list recording/reset/detach paths, and fold
+/// `tablefill::noted` into a single TLS lookup.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn list_state_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_LIST_STATE_UNLOCKED",
+        "lock-free List::state access via Mutex::get_mut and single-TLS tablefill::noted",
+    )
+}
+
+/// Precompute `Pipeline::skipped`, merge `is_skipped`/`is_builder`/`host_pipeline`
+/// into a single deref, and cache the resolved `&HostPipeline` (and quad variant)
+/// on `draw::State` across consecutive draws/dispatches/indirects with the same
+/// pipeline when LRU eviction is off.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn pipeline_resolve_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_PIPELINE_RESOLVE_CACHE",
+        "single-deref pipeline resolve and per-list HostPipeline cache",
+    )
+}
+
+/// Pack all 8 per-slot `Seen` bitsets into one `Vec<u8>` (1 byte/slot) with
+/// sparse dirty lists, test the local flag bit before loading `HostList`
+/// refresh/texture epoch atomics, and eliminate redundant `Seen::ready` calls
+/// in `State::list_entry_decoded`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn seen_packed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_SEEN_PACKED",
+        "packed 1-byte/slot Seen flags with lazy epoch checks",
+    )
+}
+
+/// Skip `HostHeap::keep_shown` mutex lock + COM `AddRef`/`Release` (and
+/// `release_dynamic_batch` `kept` mutex drains) for dynamic slots whose buffer
+/// is already held by `HostList` (`raw_at_list_held` for `Constants::AtScratch`,
+/// `Constants::AtCard`, `State::place`, and `null_raw_at` on list-held slots).
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn raw_at_list_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_RAW_AT_LIST_HELD",
+        "skip redundant HostHeap::kept lock and COM ref churn for list-held dynamic raw_at slots",
+    )
+}
+
+/// Compact `stage::Entry` (`key`/`view`/`used` contiguous) and `stage::Kept`
+/// (hot fields in cache line 0 ahead of `View`), skip duplicate `answers()`
+/// checks in `resolve_probed`, and take a cache-line-0 fast path in `readable()`
+/// for staged buffer views without touching cold `Kept::view`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn stage_kept_layout() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_STAGE_KEPT_LAYOUT",
+        "cache-line-0 stage Entry/Kept layout and staged buffer readable fast path",
+    )
+}
+
+/// Coalesce contiguous `UserDataOp::Constant` entries in `Plan::user_data_ops`
+/// into `UserDataOp::ConstantRun` slice copies in `State::fill_user_data_fast`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn user_data_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_USER_DATA_RUNS",
+        "coalesced contiguous root-constant runs in fill_user_data_fast",
+    )
+}
+
+/// Normalize placed buffer resource/SRV descriptions in place without 56/40/100-byte
+/// stack copies or `memmove` in `descriptor::create_placed_srv`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn placed_srv_fast_norm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_PLACED_SRV_FAST_NORM",
+        "in-place placed SRV normalization without redundant stack copies",
+    )
+}
+
+/// Fast-path `State::list_entry_decoded`: direct `DecodedRecord::Constant`/`None` exit
+/// (no 128 B `Option<View>`), cache-line-0 `Taken::is_texture()`, and reuse of
+/// probed `(n, was_named)` state on `resolve_probed` fallback.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn list_entry_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_LIST_ENTRY_FAST",
+        "fast-path State::list_entry_decoded without duplicate checks or cold View loads",
+    )
+}
+
+/// Pre-size and reuse hot per-frame `Vec`s that showed up in `RawVecInner::finish_grow`
+/// (`State::stand`, `list::detach`, `HostHeap::release`, `host::bury`, `shadow::owned_upload_held`).
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn vec_presize_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_VEC_PRESIZE_FAST",
+        "pre-size and reuse hot per-frame Vecs to avoid RawVecInner::finish_grow",
+    )
+}
+
+/// Skip empty-vector work and combine scalar resets in `Built::reuse`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn built_reuse_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_BUILT_REUSE_FAST",
+        "skip redundant checks and branchless clear in Built::reuse",
+    )
+}
+
+/// Fast-path BTreeMap range lookups in `regions::OwnedIndex` (inline small-taken cache
+/// and direct single-lookup `meeting`), `shadow::object_written`, and `xmem`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn btree_range_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_BTREE_RANGE_FAST",
+        "fast-path BTreeMap range queries in regions::OwnedIndex and shadow::object_written",
+    )
+}
+
+/// Lock-free inline sorted arrays of up to 32 taken buffers and 8 alias pools
+/// inside `regions::OwnedFast` seqlock so `touches_taken`/`in_taken`/`owned`/
+/// `touches_owned`/`pool_range_of` avoid `RwLock::read` and `BTreeMap` walks.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn regions_taken_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "XIAOHU_REGIONS_TAKEN_FAST",
+        "lock-free inline sorted taken/pool ranges in regions::OwnedFast",
+    )
+}
+
+/// Cache `Seen` packed-mode flag locally and reject unset slots in one branch
+/// inside `draw::Seen::ready` / `ready_from_flags`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn seen_ready_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_SEEN_READY_FAST",
+        "VICTORY_SEEN_READY_FAST",
+        "inline Seen::ready with cached packed-mode flag and single-mask reject",
+    )
+}
+
+/// Fast staged-texture path and `CAST_USE_DIRTY` read gate in `draw::readable`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn readable_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_READABLE_FAST",
+        "VICTORY_READABLE_FAST",
+        "staged-texture fast path and CAST_USE_DIRTY gate in draw::readable",
+    )
+}
+
+/// Skip scratch-buffer clears on the common shared-table path, iterate matching
+/// byte-view slots via bitmask, and use O(1) `built.at` twin-kind lookup in
+/// `draw::inspect_built_for_stage`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn inspect_built_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_INSPECT_BUILT_FAST",
+        "VICTORY_INSPECT_BUILT_FAST",
+        "zero-clear fast path and bitmask byte-view scan in inspect_built_for_stage",
+    )
+}
+
+/// Hoist bind-point roots slice, inline common `ConstantRun`/`TableOffset`
+/// paths, and cache `user_data_runs` flag in `draw::State::fill_user_data_fast`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn user_data_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_USER_DATA_FAST",
+        "VICTORY_USER_DATA_FAST",
+        "hoisted roots slice and fast ConstantRun copy in fill_user_data_fast",
+    )
+}
+
+/// Inline 32-param `kinds`/`values` arrays and cached `card_times` flag inside
+/// `draw::Sent::set` (eliminating `Vec<Had>` pointer chase and `OnceLock`s).
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn sent_inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_SENT_INLINE",
+        "VICTORY_SENT_INLINE",
+        "inline root-argument cache and cached card_times flag in Sent::set",
+    )
+}
+
+/// Inline `[u32; 32]` root-constant bank and single-pass `constant_span_fast`
+/// in `draw::Sent::constants`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn sent_consts_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_SENT_CONSTS_FAST",
+        "VICTORY_SENT_CONSTS_FAST",
+        "inline constant bank and single-pass diff span in Sent::constants",
+    )
+}
+
+/// Short-circuit `rt_shadow_skip`, `hw_rt`, `raymiss_keep`, and unused
+/// `fast_indirect` flag loads using precomputed `StaticDispatchMeta` in
+/// `draw::State::dispatch`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn dispatch_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_DISPATCH_FAST",
+        "VICTORY_DISPATCH_FAST",
+        "static-meta short-circuiting of flag checks in State::dispatch",
+    )
+}
+
+/// Track occupied `Memo` slots with a 64-bit bitmask for O(filled) clears and
+/// bitmask-gated slot probes, plus borrowed `find_ref` for card constants.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn memo_mask_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_MEMO_MASK_FAST",
+        "VICTORY_MEMO_MASK_FAST",
+        "64-bit occupancy mask for Memo::find/clear and borrowed card-const lookup",
+    )
+}
+
+/// Direct-indexed `PickSlots` with L1 presence bitset, lazy `inc_watch` lookup,
+/// and same-`Arc` in-place span update in `draw::Picks::update`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn picks_dense_slots() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_PICKS_DENSE_SLOTS",
+        "VICTORY_PICKS_DENSE_SLOTS",
+        "direct-indexed PickSlots and lazy watch-mode lookup in Picks::update",
+    )
+}
+
+/// Single-writer multi-reader per-thread `AtomicU64` counters for
+/// `draw::add_drawn` and `draw::add_dispatched` (zero `lock xadd`, zero
+/// `OnceLock`, exact real-time totals).
+/// Pure waste removal with identical GPU output and exact counts; default ON.
+#[inline]
+pub(crate) fn counters_swmr() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_COUNTERS_SWMR",
+        "VICTORY_COUNTERS_SWMR",
+        "lock-free single-writer per-thread counters in add_drawn/add_dispatched",
+    )
+}
+
+/// Deduplicate per-list `HostList::keep` calls on descriptor heaps in
+/// `draw::State::ensure_heaps`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn ensure_heaps_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_ENSURE_HEAPS_FAST",
+        "VICTORY_ENSURE_HEAPS_FAST",
+        "per-list heap keepalive deduplication in State::ensure_heaps",
+    )
+}
+
+/// 2-way set-associative compact 128 B/entry placed-SRV TLS cache with
+/// `UnsafeCell` access, O(1) shader-heap bounding-box reject, and inlined
+/// carried-bytes encoding in `descriptor::create_placed_srv` and `create_cbv`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn desc_placed_cache_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_DESC_PLACED_CACHE_FAST",
+        "VICTORY_DESC_PLACED_CACHE_FAST",
+    )
+}
+
+/// Block-hashed 256-stripe descriptor record seqlock (`(handle >> 10) & 255`)
+/// and aligned 16-byte stores in `descriptor::write_words` so sequential
+/// writes on each thread stay in one L1-hot stripe without cross-core RFO
+/// ping-pong. Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn desc_stripe_page() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_DESC_STRIPE_PAGE",
+        "VICTORY_DESC_STRIPE_PAGE",
+    )
+}
+
+/// Single-parse placed buffer SRV/UAV creation in `make_with_buffer`, fed-heap
+/// `view_extent` short-circuit, arithmetic-first 4 GiB SRV limit check, and
+/// `PrefoundBuffer` reuse + pre-reserved `FrameSet` in `stage::Mine::frame`
+/// and `stage::make_kept`. Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn desc_make_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_DESC_MAKE_FAST",
+        "VICTORY_DESC_MAKE_FAST",
+    )
+}
+
+/// Lock-free unchanged-slot fast path in `HostHeap::make_from_inner` (with
+/// `Release` publication after descriptor/shift/keep), single-pass
+/// `note_buffer` stride+buffer classification, lock-free `is_buffer` guard in
+/// `HostHeap::buffer_slot_freed`, and unlocked COM drop on `keep` same-ptr hit.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn desc_mirror_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_DESC_MIRROR_FAST",
+        "VICTORY_DESC_MIRROR_FAST",
+    )
+}
+
+/// Split `HostHeap::heap_view` into an `#[inline]` fast path (on a dedicated
+/// read-mostly cache line) plus a `#[cold]` initialization path.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn desc_heap_view_inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_DESC_HEAP_VIEW_INLINE",
+        "VICTORY_DESC_HEAP_VIEW_INLINE",
+    )
+}
+
+/// Lock-free atomic bitmap of populated dynamic `HostHeap::kept` slots so
+/// `HostHeap::release` and `release_dynamic_batch` skip `kept` mutex locks on
+/// empty slots and pre-size retirement vectors. Pure waste removal with
+/// identical GPU output; default ON.
+#[inline]
+pub(crate) fn desc_release_bitmap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_DESC_RELEASE_BITMAP",
+        "VICTORY_DESC_RELEASE_BITMAP",
+    )
+}
+
+/// Inline `stage::Live::begin` fast path, monotonic `VecDeque` for
+/// `Order::live`, and cache-line-aligned small-flat `SHARED` shards in
+/// `stage::take_placed`. Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn stage_live_and_shard_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_STAGE_LIVE_AND_SHARD_FAST",
+        "VICTORY_STAGE_LIVE_AND_SHARD_FAST",
+    )
+}
+
+/// Zero-allocation scratch buffers, lock-free `IDLE_LEN` check, bitmask `ran`
+/// lookup, and unlocked overflow drop in `list::recycle`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn list_recycle_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_LIST_RECYCLE_FAST", "VICTORY_LIST_RECYCLE_FAST")
+}
+
+/// Batch `IDLE` and `SPARE_STATES` pops once per multi-list `list::detach`,
+/// use stack duplicate tracking (`<= 32` lists), and split direct/compute
+/// idle pools for O(1) pops without `Box<HostList>` pointer chases.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn list_detach_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_LIST_DETACH_BATCH", "VICTORY_LIST_DETACH_BATCH")
+}
+
+/// Inline/fast-path `list::count_draw`, `list::maybe_cut`, `list::reset`, and
+/// `list::execute_indirect` wrapper checks when card timing and list cutting
+/// are off. Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn list_hot_inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_LIST_HOT_INLINE", "VICTORY_LIST_HOT_INLINE")
+}
+
+/// Cache-dense 8-byte-address `AugIndex` (64-slot blocks) with direct shadow
+/// lookup bypassing the second `BTreeMap::get` in `shadow::lookup` and
+/// `shadow::find_span`. Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn shadow_aug_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_SHADOW_AUG_DIRECT", "VICTORY_SHADOW_AUG_DIRECT")
+}
+
+/// Inline 8-slot thread-local `KEPT_ANSWERS` cache covering all stable buffers
+/// (fed, owned, mirrored, and in-class buffer objects) for both `shadow::found`
+/// and `shadow::find_span`. Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn shadow_kept_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_SHADOW_KEPT_ALL", "VICTORY_SHADOW_KEPT_ALL")
+}
+
+/// Watch `XIAOHU_CAPTURE` for on-demand `now` files via a sleeping OS directory
+/// notification watcher instead of calling `std::fs::remove_file` (`DeleteFileW` /
+/// `NtOpenFile`) on every `Host::present`. Pure waste removal; default ON.
+#[inline]
+pub(crate) fn capture_now_watch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_CAPTURE_NOW_WATCH",
+        "VICTORY_CAPTURE_NOW_WATCH",
+        "event-driven capture `now` file watcher without per-present unlink syscall",
+    )
+}
+
+/// Lock-free atomic slot-presence pre-filter and `FastMap` slot tables in
+/// `texevents::not_shown` / `Registry::forget_slot` so non-registry descriptor
+/// slot writes skip the global `REGISTRY` mutex and BTreeMap removals.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn texevents_not_shown_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_TEXEVENTS_NOT_SHOWN_FAST",
+        "VICTORY_TEXEVENTS_NOT_SHOWN_FAST",
+        "lock-free slot-presence filter and FastMap tables in texevents::not_shown",
+    )
+}
+
+/// Block-bucketed `stage::Ranged` index with in-place same-range updates,
+/// non-empty class bitmask, and lazy wide-query sorted index (eliminates
+/// `BTreeSet` node allocs/rebalancing on `Ranged::insert`/`remove`).
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn stage_ranged_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_STAGE_RANGED_FAST",
+        "VICTORY_STAGE_RANGED_FAST",
+        "block-bucketed stage::Ranged index without BTreeSet insert/remove churn",
+    )
+}
+
+/// Iterate `HostList::deferred.wrote` in place inside `copyback::buffers::written`
+/// without allocating a `Vec` or cloning non-readback `Arc<HostTexture>`s.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn copyback_wrote_no_alloc() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_COPYBACK_WROTE_NO_ALLOC",
+        "VICTORY_COPYBACK_WROTE_NO_ALLOC",
+        "zero-alloc HostList::for_each_wrote in copyback::buffers::written",
+    )
+}
+
+/// Reuse `WatchIndex`'s `entries` and `blocks` `Vec` buffers in place across
+/// `Picks` rebuilds instead of dropping and re-allocating them, and skip empty
+/// change/watch rebuilds. Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn watch_index_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_WATCH_INDEX_REUSE",
+        "VICTORY_WATCH_INDEX_REUSE",
+        "reuse WatchIndex Vec buffers across rebuilds",
+    )
+}
+
+/// Cache process-invariant environment variable overrides in `amdgen`, `dlssfg`,
+/// and `mfg` (`OnceLock`) instead of calling `std::env::var` (`to_u16s` +
+/// `RtlQueryEnvironmentVariable`) on every command-list submit and present.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn env_cache_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_ENV_CACHE_FAST",
+        "VICTORY_ENV_CACHE_FAST",
+        "cache hot-path env overrides in amdgen/dlssfg/mfg",
+    )
+}
+
+/// Weight `Ended::Set` by `1 + framed.len()` in `descriptor::stage::let_go`
+/// so large per-frame view sets offload `null_for_retired` + `Arc<Framed>`
+/// drops to `xiaohu-drop` instead of running inline on `xiaohu-land`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn stage_reap_weighted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_STAGE_REAP_WEIGHTED",
+        "VICTORY_STAGE_REAP_WEIGHTED",
+        "weight Ended::Set by framed view count in stage::let_go",
+    )
+}
+
+/// Partition `RETIRED` and `RETIRED_RELEASE` in place inside `host::bury`
+/// instead of `std::mem::take().into_iter().partition(...)` (avoids freeing
+/// and allocating two `Vec`s per submission landing).
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn bury_inplace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_BURY_INPLACE",
+        "VICTORY_BURY_INPLACE",
+        "in-place ready partition in host::bury",
+    )
+}
+
+/// Pack `heapfeed` config flags into one `OnceLock`, bypass `OutsidePieces` when
+/// `cards_own` does not intersect `[from, to)`, avoid zero-initializing 1.28 KiB
+/// `unlocked_jobs` in `written_batch`, and use single-lookup `Staging::cut_raw`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn heapfeed_trim_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_HEAPFEED_TRIM_FAST",
+        "VICTORY_HEAPFEED_TRIM_FAST",
+        "packed heapfeed config, non-overlapping outside bypass, and single-lookup staging cut",
+    )
+}
+
+/// Pack `Pending` hot fields (`asked`, `made_ptr`, `resolved`, `last_used_frame`)
+/// onto cache line 0 and check `lru_enabled()` once in `pipeline::make::ready`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn pipeline_ready_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_PIPELINE_READY_FAST",
+        "VICTORY_PIPELINE_READY_FAST",
+        "cache-line-0 Pending::made_ptr and single lru check in pipeline::make::ready",
+    )
+}
+
+/// Lock-free atomic uniform-layout fast path in `HostTexture::stated` / `layouts`,
+/// plus `each.resize` capacity reuse.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn texture_stated_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_TEXTURE_STATED_FAST",
+        "VICTORY_TEXTURE_STATED_FAST",
+        "lock-free uniform layout fast path in HostTexture::stated and layouts",
+    )
+}
+
+/// Single unaligned `u64` header read and AVX2 8-wide SIMD comparison (with
+/// bounds-check-free scalar tail) in `tablefill::matches_transient_layout`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn tablefill_simd() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_TABLEFILL_SIMD",
+        "VICTORY_TABLEFILL_SIMD",
+        "AVX2 SIMD transient layout matching in tablefill::matches_transient_layout",
+    )
+}
+
+/// Lock-free `AtomicU32` state on `allocators::Pooled` (eliminating `Mutex<State>`
+/// on `claim`, `Lease::closed`, `Lease::drop`, and `Taken::let_go`), zero-`Arc::clone`
+/// drop handoff, reusable reset-worker `Vec` buffers, and batched `Taken::let_go` frees.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn allocators_lockfree() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_ALLOCATORS_LOCKFREE",
+        "VICTORY_ALLOCATORS_LOCKFREE",
+        "lock-free allocator lease state and reusable reset-worker buffers",
+    )
+}
+
+/// Single `BTreeMap` lookup, single `placed_desc_key`, and single `Arc::clone`
+/// inside `texevents::hold` (fusing `find` and `r.entries.get`).
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn texevents_hold_single_lookup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_TEXEVENTS_HOLD_SINGLE_LOOKUP",
+        "VICTORY_TEXEVENTS_HOLD_SINGLE_LOOKUP",
+        "single BTreeMap lookup in texevents::hold",
+    )
+}
+
+/// Lock-free `HAS_KEPT` empty check in `copyback::buffers::written` and VEH-safe
+/// `safecopy::copy_known` direct reads (with `read_title` fallback) in `copyback::mapped`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn copyback_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_COPYBACK_FAST",
+        "VICTORY_COPYBACK_FAST",
+        "lock-free empty check in copyback::buffers::written and VEH-safe reads in copyback::mapped",
+    )
+}
+
+/// Allocation-free `Texture::footprint` in `resource::footprint` and power-of-two
+/// alignment in `xiaohu_formats::texture::Layout::tiled`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn texture_footprint_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_TEXTURE_FOOTPRINT_FAST",
+        "VICTORY_TEXTURE_FOOTPRINT_FAST",
+        "zero-alloc Texture::footprint in resource::footprint",
+    )
 }
 
 /// Tri-state mode for default-on CPU optimization switches with a
@@ -912,6 +1850,12 @@ pub(crate) fn mesh_warm() -> bool {
     })
 }
 
+/// Skip the allocator budget query when its result cannot affect mip eviction.
+pub(crate) fn trim_budget_on_demand() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_TRIM_BUDGET_ON_DEMAND"))
+}
+
 /// Pre-allocates streamed mip host textures on the storage landing thread
 /// after detiling and outside the state lock (`XIAOHU_TEX_AHEAD` /
 /// `VICTORY_TEX_AHEAD`, default ON; `0` turns it off).
@@ -921,10 +1865,230 @@ pub(crate) fn tex_ahead() -> bool {
     env_default_on_bool(&ON, "XIAOHU_TEX_AHEAD", "VICTORY_TEX_AHEAD")
 }
 
-/// Reads and logs both first-use warm-up switches once at startup in one line.
+/// Hoist `mesh_rest`/`cardzones`/heap setup across stages in `draw::State::bind`,
+/// skip `scratch.made` take/scan on `<= 8` tables, use direct `built_opt_plan`,
+/// single-pass `starts` chunk check, and split `root_cbvs`/`root_srvs` loops
+/// with `SLOT_TABLES` first (`XIAOHU_BIND_FAST_LOOP` / `VICTORY_BIND_FAST_LOOP`,
+/// default ON — pure waste removal with identical GPU output).
+#[inline]
+pub(crate) fn bind_fast_loop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_BIND_FAST_LOOP", "VICTORY_BIND_FAST_LOOP")
+}
+
+/// Decode already-read `[u64; 4]` transient records directly on carry mismatch in
+/// `draw::State::stand`, use inline `found0: u64`, avoid zero-filling existing
+/// `built.records`, hoist loop-invariant checks, and fuse 2-pass `emptied`/`opened`
+/// + `owe()` (`XIAOHU_STAND_SINGLE_READ` / `VICTORY_STAND_SINGLE_READ`, default ON).
+#[inline]
+pub(crate) fn stand_single_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_STAND_SINGLE_READ", "VICTORY_STAND_SINGLE_READ")
+}
+
+/// Check `Seen` first for standing `Own::None` staged entries and decode cached
+/// `built.records[i]` on `Seen` miss inside `draw::State::read_entry`
+/// (`XIAOHU_READ_ENTRY_CACHED_RECORD` / `VICTORY_READ_ENTRY_CACHED_RECORD`,
+/// default ON — pure waste removal with identical GPU output).
+#[inline]
+pub(crate) fn read_entry_cached_record() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_READ_ENTRY_CACHED_RECORD",
+        "VICTORY_READ_ENTRY_CACHED_RECORD",
+    )
+}
+
+/// Hoist `bind_owing_inline()` inside `draw::reads_any_owed` and use inline-only
+/// helper from `stage_lists` (`XIAOHU_READS_OWED_HOIST` / `VICTORY_READS_OWED_HOIST`,
+/// default ON).
+#[inline]
+pub(crate) fn reads_owed_hoist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_READS_OWED_HOIST", "VICTORY_READS_OWED_HOIST")
+}
+
+/// Per-`State` 4-entry `IndirectStateCache` in `draw::State::execute_indirect_with_sig`
+/// (zero TLS, zero `RefCell`, zero `Arc`/`Rc` clone, shared `(opened, seq, frame)`
+/// snapshot across `args` and `count`, `fed_held_list` fast check;
+/// `XIAOHU_INDIRECT_STATE_CACHE` / `VICTORY_INDIRECT_STATE_CACHE`, default ON).
+#[inline]
+pub(crate) fn indirect_state_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_INDIRECT_STATE_CACHE",
+        "VICTORY_INDIRECT_STATE_CACHE",
+    )
+}
+
+/// 4-slot persistent-table cache, inline `SlotTable::has_built` guard, no-op
+/// re-bind short-circuit, and in-place `Root::Table` write in `draw::State::set_table`
+/// (`XIAOHU_SET_TABLE_FAST` / `VICTORY_SET_TABLE_FAST`, default ON).
+#[inline]
+pub(crate) fn set_table_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_SET_TABLE_FAST", "VICTORY_SET_TABLE_FAST")
+}
+
+/// Decode cached `built.records[i]` and reuse per-list dynamic slots for confirmed
+/// `carried_bytes` fed-heap views in `draw::State::view_entry`
+/// (`XIAOHU_VIEW_ENTRY_CACHED_RAW` / `VICTORY_VIEW_ENTRY_CACHED_RAW`, default ON).
+#[inline]
+pub(crate) fn view_entry_cached_raw() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_VIEW_ENTRY_CACHED_RAW",
+        "VICTORY_VIEW_ENTRY_CACHED_RAW",
+    )
+}
+
+/// Dense sequential / bounds-check-free sparse clear in `Seen::clear` and
+/// `Seen::empty_list_bits`, plus single-clear `Seen::begin` when `live` changes
+/// (`XIAOHU_SEEN_CLEAR_FAST` / `VICTORY_SEEN_CLEAR_FAST`, default ON).
+#[inline]
+pub(crate) fn seen_clear_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_SEEN_CLEAR_FAST", "VICTORY_SEEN_CLEAR_FAST")
+}
+
+/// Sparse `vertex_mask` clear and empty-guards for `refresh_cache`, `last_stage`,
+/// `lent`, and persistent-only `SlotTable`s in `draw::State::clear`
+/// (`XIAOHU_STATE_CLEAR_TRIM` / `VICTORY_STATE_CLEAR_TRIM`, default ON).
+#[inline]
+pub(crate) fn state_clear_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_STATE_CLEAR_TRIM", "VICTORY_STATE_CLEAR_TRIM")
+}
+
+/// Inline `(heap_key, next, end)` range cursor in `draw::State::single`,
+/// eliminating per-list `Vec<u32>` alloc/free (`XIAOHU_SINGLE_RANGE_CURSOR` /
+/// `VICTORY_SINGLE_RANGE_CURSOR`, default ON).
+#[inline]
+pub(crate) fn single_range_cursor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_SINGLE_RANGE_CURSOR",
+        "VICTORY_SINGLE_RANGE_CURSOR",
+    )
+}
+
+/// 8-slot inline MRU `kept_psos_fast` cache and skip `kept_roots` when `!new_pso`
+/// in `draw::State::bind_pso` (`XIAOHU_BIND_PSO_FAST_CACHE` /
+/// `VICTORY_BIND_PSO_FAST_CACHE`, default ON).
+#[inline]
+pub(crate) fn bind_pso_fast_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_BIND_PSO_FAST_CACHE",
+        "VICTORY_BIND_PSO_FAST_CACHE",
+    )
+}
+
+/// Zero-atomic `slots == 0 && !indexed` fast path, inline `quad_mask` guard,
+/// `mesh_rest == Off` rest-load skip, and empty-target fast return in
+/// `draw::State::prepare_indirect_mesh` and `draw::State::prepare_for_mesh`
+/// (`XIAOHU_PREPARE_MESH_FAST` / `VICTORY_PREPARE_MESH_FAST`, default ON).
+#[inline]
+pub(crate) fn prepare_mesh_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_PREPARE_MESH_FAST", "VICTORY_PREPARE_MESH_FAST")
+}
+
+/// Batch `Instant::now()` / `PREPARING[0..2].fetch_add` across `Step::Fill` /
+/// `Step::Copy` steps in `HostList::run_deferred`, merge its double `deferred`
+/// lock, and skip empty `card_declared` / `card_closed` / `open_uses` locks.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn run_deferred_batch_time() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_RUN_DEFERRED_BATCH_TIME",
+        "VICTORY_RUN_DEFERRED_BATCH_TIME",
+    )
+}
+
+/// Fast bounding-box pre-scan and reusable TLS scratch in `plan_card_order`
+/// and `late_blocked`, skipping `CARD_WORK` lock, `owners` Arc clones, and
+/// `items`/`gpu_writes` heap allocations when no step overlaps `line.written`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn plan_card_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_PLAN_CARD_FAST", "VICTORY_PLAN_CARD_FAST")
+}
+
+/// XOR-folded `read_lately` indexing, single `rest()` check, release-dead
+/// `Named::seen` skip, cached `Named::wrote_resource` avoiding repeat
+/// `deferred.wrote` locks in `HostList::uses`, and `named.reserve()` +
+/// consecutive-texture skip in `HostList::stated_batch*`.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn host_uses_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_HOST_USES_FAST", "VICTORY_HOST_USES_FAST")
+}
+
+/// 2-way set-associative `held_lately` (64 sets x 2 ways in the same cache line)
+/// in `HostList::hold_copy` / `held_lately_hit` plus `CLEAR_HELD_LATELY` dirty
+/// bit skipping `held_lately` zeroing in `HostList::clear` when unused.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn hold_copy_2way() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_HOLD_COPY_2WAY", "VICTORY_HOLD_COPY_2WAY")
+}
+
+/// Box `Flight` inside `Late::Run`, compute `landable` directly over `&[Late]`
+/// with reusable `relay_worker`/`lander` vectors, and skip spurious
+/// `LINE_MOVED.notify_one()` wakeups of `late_helper` when `line.poke` is false.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn late_box_flight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_LATE_BOX_FLIGHT", "VICTORY_LATE_BOX_FLIGHT")
+}
+
+/// Inline enum payload in `ReleaseEntry` eliminating `Box<dyn Any + Send>` heap
+/// alloc/free per `retire_com_batch` / `retire_com_one` call.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn retire_com_no_box() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(
+        &ON,
+        "XIAOHU_RETIRE_COM_NO_BOX",
+        "VICTORY_RETIRE_COM_NO_BOX",
+    )
+}
+
+/// Reusable TLS packed-key sort and pre-sorted multi-run emission
+/// (`Runs::SortedMulti`) in `copy_send_refs` / `copy_runs_clusters`, removing
+/// `places`/`order` heap allocations and the second sort on overlapping runs.
+/// Pure waste removal with identical GPU output; default ON.
+#[inline]
+pub(crate) fn copy_runs_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_COPY_RUNS_FAST", "VICTORY_COPY_RUNS_FAST")
+}
+
+/// Finish loaded texture creation on its placement thread before publishing the handle.
+pub(crate) fn loaded_tex_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_LOADED_TEX_AHEAD", "prepare loaded textures at placement")
+}
+
+/// Reads and logs the first-use warm-up switches once at startup.
 pub(crate) fn log_warm_switches() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        loaded_tex_ahead();
+        tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");
         tracing::info!(
             "warm switches: XIAOHU_MESH_WARM={} XIAOHU_TEX_AHEAD={}",
             if mesh_warm() { "on" } else { "off" },

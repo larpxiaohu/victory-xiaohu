@@ -1090,6 +1090,13 @@ impl Physical {
         Some(Slice { section: p.section.clone(), index: p.place? })
     }
 
+    /// Borrowed view of where `page` lives without cloning `Arc<Section>`.
+    #[inline]
+    fn placed_ref(&self, page: usize) -> Option<(&Arc<Section>, usize)> {
+        let p = self.pages.get(&page)?;
+        Some((&p.section, p.place?))
+    }
+
     /// The place that keeps a page mapped at `address` in the order of
     /// the addresses: its distance in pages from the start of the
     /// reservation it is mapped into.
@@ -1254,6 +1261,24 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+/// `XIAOHU_XMEM_MAP_FAST` (or `VICTORY_XMEM_MAP_FAST`, default ON): avoid
+/// per-page `Arc<Section>` refcount churn and repeated BTreeMap traversals
+/// in `shown_already`, `XMemMapPhysicalPages`, and `XMemMapPhysicalPagesScatter`
+/// (plus stack-allocate `shown` flags for `<= 64` scatter pages).
+#[inline]
+fn xmem_map_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_XMEM_MAP_FAST")
+            .or_else(|_| std::env::var("VICTORY_XMEM_MAP_FAST"))
+            .ok();
+        !matches!(
+            val.as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1312,6 +1337,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     for (k, page) in pages.iter().enumerate() {
         physical.slice(*page, wanted.map(|w| w + k));
     }
+    let fast = xmem_map_fast();
     let mut i = 0;
     while i < n {
         let Some(first) = physical.placed(pages[i]) else {
@@ -1319,17 +1345,31 @@ pub extern "system" fn XMemMapPhysicalPages(
             return std::ptr::null_mut();
         };
         // One view per run of consecutive slices of one section.
-        let run = 1 + pages[i + 1..]
-            .iter()
-            .zip(1..)
-            .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
+        let run = if fast {
+            1 + pages[i + 1..]
+                .iter()
+                .zip(1..)
+                .take_while(|&(page, k)| {
+                    physical.placed_ref(*page).is_some_and(|(sec, idx)| {
+                        Arc::ptr_eq(sec, &first.section) && idx == first.index + k
+                    })
                 })
-            })
-            .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
+                .count()
+        } else {
+            1 + pages[i + 1..]
+                .iter()
+                .zip(1..)
+                .take_while(|&(page, k)| {
+                    physical.placed(*page).is_some_and(|s| {
+                        Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
+                    })
+                })
+                .count()
+        };
+        if let Some(&next_page) = pages.get(i + run)
+            && let Some((next_sec, _)) = physical.placed_ref(next_page)
+        {
+            let why = if Arc::ptr_eq(next_sec, &first.section) {
                 xiaohu_gpu::ViewShort::Place
             } else {
                 xiaohu_gpu::ViewShort::Section
@@ -1406,6 +1446,14 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
+    if xmem_map_fast() {
+        shown_already_fast(physical, base, pages)
+    } else {
+        shown_already_legacy(physical, base, pages)
+    }
+}
+
+fn shown_already_legacy(physical: &Physical, base: usize, pages: &[usize]) -> bool {
     pages.iter().enumerate().all(|(k, page)| {
         let at = base + k * PAGE;
         let Some(want) = physical.placed(*page) else {
@@ -1420,6 +1468,39 @@ fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
                 Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
             })
     })
+}
+
+/// View-span-cached, zero-`Arc`-clone check equivalent to [`shown_already_legacy`].
+fn shown_already_fast(physical: &Physical, base: usize, pages: &[usize]) -> bool {
+    // Cached active view: `(start, end, section_ptr, base_slice_index)`.
+    let mut cached: Option<(usize, usize, *const Section, usize)> = None;
+    for (k, &page) in pages.iter().enumerate() {
+        let at = base + k * PAGE;
+        let Some((want_sec, want_idx)) = physical.placed_ref(page) else {
+            return false;
+        };
+        let want_ptr = Arc::as_ptr(want_sec);
+        let (start, sec_ptr, base_idx) = match cached {
+            Some((s, e, p, idx)) if at >= s && at < e => (s, p, idx),
+            _ => {
+                let Some((&s, (size, slice))) = physical
+                    .views
+                    .range(..=at)
+                    .next_back()
+                    .filter(|(start, (size, _))| at < *start + size)
+                else {
+                    return false;
+                };
+                let p = Arc::as_ptr(&slice.section);
+                cached = Some((s, s + *size, p, slice.index));
+                (s, p, slice.index)
+            }
+        };
+        if sec_ptr != want_ptr || base_idx + (at - start) / PAGE != want_idx {
+            return false;
+        }
+    }
+    true
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -1476,14 +1557,62 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // Pages shown already where the title maps them stay out of the runs
     // (a run with one of them inside would be taken away and mapped again
     // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
+    const SCATTER_STACK: usize = 64;
+    let mut shown_stack = [false; SCATTER_STACK];
+    let mut shown_heap: Vec<bool> = Vec::new();
+    let shown: &[bool] = if xmem_map_fast() {
         let physical = physical();
-        (0..n)
+        let mut cached: Option<(usize, usize, *const Section, usize)> = None;
+        let mut check_one = |i: usize| -> bool {
+            if clear(i) {
+                return false;
+            }
+            let at = address(i) as usize;
+            // SAFETY: inside the title's `n` pages.
+            let page = unsafe { *pages.add(i) };
+            let Some((want_sec, want_idx)) = physical.placed_ref(page) else {
+                return false;
+            };
+            let want_ptr = Arc::as_ptr(want_sec);
+            let (start, sec_ptr, base_idx) = match cached {
+                Some((s, e, p, idx)) if at >= s && at < e => (s, p, idx),
+                _ => {
+                    let Some((&s, (size, slice))) = physical
+                        .views
+                        .range(..=at)
+                        .next_back()
+                        .filter(|(start, (size, _))| at < *start + size)
+                    else {
+                        return false;
+                    };
+                    let p = Arc::as_ptr(&slice.section);
+                    cached = Some((s, s + *size, p, slice.index));
+                    (s, p, slice.index)
+                }
+            };
+            sec_ptr == want_ptr && base_idx + (at - start) / PAGE == want_idx
+        };
+        if n <= SCATTER_STACK {
+            for i in 0..n {
+                shown_stack[i] = check_one(i);
+            }
+            &shown_stack[..n]
+        } else {
+            shown_heap.resize(n, false);
+            for i in 0..n {
+                shown_heap[i] = check_one(i);
+            }
+            &shown_heap[..n]
+        }
+    } else {
+        let physical = physical();
+        shown_heap = (0..n)
             .map(|i| {
                 // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
+                !clear(i) && shown_already_legacy(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
             })
-            .collect()
+            .collect();
+        &shown_heap[..n]
     };
     let mut i = 0;
     while i < n {
@@ -2493,5 +2622,67 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn cpug_shown_already_fast_matches_legacy_and_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Build a synthetic Physical map with 4 views of 64 pages each (256 pages total).
+        let mut phys = Physical::default();
+        let sec = Arc::new(Section(
+            std::ptr::null_mut(),
+            Vec::new().into_boxed_slice(),
+            256 * PAGE,
+            Mutex::default(),
+            false,
+        ));
+        let base = 0x1000_0000usize;
+        let mut page_nums = Vec::with_capacity(256);
+        for i in 0..256usize {
+            let pnum = 0x10_0000 + i * FRAMES;
+            phys.pages.insert(pnum, Page { section: sec.clone(), place: Some(i) });
+            page_nums.push(pnum);
+        }
+        for v in 0..4usize {
+            phys.views.insert(
+                base + v * 64 * PAGE,
+                (64 * PAGE, Slice { section: sec.clone(), index: v * 64 }),
+            );
+        }
+        // Full 256-page hit across 4 views:
+        assert!(shown_already_legacy(&phys, base, &page_nums));
+        assert!(shown_already_fast(&phys, base, &page_nums));
+        // Partial sub-range hit:
+        assert!(shown_already_legacy(&phys, base + 17 * PAGE, &page_nums[17..140]));
+        assert!(shown_already_fast(&phys, base + 17 * PAGE, &page_nums[17..140]));
+        // Mismatched page:
+        let mut bad = page_nums[0..64].to_vec();
+        bad[37] = page_nums[99];
+        assert!(!shown_already_legacy(&phys, base, &bad));
+        assert!(!shown_already_fast(&phys, base, &bad));
+        // Unmapped gap:
+        assert!(!shown_already_legacy(&phys, base + 256 * PAGE, &page_nums[0..1]));
+        assert!(!shown_already_fast(&phys, base + 256 * PAGE, &page_nums[0..1]));
+
+        // Microbenchmark: 64-page contiguous shown_already check.
+        let slice64 = &page_nums[0..64];
+        let iters = 50_000usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(shown_already_legacy(&phys, base, black_box(slice64)));
+        }
+        let legacy_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            black_box(shown_already_fast(&phys, base, black_box(slice64)));
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        eprintln!(
+            "bench_cpug_xmem_shown_already_64p: legacy={legacy_ns:.1} ns/call -> fast={fast_ns:.1} ns/call ({:.2}x)",
+            legacy_ns / fast_ns.max(0.01)
+        );
     }
 }

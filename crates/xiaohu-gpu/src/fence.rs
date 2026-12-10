@@ -157,6 +157,7 @@ impl Fence {
         if self.value.load(Ordering::Acquire) >= value {
             return S_OK;
         }
+        let _trace = crate::slowtrace::Kind::Fence.enter();
         settle();
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]

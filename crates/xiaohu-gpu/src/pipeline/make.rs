@@ -1066,34 +1066,36 @@ fn evict_lru_pass() {
 }
 
 /// What a host pipeline is made from, and the host pipeline once made.
+#[repr(C)]
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Arc<GraphicsState>>,
-    queue_state: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
-    /// Evictable host-pipeline slot used only when `XIAOHU_PIPELINE_LRU_CAP > 0`.
-    evictable: RwLock<EvictSlot>,
+    /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
+    /// Packed on cache line 0 alongside `made_ptr` for single-line `ready()` hits.
+    asked: AtomicU64,
+    /// Stable pointer to the compiled `Box<HostPipeline>` stored inside `self.made`
+    /// when `lru_enabled()` is false (`null` until made or if compilation failed).
+    made_ptr: std::sync::atomic::AtomicPtr<HostPipeline>,
     /// Most recent title frame that bound/used this pipeline (`0` = never drawn yet).
     last_used_frame: AtomicU64,
-    /// Kind tag (`KIND_*`) recorded when made, for cost-aware LRU eviction & telemetry.
-    evict_kind: AtomicU8,
-    /// Set once evicted by the LRU sweeper so reloads are timed and guaranteed
-    /// to wait cleanly for `lasting()` pipelines.
-    evicted_once: AtomicBool,
-    /// What identifies it across runs (shader containers and state).
-    key: String,
-    /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
-    asked: AtomicU64,
-    /// True once `start(p, REQUESTED)` has observed `p.asked != u64::MAX` under
-    /// `QUEUE.lock()`, enabling a lock-free fast-path on subsequent draws.
-    asked_queued: AtomicBool,
     /// First frame that waited (or saw budget exhausted) for this pipeline under
     /// `VICTORY_PIPELINE_WAIT_ONCE`.
     waited_frame: AtomicU64,
+    /// Background worker currently making this pipeline (its index plus one,
+    /// [`worker_id`]); `0` when none. Set under `QUEUE` on pop and cleared
+    /// by [`Making`] only if it still holds the departing worker's id.
+    maker: AtomicU32,
+    queue_state: AtomicU8,
+    /// Kind tag (`KIND_*`) recorded when made, for cost-aware LRU eviction & telemetry.
+    evict_kind: AtomicU8,
+    /// True once `start(p, REQUESTED)` has observed `p.asked != u64::MAX` under
+    /// `QUEUE.lock()`, enabling a lock-free fast-path on subsequent draws.
+    asked_queued: AtomicBool,
     /// Set once a draw was dropped for this pipeline under a per-frame wait
     /// budget (`VICTORY_PIPELINE_WAIT_MS`): the next draw using it waits in
     /// full so no pipeline is ever dropped twice.
     dropped_once: AtomicBool,
+    /// Set once evicted by the LRU sweeper so reloads are timed and guaranteed
+    /// to wait cleanly for `lasting()` pipelines.
+    evicted_once: AtomicBool,
     /// Whether this pipeline is in the early gameplay set kept warm in RAM.
     early: bool,
     /// Whether this is a fullscreen/screen/postprocess graphics pass
@@ -1102,10 +1104,6 @@ pub(crate) struct Pending {
     /// True while a worker is actively running a cold driver compile
     /// (`Create*PipelineState(None)`) for this pipeline ([`compile_begins`]).
     compiling: AtomicBool,
-    /// Background worker currently making this pipeline (its index plus one,
-    /// [`worker_id`]); `0` when none. Set under `QUEUE` on pop and cleared
-    /// by [`Making`] only if it still holds the departing worker's id.
-    maker: AtomicU32,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -1114,6 +1112,14 @@ pub(crate) struct Pending {
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
+    // --- Cold fields (past cache line 0) ---
+    shaders: Vec<Arc<Shader>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
+    made: OnceLock<Option<Box<HostPipeline>>>,
+    /// Evictable host-pipeline slot used only when `XIAOHU_PIPELINE_LRU_CAP > 0`.
+    evictable: RwLock<EvictSlot>,
+    /// What identifies it across runs (shader containers and state).
+    key: String,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -1158,25 +1164,26 @@ impl Pending {
         let early = graphics.is_some() && is_early_key(&key);
         let screen = is_screen_pass(&shaders, graphics.as_deref());
         Pending {
-            shaders,
-            graphics,
-            queue_state: AtomicU8::new(NOT_QUEUED),
-            made: OnceLock::new(),
-            evictable: RwLock::new(EvictSlot::Empty),
-            last_used_frame: AtomicU64::new(0),
-            evict_kind: AtomicU8::new(KIND_UNKNOWN),
-            evicted_once: AtomicBool::new(false),
-            key,
             asked: AtomicU64::new(u64::MAX),
-            asked_queued: AtomicBool::new(false),
+            made_ptr: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            last_used_frame: AtomicU64::new(0),
             waited_frame: AtomicU64::new(u64::MAX),
+            maker: AtomicU32::new(0),
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            evict_kind: AtomicU8::new(KIND_UNKNOWN),
+            asked_queued: AtomicBool::new(false),
             dropped_once: AtomicBool::new(false),
+            evicted_once: AtomicBool::new(false),
             early,
             screen,
             compiling: AtomicBool::new(false),
-            maker: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            shaders,
+            graphics,
+            made: OnceLock::new(),
+            evictable: RwLock::new(EvictSlot::Empty),
+            key,
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             drop_seen: AtomicU64::new(0),
@@ -1189,25 +1196,26 @@ impl Pending {
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
-            shaders: base.shaders.clone(),
-            graphics: None,
-            queue_state: AtomicU8::new(NOT_QUEUED),
-            made: OnceLock::new(),
-            evictable: RwLock::new(EvictSlot::Empty),
-            last_used_frame: AtomicU64::new(0),
-            evict_kind: AtomicU8::new(KIND_QUAD),
-            evicted_once: AtomicBool::new(false),
-            key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
-            asked_queued: AtomicBool::new(false),
+            made_ptr: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            last_used_frame: AtomicU64::new(0),
             waited_frame: AtomicU64::new(u64::MAX),
+            maker: AtomicU32::new(0),
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            evict_kind: AtomicU8::new(KIND_QUAD),
+            asked_queued: AtomicBool::new(false),
             dropped_once: AtomicBool::new(false),
+            evicted_once: AtomicBool::new(false),
             early: base.early,
             screen: base.screen,
             compiling: AtomicBool::new(false),
-            maker: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            shaders: base.shaders.clone(),
+            graphics: None,
+            made: OnceLock::new(),
+            evictable: RwLock::new(EvictSlot::Empty),
+            key: quad_key(&base.key),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             drop_seen: AtomicU64::new(0),
@@ -1246,7 +1254,7 @@ impl Pending {
             return self
                 .made
                 .get()
-                .and_then(Option::as_ref)
+                .and_then(Option::as_deref)
                 .map(HostPipelineRef::Borrowed);
         }
         let guard = self.evictable.read().unwrap_or_else(|e| e.into_inner());
@@ -1344,25 +1352,28 @@ impl Pending {
             u64::MAX
         };
         let keep_drawn = !compute && !keep_all_graphics && keep_drawn_pipeline(&self.key);
+        // Loading draw history for the first time can publish a commit pause.
+        let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         // A quad mask variant is kept once made, under the same commit guard
         // as drawn pipelines (bounded under `XIAOHU_PIPELINE_LRU_CAP` so
         // startup quad variants do not exceed the LRU working set).
         let keep_quad = !compute
-            && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+            && keeps_quad_variant(self.base.is_some(), commit_low)
             && KEPT_WARM_QUAD.load(Ordering::Relaxed) < quad_warm_cap;
         // One the title created during its world's load (`XIAOHU_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
-        let world = !compute
-            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
         let keep_warm = !compute
             && !keep_all_graphics
             && !keep_quad
             && !world
             && (self.early || keep_drawn)
-            && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+            && !commit_low
             && KEPT_WARM_GRAPHICS.load(Ordering::Relaxed) < cap;
-        let keep_resident = keep_compute || keep_quad || keep_all_graphics || keep_warm || world;
+        let always_keep = keep_compute || keep_all_graphics;
+        let guarded = keep_quad || keep_warm || world;
+        let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         let warm_skipped = warming && super::blobs::warm_map_hit(&self.key);
         let (mut made, passed) = if warm_skipped {
@@ -1382,32 +1393,32 @@ impl Pending {
             }
             made = host();
         }
-        let warm_prev = if made.is_some() && keep_warm {
-            KEPT_WARM_GRAPHICS
+        // A worker or the progress thread can pause retention while the driver builds.
+        // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
+        let guarded_ok = !always_keep
+            && made.is_some()
+            && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard);
+        let keep_warm_now = guarded_ok
+            && keep_warm
+            && KEPT_WARM_GRAPHICS
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     (n < cap && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)).then_some(n + 1)
                 })
-                .ok()
-        } else {
-            None
-        };
-        let quad_prev = if made.is_some() && keep_quad && lru_cap > 0 {
-            KEPT_WARM_QUAD
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    (n < quad_warm_cap && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)).then_some(n + 1)
-                })
-                .ok()
-        } else {
-            None
-        };
-        if let Some(prev) = warm_prev
-            && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
-        {
-            refresh_drawn_commit_guard();
-        }
-        let keep_quad_now = if lru_cap > 0 { quad_prev.is_some() } else { keep_quad };
-        let keep_now = keep_compute || keep_quad_now || keep_all_graphics || warm_prev.is_some() || world;
-        if made.is_none() || !self.release_if_unasked(keep_now) {
+                .is_ok();
+        let keep_quad_now = guarded_ok
+            && keep_quad
+            && if lru_cap > 0 {
+                KEPT_WARM_QUAD
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < quad_warm_cap && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)).then_some(n + 1)
+                    })
+                    .is_ok()
+            } else {
+                true
+            };
+        let keep_world_now = guarded_ok && world;
+        let keep_finished = always_keep || keep_quad_now || keep_warm_now || keep_world_now;
+        if made.is_none() || !self.release_if_unasked(keep_finished) {
             if let Some(ref host_pso) = made {
                 let on_worker = is_pipeline_worker();
                 let holding = holding_input();
@@ -1430,21 +1441,22 @@ impl Pending {
                     }
                 }
             }
-            if world && made.is_some() {
+            if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_quad_now || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-                refresh_drawn_commit_guard();
-            }
+            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let kind = made.as_ref().map_or(KIND_UNKNOWN, |hp| pipeline_kind_of(self, hp));
             if kind != KIND_UNKNOWN {
                 self.evict_kind.store(kind, Ordering::Relaxed);
             }
             if !lru_enabled() {
-                let is_some = made.is_some();
-                if self.made.set(made).is_ok() && is_some {
+                let boxed = made.map(Box::new);
+                let ptr = boxed
+                    .as_deref()
+                    .map_or(std::ptr::null_mut(), |hp| hp as *const HostPipeline as *mut HostPipeline);
+                if self.made.set(boxed).is_ok() && !ptr.is_null() {
+                    self.made_ptr.store(ptr, Ordering::Release);
                     note_resident_added(kind);
                 }
             } else {
@@ -1937,6 +1949,7 @@ const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
+static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -1964,6 +1977,24 @@ fn drawn_headroom_low(commit_headroom: Option<u64>, avail_phys: Option<u64>, phy
     let commit_low = commit_headroom.is_some_and(drawn_commit_headroom_low);
     let phys_low = phys_guard && avail_phys.is_some_and(|p| p < DRAWN_LOW_PHYS_HEADROOM_BYTES);
     commit_low || phys_low
+}
+
+/// Count only candidates subject to the commit guard. An ordinary draw on every
+/// stride boundary of the overall graphics counter used to suppress every sample.
+fn retain_built_graphics(
+    guarded: bool,
+    builds: &AtomicU64,
+    low: &AtomicBool,
+    refresh: impl FnOnce(),
+) -> bool {
+    if !guarded || low.load(Ordering::Relaxed) {
+        return false;
+    }
+    let previous = builds.fetch_add(1, Ordering::Relaxed);
+    if previous % DRAWN_COMMIT_CHECK_STRIDE == DRAWN_COMMIT_CHECK_STRIDE - 1 {
+        refresh();
+    }
+    !low.load(Ordering::Relaxed)
 }
 
 fn refresh_drawn_commit_guard() {
@@ -2154,6 +2185,17 @@ fn budget_for_ready(p: &Pending, configured: Option<Duration>) -> Option<Duratio
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
+    if crate::perf_flags::pipeline_ready_fast() {
+        let lru = lru_enabled();
+        if p.asked.load(Ordering::Relaxed) != u64::MAX && !lru {
+            let ptr = p.made_ptr.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                // SAFETY: `ptr` points to the heap-allocated `Box<HostPipeline>` owned by
+                // `p.made` for the lifetime of `p`.
+                return Some(HostPipelineRef::Borrowed(unsafe { &*ptr }));
+            }
+        }
+    }
     if p.asked.load(Ordering::Relaxed) == u64::MAX {
         let frame = crate::frame::current();
         if p.asked
@@ -8366,6 +8408,34 @@ mod tests {
     }
 
     #[test]
+    fn guarded_pipeline_completions_sample_even_with_interleaved_demand_and_honor_a_pause() {
+        let builds = AtomicU64::new(0);
+        let low = AtomicBool::new(false);
+        // Guarded builds take the odd slots, ordinary draws all even slots.
+        // The last guarded completion samples low headroom before retaining its PSO.
+        for i in 1..=DRAWN_COMMIT_CHECK_STRIDE {
+            let keep = retain_built_graphics(true, &builds, &low, || low.store(true, Ordering::Relaxed));
+            assert_eq!(keep, i < DRAWN_COMMIT_CHECK_STRIDE);
+            assert!(!retain_built_graphics(false, &builds, &low, || panic!("ordinary draw sampled")));
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), DRAWN_COMMIT_CHECK_STRIDE);
+
+        // A second speculative build already in flight sees the pause at completion.
+        let keep = retain_built_graphics(true, &builds, &low, || panic!("already paused"));
+        let unasked = Pending::new(
+            vec![super::super::shader("pixel", b"background")],
+            Some(Arc::new(GraphicsState::default())),
+        );
+        assert!(unasked.release_if_unasked(keep));
+        let demanded = Pending::new(
+            vec![super::super::shader("pixel", b"a draw asked during the build")],
+            Some(Arc::new(GraphicsState::default())),
+        );
+        demanded.asked.store(1, Ordering::Relaxed);
+        assert!(!demanded.release_if_unasked(keep));
+    }
+
+    #[test]
     fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
         assert!(parse_keep_drawn_pipelines(None));
         assert!(parse_keep_drawn_pipelines(Some("")));
@@ -9246,5 +9316,62 @@ mod lru_tests {
         assert_eq!(forced.effective_cap, 2000);
         assert!(!forced.gated_off_by_drive);
         assert!(forced.summary.contains("XIAOHU_PIPELINE_LRU_CAP_ANY_DRIVE=1"));
+    }
+
+    #[test]
+    fn cpuf_pending_cache_line_layout_and_ready_bench() {
+        // Hot fields checked on every `ready()` call must share cache line 0.
+        assert!(std::mem::offset_of!(Pending, asked) < 64);
+        assert!(std::mem::offset_of!(Pending, made_ptr) < 64);
+        assert!(std::mem::offset_of!(Pending, last_used_frame) < 64);
+
+        // Microbenchmark: legacy two-cache-line `asked` + `made.get()` + double `lru_enabled()`
+        // vs cache-line-0 `asked` + `made_ptr` + single `lru_enabled()` across 256 cold Pending entries.
+        let pendings: Vec<Arc<Pending>> = (0..256)
+            .map(|i| {
+                let p = Pending::new_described(Vec::new(), None, &format!("cpuf-bench-{i}"));
+                p.asked.store(1, Ordering::Relaxed);
+                Arc::new(p)
+            })
+            .collect();
+        let iters = 400_000usize;
+        let t0 = std::time::Instant::now();
+        let mut old_hits = 0usize;
+        for i in 0..iters {
+            let p = std::hint::black_box(&pendings[i & 255]);
+            if p.asked.load(Ordering::Relaxed) != u64::MAX {
+                if p.get_live().is_some() {
+                    if lru_enabled() {
+                        old_hits += 1;
+                    }
+                    old_hits += 1;
+                }
+            }
+        }
+        let dt_old = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut new_hits = 0usize;
+        for i in 0..iters {
+            let p = std::hint::black_box(&pendings[i & 255]);
+            let lru = lru_enabled();
+            if p.asked.load(Ordering::Relaxed) != u64::MAX && !lru {
+                let ptr = p.made_ptr.load(Ordering::Acquire);
+                if !ptr.is_null() {
+                    new_hits += 1;
+                }
+            }
+        }
+        let dt_new = t1.elapsed();
+        assert_eq!(old_hits, new_hits);
+        eprintln!(
+            "BENCH_CPUF pipeline::make::ready fast check (256 Pending, {iters} calls): old={:.2} ns/call new={:.2} ns/call speedup={:.2}x (asked_off={}, made_ptr_off={}, size={})",
+            dt_old.as_nanos() as f64 / iters as f64,
+            dt_new.as_nanos() as f64 / iters as f64,
+            dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
+            std::mem::offset_of!(Pending, asked),
+            std::mem::offset_of!(Pending, made_ptr),
+            std::mem::size_of::<Pending>(),
+        );
     }
 }

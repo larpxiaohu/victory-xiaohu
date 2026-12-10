@@ -407,6 +407,22 @@ fn translate_programs(
     checks: &mut Checks,
 ) {
     for p in programs {
+        // Honour `XIAOHU_NO_LIVE_QUADS` / `XIAOHU_NO_LIVE_QUADS_EXCEPT` on pixel programs,
+        // matching `emit::translate` (`structure::without_live_quads`).
+        if p.stage == HwStage::Ps
+            && emit::no_live_quads_takes(container)
+            && xiaohu_shader::spill::build(&p)
+                .is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
+        {
+            let mut forced = Tally { list: t.list, ..Tally::default() };
+            if structure::without_live_quads(|| {
+                translate_program(container, hash, &p, example, &mut forced, checks)
+            }) {
+                forced.live_quads_before += 1;
+            }
+            t.merge(forced);
+            continue;
+        }
         // A pixel program whose killed lanes go on with their quad and does not translate so:
         // once more with them leaving at the kill, as `emit::translate` does
         // (`structure::without_live_quads`).

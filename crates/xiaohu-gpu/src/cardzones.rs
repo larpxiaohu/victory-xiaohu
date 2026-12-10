@@ -120,11 +120,18 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
-/// Whether the card's time is summed by what ran (`XIAOHU_CARD_TIMES`
-/// set and not 0).
+/// Whether the card's time is summed by what ran (`XIAOHU_CARD_TIMES` on, in
+/// the switch words of `xiaohu_core::switch`: `set XIAOHU_CARD_TIMES=0 && ...`
+/// stores `"0 "`, which is off).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XIAOHU_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_CARD_TIMES"))
+}
+
+/// Whether lists take timestamps at all in this run.
+#[inline(always)]
+pub(crate) fn is_on() -> bool {
+    on()
 }
 
 /// Whether lists take timestamps at all in this run.

@@ -12,7 +12,7 @@
 //! - [`MnkBackend::Standard`]: `VICTORY_MNK=1` / `on` / `mnk` — loads
 //!   `bindings.ini` (auto-seeded at `%LOCALAPPDATA%\victory\bindings.ini` when
 //!   unset) or `controls.ini`, supporting live F1 -> Controls editing, profiles
-//!   (`Modern PC` / `Classic PC` / `Custom`), keyboard driving, vehicle camera
+//!   (`Suggested` (default) / `Modern PC` / `Classic PC` / `Custom`), keyboard driving, vehicle camera
 //!   auto-center (`on` / `auto` 1.5 s / `off`), opt-in walk/unarmed melee/ADS
 //!   sensitivity, 1-button focus (`LS+RS`), and `Alt` right-stick mouse mode.
 //!
@@ -312,10 +312,9 @@ fn resolve_mnk_backend_with_preset(
     if victory_bindings.is_some_and(|p| !p.is_empty()) {
         return MnkBackend::Standard;
     }
-    if mnk_preset
-        .and_then(Profile::parse)
-        .is_some_and(|p| p != Profile::Custom)
-    {
+    if mnk_preset.is_some_and(|s| {
+        parse_preset_override(Some(s)).is_some() || is_default_alias(s)
+    }) {
         return MnkBackend::Standard;
     }
     MnkBackend::Off
@@ -723,6 +722,34 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Alt",
     },
     ControlMeta {
+        key: "right_stick_up",
+        aliases: &["rightstickup"],
+        label: "Right Stick Up",
+        about: "Right stick up while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "I",
+    },
+    ControlMeta {
+        key: "right_stick_down",
+        aliases: &["rightstickdown"],
+        label: "Right Stick Down",
+        about: "Right stick down while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "K",
+    },
+    ControlMeta {
+        key: "right_stick_left",
+        aliases: &["rightstickleft"],
+        label: "Right Stick Left",
+        about: "Right stick left while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "J",
+    },
+    ControlMeta {
+        key: "right_stick_right",
+        aliases: &["rightstickright"],
+        label: "Right Stick Right",
+        about: "Right stick right while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "L",
+    },
+    ControlMeta {
         key: "walk",
         aliases: &[],
         label: "Walk (hold)",
@@ -900,6 +927,11 @@ struct Bindings {
     /// Modifier held under direct mouse camera to steer the analog Right Stick
     /// with the mouse (default Alt).
     right_stick_mouse_vk: u8,
+    /// Keyboard fallback for the right stick (default I/K/J/L).
+    right_stick_up: Vec<u8>,
+    right_stick_down: Vec<u8>,
+    right_stick_left: Vec<u8>,
+    right_stick_right: Vec<u8>,
     /// Held: walk (left stick shortened to `walk_scale`). Unbound unless configured.
     walk_vks: Vec<u8>,
     /// Held while driving (`keyboard_driving`): horn (LS). Unbound by default.
@@ -1409,6 +1441,10 @@ fn build_bindings(
             move_right: parse_list(&["moveright", "move_right"]).unwrap_or_default(),
             handbrake_vk: single_key(&["handbrake"], 0x20),
             right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+            right_stick_up: parse_list(&["rightstickup", "right_stick_up"]).unwrap_or_else(|| vec![b'I']),
+            right_stick_down: parse_list(&["rightstickdown", "right_stick_down"]).unwrap_or_else(|| vec![b'K']),
+            right_stick_left: parse_list(&["rightstickleft", "right_stick_left"]).unwrap_or_else(|| vec![b'J']),
+            right_stick_right: parse_list(&["rightstickright", "right_stick_right"]).unwrap_or_else(|| vec![b'L']),
             walk_vks: walk_keys(custom),
             horn_vks: optional_keys(&["horn"]),
             radio_vks: optional_keys(&["radio_wheel"]),
@@ -1514,6 +1550,10 @@ fn build_bindings(
         move_right: key_for(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        right_stick_up: key_for(&["rightstickup", "right_stick_up"], b'I'),
+        right_stick_down: key_for(&["rightstickdown", "right_stick_down"], b'K'),
+        right_stick_left: key_for(&["rightstickleft", "right_stick_left"], b'J'),
+        right_stick_right: key_for(&["rightstickright", "right_stick_right"], b'L'),
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
@@ -1546,10 +1586,36 @@ pub(crate) enum Profile {
     Custom,
 }
 
+/// The preset a player gets when they never chose one (no `profile` entry in
+/// their controls file, a stock file, and no `XIAOHU_MNK_PRESET`).
+pub(crate) const DEFAULT_PROFILE: Profile = Profile::Suggested;
+
+/// Why the active preset is in effect (startup log line, in-effect report).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileSource {
+    /// Never chosen: the default preset.
+    Default,
+    /// Chosen: a `profile` entry or edited bindings in the controls file, or a
+    /// live F1 -> Controls choice.
+    Chosen,
+    /// `XIAOHU_MNK_PRESET` / `VICTORY_MNK_PRESET` (launcher setting).
+    Env,
+}
+
+impl ProfileSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ProfileSource::Default => "default",
+            ProfileSource::Chosen => "chosen",
+            ProfileSource::Env => "env",
+        }
+    }
+}
+
 impl Profile {
     pub(crate) const ALL: [Profile; 4] = [
-        Profile::Modern,
         Profile::Suggested,
+        Profile::Modern,
         Profile::Classic,
         Profile::Custom,
     ];
@@ -1563,27 +1629,20 @@ impl Profile {
         }
     }
 
-    pub(crate) fn preset_name(self) -> &'static str {
-        match self {
-            Profile::Modern => "default",
-            Profile::Suggested => "suggested",
-            Profile::Classic => "classic",
-            Profile::Custom => "custom",
-        }
-    }
-
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Profile::Modern => "Modern PC (default)",
-            Profile::Suggested => "Suggested",
+            Profile::Modern => "Modern PC",
+            Profile::Suggested => "Suggested (default)",
             Profile::Classic => "Classic PC",
             Profile::Custom => "Custom",
         }
     }
 
+    /// Parses a named preset. `default` is NOT a preset name: it means "no
+    /// choice" (see [`is_default_alias`]), so it never pins Modern PC.
     pub(crate) fn parse(text: &str) -> Option<Profile> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "modern" | "default" => Some(Profile::Modern),
+            "modern" => Some(Profile::Modern),
             "suggested" => Some(Profile::Suggested),
             "classic" => Some(Profile::Classic),
             "custom" => Some(Profile::Custom),
@@ -2058,10 +2117,86 @@ fn apply_profile_with_backup(
     Ok(backup_written)
 }
 
-/// Parses `XIAOHU_MNK_PRESET` / `VICTORY_MNK_PRESET` (`default|suggested|classic`).
+/// `default` as a preset value (env, launcher, or `profile = default` in a
+/// controls file) means "no choice": the controls file decides and an
+/// untouched one gets [`DEFAULT_PROFILE`]. It used to mean Modern PC.
+fn is_default_alias(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("default")
+}
+
+/// Parses `XIAOHU_MNK_PRESET` / `VICTORY_MNK_PRESET`
+/// (`modern|suggested|classic`; empty or `default` = no override).
 fn parse_preset_override(raw: Option<&str>) -> Option<Profile> {
     raw.and_then(Profile::parse)
         .filter(|&p| p != Profile::Custom)
+}
+
+/// Whether a loaded `bindings.ini` is still the stock file the layer or the
+/// launcher seeds on first start (same keys and values; comments ignored).
+fn is_stock_bindings_ini(entries: &HashMap<String, String>) -> bool {
+    *entries == parse_ini_text(DEFAULT_BINDINGS_INI)
+}
+
+/// The `controls.ini` text a never-chosen stock `bindings.ini` starts from:
+/// its sensitivity carried over in the controls scale (as F1 -> Controls does
+/// when switching a `bindings.ini` to a preset), nothing else.
+fn controls_text_from_stock_bindings(entries: &HashMap<String, String>) -> String {
+    let mut text =
+        "# Mouse & Keyboard controls for Xiaohu (editable live via F1 -> Controls)\n".to_owned();
+    if let Some(v) = entries
+        .get("sensitivity")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        let converted = (v * BINDINGS_TO_CAMERA_SCALE).clamp(MIN_SENS, MAX_SENS);
+        text.push_str(&format!("sensitivity = {converted:.2}\n"));
+    }
+    text
+}
+
+/// Whether the loaded controls file records no preset choice: no `profile`
+/// entry (or `profile = default`) and the bindings are untouched: no file,
+/// an empty file, a `controls.ini` still on the stock Modern PC layout (only
+/// non-preset keys such as sensitivity / invert may differ), or the stock
+/// seeded `bindings.ini`. Nothing on startup writes `profile = modern`, so a
+/// present entry is always a player's choice (F1 -> Controls or hand edit).
+fn never_chose_preset(entries: &HashMap<String, String>, is_victory_bindings: bool) -> bool {
+    if entries.get("profile").and_then(|v| Profile::parse(v)).is_some() {
+        return false;
+    }
+    if is_victory_bindings {
+        return is_stock_bindings_ini(entries);
+    }
+    // Only binding and preset-behaviour keys decide: `build_bindings` reads
+    // every value as a possible key, so `invert_y = 1` would otherwise look
+    // like a binding of the `1` key.
+    let mut names = binding_key_names();
+    names.extend_from_slice(BEHAVIOR_KEYS);
+    let layout: HashMap<String, String> = entries
+        .iter()
+        .filter(|(k, _)| names.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    matches_preset(&layout, Profile::Modern)
+}
+
+/// Startup preset decision. Returns the preset to apply in memory (or `None`:
+/// keep what the controls file holds) and why.
+/// 1. `XIAOHU_MNK_PRESET` (launcher setting) wins.
+/// 2. A choice in the controls file (a `profile` entry or edited bindings) is kept.
+/// 3. Otherwise (never chosen) [`DEFAULT_PROFILE`].
+fn startup_profile(
+    env: Option<Profile>,
+    entries: &HashMap<String, String>,
+    is_victory_bindings: bool,
+) -> (Option<Profile>, ProfileSource) {
+    match env {
+        Some(p) => (Some(p), ProfileSource::Env),
+        None if never_chose_preset(entries, is_victory_bindings) => {
+            (Some(DEFAULT_PROFILE), ProfileSource::Default)
+        }
+        None => (None, ProfileSource::Chosen),
+    }
 }
 
 /// Applies an environment preset override (`XIAOHU_MNK_PRESET`) to an in-memory
@@ -2103,6 +2238,7 @@ struct LiveStore {
     ads_sens: f32,
     walk_scale: f32,
     profile: Profile,
+    profile_source: ProfileSource,
 }
 
 fn sync_atomics(s: &LiveStore) {
@@ -2326,24 +2462,46 @@ fn store() -> &'static Mutex<LiveStore> {
         if loaded_path.is_none() && preset_override.is_none() {
             tracing::warn!(
                 searched = %tried.join("; "),
-                "no controls.ini / bindings.ini found (default keybinds in use); edit live via F1 -> Controls or set XIAOHU_CONTROLS_INI / VICTORY_MNK_BINDINGS"
+                "no controls.ini / bindings.ini found (default preset in use); edit live via F1 -> Controls or set XIAOHU_CONTROLS_INI / VICTORY_MNK_BINDINGS"
             );
         }
 
-        // Apply `XIAOHU_MNK_PRESET` in-memory without modifying any file on disk.
-        if let Some(preset) = preset_override {
+        // Startup preset: `XIAOHU_MNK_PRESET` wins, then a choice saved in the
+        // controls file, else (never chosen) the default preset. Applied in
+        // memory only; nothing on disk changes until the player edits.
+        let (startup_preset, profile_source) =
+            startup_profile(preset_override, &custom, is_victory_bindings);
+        if let Some(preset) = startup_preset {
+            let was_bindings_ini = is_victory_bindings;
+            let loaded_entries = if was_bindings_ini { custom.clone() } else { HashMap::new() };
             if is_victory_bindings {
                 // Avoid carrying bindings.ini's 0.135 stick scale into a controls.ini preset.
                 custom.remove("sensitivity");
                 custom.remove("mouse_sensitivity");
             }
             is_victory_bindings = false;
-            apply_preset_override_entries(&mut custom, preset);
-            tracing::info!(
-                preset = preset.preset_name(),
-                profile = preset.as_str(),
-                "XIAOHU_MNK_PRESET applied (in-memory; existing controls file unchanged)"
-            );
+            if profile_source == ProfileSource::Default {
+                // Never chosen: take the default preset into the text too, so
+                // a later live edit saves it (with `profile = suggested`)
+                // instead of a file that would read back as something else.
+                if was_bindings_ini {
+                    raw_text = controls_text_from_stock_bindings(&loaded_entries);
+                    custom = parse_ini_text(&raw_text);
+                }
+                apply_profile_to(&mut raw_text, &mut custom, preset);
+                tracing::info!(
+                    profile = preset.as_str(),
+                    source = profile_source.as_str(),
+                    "mouse & keyboard preset: none chosen, default preset applied (in-memory; controls file unchanged)"
+                );
+            } else {
+                apply_preset_override_entries(&mut custom, preset);
+                tracing::info!(
+                    profile = preset.as_str(),
+                    source = profile_source.as_str(),
+                    "XIAOHU_MNK_PRESET applied (in-memory; existing controls file unchanged)"
+                );
+            }
         }
 
         if let Some(v) = custom.get("invert_y") {
@@ -2428,7 +2586,7 @@ fn store() -> &'static Mutex<LiveStore> {
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
 
-        let profile = match preset_override {
+        let profile = match startup_preset {
             Some(p) => p,
             None => load_profile(&mut raw_text, &mut custom, is_victory_bindings),
         };
@@ -2459,8 +2617,8 @@ fn store() -> &'static Mutex<LiveStore> {
             );
         }
         tracing::info!(
-            preset = profile.preset_name(),
-            profile = profile.as_str(),
+            preset = profile.as_str(),
+            preset_source = profile_source.as_str(),
             sensitivity = sens,
             bindings_scale = use_bindings_scale,
             invert_y,
@@ -2504,6 +2662,7 @@ fn store() -> &'static Mutex<LiveStore> {
             ads_sens,
             walk_scale,
             profile,
+            profile_source,
         };
         sync_atomics(&live);
         Mutex::new(live)
@@ -2818,6 +2977,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
 
 fn mark_custom(s: &mut LiveStore) {
     s.profile = Profile::Custom;
+    s.profile_source = ProfileSource::Chosen;
     if !s.is_victory_bindings {
         s.entries
             .insert("profile".to_owned(), Profile::Custom.as_str().to_owned());
@@ -2906,6 +3066,14 @@ pub(crate) fn profile() -> Profile {
     store().lock().unwrap_or_else(|e| e.into_inner()).profile
 }
 
+/// The active M&K preset (`suggested|modern|classic|custom`) and why it is
+/// active (`default` = never chosen, `chosen` = controls file / F1 choice,
+/// `env` = `XIAOHU_MNK_PRESET`), for the in-effect report.
+pub fn active_preset() -> (&'static str, &'static str) {
+    let s = store().lock().unwrap_or_else(|e| e.into_inner());
+    (s.profile.as_str(), s.profile_source.as_str())
+}
+
 /// Switches the active profile live, backing up any Custom settings to
 /// `controls.custom.bak.ini` before applying a preset (and restoring that
 /// backup when switching back to `Profile::Custom`).
@@ -2976,6 +3144,7 @@ pub(crate) fn set_profile(p: Profile) -> Result<(PathBuf, Option<PathBuf>), Stri
         s.wheel_mode = behavior.wheel_mode;
         s.menu_stick_scale = behavior.menu_stick_scale;
         s.profile = p;
+        s.profile_source = ProfileSource::Chosen;
         let (bindings, _, _) = build_bindings(
             &s.entries,
             s.is_victory_bindings,
@@ -3014,13 +3183,25 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
     text
 }
 
+/// The controls file "reset to defaults" writes: stock sensitivity / invert
+/// lines and the default preset ([`DEFAULT_PROFILE`]) with its `profile` entry.
+fn reset_controls_text() -> (String, HashMap<String, String>) {
+    let mut text = default_controls_ini_text(BehaviorSettings::default().keyboard_driving);
+    let mut entries = parse_ini_text(&text);
+    apply_profile_to(&mut text, &mut entries, DEFAULT_PROFILE);
+    (text, entries)
+}
+
+/// Resets every M&K setting to the defaults: the default preset
+/// ([`DEFAULT_PROFILE`], Suggested) with stock sensitivity and invert.
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        let def = BehaviorSettings::default();
         s.is_victory_bindings = false;
         s.use_bindings_scale = false;
-        s.raw_text = default_controls_ini_text(def.keyboard_driving);
-        s.entries = parse_ini_text(&s.raw_text);
+        let (text, entries) = reset_controls_text();
+        s.raw_text = text;
+        s.entries = entries;
+        let def = BehaviorSettings::from_entries(&s.entries);
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
@@ -3037,16 +3218,15 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.menu_stick_scale = def.menu_stick_scale;
         s.lmb_melee = false;
         s.ads_sens = 1.0;
-        s.profile = Profile::Modern;
-        s.entries
-            .insert("profile".to_owned(), Profile::Modern.as_str().to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "profile", &[], Profile::Modern.as_str());
+        s.profile = DEFAULT_PROFILE;
+        s.profile_source = ProfileSource::Default;
     })
 }
 
 /// The keys mouse & keyboard binds to each gamepad control (`controls.txt` when
 /// FoxHound is active, else `bindings.ini` / `controls.ini`), first choice
 /// first: what the key-cap prompts show (`xiaohu_game::prompts::use_bound_keys`).
+/// Right-stick directions include the keyboard fallback as well as mouse look.
 pub fn bound_keys() -> Vec<(xiaohu_core::pad::PadControl, Vec<u8>)> {
     if foxhound_active() {
         return super::foxhound::bound_keys();
@@ -3083,6 +3263,14 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(xiaohu_core::pad::PadControl, Vec<u8>)>
             || cfg.right_trigger_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -3139,6 +3327,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(xiaohu_core::pad::PadControl, Vec<u8>)>
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
         (C::LeftStickRight, cfg.move_right.clone()),
+        (C::RightStickUp, cfg.right_stick_up.clone()),
+        (C::RightStickDown, cfg.right_stick_down.clone()),
+        (C::RightStickLeft, cfg.right_stick_left.clone()),
+        (C::RightStickRight, cfg.right_stick_right.clone()),
     ]
 }
 
@@ -5240,6 +5432,14 @@ fn eval_buttons(
                 || cfg.walk_vks.contains(&vk)
                 || cfg.left_drag_vks.contains(&vk)
                 || cfg.right_drag_vks.contains(&vk)
+                || [
+                    &cfg.right_stick_up,
+                    &cfg.right_stick_down,
+                    &cfg.right_stick_left,
+                    &cfg.right_stick_right,
+                ]
+                .iter()
+                .any(|vks| vks.contains(&vk))
                 || (in_vehicle
                     && (cfg.horn_vks.contains(&vk)
                         || cfg.radio_vks.contains(&vk)
@@ -5460,19 +5660,23 @@ fn trigger_for_seat(
     }
 }
 
-/// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
-/// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
-/// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
-/// do not spin the camera.
-fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
-    let axis = |vk: u8| -> f32 {
-        if !(flying && flight.claims(vk)) && key_held(keys, vk) {
+/// Keyboard fallback for the right stick (default `I/J/K/L`, rebindable in
+/// F10), normalized to the unit circle, used while the mouse is idle. Mouse
+/// buttons count too, like every other binding. While flying, any key claimed
+/// by a pilot-seat flight bind (e.g. `flight_pitch_down = I`) is excluded so
+/// aircraft controls do not spin the camera.
+fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool) -> (f32, f32) {
+    let axis = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| !(flying && cfg.flight.claims(vk)) && input_held(keys, mb, vk)) {
             1.0
         } else {
             0.0
         }
     };
-    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
+    normalize_unit_circle(
+        axis(&cfg.right_stick_right) - axis(&cfg.right_stick_left),
+        axis(&cfg.right_stick_up) - axis(&cfg.right_stick_down),
+    )
 }
 
 /// Builds a `PadState` from Standard Mouse & Keyboard (`VICTORY_MNK=1` /
@@ -5706,8 +5910,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         mouse_stick_for_mode(dx, dy, sens, use_bindings_scale, invert_y)
     };
 
+    // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
+    // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
+        (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
     }
 
     if !driving && !flying && any_input_held(keys, mb, &cfg.walk_vks) {
@@ -5836,6 +6042,10 @@ mod tests {
             move_right: vec![b'D'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
+            right_stick_up: vec![b'I'],
+            right_stick_down: vec![b'K'],
+            right_stick_left: vec![b'J'],
+            right_stick_right: vec![b'L'],
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
@@ -5918,7 +6128,10 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
+        assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
     }
 
     #[test]
@@ -6052,6 +6265,24 @@ mod tests {
         let mut b2 = 0;
         apply_lmb_melee(true, false, MB_LEFT, true, Some(false), &mut b2);
         assert_eq!(b2, 0);
+    }
+
+    #[test]
+    fn right_stick_mouse_button_claims_fallback_and_prompts() {
+        // `right_stick_left = Mouse4`: Mouse4 moves the right stick only, and
+        // no longer also presses the LB fallback (the weapon wheel).
+        let b = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"), false, 1.0, None).0;
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        // The prompts agree: Mouse4 shows on the right-stick row, not on LB.
+        use xiaohu_core::pad::PadControl as C;
+        let bound = bound_keys_of(&b);
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![0x05]);
+        assert!(keys_of(&bound, C::RightShoulder).contains(&0x06));
+        // `rt = Mouse4`: the trigger claims Mouse4, so the LB prompt drops it too.
+        let b = build_bindings(&parse_ini_text("rt = Mouse4\n"), false, 1.0, None).0;
+        assert!(!keys_of(&bound_keys_of(&b), C::LeftShoulder).contains(&0x05));
     }
 
     #[test]
@@ -6312,6 +6543,34 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_right_stick_defaults_custom_and_mouse_button() {
+        let defaults = build_bindings(&HashMap::new(), false, 1.0, None).0;
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'K')], 0, false), (0.0, -1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'J')], 0, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'L')], 0, false), (1.0, 0.0));
+        let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')], 0, false);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-5);
+
+        let custom = build_bindings(
+            &parse_ini_text(
+                "right_stick_up = U\nright_stick_down = N\nright_stick_left = H\nright_stick_right = K\n",
+            ),
+            false,
+            1.0,
+            None,
+        )
+        .0;
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'U')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'K')], 0, false), (1.0, 0.0));
+
+        // A mouse button bound to a direction moves the stick like a key.
+        let mouse = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"), false, 1.0, None).0;
+        assert_eq!(keyboard_right_stick(&mouse, &[], MB_X1, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&mouse, &[], 0, false), (0.0, 0.0));
+    }
+
+    #[test]
     fn save_atomic_uses_unique_temp_and_preserves_existing_file_on_error() {
         let dir = std::env::temp_dir().join(format!("xiaohu-atomic-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6512,7 +6771,7 @@ mod tests {
         for vk in [0x65, b'K'] {
             let held = [ks(b'W'), ks(vk)];
             assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
-            assert_eq!(ijkl_right_stick(&held, true, &b.flight), (0.0, 0.0));
+            assert_eq!(keyboard_right_stick(&b, &held, 0, true), (0.0, 0.0));
         }
         // Helicopter: climb and pitch forward together, without mouse input.
         assert_eq!(fly(&b, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
@@ -6544,7 +6803,7 @@ mod tests {
         for vk in [0x65, b'K'] {
             let held = [ks(b'W'), ks(vk)];
             assert_eq!(fly(&classic, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
-            assert_eq!(ijkl_right_stick(&held, true, &classic.flight), (0.0, 0.0));
+            assert_eq!(keyboard_right_stick(&classic, &held, 0, true), (0.0, 0.0));
         }
         // Helicopter: climb (W) or descend (S) while tilting nose forward (I).
         assert_eq!(fly(&classic, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
@@ -7659,11 +7918,11 @@ mod tests {
         );
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], 0, true), (0.0, 0.0));
     }
 
     #[test]
@@ -7885,7 +8144,10 @@ mod tests {
         assert_eq!(keys_of(&bound, C::Menu), vec![0x1B]);
         assert_eq!(keys_of(&bound, C::View), vec![b'V']);
         assert_eq!(keys_of(&bound, C::Right), vec![0x27]);
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
+        assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
     }
 
     #[test]
@@ -7965,9 +8227,18 @@ mod tests {
         assert_eq!(parse_preset_override(None), None);
         assert_eq!(parse_preset_override(Some("")), None);
         assert_eq!(parse_preset_override(Some("custom")), None);
-        assert_eq!(parse_preset_override(Some("default")), Some(Profile::Modern));
+        // `default` is no override (the controls file decides); Modern PC is `modern`.
+        assert_eq!(parse_preset_override(Some("default")), None);
+        assert_eq!(parse_preset_override(Some("modern")), Some(Profile::Modern));
         assert_eq!(parse_preset_override(Some("Suggested")), Some(Profile::Suggested));
         assert_eq!(parse_preset_override(Some("classic")), Some(Profile::Classic));
+        // A hand-set `default` / `modern` still turns the standard backend on.
+        for v in ["default", "modern"] {
+            assert_eq!(
+                resolve_mnk_backend_with_preset(None, None, None, Some(v)),
+                MnkBackend::Standard
+            );
+        }
 
         // Standalone XIAOHU_MNK_PRESET=suggested activates Standard backend,
         // while explicit VICTORY_MNK=0 / XIAOHU_CONTROLS=pad still wins.
@@ -7994,6 +8265,129 @@ mod tests {
         apply_preset_override_entries(&mut entries, Profile::Modern);
         assert_eq!(infer_profile(&entries, false), Profile::Modern);
         assert_eq!(BehaviorSettings::from_entries(&entries), BehaviorSettings::default());
+    }
+
+    #[test]
+    fn suggested_is_the_default_preset_with_its_labels() {
+        assert_eq!(DEFAULT_PROFILE, Profile::Suggested);
+        assert_eq!(Profile::ALL[0], Profile::Suggested);
+        assert_eq!(Profile::Suggested.label(), "Suggested (default)");
+        assert_eq!(Profile::Modern.label(), "Modern PC");
+        assert_eq!(Profile::parse("modern"), Some(Profile::Modern));
+        assert_eq!(Profile::parse("default"), None);
+    }
+
+    #[test]
+    fn never_chosen_preset_starts_suggested() {
+        let default = (Some(Profile::Suggested), ProfileSource::Default);
+        // No file, or an empty one.
+        assert_eq!(startup_profile(None, &HashMap::new(), false), default);
+        // (The full "reset to defaults" text is not tested here: it always
+        // carried a `profile` line, so it is a choice, never "untouched".)
+        // Only non-preset keys edited (sensitivity via `[` / `]`, invert): still no choice.
+        let sens_only = parse_ini_text("sensitivity = 1.40\ninvert_y = 1\n");
+        assert_eq!(startup_profile(None, &sens_only, false), default);
+        // `profile = default` names no preset.
+        let named_default = parse_ini_text("profile = default\n");
+        assert_eq!(startup_profile(None, &named_default, false), default);
+        // The stock bindings.ini the layer seeds, and the launcher's seed
+        // (same keys, other comments, CRLF).
+        let seeded = parse_ini_text(DEFAULT_BINDINGS_INI);
+        assert_eq!(startup_profile(None, &seeded, true), default);
+        let launcher_seed: String = std::iter::once("# Edit while the game is closed, or save for your next launch.")
+            .chain(DEFAULT_BINDINGS_INI.lines().filter(|l| !l.starts_with('#')))
+            .map(|l| format!("{l}\r\n"))
+            .collect();
+        assert_eq!(startup_profile(None, &parse_ini_text(&launcher_seed), true), default);
+        // Its 0.135 stick scale is carried in the controls scale (0.135 * 6.4).
+        let from_seed = parse_ini_text(&controls_text_from_stock_bindings(&seeded));
+        assert_eq!(from_seed.get("sensitivity").map(String::as_str), Some("0.86"));
+        assert!(!detect_bindings_ini(std::path::Path::new("bindings.ini"), &{
+            let mut e = from_seed.clone();
+            e.insert("profile".to_owned(), "suggested".to_owned());
+            e
+        }));
+
+        // Applying the default keeps non-preset keys and reads back as Suggested
+        // (what a later live edit saves).
+        let mut text = "sensitivity = 1.40\ninvert_y = 1\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        apply_profile_to(&mut text, &mut entries, DEFAULT_PROFILE);
+        let back = parse_ini_text(&text);
+        assert_eq!(back.get("sensitivity").map(String::as_str), Some("1.40"));
+        assert_eq!(back.get("invert_y").map(String::as_str), Some("1"));
+        assert_eq!(infer_profile(&back, false), Profile::Suggested);
+        assert_eq!(startup_profile(None, &back, false), (None, ProfileSource::Chosen));
+    }
+
+    #[test]
+    fn chosen_presets_and_custom_bindings_are_kept() {
+        let kept = (None, ProfileSource::Chosen);
+        // A saved choice (F1 -> Controls writes `profile = <name>`).
+        for p in Profile::ALL {
+            let entries = parse_ini_text(&format!("profile = {}\n", p.as_str()));
+            assert_eq!(startup_profile(None, &entries, false), kept, "{p:?}");
+        }
+        // Modern PC picked in F1 -> Controls: kept and loads as Modern.
+        let mut text = String::new();
+        let mut entries = HashMap::new();
+        apply_profile_to(&mut text, &mut entries, Profile::Modern);
+        let modern = parse_ini_text(&text);
+        assert_eq!(modern.get("profile").map(String::as_str), Some("modern"));
+        assert_eq!(startup_profile(None, &modern, false), kept);
+        assert_eq!(infer_profile(&modern, false), Profile::Modern);
+        // Edited bindings with no `profile` entry: Custom, kept.
+        let edited = parse_ini_text("jump = J\n");
+        assert_eq!(startup_profile(None, &edited, false), kept);
+        assert_eq!(infer_profile(&edited, false), Profile::Custom);
+        // An edited bindings.ini: Custom, kept.
+        let mut seeded_edit = parse_ini_text(DEFAULT_BINDINGS_INI);
+        seeded_edit.insert("x".to_owned(), "G".to_owned());
+        assert_eq!(startup_profile(None, &seeded_edit, true), kept);
+        assert_eq!(infer_profile(&seeded_edit, true), Profile::Custom);
+        // Stock Classic PC / Suggested layouts from older files (no `profile`).
+        for p in [Profile::Classic, Profile::Suggested] {
+            let entries = preset_entries(p);
+            assert_eq!(startup_profile(None, &entries, false), kept, "{p:?}");
+            assert_eq!(infer_profile(&entries, false), p);
+        }
+    }
+
+    #[test]
+    fn env_preset_wins_over_the_file_and_the_default() {
+        let modern_file = parse_ini_text("profile = modern\n");
+        let custom_file = parse_ini_text("jump = J\n");
+        for p in [Profile::Modern, Profile::Suggested, Profile::Classic] {
+            let want = (Some(p), ProfileSource::Env);
+            assert_eq!(startup_profile(Some(p), &HashMap::new(), false), want);
+            assert_eq!(startup_profile(Some(p), &modern_file, false), want);
+            assert_eq!(startup_profile(Some(p), &custom_file, false), want);
+            assert_eq!(startup_profile(Some(p), &parse_ini_text(DEFAULT_BINDINGS_INI), true), want);
+        }
+        // `XIAOHU_MNK_PRESET=modern` pins Modern PC even on an untouched file.
+        assert_eq!(
+            startup_profile(parse_preset_override(Some("modern")), &HashMap::new(), false),
+            (Some(Profile::Modern), ProfileSource::Env)
+        );
+        // `default` (or empty) is no override: the file decides.
+        assert_eq!(
+            startup_profile(parse_preset_override(Some("default")), &HashMap::new(), false),
+            (Some(Profile::Suggested), ProfileSource::Default)
+        );
+        assert_eq!(
+            startup_profile(parse_preset_override(Some("")), &modern_file, false),
+            (None, ProfileSource::Chosen)
+        );
+    }
+
+    #[test]
+    fn reset_defaults_writes_the_suggested_preset() {
+        let (text, entries) = reset_controls_text();
+        assert_eq!(entries.get("profile").map(String::as_str), Some("suggested"));
+        let back = parse_ini_text(&text);
+        assert_eq!(back.get("profile").map(String::as_str), Some("suggested"));
+        assert_eq!(infer_profile(&back, false), Profile::Suggested);
+        assert_eq!(back.get("sensitivity").map(String::as_str), Some("1.00"));
     }
 
     #[test]

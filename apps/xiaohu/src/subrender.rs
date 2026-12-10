@@ -35,10 +35,10 @@
 //!    done right after its last (`xiaohu_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! Each worker can use a graphics context and a compute context. Eight workers
+//! plus the render thread need 17 indices, beyond the native pool of 12.
+//! With extra workers, async compute defaults off. XIAOHU_TITLE_ASYNC_COMPUTE=1
+//! selects the expanded context pool and state records in crate::subrender_async.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -103,22 +103,91 @@ impl Live {
     }
 }
 
+/// `XIAOHU_SUBRENDER_TRACK_CACHE` (or `VICTORY_SUBRENDER_TRACK_CACHE`, default ON):
+/// cache the permanent `entry -> &'static [AtomicU64; 6]` and shadow-view
+/// pointers in per-thread direct-mapped tables so added recording threads
+/// (slots 5..7) avoid global `RwLock` + SipHash lookups on every track op.
+#[inline]
+fn track_cache_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("XIAOHU_SUBRENDER_TRACK_CACHE")
+            .or_else(|_| std::env::var("VICTORY_SUBRENDER_TRACK_CACHE"))
+            .ok();
+        !matches!(
+            val.as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
+const TRACK_TLS_SLOTS: usize = 256;
+const SHADOW_TLS_SLOTS: usize = 64;
+
+#[inline(always)]
+fn track_tls_idx(entry: usize) -> usize {
+    // Records are >= 64-byte aligned; multiply-shift prevents stride aliasing.
+    ((entry >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15usize) >> 56) & (TRACK_TLS_SLOTS - 1)
+}
+
+#[inline(always)]
+fn shadow_tls_idx(row: usize, thread: usize, index: usize) -> usize {
+    let h = (row >> 4)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15usize)
+        ^ thread.wrapping_mul(0x517C_C1B7_2722_0A95usize)
+        ^ index.wrapping_mul(0x94D0_49BB_1331_11EBusize);
+    (h >> 58) & (SHADOW_TLS_SLOTS - 1)
+}
+
+thread_local! {
+    static TRACK_TLS: std::cell::UnsafeCell<[(usize, *const [std::sync::atomic::AtomicU64; 6]); TRACK_TLS_SLOTS]> =
+        const { std::cell::UnsafeCell::new([(0, std::ptr::null()); TRACK_TLS_SLOTS]) };
+    static SHADOW_TLS: std::cell::UnsafeCell<[(usize, usize, usize, usize); SHADOW_TLS_SLOTS]> =
+        const { std::cell::UnsafeCell::new([(0, 0, 0, 0); SHADOW_TLS_SLOTS]) };
+}
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
 static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
 
+#[inline(never)]
+fn track_cells_slow(entry: usize) -> &'static [std::sync::atomic::AtomicU64; 6] {
+    if let Some(&cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+        return cells;
+    }
+    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+    *map.get_or_insert_with(Default::default)
+        .entry(entry)
+        .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    if track_cache_on() && entry != 0 {
+        let idx = track_tls_idx(entry);
+        let cached = TRACK_TLS.with(|cell| {
+            // SAFETY: thread-local, non-reentrant leaf access.
+            let table = unsafe { &*cell.get() };
+            let (k, ptr) = table[idx];
+            if k == entry { Some(ptr) } else { None }
+        });
+        if let Some(ptr) = cached {
+            // SAFETY: `ptr` was stored from a leaked `&'static [AtomicU64; 6]`.
+            return unsafe { &(*ptr)[at] };
+        }
+        let cells = track_cells_slow(entry);
+        TRACK_TLS.with(|cell| {
+            // SAFETY: thread-local, non-reentrant leaf access.
+            let table = unsafe { &mut *cell.get() };
+            table[idx] = (entry, cells as *const _);
+        });
         return &cells[at];
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
-    &cells[at]
+    &track_cells_slow(entry)[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
@@ -139,6 +208,15 @@ struct View([u8; 32]);
 /// the thread and the target.
 static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
 
+#[inline(never)]
+fn shadow_view_slow(key: (usize, usize, usize)) -> usize {
+    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+    known.unwrap_or_else(|| {
+        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+    })
+}
+
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
 /// in nothing but the range each thread writes before it uses its own
@@ -146,12 +224,30 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
-    let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let thread = scaled >> 4;
+    let view = if track_cache_on() && row != 0 {
+        let idx = shadow_tls_idx(row, thread, index);
+        let cached = SHADOW_TLS.with(|cell| {
+            // SAFETY: thread-local, non-reentrant leaf access.
+            let table = unsafe { &*cell.get() };
+            let (r, t, i, v) = table[idx];
+            if r == row && t == thread && i == index && v != 0 { Some(v) } else { None }
+        });
+        match cached {
+            Some(v) => v,
+            None => {
+                let v = shadow_view_slow((row, thread, index));
+                SHADOW_TLS.with(|cell| {
+                    // SAFETY: thread-local, non-reentrant leaf access.
+                    let table = unsafe { &mut *cell.get() };
+                    table[idx] = (row, thread, index, v);
+                });
+                v
+            }
+        }
+    } else {
+        shadow_view_slow((row, thread, index))
+    };
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
@@ -592,6 +688,8 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
         for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
             ((this + q.events_at + slot * 8) as *mut usize).write(create());
         }
+        // `XIAOHU_TITLE_ASYNC_COMPUTE=1`: a row for each compute id.
+        crate::subrender_async::queue_made(this);
         result
     }
 }
@@ -625,7 +723,7 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 ///
 /// The console build uses 5 workers because its 12 context track slots hold
 /// the render thread plus 5 workers × 2 contexts (graphics + async compute =
-/// 11 <= 12). Raising the count to 8 disables async compute, adds `TRACK` /
+/// 11 <= 12). By default, raising the count to 8 disables async compute, adds `TRACK` /
 /// `SHADOW_VIEWS` lock traffic for slots 5..7, and oversubscribes <= 6 fast
 /// cores (especially under `XIAOHU_CORES=fast` on 6P Intel CPUs).
 const AUTO_NATIVE_MAX_FAST_CORES: usize = 6;
@@ -701,21 +799,44 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
-    // 1. The arrays.
+    // `XIAOHU_TITLE_ASYNC_COMPUTE=1`: every byte of its places compared
+    // before anything is written.
+    let mut kept = if crate::subrender_async::asked() { crate::subrender_async::checked(s, base) } else { None };
+
+    // 1. The arrays (and async compute's, behind them).
     let moved: Vec<xiaohu_loader::Moved> = s
         .tables
         .iter()
         .map(|t| xiaohu_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
         .collect();
+    let mut with_async = moved.clone();
+    if let Some(a) = kept {
+        with_async.extend(crate::subrender_async::moved(a));
+    }
     // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`; no title code has run and no hook is placed.
-    let homes = match unsafe { xiaohu_loader::move_data(base, &moved) } {
+    // `base`; no title code has run and no hook is placed. A refusal
+    // changes nothing, so the arrays without async compute's can be tried.
+    let mut homes = match unsafe { xiaohu_loader::move_data(base, &with_async) } {
         Ok(homes) => homes,
+        Err(e) if kept.is_some() => {
+            tracing::warn!("async compute: its arrays not moved: {e}; it stays off");
+            kept = None;
+            match unsafe { xiaohu_loader::move_data(base, &moved) } {
+                Ok(homes) => homes,
+                Err(e) => {
+                    tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
+                    return;
+                }
+            }
+        }
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
             return;
         }
     };
+    if let Some(a) = kept {
+        crate::subrender_async::moved_in(a, base, homes.split_off(s.tables.len()), threads);
+    }
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
     let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
@@ -726,17 +847,20 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+    match place(s, base, tls, threads, kept.is_some()) {
+        Ok((replayed, on)) => tracing::info!(
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
+            if on { "kept on" } else { "off" }
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
-/// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+/// its five threads. With `keep_async` (its arrays moved), async compute
+/// stays on if its places can be changed. Returns the setters replayed and
+/// whether async compute is on.
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, keep_async: bool) -> Result<(usize, bool), String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -838,9 +962,17 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    // `XIAOHU_TITLE_ASYNC_COMPUTE=1`: its places changed, or (nothing of
+    // them written) the title's switch off as without it.
+    let on = keep_async
+        && crate::subrender_async::keep(base)
+            .inspect_err(|e| tracing::warn!("async compute: {e}; it stays off"))
+            .is_ok();
+    if !on {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
-    Ok(s.replay.len())
+    Ok((s.replay.len(), on))
 }
 
 #[cfg(test)]
@@ -886,5 +1018,50 @@ mod tests {
         assert_eq!(resolve_asked(8, Some("5"), false, 16), None);
         assert_eq!(resolve_asked(8, Some("99"), true, 16), None);
         assert_eq!(resolve_asked(8, Some("bad"), true, 6), None);
+    }
+
+    #[test]
+    fn cpug_track_cell_tls_cache_matches_slow_and_microbench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let entries: Vec<usize> = (1..=64usize).map(|i| 0x7000_0000 + i * 128).collect();
+        for &e in &entries {
+            for slot in 5..=7usize {
+                for kind in 0..=1usize {
+                    let at = ((slot - BUILT) * 2 + kind).min(5);
+                    let expected = &track_cells_slow(e)[at] as *const _;
+                    let got = track_cell(e, slot, kind);
+                    assert_eq!(got, expected, "TLS cache pointer mismatch for entry={e:#x} slot={slot} kind={kind}");
+                }
+            }
+        }
+        // Verify `track_made` zeroes the exact same cells visible through TLS cache.
+        let p = track_cell(entries[0], 5, 0);
+        // SAFETY: `p` points to leaked static `AtomicU64`.
+        unsafe { (*p).store(0xDEAD_BEEF, Ordering::Relaxed) };
+        track_made(entries[0], 0);
+        assert_eq!(unsafe { (*p).load(Ordering::Relaxed) }, 0);
+
+        // Microbenchmark: 100k lookups across 64 working-set entries.
+        let iters = 100_000usize;
+        let t0 = Instant::now();
+        for i in 0..iters {
+            let e = entries[i & 63];
+            let at = ((5 - BUILT) * 2) as usize;
+            black_box(&track_cells_slow(black_box(e))[at] as *const _);
+        }
+        let slow_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t1 = Instant::now();
+        for i in 0..iters {
+            let e = entries[i & 63];
+            black_box(track_cell(black_box(e), 5, 0));
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        eprintln!(
+            "bench_cpug_track_cell: rwlock_hashmap={slow_ns:.2} ns/call -> tls_cache={fast_ns:.2} ns/call ({:.2}x)",
+            slow_ns / fast_ns.max(0.01)
+        );
     }
 }

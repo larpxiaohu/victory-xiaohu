@@ -118,9 +118,18 @@ fn add(i: usize, n: u64) {
 /// title's texture, whose +0x20 is this resource, and whose +0x3C is the
 /// mode the caller set (1 read, 2 write, 3 read-write, 4 discard, 5
 /// no-overwrite) [V]. Anything else has no mode here (`None`).
+#[inline]
+fn read_title_fast(src: *const u8, dst: &mut [u8]) -> bool {
+    if crate::perf_flags::copyback_fast() {
+        crate::safecopy::copy_known(src, dst.as_mut_ptr(), dst.len()) || crate::host::read_title(src, dst)
+    } else {
+        crate::host::read_title(src, dst)
+    }
+}
+
 fn lock_mode(resource: crate::object::This, out: *mut *mut u8) -> Option<u8> {
     let mut lock = [0u8; 64];
-    if out.is_null() || !crate::host::read_title(out.cast_const().cast(), &mut lock) {
+    if out.is_null() || !read_title_fast(out.cast_const().cast(), &mut lock) {
         return None;
     }
     let object = usize::from_le_bytes(lock[0x30..0x38].try_into().ok()?);
@@ -128,7 +137,7 @@ fn lock_mode(resource: crate::object::This, out: *mut *mut u8) -> Option<u8> {
         return None;
     }
     let mut d3d = [0u8; 8];
-    if !crate::host::read_title(object.wrapping_add(0x20) as *const u8, &mut d3d)
+    if !read_title_fast(object.wrapping_add(0x20) as *const u8, &mut d3d)
         || usize::from_le_bytes(d3d) != resource as usize
     {
         return None;
@@ -178,7 +187,7 @@ pub(crate) fn mapped(
     // The read range's start (`D3D12_RANGE::Begin`): the offset the title
     // adds to the answer.
     let mut begin = [0u8; 8];
-    let offset = if read.is_null() || !crate::host::read_title(read.cast(), &mut begin) {
+    let offset = if read.is_null() || !read_title_fast(read.cast(), &mut begin) {
         0
     } else {
         usize::from_le_bytes(begin)
@@ -401,5 +410,61 @@ mod source_dedup_tests {
         assert!(first_pointer(&items, 0, pointer));
         assert!(first_pointer(&items, 1, pointer));
         assert!(!first_pointer(&items, 2, pointer));
+    }
+
+    #[test]
+    fn cpuf_copyback_read_title_fast_matches_legacy_and_bench() {
+        use super::{lock_mode, read_title_fast};
+        let mut fake_res = 0xDEAD_BEEF_u64;
+        let fake_res_ptr = std::ptr::from_mut(&mut fake_res) as crate::object::This;
+        let mut tex_obj = [0u8; 0x40];
+        tex_obj[0x20..0x28].copy_from_slice(&(fake_res_ptr as usize).to_le_bytes());
+        let mut lock_buf = [0u8; 64];
+        lock_buf[0x30..0x38].copy_from_slice(&(tex_obj.as_ptr() as usize).to_le_bytes());
+        lock_buf[0x3C] = 1; // READ
+        let range_begin = 0u64;
+
+        let out_ptr = lock_buf.as_mut_ptr().cast::<*mut u8>();
+        assert_eq!(lock_mode(fake_res_ptr, out_ptr), Some(1));
+        assert_eq!(lock_mode(fake_res_ptr, std::ptr::null_mut()), None);
+        // Invalid/unmapped pointer: must return false cleanly without crashing.
+        let mut tmp = [0u8; 64];
+        assert!(!read_title_fast(0x1000 as *const u8, &mut tmp));
+        assert!(!crate::host::read_title(0x1000 as *const u8, &mut tmp));
+
+        // Microbenchmark: 3 reads per mapped() call (64B + 8B + 8B) legacy RPM vs copy_known.
+        let iters = 20_000usize;
+        let t0 = std::time::Instant::now();
+        let mut old_sum = 0usize;
+        for _ in 0..iters {
+            let mut l = [0u8; 64];
+            let mut d = [0u8; 8];
+            let mut b = [0u8; 8];
+            let ok = crate::host::read_title(std::hint::black_box(lock_buf.as_ptr()), &mut l)
+                && crate::host::read_title(std::hint::black_box(tex_obj.as_ptr().wrapping_add(0x20)), &mut d)
+                && crate::host::read_title(std::hint::black_box((&raw const range_begin).cast()), &mut b);
+            old_sum += usize::from(ok) + usize::from(l[0x3C]);
+        }
+        let dt_old = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut new_sum = 0usize;
+        for _ in 0..iters {
+            let mut l = [0u8; 64];
+            let mut d = [0u8; 8];
+            let mut b = [0u8; 8];
+            let ok = read_title_fast(std::hint::black_box(lock_buf.as_ptr()), &mut l)
+                && read_title_fast(std::hint::black_box(tex_obj.as_ptr().wrapping_add(0x20)), &mut d)
+                && read_title_fast(std::hint::black_box((&raw const range_begin).cast()), &mut b);
+            new_sum += usize::from(ok) + usize::from(l[0x3C]);
+        }
+        let dt_new = t1.elapsed();
+        assert_eq!(old_sum, new_sum);
+        eprintln!(
+            "BENCH_CPUF copyback::mapped reads (64B+8B+8B, {iters} calls): old={:.2} ns/call new={:.2} ns/call speedup={:.2}x",
+            dt_old.as_nanos() as f64 / iters as f64,
+            dt_new.as_nanos() as f64 / iters as f64,
+            dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
+        );
     }
 }

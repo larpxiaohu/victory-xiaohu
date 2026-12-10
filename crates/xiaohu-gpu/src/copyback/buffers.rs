@@ -66,7 +66,7 @@
 //! reads, which names it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -224,6 +224,11 @@ struct Kepts {
 }
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
+
+/// Lock-free hint: `true` whenever `KEPT.by_resource` or `KEPT.first` may be
+/// non-empty, allowing `written()` and `forget()` to skip `KEPT.read()` when
+/// no texture readback buffers exist (`XIAOHU_COPYBACK_FAST`).
+static HAS_KEPT: AtomicBool = AtomicBool::new(false);
 
 fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
     KEPT.read().unwrap_or_else(|e| e.into_inner())
@@ -408,6 +413,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         if before.is_some() {
             kepts.first.push((k.clone(), copy));
         }
+        HAS_KEPT.store(true, Ordering::Release);
     }
     add(MADE_BY + case as usize, 1);
     add(MADE_BYTES_BY + case as usize, total);
@@ -424,6 +430,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
 
 /// The title released `resource`: its buffer goes ([`release`]).
 pub(crate) fn forget(resource: usize) {
+    if crate::perf_flags::copyback_fast() && !HAS_KEPT.load(Ordering::Acquire) {
+        return;
+    }
     if !kept().by_resource.contains_key(&resource) {
         return;
     }
@@ -435,6 +444,9 @@ pub(crate) fn forget(resource: usize) {
         #[cfg(feature = "diagnostics")]
         kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
+        if kepts.by_resource.is_empty() && kepts.first.is_empty() {
+            HAS_KEPT.store(false, Ordering::Release);
+        }
         k
     };
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
@@ -444,18 +456,33 @@ pub(crate) fn forget(resource: usize) {
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
 pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
+    if crate::perf_flags::copyback_fast() && !HAS_KEPT.load(Ordering::Acquire) {
+        return Vec::new();
+    }
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
             return work;
         }
-        for run in runs {
-            for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy));
+        if crate::perf_flags::copyback_wrote_no_alloc() {
+            for run in runs {
+                run.for_each_wrote(|resource, copy| {
+                    if let Some(k) = kepts.by_resource.get(&resource)
+                        && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                    {
+                        work.push((k.clone(), copy.clone()));
+                    }
+                });
+            }
+        } else {
+            for run in runs {
+                for (resource, copy) in run.wrote() {
+                    if let Some(k) = kepts.by_resource.get(&resource)
+                        && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                    {
+                        work.push((k.clone(), copy));
+                    }
                 }
             }
         }
@@ -511,6 +538,7 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     for (k, copy) in work {
         if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
             kepts.first.push((k.clone(), copy.clone()));
+            HAS_KEPT.store(true, Ordering::Release);
         }
     }
 }
@@ -768,4 +796,91 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod cpui_tests {
+    use std::collections::HashMap;
+    use std::hint::black_box;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    #[test]
+    fn cpui_copyback_wrote_no_alloc_matches_and_microbench() {
+        // Simulate 16 textures written on a command list, with 1 readback texture in `by_resource`.
+        let mut wrote_map = HashMap::<usize, Arc<u64>>::new();
+        for i in 0..16usize {
+            wrote_map.insert(0x1000 + i * 0x100, Arc::new(i as u64));
+        }
+        let mut by_resource = HashMap::<usize, Arc<u64>>::new();
+        by_resource.insert(0x1000 + 7 * 0x100, Arc::new(777));
+        let mu = Mutex::new(wrote_map);
+
+        // Verify exact equivalence.
+        let mut old_work = Vec::new();
+        let snap: Vec<(usize, Arc<u64>)> = mu.lock().unwrap().iter().map(|(&k, c)| (k, c.clone())).collect();
+        for (resource, copy) in snap {
+            if let Some(k) = by_resource.get(&resource)
+                && !old_work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+            {
+                old_work.push((k.clone(), copy));
+            }
+        }
+        let mut new_work = Vec::new();
+        {
+            let g = mu.lock().unwrap();
+            for (&resource, copy) in g.iter() {
+                if let Some(k) = by_resource.get(&resource)
+                    && !new_work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                {
+                    new_work.push((k.clone(), copy.clone()));
+                }
+            }
+        }
+        assert_eq!(old_work.len(), new_work.len());
+        assert_eq!(*old_work[0].0, *new_work[0].0);
+        assert_eq!(*old_work[0].1, *new_work[0].1);
+
+        const ITERS: usize = 50_000;
+        let t0 = Instant::now();
+        let mut sum0 = 0u64;
+        for _ in 0..ITERS {
+            let mut work = Vec::new();
+            let v: Vec<(usize, Arc<u64>)> = mu.lock().unwrap().iter().map(|(&k, c)| (k, c.clone())).collect();
+            for (resource, copy) in v {
+                if let Some(k) = by_resource.get(&resource)
+                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                {
+                    work.push((k.clone(), copy));
+                }
+            }
+            sum0 += work.len() as u64;
+        }
+        let old_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+        black_box(sum0);
+
+        let t1 = Instant::now();
+        let mut sum1 = 0u64;
+        for _ in 0..ITERS {
+            let mut work = Vec::new();
+            {
+                let g = mu.lock().unwrap();
+                for (&resource, copy) in g.iter() {
+                    if let Some(k) = by_resource.get(&resource)
+                        && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                    {
+                        work.push((k.clone(), copy.clone()));
+                    }
+                }
+            }
+            sum1 += work.len() as u64;
+        }
+        let new_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+        black_box(sum1);
+        assert_eq!(sum0, sum1);
+        eprintln!(
+            "CPUI_BENCH copyback_wrote_no_alloc (16 wrote, 1 match): legacy={old_ns:.1} ns/list fast={new_ns:.1} ns/list ({:.2}x)",
+            old_ns / new_ns.max(0.01)
+        );
+    }
 }

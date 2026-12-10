@@ -1367,6 +1367,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
+    "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_VSYNC"
   ],
   "settings": [
@@ -1517,6 +1518,44 @@ function Get-SelfTestSchemaFixture {
       ]
     },
     {
+      "id": "hdr", "page": "xiaohu", "section": "display",
+      "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
+      "label_key": "setting.hdr.label", "label_fallback": "HDR",
+      "about_key": "setting.hdr.about", "about_fallback": "HDR10 output for an HDR monitor. Windows HDR must be on.",
+      "key": "XIAOHU_HDR", "read_keys": ["XIAOHU_HDR", "VICTORY_HDR"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_HDR", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_HDR", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "hdr_peak", "page": "xiaohu", "section": "display",
+      "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
+      "label_key": "setting.hdr_peak.label", "label_fallback": "HDR peak brightness",
+      "about_key": "setting.hdr_peak.about", "about_fallback": "Brightest light with HDR on.",
+      "key": "XIAOHU_HDR_MAX_NITS", "read_keys": ["XIAOHU_HDR_MAX_NITS", "VICTORY_HDR_MAX_NITS"],
+      "kind": "choice", "default": "auto", "restart_needed": true,
+      "values": [
+        {"id": "auto", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Auto (display)", "aliases": ["", "auto", "Auto (display)"], "writes": [{"key": "XIAOHU_HDR_MAX_NITS", "value": ""}]},
+        {"id": "600", "value": "600", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "600 nits", "aliases": ["600", "600 nits"], "writes": [{"key": "XIAOHU_HDR_MAX_NITS", "value": "600"}]},
+        {"id": "1000", "value": "1000", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "1000 nits", "aliases": ["1000", "1000 nits"], "writes": [{"key": "XIAOHU_HDR_MAX_NITS", "value": "1000"}]}
+      ]
+    },
+    {
+      "id": "hdr_paper_white", "page": "xiaohu", "section": "display",
+      "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
+      "label_key": "setting.hdr_paper_white.label", "label_fallback": "HDR UI brightness",
+      "about_key": "setting.hdr_paper_white.about", "about_fallback": "Paper white with HDR on.",
+      "key": "XIAOHU_HDR_PAPER_WHITE", "read_keys": ["XIAOHU_HDR_PAPER_WHITE", "VICTORY_HDR_PAPER_WHITE"],
+      "kind": "choice", "default": "default", "restart_needed": true,
+      "values": [
+        {"id": "100", "value": "100", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "100 nits", "aliases": ["100", "100 nits"], "writes": [{"key": "XIAOHU_HDR_PAPER_WHITE", "value": "100"}]},
+        {"id": "default", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "150 nits (default)", "aliases": ["", "default", "150 nits (default)", "150"], "writes": [{"key": "XIAOHU_HDR_PAPER_WHITE", "value": ""}]},
+        {"id": "200", "value": "200", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "200 nits", "aliases": ["200", "200 nits"], "writes": [{"key": "XIAOHU_HDR_PAPER_WHITE", "value": "200"}]}
+      ]
+    },
+    {
       "id": "fps_pill", "page": "xiaohu", "section": "display",
       "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
       "label_key": "setting.fps_pill.label", "label_fallback": "Corner FPS Pill (1 Hz)",
@@ -1559,12 +1598,12 @@ function Get-SelfTestSchemaFixture {
       "id": "mnk_preset", "page": "xiaohu", "section": "controls",
       "section_label_key": "menu.section.controls", "section_label_fallback": "CONTROLS / INPUT",
       "label_key": "setting.mnk_preset.label", "label_fallback": "M&K controls preset",
-      "about_key": "setting.mnk_preset.about", "about_fallback": "Keyboard and mouse layout preset: Default (Modern PC), Suggested (an alternative layout many players prefer), or Classic PC.",
+      "about_key": "setting.mnk_preset.about", "about_fallback": "Keyboard and mouse layout preset: Suggested (the default; an alternative layout many players prefer), Modern PC, or Classic PC. A layout chosen or edited in Controls is kept.",
       "key": "XIAOHU_MNK_PRESET", "read_keys": ["XIAOHU_MNK_PRESET", "VICTORY_MNK_PRESET"],
-      "kind": "choice", "default": "default", "restart_needed": true,
+      "kind": "choice", "default": "suggested", "restart_needed": true,
       "values": [
-        {"id": "default", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Default", "aliases": ["", "default", "modern"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": ""}]},
-        {"id": "suggested", "value": "suggested", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Suggested", "aliases": ["suggested"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": "suggested"}]},
+        {"id": "suggested", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Suggested (default)", "aliases": ["", "suggested", "Suggested (default)", "default"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": ""}]},
+        {"id": "modern", "value": "modern", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Modern PC", "aliases": ["modern", "Modern PC"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": "modern"}]},
         {"id": "classic", "value": "classic", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Classic PC", "aliases": ["classic"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": "classic"}]}
       ]
     },
@@ -2948,7 +2987,7 @@ function Invoke-SelfTestHeadless {
         Apply-F1SettingToEntries $model0.ItemsById['vsync'].Spec 'on' $entries $model0.Header
         Apply-F1SettingToEntries $model0.ItemsById['language'].Spec 'de' $entries $model0.Header
         Apply-F1SettingToEntries $model0.ItemsById['mnk_mode'].Spec 'foxhound' $entries $model0.Header
-        Apply-F1SettingToEntries $model0.ItemsById['mnk_preset'].Spec 'suggested' $entries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['mnk_preset'].Spec 'modern' $entries $model0.Header
         Apply-F1SettingToEntries $model0.ItemsById['gamma'].Spec '18' $entries $model0.Header
         Apply-F1SettingToEntries $model0.ItemsById['water_quality'].Spec 'low' $entries $model0.Header
         Write-SettingsFile $sp $entries
@@ -2974,7 +3013,15 @@ function Invoke-SelfTestHeadless {
         $model1 = New-F1SettingsModel $schema $reEntries $locEn @{}
         & $check ($model1.ItemsById['ray_tracing'].CurrentId -eq 'on' -and $model1.ItemsById['upscaler'].CurrentId -eq 'fsr' -and $model1.ItemsById['upscaler_mode'].CurrentId -eq 'ultra performance') 'round-trip read: ray_tracing, upscaler, upscaler_mode match'
         & $check ($model1.ItemsById['resolution'].CurrentId -eq '2560x1440' -and $model1.ItemsById['frame_generation'].CurrentId -eq '4x' -and $model1.ItemsById['mfg_unlocker'].CurrentId -eq 'on' -and $model1.ItemsById['reflex'].CurrentId -eq 'boost' -and $model1.ItemsById['antilag2'].CurrentId -eq 'on' -and $model1.ItemsById['frame_rate'].CurrentId -eq 'uncapped') 'round-trip read: resolution, frame_generation, mfg_unlocker, reflex, antilag2, frame_rate match'
-        & $check ($model1.ItemsById['display_mode'].CurrentId -eq 'borderless' -and $model1.ItemsById['vsync'].CurrentId -eq 'on' -and $model1.ItemsById['language'].CurrentId -eq 'de' -and $model1.ItemsById['mnk_mode'].CurrentId -eq 'foxhound' -and $model1.ItemsById['mnk_preset'].CurrentId -eq 'suggested') 'round-trip read: display_mode, vsync, language, mnk_mode, mnk_preset match'
+        & $check ($model1.ItemsById['display_mode'].CurrentId -eq 'borderless' -and $model1.ItemsById['vsync'].CurrentId -eq 'on' -and $model1.ItemsById['language'].CurrentId -eq 'de' -and $model1.ItemsById['mnk_mode'].CurrentId -eq 'foxhound' -and $model1.ItemsById['mnk_preset'].CurrentId -eq 'modern') 'round-trip read: display_mode, vsync, language, mnk_mode, mnk_preset match'
+        & $check ($outLines -ccontains 'XIAOHU_MNK_PRESET=modern') 'mnk_preset=modern writes XIAOHU_MNK_PRESET=modern (an explicit Modern PC choice sticks)'
+        & $check ($model0.ItemsById['mnk_preset'].CurrentId -eq 'suggested') 'mnk_preset defaults to suggested when unset'
+        foreach ($legacyPreset in @('default', 'suggested')) {
+            $spPreset = Join-Path $tmp "legacy-mnk-preset-$legacyPreset.txt"
+            [IO.File]::WriteAllText($spPreset, "XIAOHU_MNK_PRESET=$legacyPreset`r`n", (New-Object Text.UTF8Encoding($false)))
+            $mPreset = New-F1SettingsModel $schema (Read-SettingsFile $spPreset) $locEn @{}
+            & $check ($mPreset.ItemsById['mnk_preset'].CurrentId -eq 'suggested') "XIAOHU_MNK_PRESET=$legacyPreset reads as suggested (default)"
+        }
         & $check ($model1.ItemsById['gamma'].CurrentId -eq '18' -and $model1.ItemsById['water_quality'].CurrentId -eq 'low') 'round-trip read: Picture (gamma) and Untested (water_quality) match'
 
         # Verify mfg_unlocker=off round-trip and hand-added VICTORY_MFG_UNLOCKER=1 alias detection.
@@ -2986,6 +3033,38 @@ function Invoke-SelfTestHeadless {
         [IO.File]::WriteAllText($spLegacyMfg, "VICTORY_MFG_UNLOCKER=1`r`n", (New-Object Text.UTF8Encoding($false)))
         $mLegacyMfg = New-F1SettingsModel $schema (Read-SettingsFile $spLegacyMfg) $locEn @{}
         & $check ($mLegacyMfg.ItemsById['mfg_unlocker'].CurrentId -eq 'on') 'hand-added VICTORY_MFG_UNLOCKER=1 reflects as mfg_unlocker=on when XIAOHU_MFG_UNLOCKER is unset'
+
+        # HDR rows: default off / auto / default paper white; on, 1000 nits, 200 nits round-trip; Auto and the
+        # default write nothing; a hand-typed 150 reads as the default; an older VICTORY_HDR=1 reads as on.
+        $dispIds = @($model0.Pages[0].Sections[2].Items | ForEach-Object { $_.Id })
+        $vsPos = [Array]::IndexOf($dispIds, 'vsync')
+        & $check ($vsPos -ge 0 -and $dispIds[$vsPos + 1] -eq 'hdr' -and $dispIds[$vsPos + 2] -eq 'hdr_peak' -and $dispIds[$vsPos + 3] -eq 'hdr_paper_white') 'hdr, hdr_peak, hdr_paper_white follow vsync in the display section'
+        & $check ($model0.ItemsById['hdr'].Kind -eq 'toggle' -and $model0.ItemsById['hdr'].CurrentId -eq 'off' -and $model0.ItemsById['hdr'].RestartNeeded -and $model0.ItemsById['hdr'].Label -eq 'HDR') 'hdr: toggle, default off, restart_needed=true, label HDR'
+        & $check ($model0.ItemsById['hdr_peak'].CurrentId -eq 'auto' -and $model0.ItemsById['hdr_paper_white'].CurrentId -eq 'default' -and $model0.ItemsById['hdr_peak'].Label -eq 'HDR Peak Brightness' -and $model0.ItemsById['hdr_paper_white'].Label -eq 'HDR UI Brightness') 'hdr_peak default auto, hdr_paper_white default, localized labels'
+        $hdrDir = Join-Path $tmp 'hdr'
+        New-Item -ItemType Directory -Force -Path $hdrDir | Out-Null
+        $spHdr = Join-Path $hdrDir $SettingsName
+        [IO.File]::WriteAllText($spHdr, "VICTORY_CUSTOM_TEST=42`r`n", (New-Object Text.UTF8Encoding($false)))
+        $hdrEntries = Read-SettingsFile $spHdr
+        Apply-F1SettingToEntries $model0.ItemsById['hdr'].Spec 'on' $hdrEntries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['hdr_peak'].Spec '1000' $hdrEntries $model0.Header
+        Apply-F1SettingToEntries $model0.ItemsById['hdr_paper_white'].Spec '200' $hdrEntries $model0.Header
+        Write-SettingsFile $spHdr $hdrEntries
+        $hdrLines = @(([IO.File]::ReadAllText($spHdr)) -split "`r`n")
+        & $check (($hdrLines -ccontains 'XIAOHU_HDR=1') -and ($hdrLines -ccontains 'XIAOHU_HDR_MAX_NITS=1000') -and ($hdrLines -ccontains 'XIAOHU_HDR_PAPER_WHITE=200') -and ($hdrLines -ccontains 'VICTORY_CUSTOM_TEST=42')) 'hdr=on, 1000 nits, 200 nits written as XIAOHU_HDR / _MAX_NITS / _PAPER_WHITE'
+        $mHdr = New-F1SettingsModel $schema (Read-SettingsFile $spHdr) $locEn @{}
+        & $check ($mHdr.ItemsById['hdr'].CurrentId -eq 'on' -and $mHdr.ItemsById['hdr_peak'].CurrentId -eq '1000' -and $mHdr.ItemsById['hdr_paper_white'].CurrentId -eq '200') 'round-trip read: hdr, hdr_peak, hdr_paper_white match'
+        $hdrEntries = Read-SettingsFile $spHdr
+        Apply-F1SettingToEntries $mHdr.ItemsById['hdr'].Spec 'off' $hdrEntries $mHdr.Header
+        Apply-F1SettingToEntries $mHdr.ItemsById['hdr_peak'].Spec 'auto' $hdrEntries $mHdr.Header
+        Apply-F1SettingToEntries $mHdr.ItemsById['hdr_paper_white'].Spec 'default' $hdrEntries $mHdr.Header
+        Write-SettingsFile $spHdr $hdrEntries
+        $hdrLines = @(([IO.File]::ReadAllText($spHdr)) -split "`r`n")
+        $mHdrOff = New-F1SettingsModel $schema (Read-SettingsFile $spHdr) $locEn @{}
+        & $check (($hdrLines -ccontains 'XIAOHU_HDR=0') -and -not ($hdrLines | Where-Object { $_ -match '^XIAOHU_HDR_(MAX_NITS|PAPER_WHITE)=.+' }) -and $mHdrOff.ItemsById['hdr'].CurrentId -eq 'off' -and $mHdrOff.ItemsById['hdr_peak'].CurrentId -eq 'auto' -and $mHdrOff.ItemsById['hdr_paper_white'].CurrentId -eq 'default') 'hdr=off writes XIAOHU_HDR=0; Auto and the default paper white write no value'
+        [IO.File]::WriteAllText($spHdr, "VICTORY_HDR=1`r`nXIAOHU_HDR_PAPER_WHITE=150`r`n", (New-Object Text.UTF8Encoding($false)))
+        $mHdrLegacy = New-F1SettingsModel $schema (Read-SettingsFile $spHdr) $locEn @{}
+        & $check ($mHdrLegacy.ItemsById['hdr'].CurrentId -eq 'on' -and $mHdrLegacy.ItemsById['hdr_paper_white'].CurrentId -eq 'default') 'hand-added VICTORY_HDR=1 reads as hdr=on; XIAOHU_HDR_PAPER_WHITE=150 reads as the default'
 
         # Verify vsync=off round-trip and legacy XIAOHU_TEARING=0 detection when XIAOHU_VSYNC is absent.
         Apply-F1SettingToEntries $model1.ItemsById['vsync'].Spec 'off' $reEntries $model1.Header
@@ -5086,6 +5165,7 @@ $Xaml = @'
               <TextBlock x:Name="UpdateHintText" Foreground="#6F7B91" FontSize="11.5" Margin="38,0,8,8" TextWrapping="Wrap" Visibility="Collapsed"/>
               <TextBlock Text="QUICK LINKS" Style="{StaticResource Caps}" Margin="12,6,0,6"/>
               <Button x:Name="LinkLogs" Style="{StaticResource NavLink}" Tag="&#xE838;" Content="Logs folder"/>
+              <Button x:Name="LinkCache" Style="{StaticResource NavLink}" Tag="&#xE8B7;" Content="Shader cache"/>
               <Button x:Name="LinkGuide" Style="{StaticResource NavLink}" Tag="&#xE7C3;" Content="How to run"/>
               <Button x:Name="LinkKbm" Style="{StaticResource NavLink}" Tag="&#xE765;" Content="Keyboard and mouse"/>
             </StackPanel>
@@ -6541,9 +6621,12 @@ function Start-UpdateCheck([switch]$Manual) {
     }
     $fnList = @('ConvertTo-UpdateSemVer', 'Compare-UpdateVersion', 'Select-ReleaseUpdateAssets', 'Invoke-UpdateHttpGetText', 'Invoke-CheckReleaseUpdate')
     $vars = @{ UpdateReleasesPageUrl = $UpdateReleasesPageUrl; UpdateUserAgent = $UpdateUserAgent; UpdateLatestApiUrl = $UpdateLatestApiUrl }
-    $isManual = [bool]$Manual
+    # The Done block runs later from Invoke-JobPump (PowerShell scopes are dynamic, not closures): keep the flag
+    # at script scope so 'up to date' and errors are shown for a manual check.
+    $script:UpdateCheckManual = [bool]$Manual
     Start-Background $RunUpdateCheck @($localVer, $UpdateLatestApiUrl, $UpdateUserAgent) {
         param($res, $err)
+        $isManual = [bool]$script:UpdateCheckManual
         $script:UpdateBusy = $false
         if ($ui.UpdateCheckBtn) { $ui.UpdateCheckBtn.IsEnabled = $true }
         try { $null = Set-LastUpdateCheckUtc $script:SettingsDir ([DateTime]::UtcNow) } catch { }
@@ -8183,6 +8266,15 @@ $ui.PlayRecPillBtn.Add_Click({ if ($script:Recommended) { $script:ModeChangedInS
 $ui.PlayReportQuickBtn.Add_Click({ $ui.NavReport.IsChecked = $true; Show-Page 'Report'; Start-Report })
 $ui.SysRefreshBtn.Add_Click({ Start-Readings })
 $ui.LinkLogs.Add_Click({ Open-Logs }); $ui.TileLogs.Add_Click({ Open-Logs })
+# Opens the shader / pipeline cache folder (XIAOHU_PIPELINE_CACHE_DIR, else the cache root the game uses).
+$ui.LinkCache.Add_Click({
+        $dir = if ($env:XIAOHU_PIPELINE_CACHE_DIR -and "$($env:XIAOHU_PIPELINE_CACHE_DIR)".Trim()) { "$($env:XIAOHU_PIPELINE_CACHE_DIR)".Trim() }
+        elseif ($script:ShaderStatus -and $script:ShaderStatus.CacheDir) { [string]$script:ShaderStatus.CacheDir }
+        elseif ($env:XIAOHU_CACHE_DIR -and "$($env:XIAOHU_CACHE_DIR)".Trim()) { "$($env:XIAOHU_CACHE_DIR)".Trim() }
+        else { Join-Path $env:LOCALAPPDATA 'victory\cache' }
+        if (-not (Test-Path -LiteralPath $dir)) { try { New-Item -ItemType Directory -Force -Path $dir | Out-Null } catch { } }
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$dir`"" | Out-Null
+    })
 $ui.LinkGuide.Add_Click({ Open-Guide }); $ui.TileGuide.Add_Click({ Open-Guide })
 $ui.LinkKbm.Add_Click({ Open-Kbm }); $ui.TileKbm.Add_Click({ Open-Kbm })
 $ui.TileFolder.Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$repo`"" | Out-Null })
@@ -8660,7 +8752,7 @@ function Invoke-SelfTest {
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunReportBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
         'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
-        'LinkLogs', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'NvHeapActions', 'NvHeapFixBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
+        'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'NvHeapActions', 'NvHeapFixBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"

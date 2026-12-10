@@ -146,6 +146,9 @@ fn extra_read_keys(def: &ExtraDef) -> Vec<String> {
         "fps_pill" => push_unique_str(&mut keys, "XIAOHU_FPS_LINE"),
         "perf_panel" => push_unique_str(&mut keys, "VICTORY_PERF_OVERLAY"),
         "mnk_preset" => push_unique_str(&mut keys, "VICTORY_MNK_PRESET"),
+        "hdr" => push_unique_str(&mut keys, "VICTORY_HDR"),
+        "hdr_peak" => push_unique_str(&mut keys, "VICTORY_HDR_MAX_NITS"),
+        "hdr_paper_white" => push_unique_str(&mut keys, "VICTORY_HDR_PAPER_WHITE"),
         _ => {}
     }
     keys
@@ -500,8 +503,13 @@ fn build_extra_spec(
                 push_unique_str(&mut aliases, a);
             }
         }
-        if def.key == "mnk_preset" && ini_val == "default" {
-            push_unique_str(&mut aliases, "modern");
+        if def.key == "mnk_preset" && ini_val == "suggested" {
+            // `default` used to mean Modern PC; it now names the default
+            // preset (Suggested). Modern PC has its own value, `modern`.
+            push_unique_str(&mut aliases, "default");
+        }
+        if def.key == "hdr_paper_white" && ini_val == "default" {
+            push_unique_str(&mut aliases, "150");
         }
         if def.is_toggle {
             if ini_val == "off" {
@@ -1041,7 +1049,64 @@ mod tests {
     }
 
     #[test]
+    fn hdr_rows_export_after_vsync_default_off_restart_only() {
+        let schema = build_schema();
+        let at = |id: &str| {
+            schema
+                .settings
+                .iter()
+                .position(|s| s.id == id && s.page == "xiaohu")
+                .unwrap_or_else(|| panic!("{id} in xiaohu page schema"))
+        };
+        let vsync = at("vsync");
+        assert_eq!([at("hdr"), at("hdr_peak"), at("hdr_paper_white")], [vsync + 1, vsync + 2, vsync + 3]);
+
+        let hdr = &schema.settings[at("hdr")];
+        assert_eq!(hdr.section.as_deref(), Some("display"));
+        assert_eq!(hdr.kind, "toggle");
+        assert_eq!(hdr.default_id, "off");
+        assert!(hdr.restart_needed);
+        assert_eq!(hdr.key, "XIAOHU_HDR");
+        assert_eq!(hdr.read_keys, vec!["XIAOHU_HDR", "VICTORY_HDR"]);
+        assert_eq!(hdr.values[0].value, "0");
+        assert_eq!(hdr.values[1].value, "1");
+        assert!(hdr.about_fallback.contains("Windows HDR must be on"));
+
+        let peak = &schema.settings[at("hdr_peak")];
+        assert_eq!(peak.kind, "choice");
+        assert_eq!(peak.default_id, "auto");
+        assert!(peak.restart_needed);
+        assert_eq!(peak.key, "XIAOHU_HDR_MAX_NITS");
+        assert_eq!(peak.read_keys, vec!["XIAOHU_HDR_MAX_NITS", "VICTORY_HDR_MAX_NITS"]);
+        // Auto writes nothing (the display's own peak).
+        assert_eq!(peak.values[0].writes[0].key, "XIAOHU_HDR_MAX_NITS");
+        assert_eq!(peak.values[0].writes[0].value, "");
+        assert!(peak.values.iter().any(|v| v.id == "1000" && v.value == "1000"));
+
+        let pw = &schema.settings[at("hdr_paper_white")];
+        assert_eq!(pw.default_id, "default");
+        assert!(pw.restart_needed);
+        assert_eq!(pw.key, "XIAOHU_HDR_PAPER_WHITE");
+        let def = pw.values.iter().find(|v| v.id == "default").unwrap();
+        assert_eq!(def.value, "");
+        assert!(def.aliases.iter().any(|a| a == "150"));
+        // Every number offered is inside what the runtime accepts (80..=500).
+        for v in pw.values.iter().filter(|v| !v.value.is_empty()) {
+            let n: f32 = v.value.parse().unwrap();
+            assert!((80.0..=500.0).contains(&n), "{}", v.value);
+        }
+        for v in peak.values.iter().filter(|v| !v.value.is_empty()) {
+            let n: f32 = v.value.parse().unwrap();
+            assert!((200.0..=10_000.0).contains(&n), "{}", v.value);
+        }
+        assert!(schema.managed_keys.contains("XIAOHU_HDR"));
+        assert!(schema.managed_keys.contains("XIAOHU_HDR_MAX_NITS"));
+        assert!(schema.managed_keys.contains("XIAOHU_HDR_PAPER_WHITE"));
+    }
+
+    #[test]
     fn every_schema_label_key_exists_in_english_locale() {
+        let _lang_lock = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         xiaohu_core::i18n::set_language(Some("en"));
         let schema = build_schema();
         for p in &schema.pages {

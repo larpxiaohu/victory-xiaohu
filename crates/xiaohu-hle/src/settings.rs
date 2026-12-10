@@ -30,6 +30,9 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
     menu::set_open_for_test(open);
 }
 
+#[cfg(test)]
+static I18N_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// An option's value: one of its choices, or `None`, the title's/layer's own default.
 type Pick = Option<usize>;
 
@@ -157,6 +160,64 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         is_toggle: false,
     },
     ExtraDef {
+        key: "hdr",
+        victory_var: "XIAOHU_HDR",
+        xiaohu_var: None,
+        label_key: "setting.hdr.label",
+        label_fallback: "HDR",
+        about_key: "setting.hdr.about",
+        about_fallback: "HDR10 output for an HDR monitor. Windows HDR must be on (Windows Settings > System > Display > Use HDR); with it off the game stays SDR. Off by default; takes effect at next start.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: 0,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "hdr_peak",
+        victory_var: "XIAOHU_HDR_MAX_NITS",
+        xiaohu_var: None,
+        label_key: "setting.hdr_peak.label",
+        label_fallback: "HDR peak brightness",
+        about_key: "setting.hdr_peak.about",
+        about_fallback: "The brightest light the game aims for with HDR on, in nits. Auto takes what the monitor reports; set it lower if highlights clip, higher if the monitor under-reports. Takes effect at next start.",
+        choices: &[
+            ("auto", "", "Auto (display)"),
+            ("400", "400", "400 nits"),
+            ("600", "600", "600 nits"),
+            ("800", "800", "800 nits"),
+            ("1000", "1000", "1000 nits"),
+            ("1500", "1500", "1500 nits"),
+            ("2000", "2000", "2000 nits"),
+            ("4000", "4000", "4000 nits"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "hdr_paper_white",
+        victory_var: "XIAOHU_HDR_PAPER_WHITE",
+        xiaohu_var: None,
+        label_key: "setting.hdr_paper_white.label",
+        label_fallback: "HDR UI brightness",
+        about_key: "setting.hdr_paper_white.about",
+        about_fallback: "How bright menus, the HUD and white text are with HDR on (paper white, in nits). Raise it in a bright room, lower it in a dark one. Takes effect at next start.",
+        choices: &[
+            ("80", "80", "80 nits"),
+            ("100", "100", "100 nits"),
+            ("120", "120", "120 nits"),
+            ("default", "", "150 nits (default)"),
+            ("200", "200", "200 nits"),
+            ("250", "250", "250 nits"),
+            ("300", "300", "300 nits"),
+            ("400", "400", "400 nits"),
+            ("500", "500", "500 nits"),
+        ],
+        default_idx: 3,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
         key: "fps_pill",
         victory_var: "VICTORY_FPS_LINE",
         xiaohu_var: None,
@@ -207,10 +268,14 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.mnk_preset.label",
         label_fallback: "M&K controls preset",
         about_key: "setting.mnk_preset.about",
-        about_fallback: "Keyboard and mouse layout preset: Default (Modern PC), Suggested (an alternative layout many players prefer), or Classic PC. Takes effect at next start (or switch live in Controls).",
+        about_fallback: "Keyboard and mouse layout preset: Suggested (the default; an alternative layout many players prefer), Modern PC, or Classic PC. A layout chosen or edited in Controls is kept. Takes effect at next start (or switch live in Controls).",
+        // "suggested" writes an empty value: no override, so the controls
+        // file decides (a saved choice or edited layout is kept; an untouched
+        // one gets Suggested). An explicit `suggested` / `default` value reads
+        // back as this choice. Modern PC has its own value so it sticks.
         choices: &[
-            ("default", "", "Default"),
-            ("suggested", "suggested", "Suggested"),
+            ("suggested", "", "Suggested (default)"),
+            ("modern", "modern", "Modern PC"),
             ("classic", "classic", "Classic PC"),
         ],
         default_idx: 0,
@@ -398,13 +463,17 @@ impl ExtraOpt {
             return ray_tracing_display(idx, xiaohu_gpu::hwrt_policy::decision().card_default_on);
         }
         let (_, _, disp) = self.def.choices[idx.min(self.def.choices.len() - 1)];
-        match extra_choice_label_key(disp) {
+        let text = match extra_choice_label_key(disp) {
             Some(k @ ("look.display.windowed" | "look.display.borderless")) => {
                 xiaohu_core::i18n::text(k).to_owned()
             }
             Some(k) => title_case_choice(xiaohu_core::i18n::text(k)),
             None => disp.to_owned(),
+        };
+        if self.def.key == "hdr" {
+            return hdr_display(&text, xiaohu_gpu::hdr::windows_hdr_on());
         }
+        text
     }
 
     pub(super) fn current_live_idx(&self) -> usize {
@@ -494,12 +563,49 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
     {
         return Some(1);
     }
-    def.choices.iter().position(|&(ini, vic, disp)| {
-        ini.eq_ignore_ascii_case(t)
-            || (!vic.is_empty() && vic.eq_ignore_ascii_case(t))
-            || (vic.is_empty() && t.is_empty())
-            || disp.eq_ignore_ascii_case(t)
-    })
+    if def.key == "mnk_preset" && t.eq_ignore_ascii_case("default") {
+        // `default` now means the default preset (Suggested), never Modern PC.
+        return Some(0);
+    }
+    def.choices
+        .iter()
+        .position(|&(ini, vic, disp)| {
+            ini.eq_ignore_ascii_case(t)
+                || (!vic.is_empty() && vic.eq_ignore_ascii_case(t))
+                || (vic.is_empty() && t.is_empty())
+                || disp.eq_ignore_ascii_case(t)
+        })
+        .or_else(|| nearest_nits_choice(def, t))
+}
+
+/// A brightness in nits not in the list (`XIAOHU_HDR_MAX_NITS=1200` typed
+/// by hand) shown as the nearest listed one, so the row tells roughly what
+/// runs; the file keeps the typed number until the row is changed. The
+/// default paper white choice stands for 150.
+fn nearest_nits_choice(def: &ExtraDef, t: &str) -> Option<usize> {
+    if !matches!(def.key, "hdr_peak" | "hdr_paper_white") {
+        return None;
+    }
+    let want = t.parse::<f32>().ok().filter(|v| v.is_finite())?;
+    def.choices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(ini, vic, _))| {
+            let nits = if ini == "default" { 150.0 } else { vic.parse::<f32>().ok()? };
+            Some((i, (nits - want).abs()))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+/// The HDR row's text: the choice, and "unavailable" when Windows HDR is
+/// off for the display (the game then presents SDR whatever is chosen).
+pub(super) fn hdr_display(choice: &str, windows_hdr_on: Option<bool>) -> String {
+    if windows_hdr_on == Some(false) {
+        format!("{choice} (unavailable: Windows HDR is off)")
+    } else {
+        choice.to_owned()
+    }
 }
 
 fn apply_extra(def: &ExtraDef, idx: usize) {
@@ -791,7 +897,10 @@ impl Opt {
             None => {
                 let title_word = title_case_choice(xiaohu_core::i18n::text("menu.value.title"));
                 match self.title {
-                    Some(v) => format!("{title_word} ({})", self.number(v)),
+                    Some(v) => {
+                        let shown = display_choice(self.def.target, &self.number(v));
+                        format!("{title_word} ({shown})")
+                    }
                     None => title_word,
                 }
             }
@@ -918,6 +1027,9 @@ impl Opt {
     fn number(&self, v: f64) -> String {
         if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
             return c.text.to_owned();
+        }
+        if let Some(text) = self.def.title_only_choice(v) {
+            return text.to_owned();
         }
         if let Target::OutputSize { .. } = self.def.target {
             let (w, h) = size_of(v);
@@ -1287,10 +1399,51 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
+        // Blank (cmd keeps the space of `set XIAOHU_UPSCALER= && ...`): unset,
+        // as the start options' variables take it (`extra::env_chooses`).
+        None if text.trim().is_empty() => None,
         None => {
-            tracing::warn!("settings: {used_var}={text} is not a value this option takes, not used");
+            tracing::warn!(
+                "settings: {used_var}={text} is not a value this option takes ({}), not used",
+                env_values(s)
+            );
             None
         }
+    }
+}
+
+/// What [`env`] takes for `s`, for its warning: `settings.ini`'s warning
+/// lists the file's values, and a variable takes some the file does not
+/// (numbers, ranges, shorthands).
+fn env_values(s: &Setting) -> String {
+    let names = || {
+        s.choices
+            .iter()
+            .map(|c| c.text)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match s.target {
+        Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
+        Target::Field { .. } if s.key == "frame_rate" => {
+            "uncapped, off, 0, or a whole number from 10 to 1000".to_owned()
+        }
+        Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
+        Target::Upscaler => format!("{}, or 0 to 3", names()),
+        Target::FrameGenerator => format!("{}, or 1 to 3", names()),
+        Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+        Target::Exposure => "off, or a number from -2 to 2".to_owned(),
+        Target::Reflex | Target::Weather => names(),
+        Target::FrameGeneration => format!("{}, or 0 to 6", names()),
+        Target::OutputSize { .. } => {
+            format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
+        }
+        Target::TextureDetail => format!("{}, or 0 to 2", names()),
+        Target::FirstPerson => format!("{}, or 0 or 1", names()),
+        Target::NvapiCvv | Target::AntiLag2 | Target::MfgUnlocker | Target::Vsync => {
+            "on, off, 1, 0, true, false, yes, no".to_owned()
+        }
+        Target::Language => format!("auto, system, {}", names()),
     }
 }
 
@@ -1303,6 +1456,8 @@ pub(super) fn apply_frame_rate_pacing(value: Option<f64>) {
     xiaohu_gpu::frame::set_menu_uncapped(mode);
 }
 
+/// Gives the layer the value of one of its own options that takes effect
+/// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
     use xiaohu_gpu::reflex::{self, Mode};
     match target {
@@ -1355,6 +1510,8 @@ pub(super) fn choice_label_key(text: &str) -> Option<&'static str> {
         "medium" => Some("menu.choice.medium"),
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
+        "custom" => Some("menu.choice.custom"),
+        "special" => Some("menu.choice.special"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
         "performance" => Some("menu.choice.performance"),
@@ -2211,6 +2368,7 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    let mut own = Vec::new();
     for o in &mut s.opts {
         if matches!(o.def.key, "object_detail_distance" | "lod_scale") {
             lod_want(o.written());
@@ -2219,6 +2377,9 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            own.push((o.def.key, o.number(was)));
+        }
         match o.written() {
             None => o.title = Some(was),
             Some(v) => {
@@ -2280,7 +2441,18 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        println!("{}", title_values_line(&own));
     }
+}
+
+/// The line of the title's own value of every option at its first apply,
+/// `key=value` in the options' order, for a launcher to show as "the
+/// game's value". The separator is `", "`; a choice word may hold spaces
+/// ("ultra performance") but none holds the separator, so a reader splits
+/// on it.
+fn title_values_line(pairs: &[(&str, String)]) -> String {
+    let list: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("settings       the title's own values: {}", list.join(", "))
 }
 
 /// # Safety
@@ -3457,8 +3629,8 @@ mod tests {
 
     use super::{
         EXTRAS, ExtraOpt, Opt, Pick, State, alt_enter_switched_state, applying,
-        display_mode_fixed_by_env, env, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse,
-        put, state,
+        display_mode_fixed_by_env, env, env_values, file, get, legacy_ui_size, lod_hold, lod_say,
+        menu, parse, put, state,
     };
 
     #[test]
@@ -3514,6 +3686,23 @@ mod tests {
         assert!(!lod_say(&said), "sixteen lines a run");
         assert_eq!(said.load(Ordering::Relaxed), 16);
     }
+
+    /// The line of the title's own values: `key=value`, in order, split on
+    /// `", "`.
+    #[test]
+    fn title_values_line_lists_every_pair_in_order() {
+        let pairs = [
+            ("taa", "high".to_owned()),
+            ("resolution", "2560x1440".to_owned()),
+            ("upscaler", "ultra performance".to_owned()),
+        ];
+        assert_eq!(
+            super::title_values_line(&pairs),
+            "settings       the title's own values: taa=high, resolution=2560x1440, upscaler=ultra performance"
+        );
+        assert!(super::title_values_line(&[]).ends_with("values: "));
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
@@ -3917,5 +4106,227 @@ mod tests {
 
         let default_ini = file::default_text();
         assert!(default_ini.contains("mfg_unlocker = default"), "{default_ini}");
+    }
+
+    /// `s` read from a variable of its own (`XIAOHU_TEST_ENV_<key>`), so no
+    /// other test or the user's environment can race it.
+    fn own_env(def: &Setting, value: &str) -> Option<(String, f64)> {
+        let var: &'static str =
+            Box::leak(format!("XIAOHU_TEST_ENV_{}", def.key.to_ascii_uppercase()).into_boxed_str());
+        let s = Setting {
+            env: Some(var),
+            ..*def
+        };
+        // SAFETY: only this test reads or writes this variable.
+        unsafe { std::env::set_var(var, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(var) };
+        got
+    }
+
+    /// Every value a variable's warning lists by name is one the variable
+    /// takes, and a blank variable counts as unset.
+    #[test]
+    fn env_warning_lists_values_the_variable_takes() {
+        // `resolution` also reads XIAOHU_NATIVE_OUTPUT/XIAOHU_NATIVE_SIZE first.
+        for def in SETTINGS
+            .iter()
+            .filter(|s| s.env.is_some() && !matches!(s.target, Target::OutputSize { .. }))
+        {
+            let listed = env_values(def);
+            for c in def.choices {
+                assert!(
+                    own_env(def, c.text).is_some(),
+                    "{}: {} not taken",
+                    def.key,
+                    c.text
+                );
+                let named = !matches!(
+                    def.target,
+                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                );
+                if named {
+                    assert!(
+                        listed.split(", ").any(|v| v == c.text),
+                        "{}: {} not listed in `{listed}`",
+                        def.key,
+                        c.text
+                    );
+                }
+            }
+            assert_eq!(own_env(def, " "), None, "{}", def.key);
+        }
+        let by_key = |k: &str| SETTINGS.iter().find(|s| s.key == k).unwrap();
+        assert_eq!(
+            env_values(by_key("upscaler_mode")),
+            "quality, balanced, performance, ultra performance, or a number from 0.33 to 1"
+        );
+        assert_eq!(
+            env_values(by_key("upscaler")),
+            "off, dlss, fsr, xess, or 0 to 3"
+        );
+        assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
+        assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);
+        // The numbers the lists name are taken too.
+        assert_eq!(
+            own_env(by_key("upscaler"), "3"),
+            Some(("3".to_owned(), 3.0))
+        );
+        assert_eq!(
+            own_env(by_key("frame_generator"), "3"),
+            Some(("3".to_owned(), 3.0))
+        );
+        assert_eq!(
+            own_env(by_key("frame_generation"), "6"),
+            Some(("6".to_owned(), 5.0))
+        );
+        assert_eq!(
+            own_env(by_key("texture_detail"), "2"),
+            Some(("2".to_owned(), 2.0))
+        );
+        assert_eq!(
+            own_env(by_key("language"), "auto"),
+            Some(("auto".to_owned(), -1.0))
+        );
+    }
+
+    fn opt_with_title(key: &str, title: f64) -> Opt {
+        let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
+        Opt {
+            def,
+            wanted: None,
+            running: None,
+            running_env: None,
+            queued: None,
+            title: Some(title),
+            env: None,
+            source: super::Source::Default,
+        }
+    }
+
+    #[test]
+    fn quality_title_values_name_custom_and_special_without_offering_them() {
+        let vol_custom = opt_with_title("volumetrics_quality", 4.0);
+        let vol_special = opt_with_title("volumetrics_quality", 5.0);
+        let ssro = opt_with_title("ssro_sample_count", 4.0);
+
+        assert_eq!(vol_custom.number(4.0), "custom");
+        assert_eq!(vol_custom.text(None), "title (custom)");
+        assert_eq!(vol_special.number(5.0), "special");
+        assert_eq!(vol_special.text(None), "title (special)");
+        assert_eq!(ssro.number(4.0), "4");
+        assert_eq!(ssro.text(None), "title (4)");
+
+        // Custom (4) and Special (5) stay title-only, never accepted as user choices.
+        assert_eq!(parse(vol_custom.def, "custom"), None);
+        assert_eq!(parse(vol_custom.def, "4"), None);
+        assert_eq!(parse(vol_custom.def, "special"), None);
+        assert_eq!(parse(vol_custom.def, "5"), None);
+    }
+
+    #[test]
+    fn display_text_localizes_title_defaults() {
+        let _lang_lock = super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct RestoreEnglish;
+        impl Drop for RestoreEnglish {
+            fn drop(&mut self) {
+                xiaohu_core::i18n::set_language(Some("en"));
+            }
+        }
+        let _guard = RestoreEnglish;
+
+        let vol_custom = opt_with_title("volumetrics_quality", 4.0);
+        let vol_special = opt_with_title("volumetrics_quality", 5.0);
+        let shadow_med = opt_with_title("directional_shadow_quality", 1.0);
+        let blur_on = opt_with_title("motion_blur", 1.0);
+        let ssro_four = opt_with_title("ssro_sample_count", 4.0);
+
+        xiaohu_core::i18n::set_language(Some("en"));
+        assert_eq!(vol_custom.display_text(None), "Title (Custom)");
+        assert_eq!(vol_special.display_text(None), "Title (Special)");
+        assert_eq!(shadow_med.display_text(None), "Title (Medium)");
+        assert_eq!(blur_on.display_text(None), "Title (On)");
+        assert_eq!(ssro_four.display_text(None), "Title (4)");
+
+        xiaohu_core::i18n::set_language(Some("zh-CN"));
+        assert_eq!(vol_custom.display_text(None), "游戏原值 (自定义)");
+        assert_eq!(vol_special.display_text(None), "游戏原值 (特殊)");
+        assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
+        assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
+        assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+    }
+}
+
+#[cfg(test)]
+mod hdr_settings_tests {
+    use super::{EXTRAS, ExtraDef, hdr_display, parse_extra};
+
+    fn def(key: &str) -> &'static ExtraDef {
+        EXTRAS.iter().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} in EXTRAS"))
+    }
+
+    fn chosen(key: &str, raw: &str) -> Option<&'static str> {
+        let d = def(key);
+        parse_extra(d, raw).map(|i| d.choices[i].0)
+    }
+
+    #[test]
+    fn hdr_switch_reads_the_values_the_runtime_reads() {
+        assert_eq!(def("hdr").default_idx, 0, "HDR stays off by default");
+        assert!(!def("hdr").live, "HDR takes effect at the next start");
+        assert_eq!(chosen("hdr", ""), None, "blank is the default (handled by the loader)");
+        for on in ["1", "on", "On"] {
+            assert_eq!(chosen("hdr", on), Some("on"), "{on}");
+        }
+        for off in ["0", "off"] {
+            assert_eq!(chosen("hdr", off), Some("off"), "{off}");
+        }
+    }
+
+    #[test]
+    fn peak_brightness_reads_auto_listed_and_typed_numbers() {
+        assert_eq!(def("hdr_peak").choices[def("hdr_peak").default_idx].0, "auto");
+        assert_eq!(chosen("hdr_peak", ""), Some("auto"));
+        assert_eq!(chosen("hdr_peak", "auto"), Some("auto"));
+        assert_eq!(chosen("hdr_peak", "1000"), Some("1000"));
+        // Typed by hand: shown as the nearest listed number.
+        assert_eq!(chosen("hdr_peak", "1100"), Some("1000"));
+        assert_eq!(chosen("hdr_peak", " 650 "), Some("600"));
+        assert_eq!(chosen("hdr_peak", "10000"), Some("4000"));
+        assert_eq!(chosen("hdr_peak", "bright"), None);
+    }
+
+    #[test]
+    fn paper_white_reads_default_listed_and_typed_numbers() {
+        let d = def("hdr_paper_white");
+        assert_eq!(d.choices[d.default_idx].0, "default");
+        assert_eq!(chosen("hdr_paper_white", ""), Some("default"));
+        assert_eq!(chosen("hdr_paper_white", "150"), Some("default"));
+        assert_eq!(chosen("hdr_paper_white", "160"), Some("default"));
+        assert_eq!(chosen("hdr_paper_white", "200"), Some("200"));
+        // Half way: the lower one (the first of equals).
+        assert_eq!(chosen("hdr_paper_white", "90"), Some("80"));
+        assert_eq!(chosen("hdr_paper_white", "80"), Some("80"));
+        // The nits numbers stay in what the runtime accepts.
+        for &(_, vic, _) in d.choices {
+            if !vic.is_empty() {
+                let n: f32 = vic.parse().unwrap();
+                assert!((80.0..=500.0).contains(&n));
+            }
+        }
+    }
+
+    #[test]
+    fn hdr_row_says_unavailable_when_windows_hdr_is_off() {
+        assert_eq!(hdr_display("On", Some(true)), "On");
+        assert_eq!(hdr_display("On", None), "On");
+        assert_eq!(hdr_display("On", Some(false)), "On (unavailable: Windows HDR is off)");
+        assert_eq!(hdr_display("Off", Some(false)), "Off (unavailable: Windows HDR is off)");
+    }
+
+    #[test]
+    fn other_extras_do_not_snap_numbers() {
+        assert_eq!(chosen("ds5_triggers", "7"), None);
     }
 }

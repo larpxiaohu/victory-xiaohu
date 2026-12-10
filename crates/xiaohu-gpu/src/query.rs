@@ -212,6 +212,7 @@ impl OnList {
     }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
+        self.touched.store(true, Ordering::Relaxed);
         self.state().hold(&answers);
     }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
@@ -572,6 +573,9 @@ fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
+    if crate::host::hostlist_clear_fast() && !list.queries().has_work() {
+        return;
+    }
     use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
     let mut q = list.queries().state();
     if q.used == 0 && q.open.is_empty() {
@@ -604,6 +608,9 @@ pub(crate) fn close(list: &crate::host::HostList) {
 
 /// `list` is reset: its slots are free, the answers it held let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
+    if crate::host::hostlist_clear_fast() && !list.queries().has_work() {
+        return;
+    }
     let mut q = list.queries().state();
     q.used = 0;
     q.segment = None;
