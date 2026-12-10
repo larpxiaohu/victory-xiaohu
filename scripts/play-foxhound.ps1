@@ -1246,7 +1246,7 @@ if ($effectiveFgType -in 'dlss', 'fsr' -and -not ($More -and $More.ContainsKey('
 }
 # MFG Unlocker external DLL (opt-in, RTX 20/30 only): RTX 40/50 use the built-in unlocker without downloading an external DLL.
 $isAdaOrBlackwell = $gpuName -match '(?i)RTX\s*[45]0\d\d|\bAda\b|\bBlackwell\b|\bL40'
-if ($settings.VICTORY_MFG_UNLOCKER -eq '1' -and $settings.VICTORY_DLSS -eq '1' -and -not $settings.VICTORY_MFG_UNLOCKER_DLL -and -not $isAdaOrBlackwell) {
+if (($settings.VICTORY_MFG_UNLOCKER -eq '1' -or $settings.XIAOHU_MFG_UNLOCKER -eq '1') -and $settings.VICTORY_DLSS -eq '1' -and -not $settings.VICTORY_MFG_UNLOCKER_DLL -and -not $isAdaOrBlackwell) {
     $mfgHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
     $mfgDir = Join-Path $mfgHome 'mfg-unlocker'
     $mfgDll = Join-Path $mfgDir 'MFGUnlocker.dll'

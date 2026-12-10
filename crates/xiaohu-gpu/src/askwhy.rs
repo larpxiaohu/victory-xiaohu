@@ -66,7 +66,7 @@ pub(crate) enum Who {
 #[cfg(feature = "diagnostics")]
 const WHOS: usize = 17;
 #[cfg(feature = "diagnostics")]
-const WHO_WORDS: [&str; WHOS] = [
+pub(crate) const WHO_WORDS: [&str; WHOS] = [
     "root SRV with an engine size",
     "root SRV without a size",
     "root CBV",

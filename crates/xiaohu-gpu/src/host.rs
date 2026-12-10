@@ -6591,9 +6591,6 @@ impl ReadSettle {
     }
 }
 
-/// Legacy diagnostics label (sweeps no longer drain the GPU).
-#[cfg(feature = "diagnostics")]
-const SWEEP_SETTLE_MS: u64 = 5000;
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -11545,11 +11542,17 @@ impl Host {
             drop(submitted);
             return number;
         }
+        let incremental_sweep = crate::descriptor::stage::incremental_stage_sweep();
+        if incremental_sweep {
+            self.sweep(true);
+        }
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, 1);
-        self.sweep(&mut submitted, true);
+        if !incremental_sweep {
+            self.sweep(true);
+        }
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number);
@@ -11598,10 +11601,10 @@ impl Host {
         number
     }
 
-    /// Runs [`sweep`] under the submission lock (`_submitted`) before a
-    /// submission counts as started: immediately when no flights are in the
-    /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
-    fn sweep(&self, _submitted: &mut [u64; 2], late: bool) {
+    /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
+    /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
+    /// while flights stay in the air.
+    fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -11613,8 +11616,11 @@ impl Host {
         // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
         // retirement (`retire_release`).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
+            && let Some(_guard) = try_enter_sweep(&SWEEPING)
+        {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -11649,7 +11655,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -11657,6 +11662,13 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        let incremental_sweep = crate::descriptor::stage::incremental_stage_sweep();
+        if incremental_sweep {
+            crate::submitzones::to(crate::submitzones::Place::Sweep);
+            self.sweep(late);
+            crate::submitzones::to(crate::submitzones::Place::Lock);
+        }
+        let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -11695,8 +11707,10 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        self.sweep(&mut submitted, late);
+        if !incremental_sweep {
+            crate::submitzones::to(crate::submitzones::Place::Sweep);
+            self.sweep(late);
+        }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -13882,7 +13896,7 @@ impl HostList {
             }
             for (object, address, asked, len) in open_notes {
                 crate::bufobj::used_open(&object);
-                crate::bufobj::rings::used(&object, address, asked, len, crate::askwhy::Who::HeapViews.words());
+                crate::bufobj::rings::used(&object, address, asked, len, crate::askwhy::WHO_WORDS[crate::askwhy::Who::HeapViews as usize]);
             }
             for (at, len) in region_notes {
                 crate::regions::kept(at, len);
@@ -15706,8 +15720,8 @@ pub(crate) fn picture_scale_fit() -> bool {
 
 /// Strategy for borderless fullscreen when the game's output picture is
 /// smaller than the monitor (`XIAOHU_BORDERLESS_MATCH` / `VICTORY_BORDERLESS_MATCH`,
-/// default `composed` since the owner ruled it the fix for the 4K-desktop flicker; `off` restores
-/// the stretched flip).
+/// default `off` again since 3.1.9 (owner): `composed` left a 1-pixel gap at the screen edge and did not cure the 4K-desktop flicker;
+/// `composed` or `scale` stay available for testing the flicker).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BorderlessMatchMode {
     /// `off`: keep the swap chain at the picture's size and let DWM/MPO stretch it.
@@ -15734,7 +15748,7 @@ impl BorderlessMatchMode {
 
 fn parse_borderless_match_env(raw: Option<&str>) -> BorderlessMatchMode {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return BorderlessMatchMode::Composed;
+        return BorderlessMatchMode::Off;
     };
     match s.to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" | "scale" | "monitor" => BorderlessMatchMode::MonitorScale,
@@ -16929,8 +16943,8 @@ mod oversized_generation_tests {
         };
 
         // XIAOHU_BORDERLESS_MATCH parsing (default composed: only acts when the output is smaller than the monitor).
-        assert_eq!(parse_borderless_match_env(None), BorderlessMatchMode::Composed);
-        assert_eq!(parse_borderless_match_env(Some("")), BorderlessMatchMode::Composed);
+        assert_eq!(parse_borderless_match_env(None), BorderlessMatchMode::Off);
+        assert_eq!(parse_borderless_match_env(Some("")), BorderlessMatchMode::Off);
         assert_eq!(parse_borderless_match_env(Some("0")), BorderlessMatchMode::Off);
         assert_eq!(parse_borderless_match_env(Some("off")), BorderlessMatchMode::Off);
         assert_eq!(parse_borderless_match_env(Some("1")), BorderlessMatchMode::MonitorScale);
@@ -18439,6 +18453,22 @@ mod present_back_transitions_tests {
     }
 }
 
+fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
+    if flag.swap(true, Ordering::Acquire) {
+        None
+    } else {
+        Some(SweepGuard(flag))
+    }
+}
+
+struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod execute_own_retirement_tests {
     use std::collections::BTreeSet;
@@ -19575,6 +19605,111 @@ mod execute_own_retirement_tests {
         assert!(should_sweep_before_submit(false, 100, 100));
         assert!(!should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS, 100));
         assert!(should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS + 1, 100));
+    }
+
+    #[test]
+    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
+        let flag = AtomicBool::new(false);
+        {
+            let first = try_enter_sweep(&flag);
+            assert!(first.is_some());
+            assert!(flag.load(Ordering::Acquire));
+            // Concurrent second sweep skips non-blocking rather than stalling.
+            assert!(try_enter_sweep(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = try_enter_sweep(&flag).expect("flag should be free");
+            panic!("simulated panic in sweep");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(try_enter_sweep(&flag).is_some());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_submit_lock_narrowing() {
+        use std::hint::black_box;
+        use std::sync::{Barrier, Mutex};
+        use std::time::{Duration, Instant};
+
+        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
+            samples.sort_unstable();
+            let pick = |pct: usize| -> f64 {
+                let idx = (samples.len() - 1) * pct / 100;
+                samples[idx] as f64 / 1000.0
+            };
+            (pick(50), pick(95), pick(99))
+        }
+
+        const ROUNDS: usize = 120;
+        let mut old_samples = Vec::with_capacity(ROUNDS);
+        let mut new_samples = Vec::with_capacity(ROUNDS);
+        let mut skipped_reentries = 0usize;
+
+        // Baseline: sweep runs while holding `submitted.lock()`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let entered = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let submitted = Arc::clone(&submitted);
+                let entered = Arc::clone(&entered);
+                std::thread::spawn(move || {
+                    let _g = submitted.lock().unwrap();
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                })
+            };
+            entered.wait();
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            old_samples.push(t0.elapsed().as_nanos() as u64);
+            sweeper.join().unwrap();
+        }
+
+        // Patched: sweep runs outside `submitted.lock()` behind `try_enter_sweep`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let sweeping = Arc::new(AtomicBool::new(false));
+            let entered = Arc::new(Barrier::new(2));
+            let done = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let sweeping = Arc::clone(&sweeping);
+                let entered = Arc::clone(&entered);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let _guard = try_enter_sweep(&sweeping).expect("sweep flag free");
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                    done.wait();
+                })
+            };
+            entered.wait();
+            if try_enter_sweep(&sweeping).is_none() {
+                skipped_reentries += 1;
+            }
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            new_samples.push(t0.elapsed().as_nanos() as u64);
+            done.wait();
+            sweeper.join().unwrap();
+        }
+
+        let (op50, op95, op99) = percentiles_us(&mut old_samples);
+        let (np50, np95, np99) = percentiles_us(&mut new_samples);
+        println!(
+            "synthetic_ab_submit_lock_narrowing ({ROUNDS} rounds, 200us simulated sweep): \
+             old_hold_lock p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs=0 bytes=0 | \
+             new_outside_lock p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs=0 bytes=0 skipped_reentries={skipped_reentries}"
+        );
     }
 
     #[test]

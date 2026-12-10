@@ -3,6 +3,7 @@
 //! redacted in text entries.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -731,16 +732,20 @@ const PIPELINE_NOTES: [&str; 3] = [
 /// The largest of them taken: they are lists of names, a few hundred KB.
 const PIPELINE_NOTE_MAX: u64 = 8 << 20;
 
-/// The pipelines folders to look in, the one in use first:
-/// `XIAOHU_PIPELINE_CACHE_DIR` (`explicit`), `pipelines` under the cache
-/// xiaohu uses (`cache`), and under the `cache` folder beside xiaohu, which the
-/// launchers name.
-fn pipeline_dirs(explicit: Option<&str>, cache: Option<&Path>, root: &Path) -> Vec<PathBuf> {
+/// The pipelines folders to look in, the one in use first: the folder
+/// `xiaohu run` takes, `XIAOHU_PIPELINE_CACHE_DIR` (`env`) else
+/// `pipeline_cache_dir` of the title's settings file (`setting`), read as
+/// run reads them (`xiaohu_core::config::pipelines_override`); then
+/// `pipelines` under the cache xiaohu uses (`cache`), and under the `cache`
+/// folder beside xiaohu, which the launchers name.
+fn pipeline_dirs(
+    env: Option<&OsStr>,
+    setting: Option<&str>,
+    cache: Option<&Path>,
+    root: &Path,
+) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let explicit = explicit
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from);
+    let explicit = xiaohu_core::config::pipelines_override(env, setting).map(|(dir, _)| dir);
     for dir in explicit
         .into_iter()
         .chain(cache.map(|c| c.join("pipelines")))
@@ -881,15 +886,18 @@ pub fn run() -> Result<()> {
     }
 
     // 4. the text files beside the compiled pipelines
-    let explicit = std::env::var("XIAOHU_PIPELINE_CACHE_DIR")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("VICTORY_PIPELINE_CACHE_DIR").ok());
+    let env = std::env::var_os("XIAOHU_PIPELINE_CACHE_DIR")
+        .filter(|v| xiaohu_core::config::pipelines_override(Some(v.as_os_str()), None).is_some())
+        .or_else(|| std::env::var_os("VICTORY_PIPELINE_CACHE_DIR"));
+    let setting = settings_dir.as_ref().and_then(|d| {
+        xiaohu_hle::settings::layer_value(&d.join("settings.ini"), "pipeline_cache_dir")
+    });
     add_pipeline_notes(
         &mut entries,
         &mut seen,
         &pipeline_dirs(
-            explicit.as_deref(),
+            env.as_deref(),
+            setting.as_deref(),
             cfg.as_ref().map(|c| c.cache_dir.as_path()),
             root,
         ),
@@ -1185,6 +1193,7 @@ mod tests {
 #[cfg(test)]
 mod contents_tests {
     use super::{PIPELINE_NOTES, add_logs, add_pipeline_notes, pipeline_dirs};
+    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
     fn scratch(name: &str) -> PathBuf {
@@ -1217,15 +1226,37 @@ mod contents_tests {
     #[test]
     fn the_pipelines_folder_in_use_is_looked_in_first() {
         let root = Path::new("root");
+        let env = |v: &'static str| Some(OsStr::new(v));
         assert_eq!(
-            pipeline_dirs(Some(" elsewhere "), Some(Path::new("cache")), root),
+            pipeline_dirs(env(" elsewhere "), None, Some(Path::new("cache")), root),
             [PathBuf::from("elsewhere"), Path::new("cache").join("pipelines"), root.join("cache").join("pipelines")]
         );
         assert_eq!(
-            pipeline_dirs(Some(""), Some(&root.join("cache")), root),
+            pipeline_dirs(env(""), None, Some(&root.join("cache")), root),
             [root.join("cache").join("pipelines")]
         );
-        assert_eq!(pipeline_dirs(None, None, root), [root.join("cache").join("pipelines")]);
+        assert_eq!(
+            pipeline_dirs(None, None, None, root),
+            [root.join("cache").join("pipelines")]
+        );
+    }
+
+    /// The folder `xiaohu run` keeps pipelines in comes first however it was
+    /// named: a quoted variable (cmd keeps the quotes of
+    /// `set XIAOHU_PIPELINE_CACHE_DIR="D:\my pso"`), or the settings file's
+    /// `pipeline_cache_dir` when the variable is
+    /// unset or blank; the variable wins over the file, `default` names none.
+    #[test]
+    fn the_pipelines_folder_is_the_one_run_uses() {
+        let root = Path::new("root");
+        let first = |env: Option<&str>, setting: Option<&str>| {
+            pipeline_dirs(env.map(OsStr::new), setting, None, root).remove(0)
+        };
+        assert_eq!(first(Some("\"D:\\my pso\" "), None), PathBuf::from(r"D:\my pso"));
+        assert_eq!(first(None, Some(r"E:\pso")), PathBuf::from(r"E:\pso"));
+        assert_eq!(first(Some(" "), Some(r"E:\pso")), PathBuf::from(r"E:\pso"));
+        assert_eq!(first(Some(r"D:\env"), Some(r"E:\pso")), PathBuf::from(r"D:\env"));
+        assert_eq!(first(None, Some("default")), root.join("cache").join("pipelines"));
     }
 
     /// `static-samplers.txt` and the pipelines lists are taken from the

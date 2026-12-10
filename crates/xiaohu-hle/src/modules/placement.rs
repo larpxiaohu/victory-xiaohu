@@ -2089,6 +2089,7 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     // SAFETY: created by `CreateThread` with `Box::into_raw` for this thread alone.
     let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
     register_protected_tid(current_thread_id());
+    crate::runtime::disable_current_thread_ecoqos();
     enable_ftz_daz();
     start(parameter)
 }
@@ -2098,6 +2099,7 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// ([`enable_ftz_daz`]). Called first by such a thread.
 pub fn title_thread() {
     register_protected_tid(current_thread_id());
+    crate::runtime::disable_current_thread_ecoqos();
     enable_ftz_daz();
     if mode() == Mode::Hybrid {
         let topo = topology();
@@ -2113,6 +2115,7 @@ pub fn title_thread() {
 /// (`xiaohu_gpu::on_frame_thread`).
 fn frame_thread() {
     register_protected_tid(current_thread_id());
+    crate::runtime::disable_current_thread_ecoqos();
     if mode() == Mode::Hybrid {
         let topo = topology();
         if topo.is_hybrid {

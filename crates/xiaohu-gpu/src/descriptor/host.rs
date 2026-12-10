@@ -5206,8 +5206,35 @@ fn null_for_with_slot(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     slot_state: Option<crate::texevents::StandinSlot>,
 ) {
+    write_null(view, at, slot_state, true, |r| {
+        crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+    });
+}
+
+/// The title object may already have been freed when its staging slot retires.
+/// Consult the host resource still owned by the slot if its view needs the
+/// dimension. Writes a true null view (never a neutral stand-in) because the
+/// slot is returning to the free list.
+pub(super) fn null_for_retired(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: Option<&ID3D12Resource>,
+) {
+    write_null(view, at, None, false, |r| match resource {
+        // SAFETY: the staging slot retains this host reference through the descriptor write.
+        Some(res) => unsafe { res.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER },
+        None => crate::resource::buffer_bytes(*r as crate::object::This).is_some(),
+    });
+}
+
+fn write_null(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    slot_state: Option<crate::texevents::StandinSlot>,
+    use_neutral: bool,
+    is_buffer: impl Fn(&usize) -> bool,
+) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension): (bool, Option<u32>) = match view {
         View::Unordered(r, _, desc) => (
@@ -5230,14 +5257,16 @@ fn null_for_with_slot(
         View::Shader(_, Some(desc)) => return null_like(desc, at),
         View::Placed(false, resource, desc) => {
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
-            let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-            if !skip_neutral_for_addr(addr, null_placed_zero_on()) && try_neutral_placed(resource, words, at) {
-                crate::texevents::record_neutral_standin(
-                    resource,
-                    addr,
-                    slot_state.unwrap_or(crate::texevents::StandinSlot::Staged),
-                );
-                return;
+            if use_neutral {
+                let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                if !skip_neutral_for_addr(addr, null_placed_zero_on()) && try_neutral_placed(resource, words, at) {
+                    crate::texevents::record_neutral_standin(
+                        resource,
+                        addr,
+                        slot_state.unwrap_or(crate::texevents::StandinSlot::Staged),
+                    );
+                    return;
+                }
             }
             return null_like(words, at);
         }

@@ -86,8 +86,8 @@ $IniName = 'launcher.ini'
 $DefaultSettingsHeader = "# Saved by $($script:XiaohuBrand) F1 settings menu; applied over play settings at start (empty = unset)."
 
 # Public release repository constants (single source for automatic update checks; generic User-Agent only).
-$UpdateLatestApiUrl = 'https://api.github.com/repos/larpxiaohu/victory-xiaohu/releases/latest'
-$UpdateReleasesPageUrl = 'https://github.com/larpxiaohu/victory-xiaohu/releases'
+$UpdateLatestApiUrl = 'https://api.github.com/repos/larpxiaohu/xiaohu-launcher/releases/latest'
+$UpdateReleasesPageUrl = 'https://github.com/larpxiaohu/xiaohu-launcher/releases'
 $UpdateUserAgent = 'Xiaohu-Launcher'
 $UpdateCheckIniKey = 'update_last_check_utc'
 $UpdateCheckIntervalHours = 24.0
@@ -1443,8 +1443,8 @@ function Get-SelfTestSchemaFixture {
     {
       "id": "mfg_unlocker", "page": "xiaohu", "section": "framegen",
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
-      "label_key": "setting.mfg_unlocker.label", "label_fallback": "Unlock 3x/4x frame generation on RTX 40 (beta)",
-      "about_key": "setting.mfg_unlocker.about", "about_fallback": "Patches NVIDIA's frame-generation file in memory to unlock 3x/4x on RTX 40. RTX 40 only; RTX 50 does not need it; 8 GB cards stay at 2x. Takes effect after a restart.",
+      "label_key": "setting.mfg_unlocker.label", "label_fallback": "MFG Unlocker: DLSS frame generation on RTX 20/30, 3x/4x on RTX 40 (beta)",
+      "about_key": "setting.mfg_unlocker.about", "about_fallback": "RTX 20/30: downloads and loads the community MFG Unlocker so DLSS frame generation works (needs Get-NVIDIA-DLSS.cmd once). RTX 40: patches NVIDIA's frame-generation file in memory to allow 3x/4x. RTX 50 does not need it; 8 GB cards stay at 2x. Takes effect after a restart.",
       "key": "XIAOHU_MFG_UNLOCKER", "read_keys": ["XIAOHU_MFG_UNLOCKER", "VICTORY_MFG_UNLOCKER"],
       "kind": "toggle", "default": "off", "restart_needed": true,
       "values": [
@@ -2912,7 +2912,7 @@ function Invoke-SelfTestHeadless {
         & $check ((-not $modelIntel.ItemsById.ContainsKey('reflex')) -and (-not $modelIntel.ItemsById.ContainsKey('antilag2')) -and (-not $modelIntel.ItemsById.ContainsKey('mfg_unlocker')) -and ($intelUpIds -notcontains 'dlss') -and ($intelUpIds -contains 'fsr') -and ($intelFgIds -notcontains '4x') -and ($intelFgIds -contains '2x')) 'Intel Arc F1 model hides NVIDIA Reflex, DLSS, 4x FG, MFG unlocker, and AMD Anti-Lag 2 while keeping FSR and 2x'
         $fgSecIds = @($model0.Pages[0].Sections[1].Items | ForEach-Object { $_.Id })
         $fgPos = [Array]::IndexOf($fgSecIds, 'frame_generation')
-        & $check ($fgPos -ge 0 -and $fgSecIds[$fgPos + 1] -eq 'mfg_unlocker' -and $model0.ItemsById['mfg_unlocker'].Kind -eq 'toggle' -and $model0.ItemsById['mfg_unlocker'].CurrentId -eq 'off' -and $model0.ItemsById['mfg_unlocker'].RestartNeeded -and $model0.ItemsById['mfg_unlocker'].Label -eq 'Unlock 3x/4x frame generation on RTX 40 (beta)') 'mfg_unlocker: next to frame_generation in framegen, toggle, default off, restart_needed=true, localized label'
+        & $check ($fgPos -ge 0 -and $fgSecIds[$fgPos + 1] -eq 'mfg_unlocker' -and $model0.ItemsById['mfg_unlocker'].Kind -eq 'toggle' -and $model0.ItemsById['mfg_unlocker'].CurrentId -eq 'off' -and $model0.ItemsById['mfg_unlocker'].RestartNeeded -and $model0.ItemsById['mfg_unlocker'].Label -eq 'MFG Unlocker: DLSS frame generation on RTX 20/30, 3x/4x on RTX 40 (beta)') 'mfg_unlocker: next to frame_generation in framegen, toggle, default off, restart_needed=true, localized label'
         $modelRtx40 = New-F1SettingsModel $schema $emptyEntries $locEn @{} 'NVIDIA GeForce RTX 4070'
         $rtx40FgIds = @($modelRtx40.ItemsById['frame_generation'].Choices | ForEach-Object { $_.Id })
         & $check ($modelRtx40.ItemsById.ContainsKey('mfg_unlocker') -and ($rtx40FgIds -contains '3x') -and ($rtx40FgIds -contains '4x')) 'RTX 40 F1 model exposes mfg_unlocker and 3x/4x frame_generation choices'

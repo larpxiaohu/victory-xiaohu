@@ -619,20 +619,66 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `XIAOHU_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("XIAOHU_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: XIAOHU_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
-        }
+/// Fast-core (P-core on hybrid, physical core on homogeneous) threshold at or
+/// below which `XIAOHU_SUBRENDER_WORKERS_AUTO=1` keeps the title's native
+/// [`BUILT`] (5) recording threads.
+///
+/// The console build uses 5 workers because its 12 context track slots hold
+/// the render thread plus 5 workers × 2 contexts (graphics + async compute =
+/// 11 <= 12). Raising the count to 8 disables async compute, adds `TRACK` /
+/// `SHADOW_VIEWS` lock traffic for slots 5..7, and oversubscribes <= 6 fast
+/// cores (especially under `XIAOHU_CORES=fast` on 6P Intel CPUs).
+const AUTO_NATIVE_MAX_FAST_CORES: usize = 6;
+
+/// Pure resolution of the recording thread count (`None` = keep the title's
+/// native [`BUILT`] = 5 threads; `Some(n)` = patch to `n` in `6..=most`).
+/// An explicit `XIAOHU_SUBRENDER_WORKERS` value always wins unchanged.
+fn resolve_asked(
+    most: usize,
+    explicit: Option<&str>,
+    auto_enabled: bool,
+    fast_physical_cores: usize,
+) -> Option<usize> {
+    if let Some(text) = explicit {
+        return match text.trim().parse::<usize>() {
+            Ok(n) if n == BUILT => None,
+            Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
+            _ => {
+                tracing::warn!(
+                    "recording threads: XIAOHU_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}"
+                );
+                None
+            }
+        };
     }
+    if auto_enabled && fast_physical_cores > 0 && fast_physical_cores <= AUTO_NATIVE_MAX_FAST_CORES {
+        tracing::info!(
+            fast_cores = fast_physical_cores,
+            "recording threads: XIAOHU_SUBRENDER_WORKERS_AUTO (default on) keeps native {BUILT} for <= {AUTO_NATIVE_MAX_FAST_CORES} fast/physical cores (async compute stays on)"
+        );
+        return None;
+    }
+    (most > BUILT).then_some(most)
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `XIAOHU_SUBRENDER_WORKERS` asks for, else native [`BUILT`] when
+/// `XIAOHU_SUBRENDER_WORKERS_AUTO=1` sees <= 6 fast/physical cores, else `most`.
+fn asked(most: usize) -> Option<usize> {
+    let explicit = std::env::var("XIAOHU_SUBRENDER_WORKERS").ok();
+    // Default ON since 9 Dec 2026 (owner): `XIAOHU_SUBRENDER_WORKERS_AUTO=0` turns it off.
+    let off = |k: &str| {
+        std::env::var(k)
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    };
+    let auto_enabled =
+        !(off("XIAOHU_SUBRENDER_WORKERS_AUTO") || off("VICTORY_SUBRENDER_WORKERS_AUTO"));
+    let fast_cores = if explicit.is_none() && auto_enabled {
+        xiaohu_hle::modules::placement::topology().p_core_physical_count
+    } else {
+        0
+    };
+    resolve_asked(most, explicit.as_deref(), auto_enabled, fast_cores)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -794,4 +840,50 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asked_defaults_to_most_when_auto_off() {
+        assert_eq!(resolve_asked(8, None, false, 4), Some(8));
+        assert_eq!(resolve_asked(8, None, false, 6), Some(8));
+        assert_eq!(resolve_asked(8, None, false, 8), Some(8));
+        assert_eq!(resolve_asked(5, None, false, 8), None);
+    }
+
+    #[test]
+    fn asked_auto_keeps_native_five_for_six_or_fewer_fast_cores() {
+        for cores in [2, 4, 6] {
+            assert_eq!(
+                resolve_asked(8, None, true, cores),
+                None,
+                "expected native 5 workers for {cores} fast/physical cores"
+            );
+        }
+    }
+
+    #[test]
+    fn asked_auto_keeps_most_above_six_fast_cores_and_unknown_zero() {
+        for cores in [0, 7, 8, 12, 16] {
+            assert_eq!(
+                resolve_asked(8, None, true, cores),
+                Some(8),
+                "expected 8 workers for {cores} fast/physical cores"
+            );
+        }
+    }
+
+    #[test]
+    fn asked_explicit_env_always_overrides_auto() {
+        assert_eq!(resolve_asked(8, Some("8"), true, 6), Some(8));
+        assert_eq!(resolve_asked(8, Some("6"), true, 6), Some(6));
+        assert_eq!(resolve_asked(8, Some(" 7 "), true, 4), Some(7));
+        assert_eq!(resolve_asked(8, Some("5"), true, 16), None);
+        assert_eq!(resolve_asked(8, Some("5"), false, 16), None);
+        assert_eq!(resolve_asked(8, Some("99"), true, 16), None);
+        assert_eq!(resolve_asked(8, Some("bad"), true, 6), None);
+    }
 }

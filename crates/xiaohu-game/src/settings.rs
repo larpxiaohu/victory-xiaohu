@@ -417,8 +417,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "mfg_unlocker",
         page: Page::Picture,
-        label: "Unlock 3x/4x frame generation on RTX 40 (beta)",
-        about: "Patches NVIDIA's frame-generation file in memory to unlock 3x/4x on RTX 40. RTX 40 only; RTX 50 does not need it; 8 GB cards stay at 2x. Takes effect after a restart.",
+        label: "MFG Unlocker: DLSS frame generation on RTX 20/30, 3x/4x on RTX 40 (beta)",
+        about: "RTX 20/30: downloads and loads the community MFG Unlocker so DLSS frame generation works (needs Get-NVIDIA-DLSS.cmd once). RTX 40: patches NVIDIA's frame-generation file in memory to allow 3x/4x. RTX 50 does not need it; 8 GB cards stay at 2x. Takes effect after a restart.",
         target: Target::MfgUnlocker,
         choices: SWITCH,
         when: When::Start("NVIDIA's frame-generation library is checked and patched once at start"),

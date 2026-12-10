@@ -184,32 +184,177 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
-pub fn use_console_timers() {
-    use windows_sys::Win32::Media::timeBeginPeriod;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
-    };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+/// Parses `XIAOHU_NO_ECOQOS`: ON by default (opt-out applied), OFF when
+/// explicitly set to `0`, `off`, `false`, or `no`.
+fn parse_no_ecoqos(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Whether Windows EcoQoS / execution-speed power-throttling opt-out is
+/// enabled (`XIAOHU_NO_ECOQOS`, default ON; `0` disables).
+pub fn no_ecoqos_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_NO_ECOQOS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("VICTORY_NO_ECOQOS")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        parse_no_ecoqos(raw.as_deref())
+    })
+}
+
+fn process_power_throttling_state(
+    control_mask: u32,
+) -> windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_STATE {
+    windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_STATE {
+        Version: windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: control_mask,
         StateMask: 0,
+    }
+}
+
+fn thread_ecoqos_opt_out_state() -> windows_sys::Win32::System::Threading::THREAD_POWER_THROTTLING_STATE {
+    windows_sys::Win32::System::Threading::THREAD_POWER_THROTTLING_STATE {
+        Version: windows_sys::Win32::System::Threading::THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: windows_sys::Win32::System::Threading::THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    }
+}
+
+fn apply_process_power_throttling(control_mask: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
+    let state = process_power_throttling_state(control_mask);
+    // SAFETY: plain process settings; `state` outlives the call.
     unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        ) != 0
+    }
+}
+
+fn apply_current_thread_ecoqos_opt_out() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, ThreadPowerThrottling,
+    };
+    let state = thread_ecoqos_opt_out_state();
+    // SAFETY: plain thread settings on our own thread; `state` outlives the call.
+    unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        ) != 0
+    }
+}
+
+/// Opts the calling thread out of Windows 11 EcoQoS execution-speed throttling
+/// when `XIAOHU_NO_ECOQOS` is enabled (default ON). Fails harmlessly on
+/// Windows versions that do not support `ThreadPowerThrottling`.
+pub fn disable_current_thread_ecoqos() -> bool {
+    if !no_ecoqos_enabled() {
+        return false;
+    }
+    apply_current_thread_ecoqos_opt_out()
+}
+
+/// Gives the process the console's millisecond timers and, unless
+/// `XIAOHU_NO_ECOQOS=0`, opts it out of Windows background execution-speed
+/// throttling (EcoQoS). Titles pace themselves with short waits (the title's
+/// audio mixer sleeps about 4 ms per 5.3 ms block) and cannot tune the timer
+/// on the console; a desktop process waits in 15.6 ms ticks unless it asks for
+/// finer ones, and Windows 11 drops both timer resolution and CPU execution
+/// speed while the window is unfocused or occluded unless the process opts
+/// out. Process-wide, for the whole run.
+pub fn use_console_timers() {
+    use windows_sys::Win32::Media::timeBeginPeriod;
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    };
+    // Call separately from EXECUTION_SPEED: Windows 10 does not recognize
+    // IGNORE_TIMER_RESOLUTION, so combining both flags in one call fails.
+    let _ = apply_process_power_throttling(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+    if no_ecoqos_enabled() {
+        let applied = apply_process_power_throttling(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+        let _ = apply_current_thread_ecoqos_opt_out();
+        if applied {
+            tracing::info!("power throttling: Windows EcoQoS opt-out active (XIAOHU_NO_ECOQOS=1)");
+        } else {
+            tracing::info!(
+                "power throttling: Windows EcoQoS opt-out not supported by OS (XIAOHU_NO_ECOQOS=1)"
+            );
+        }
+    } else {
+        tracing::info!("power throttling: Windows EcoQoS opt-out disabled (XIAOHU_NO_ECOQOS=0)");
+    }
+    // SAFETY: process-wide timer resolution request.
+    unsafe {
         timeBeginPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+
+    #[test]
+    fn no_ecoqos_defaults_on_and_honors_disable_words() {
+        assert!(parse_no_ecoqos(None));
+        assert!(parse_no_ecoqos(Some("")));
+        assert!(parse_no_ecoqos(Some("1")));
+        assert!(parse_no_ecoqos(Some(" on ")));
+        assert!(parse_no_ecoqos(Some("TRUE")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", " NO "] {
+            assert!(!parse_no_ecoqos(Some(off)), "{off:?} should disable EcoQoS opt-out");
+        }
+    }
+
+    #[test]
+    fn power_throttling_states_keep_separate_control_masks_and_zero_state() {
+        let speed = process_power_throttling_state(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+        let timer = process_power_throttling_state(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+        assert_eq!(speed.Version, PROCESS_POWER_THROTTLING_CURRENT_VERSION);
+        assert_eq!(speed.ControlMask, PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+        assert_eq!(speed.StateMask, 0);
+        assert_eq!(timer.Version, PROCESS_POWER_THROTTLING_CURRENT_VERSION);
+        assert_eq!(timer.ControlMask, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+        assert_eq!(timer.StateMask, 0);
+        assert_eq!(speed.ControlMask & timer.ControlMask, 0);
+
+        let thread = thread_ecoqos_opt_out_state();
+        assert_eq!(thread.Version, THREAD_POWER_THROTTLING_CURRENT_VERSION);
+        assert_eq!(thread.ControlMask, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+        assert_eq!(thread.StateMask, 0);
+    }
+
+    #[test]
+    fn process_and_thread_ecoqos_opt_out_calls_succeed_or_fail_harmlessly() {
+        let _ = apply_process_power_throttling(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+        let _ = apply_current_thread_ecoqos_opt_out();
     }
 }

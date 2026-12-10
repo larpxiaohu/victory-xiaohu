@@ -3888,7 +3888,7 @@ mod tests {
             .iter()
             .find(|s| s.key == "mfg_unlocker")
             .expect("mfg_unlocker setting");
-        assert_eq!(def.label, "Unlock 3x/4x frame generation on RTX 40 (beta)");
+        assert_eq!(def.label, "MFG Unlocker: DLSS frame generation on RTX 20/30, 3x/4x on RTX 40 (beta)");
         assert_eq!(def.target, Target::MfgUnlocker);
         assert_eq!(def.target.layer_default(), Some("off"));
         assert!(matches!(def.when, super::When::Start(_)));

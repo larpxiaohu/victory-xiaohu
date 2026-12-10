@@ -509,20 +509,22 @@ pub fn resolve_settings_updates(
     process_env: &BTreeMap<String, String>,
     file_entries: &[(String, String)],
 ) -> BTreeMap<String, String> {
-    // Last line wins within the file; empty value clears an earlier line from the file.
+    // Last line wins within the file; empty/blank value clears an earlier line from the file.
     let mut file_map: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in file_entries {
-        if v.is_empty() {
+        if v.trim().is_empty() {
             file_map.remove(k);
         } else {
             file_map.insert(k.clone(), v.clone());
         }
     }
 
-    // Effective view: explicit process env always wins over file entries.
+    // Effective view: explicit non-blank process env always wins over file entries.
+    // A blank variable (empty or whitespace-only, e.g. cmd's `set VAR= && ...`)
+    // is treated as unset so the saved F1/victory-settings.txt choice applies.
     let mut effective: BTreeMap<String, String> = file_map.clone();
     for (k, v) in process_env {
-        if !v.is_empty() {
+        if !v.trim().is_empty() {
             effective.insert(k.clone(), v.clone());
         }
     }
@@ -969,7 +971,7 @@ pub fn resolve_settings_updates(
 }
 
 fn has_non_empty(map: &BTreeMap<String, String>, key: &str) -> bool {
-    map.get(key).is_some_and(|v| !v.is_empty())
+    map.get(key).is_some_and(|v| !v.trim().is_empty())
 }
 
 fn is_truthy(v: &str) -> bool {
@@ -1014,7 +1016,7 @@ pub unsafe fn load_victory_settings_at_startup() -> SettingsLoadReport {
     let process_env: BTreeMap<String, String> = std::env::vars().collect();
     let explicit_env_keys: BTreeSet<String> = process_env
         .iter()
-        .filter(|(_, v)| !v.is_empty())
+        .filter(|(_, v)| !v.trim().is_empty())
         .map(|(k, _)| k.clone())
         .collect();
 
@@ -1600,5 +1602,46 @@ mod pipeline_dir_tests {
         assert!(cleared.contains("VICTORY_HW_RT"));
         assert!(!cleared.contains("XIAOHU_HW_RT"));
         assert!(cleared.contains("VICTORY_MENU_FRAMEGEN"));
+    }
+
+    #[test]
+    fn blank_process_env_leaves_choice_to_settings_file() {
+        let entries = parse_settings_file(
+            "XIAOHU_CONTROLS=mnk\n\
+             VICTORY_DLSS_PRESET=K\n\
+             VICTORY_HW_RT=1\n",
+        );
+        for blank in ["", " ", "\t", " \r"] {
+            let process_env = BTreeMap::from([
+                ("XIAOHU_CONTROLS".to_owned(), blank.to_owned()),
+                ("XIAOHU_DLSS_PRESET".to_owned(), blank.to_owned()),
+                ("VICTORY_HW_RT".to_owned(), blank.to_owned()),
+            ]);
+            let updates = resolve_settings_updates(&process_env, &entries);
+            assert_eq!(
+                updates.get("XIAOHU_CONTROLS").map(String::as_str),
+                Some("mnk"),
+                "blank {blank:?} should not block XIAOHU_CONTROLS from settings file"
+            );
+            assert_eq!(
+                updates.get("XIAOHU_DLSS_PRESET").map(String::as_str),
+                Some("K"),
+                "blank {blank:?} should not block mapped VICTORY_DLSS_PRESET"
+            );
+            assert_eq!(
+                updates.get("XIAOHU_HW_RT").map(String::as_str),
+                Some("1"),
+                "blank {blank:?} should not block VICTORY_HW_RT"
+            );
+        }
+
+        // Non-blank process env values still win over victory-settings.txt.
+        let explicit = BTreeMap::from([
+            ("XIAOHU_CONTROLS".to_owned(), " pad ".to_owned()),
+            ("XIAOHU_HW_RT".to_owned(), "0".to_owned()),
+        ]);
+        let updates = resolve_settings_updates(&explicit, &entries);
+        assert_eq!(updates.get("XIAOHU_CONTROLS"), None);
+        assert_eq!(updates.get("XIAOHU_HW_RT"), None);
     }
 }
