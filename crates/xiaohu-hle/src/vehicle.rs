@@ -728,6 +728,47 @@ unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
     }
 }
 
+/// Build 1.0.2.1's equipment test at RVA 0x36ab4ab uses slot zero
+/// of ped component 0x19, then searches the equipped item's tag array.
+/// Equipment can disappear on another thread, so copy the changing links
+/// through the kernel. Only the wheel/zoom binding requests this lookup.
+pub(crate) fn binoculars_equipped() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return false;
+    }
+    fn read<const N: usize>(addr: u64) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        crate::process_memory::copy(addr as usize, &mut bytes).then_some(bytes)
+    }
+    let ptr = |addr| read(addr).map(u64::from_le_bytes).filter(|p| ptr_ok(*p));
+    let tags = || {
+        let player = ptr((base + LOCAL_PLAYER) as u64)?;
+        let handle = u32::from_le_bytes(read(player + 0x9c)?);
+        // SAFETY: BASE is published only for the validated title build.
+        let (comp, size) = unsafe { ped_comp_with_size(base, handle, 0x19) }?;
+        if size < 0x90 {
+            return None;
+        }
+        let slot = ptr(comp + 0x88)?;
+        let item = ptr(slot + 0x20)?;
+        let info = ptr(item + 0x28)?;
+        let definition = ptr(info + 0x10)?;
+        let header: [u8; 12] = read(definition + 0x374)?;
+        let count = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
+        let data = u64::from_le_bytes(header[4..].try_into().ok()?);
+        if !ptr_ok(data) || !(1..=128).contains(&count) {
+            return None;
+        }
+        let mut bytes = [0u8; 128 * 4];
+        let bytes = &mut bytes[..count * 4];
+        crate::process_memory::copy(data as usize, bytes).then(|| {
+            bytes.chunks_exact(4).any(|tag| tag == 0xed83_53cdu32.to_le_bytes())
+        })
+    };
+    tags().unwrap_or(false)
+}
+
 /// Returns the local player's currently equipped weapon hash from ECS component
 /// `0x4b` (`+0x1714`), or `None` when out of play or on unsupported builds.
 pub fn equipped_weapon_hash() -> Option<u32> {

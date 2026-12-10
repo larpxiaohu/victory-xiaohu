@@ -3366,6 +3366,9 @@ fn pretranslate_unique_shaders_cancellable(
             .then_with(|| aq.cmp(bq))
     });
     let threads = workers.clamp(1, 32).min(count);
+    if report_progress {
+        println!("[preload] translating {count} unique shaders with {threads} CPU worker(s)");
+    }
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let phase_began = Instant::now();
@@ -4997,7 +5000,7 @@ fn default_preload_workers(logical: usize, total_phys: Option<u64>) -> usize {
 /// identically to [`worker_count`], otherwise uses [`default_preload_workers`],
 /// caps `<20 GiB` low-RAM hosts by [`ram_worker_cap`] unless forced, and
 /// serializes to `1` on Intel adapters unless explicitly overridden.
-fn preload_worker_count() -> usize {
+fn preload_worker_counts() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let total_phys = host_memory_status().map(|(total, _, _)| total);
     let ram_cap = ram_worker_cap(total_phys);
@@ -5013,7 +5016,7 @@ fn preload_worker_count() -> usize {
             workers = 1,
             "offline preload workers: Intel adapter detected; serializing PSO compilation to 1 worker to avoid igc-default64.dll concurrent compile crashes (set VICTORY_INTEL_PARALLEL_PSO=1 or VICTORY_PIPELINE_WORKERS_FORCE=1 to override)"
         );
-        workers = 1;
+        return offline_worker_counts(workers, true);
     } else if env_val.is_none() && !worker_count_forced() && crate::amdgen::amd_worker_cap() && workers > 8 {
         tracing::info!(
             requested_workers = workers,
@@ -5023,7 +5026,12 @@ fn preload_worker_count() -> usize {
         workers = 8;
     }
     tracing::info!(workers, ram_cap, low_ram = is_low_ram_host(), "offline preload workers: configured");
-    workers
+    offline_worker_counts(workers, false)
+}
+
+fn offline_worker_counts(workers: usize, serialize_native: bool) -> (usize, usize) {
+    let workers = workers.clamp(1, 32);
+    (workers, if serialize_native { 1 } else { workers })
 }
 
 /// Total workers desired while the title is held at its menu ([`holding_input`]):
@@ -6335,7 +6343,7 @@ mod intel_preload_ram_cap_tests {
 /// Options for offline pipeline preloading (`victory preload`).
 #[derive(Clone, Default)]
 pub struct PreloadOptions {
-    /// Explicit worker thread count (defaults to [`preload_worker_count`]).
+    /// Explicit worker thread count (defaults to [`preload_worker_counts`]).
     pub jobs: Option<usize>,
     /// Re-verify and rebuild cached pipeline blobs (e.g. after a GPU driver update).
     pub force: bool,
@@ -6827,6 +6835,7 @@ struct PreparedPreloadStage {
 #[allow(clippy::too_many_arguments)]
 fn prepare_preload_stage(
     stage_work: Vec<(Arc<Pending>, u8)>,
+    translate_workers: usize,
     prep_workers: usize,
     force: bool,
     tiered: bool,
@@ -6846,7 +6855,7 @@ fn prepare_preload_stage(
     let pendings: Vec<Arc<Pending>> = stage_work.iter().map(|(p, _)| Arc::clone(p)).collect();
     let (pretranslated, unique_total) = pretranslate_unique_shaders_cancellable(
         &pendings,
-        prep_workers,
+        translate_workers,
         |_| false,
         is_cancelled,
         true,
@@ -7104,10 +7113,9 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let host_mesh_shaders = host.mesh_shaders();
     crate::descriptor::host::probe_view_limit();
 
-    let workers = opts
-        .jobs
-        .map(|n| n.clamp(1, 32))
-        .unwrap_or_else(preload_worker_count);
+    let (translate_workers, workers) = opts.jobs
+        .map(|n| offline_worker_counts(n, false))
+        .unwrap_or_else(preload_worker_counts);
     let processes = intel_preload_processes().filter(|_| super::blobs::preload_cache_available());
     if processes.is_some() {
         super::blobs::stable_preload_order();
@@ -7115,7 +7123,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let prep_workers = processes.map_or(workers, |n| opts.jobs.unwrap_or(n).clamp(1, 32));
     let workers = if processes.is_some() { 1 } else { workers };
     if let Some(n) = processes {
-        println!("[preload] Intel offline preload: {n} compiler process(es), {prep_workers} CPU preparation threads, one native create per process");
+        println!("[preload] Intel offline preload: {n} compiler process(es), {prep_workers} metadata threads, {translate_workers} shader translation threads, one native create per process");
     }
     let mut recipes = HashMap::new();
 
@@ -7332,6 +7340,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let prep_began = Instant::now();
     let (stage1_opt, s1_dedup, s1_unusable) = prepare_preload_stage(
         stage1_work,
+        translate_workers,
         prep_workers,
         opts.force,
         use_tiered,
@@ -7425,7 +7434,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
             emit_tier1_ready();
         }
         let (stage, skipped, _) = prepare_preload_stage(
-            stage2_work, prep_workers, opts.force, use_tiered, &built,
+            stage2_work, translate_workers, prep_workers, opts.force, use_tiered, &built,
             &done_count, &failed_count, &is_cancelled,
         );
         dedup_skipped.fetch_add(skipped, Ordering::Relaxed);
@@ -7453,6 +7462,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                 .clone();
             let (s2_opt, s2_dedup, _) = prepare_preload_stage(
                 stage2_work,
+                translate_workers,
                 prep_workers,
                 opts.force,
                 use_tiered,
@@ -7632,6 +7642,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                                     .clone();
                                 let (s2_opt, s2_dedup, _) = prepare_preload_stage(
                                     work,
+                                    translate_workers,
                                     prep_workers,
                                     opts.force,
                                     use_tiered,
@@ -8683,6 +8694,18 @@ quad short
         let mut keys = std::collections::HashSet::new();
         let mut quads = std::collections::HashSet::new();
         parse_common_list(BUILTIN_COMMON_KEYS, &mut keys, &mut quads);
+        let entries = BUILTIN_COMMON_KEYS.lines().map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#')).count();
+        assert_eq!(entries, keys.len() + quads.len(), "duplicate or invalid common entry");
+        for (effect, key) in [
+            ("explosion circle", "96907ff2c7f0f81e8f6564a015a60af7"),
+            ("particle alpha threshold", "0018d07e6a9fa4e51ea292a82bec751f"),
+            ("mesh fire", "000f4c4ce6d8c612a5cde09ffeb28df3"),
+            ("cracked glass", "00b40337d1259bf088a53384eff2f65a"),
+            ("entity fire resolve", "e0ae8268b62a703f76ae00aa7c31b14e"),
+        ] {
+            assert!(keys.contains(key), "missing common {effect} pipeline {key}");
+        }
         assert!(keys.len() >= 4000, "expected >=4000 common keys, got {}", keys.len());
         assert!(quads.len() >= 400, "expected >=400 common quad keys, got {}", quads.len());
         for line in BUILTIN_COMMON_KEYS.lines() {
@@ -8695,6 +8718,13 @@ quad short
                 "unexpected line in shaders/common-pipelines.txt: {t}"
             );
         }
+    }
+
+    #[test]
+    fn intel_native_limit_preserves_shader_translation_budget() {
+        assert_eq!(super::offline_worker_counts(12, true), (12, 1));
+        assert_eq!(super::offline_worker_counts(1, true), (1, 1));
+        assert_eq!(super::offline_worker_counts(8, false), (8, 8));
     }
 
     #[test]

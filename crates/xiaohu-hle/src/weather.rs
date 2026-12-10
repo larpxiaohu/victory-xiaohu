@@ -292,33 +292,7 @@ fn clock_minutes(c: &Clock) -> i64 {
         + i64::from(c.minute)
 }
 
-/// Safely copies `out.len()` bytes from `addr` in our own process through the
-/// kernel; returns `false` without faulting if any page is unmapped.
-#[cfg(windows)]
-fn copy(addr: usize, out: &mut [u8]) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if addr == 0 || out.is_empty() || addr.checked_add(out.len()).is_none() {
-        return false;
-    }
-    let mut done = 0;
-    // SAFETY: destination is valid slice `out`; kernel validates `addr`.
-    let ok = unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            addr as _,
-            out.as_mut_ptr().cast(),
-            out.len(),
-            &mut done,
-        )
-    };
-    ok != 0 && done == out.len()
-}
-
-#[cfg(not(windows))]
-fn copy(_addr: usize, _out: &mut [u8]) -> bool {
-    false
-}
+use crate::process_memory::copy;
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])

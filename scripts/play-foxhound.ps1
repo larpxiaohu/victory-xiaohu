@@ -1146,7 +1146,7 @@ Set-HwRtDefaults $settings $menu $More
 # Mouse and keyboard (F1 > MOUSE AND KEYBOARD):
 # - VICTORY_MNK=1: wire VICTORY_MNK_BINDINGS & XIAOHU_CONTROLS_INI to bindings.ini (seeded if absent)
 # - VICTORY_MNK=foxhound | mapper: use FoxHound controls.txt backend; NEVER leak bindings.ini
-# - VICTORY_MNK=0 | off | '' (unset): off / controller-only; NEVER leak bindings.ini
+# - VICTORY_MNK=0 | off: off / controller-only; NEVER leak bindings.ini (unset = 1 since 3.1.12)
 $mnkHome = if ($settings['VICTORY_HOME']) { $settings['VICTORY_HOME'] } elseif ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
 $mnkFile = Join-Path $mnkHome 'bindings.ini'
 $mnkMode = if ($null -ne $settings['VICTORY_MNK']) {
@@ -1154,8 +1154,12 @@ $mnkMode = if ($null -ne $settings['VICTORY_MNK']) {
 } elseif ($env:VICTORY_MNK) {
     "$env:VICTORY_MNK".Trim().ToLowerInvariant()
 } else {
-    ''
+    # default ON since 3.1.12 (owner, 10 Dec 2026): unset means mouse & keyboard with bindings.ini; the game is told
+    # it was the default (XIAOHU_MNK_DEFAULTED=1) so its button prompts follow the connected pad.
+    $env:XIAOHU_MNK_DEFAULTED = '1'
+    '1'
 }
+if ($mnkMode -in @('on', 'true', 'auto')) { $mnkMode = '1' }
 $mnkPreset = if ($null -ne $settings['XIAOHU_MNK_PRESET'] -and "$($settings['XIAOHU_MNK_PRESET'])".Trim()) {
     "$($settings['XIAOHU_MNK_PRESET'])".Trim().ToLowerInvariant()
 } elseif ($env:XIAOHU_MNK_PRESET -and $env:XIAOHU_MNK_PRESET.Trim()) {

@@ -657,6 +657,7 @@ fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]
         let meta = &mouse::CONTROLS[ctrl_idx];
         match mouse::rebind_control(meta.key, mouse_vk) {
             Ok((name, path)) => {
+                let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
                 s.menu.note = Some(format!(
                     "{} -> {} (saved to {})",
                     meta.label,

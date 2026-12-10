@@ -12,11 +12,12 @@ use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use xiaohu_formats::gfx;
 use xiaohu_loader::{LoadedImage, SlotError};
 
+use super::keyboard::{active_layout, printed_key};
 use super::{HookOffsets, Refusal, Style, font::Fonts};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -113,25 +114,31 @@ fn warn_once(warning: Warning) {
     }
 }
 
-/// A movie the store handed over and our redrawn copy of it.
-struct Drawn {
+/// Originals stay owned even after the streaming store recycles its buffer.
+struct IconMovie {
     original: Box<[u8]>,
-    redrawn: &'static [u8],
+    caps: Mutex<MovieCache>,
 }
 
-/// Where the store keeps a movie we have a redrawn copy of.
+#[derive(Default)]
+struct MovieCache {
+    last: Option<((u64, usize), Option<&'static [u8]>)>,
+    // The title may still read any previously served address.
+    variants: Vec<(Vec<(super::PadControl, String)>, &'static [u8])>,
+}
+
 struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    redrawn: &'static [u8],
+    movie: Arc<IconMovie>,
 }
 
 /// The redrawn movies, one per distinct original; icon movies that could
 /// not be redrawn; and where the store keeps each original. A redrawn movie
 /// is never freed: the title may read it for as long as it runs.
 struct Kept {
-    drawn: Vec<Drawn>,
+    drawn: Vec<Arc<IconMovie>>,
     refused: Vec<Box<[u8]>>,
     stored: Vec<Stored>,
 }
@@ -305,66 +312,134 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
-/// The redrawn copy of `original`, drawn once for each distinct original.
-/// `None` when it is not the icon movie or cannot be drawn; an icon movie
-/// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
-    let drawn_before = |kept: &Kept| {
-        kept.drawn
-            .iter()
-            .find(|drawn| drawn.original == original)
-            .map(|drawn| drawn.redrawn)
-    };
+fn icon_movie(original: Box<[u8]>) -> Option<Arc<IconMovie>> {
+    let existing = |cache: &Kept| cache.drawn.iter().find(|m| m.original == original).cloned();
     {
         let kept = kept();
-        if let Some(redrawn) = drawn_before(&kept) {
-            return Some(redrawn);
+        if let Some(movie) = existing(&kept) {
+            return Some(movie);
         }
         if kept.refused.contains(&original) {
             return None;
         }
-        if kept.drawn.len() >= MOST_DRAWN {
+    }
+    match super::read_icons(&original) {
+        Ok(_) => {}
+        Err(Refusal::NotIconMovie) => return None,
+        Err(_) => {
+            let mut kept = kept();
+            if kept.refused.len() < MOST_DRAWN {
+                kept.refused.push(original);
+            }
             drop(kept);
-            warn_once(Warning::TooManyMovies);
+            warn_once(Warning::Unreadable);
             return None;
         }
     }
-    let fonts = OnceCell::new();
-    let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
-        Ok(drawn) => {
-            let drawn = drawn.into_boxed_slice();
-            let mut kept = kept();
-            if let Some(redrawn) = drawn_before(&kept) {
-                return Some(redrawn);
-            }
-            let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
-            drop(kept);
-            match style {
-                Style::KeyCaps => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: key caps drawn into the icon movie"
-                ),
-                Style::PlayStation => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: PlayStation symbols drawn into the icon movie"
-                ),
-            }
-            return Some(redrawn);
-        }
-        Err(Refusal::NotIconMovie) => return None,
-        Err(Refusal::Unreadable) => Warning::Unreadable,
-        Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
-    };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
-        kept.refused.push(original);
+    if let Some(movie) = existing(&kept) {
+        return Some(movie);
     }
-    drop(kept);
-    warn_once(warning);
-    None
+    if kept.drawn.len() >= MOST_DRAWN {
+        drop(kept);
+        warn_once(Warning::TooManyMovies);
+        return None;
+    }
+    let movie = Arc::new(IconMovie {
+        original,
+        caps: Mutex::default(),
+    });
+    kept.drawn.push(movie.clone());
+    Some(movie)
+}
+
+fn prompt_labels(revision: u64, layout: usize) -> Vec<(super::PadControl, String)> {
+    use super::PromptKey;
+    let Some(source) = super::BOUND_KEYS.get() else {
+        return super::PadControl::ALL
+            .iter()
+            .filter_map(|&c| Some((c, printed_key(super::fallback_key(c), layout)?)))
+            .collect();
+    };
+    (source.keys)(revision)
+        .into_iter()
+        .filter_map(|(control, keys)| {
+            let label = keys.into_iter().find_map(|key| match key {
+                PromptKey::Virtual(vk) => printed_key(vk, layout),
+                PromptKey::WheelUp => Some("Wheel↑".to_owned()),
+                PromptKey::WheelDown => Some("Wheel↓".to_owned()),
+            })?;
+            Some((control, label))
+        })
+        .collect()
+}
+
+impl IconMovie {
+    fn current(&self) -> Option<&'static [u8]> {
+        let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
+        let stamp = match style {
+            Style::KeyCaps => (
+                super::BOUND_KEYS.get().map_or(0, |s| (s.revision)()),
+                active_layout(),
+            ),
+            Style::PlayStation => (0, 0),
+        };
+        self.for_bindings(style, stamp, || {
+            if style == Style::KeyCaps {
+                prompt_labels(stamp.0, stamp.1)
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
+    fn for_bindings(
+        &self,
+        style: Style,
+        stamp: (u64, usize),
+        labels: impl FnOnce() -> Vec<(super::PadControl, String)>,
+    ) -> Option<&'static [u8]> {
+        let mut cache = self.caps.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((last, movie)) = cache.last
+            && last == stamp
+        {
+            return movie;
+        }
+        let labels = labels();
+        let movie = if let Some((_, bytes)) = cache.variants.iter().find(|(old, _)| old == &labels)
+        {
+            Some(*bytes)
+        } else {
+            let fonts = OnceCell::new();
+            let glyph = |ch| fonts.get_or_init(Fonts::open).glyph(ch);
+            let result = match style {
+                Style::KeyCaps => super::draw_caps(
+                    &self.original,
+                    &|c| {
+                        labels
+                            .iter()
+                            .find(|(control, _)| *control == c)
+                            .map(|(_, s)| s.as_str())
+                    },
+                    &glyph,
+                ),
+                Style::PlayStation => super::playstation::playstation(&self.original, &glyph),
+            };
+            match result {
+                Ok(bytes) => {
+                    let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                    cache.variants.push((labels, bytes));
+                    Some(bytes)
+                }
+                Err(_) => {
+                    warn_once(Warning::NothingDrawn);
+                    None
+                }
+            }
+        };
+        cache.last = Some((stamp, movie));
+        movie
+    }
 }
 
 /// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
@@ -375,10 +450,10 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    let movie = unsafe { copy_of(memory) }.and_then(icon_movie);
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(redrawn) = redrawn else {
+    let Some(movie) = movie else {
         return;
     };
     if kept.stored.len() >= MOST_STORED {
@@ -388,19 +463,20 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
-        redrawn,
+        movie,
     });
 }
 
 /// The redrawn copy of the movie the store keeps at `memory`.
 fn served(memory: &InMemory) -> Option<&'static [u8]> {
-    kept()
+    let movie = kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
-        .map(|stored| stored.redrawn)
+        .map(|stored| stored.movie.clone())?;
+    movie.current()
 }
 
 /// Answers a movie that loads the icon movie by name with our copy.
@@ -475,6 +551,29 @@ mod tests {
         InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
         UiString, UiText, address_text, movie_address,
     };
+
+    #[test]
+    fn rebinding_changes_the_served_cap_and_restoring_reuses_the_original_copy() {
+        use super::{IconMovie, Style};
+        use crate::prompts::PadControl;
+        let movie = IconMovie {
+            original: icon_movie(&known_icons()).into_boxed_slice(),
+            caps: Mutex::default(),
+        };
+        let draw = |rev, key: &str| {
+            movie
+                .for_bindings(Style::KeyCaps, (rev, 0), || {
+                    vec![(PadControl::B, key.to_owned())]
+                })
+                .unwrap()
+        };
+        let ctrl = draw(1, "Ctrl");
+        let e = draw(2, "E");
+        let mouse = draw(3, super::printed_key(0x05, 0).as_deref().unwrap());
+        assert_ne!(ctrl, e);
+        assert_ne!(mouse, e);
+        assert!(std::ptr::eq(ctrl, draw(4, "Ctrl")));
+    }
 
     /// A UI runtime string block: twelve bytes of header, then the text and
     /// its NUL, in words so that it is aligned like the title's.

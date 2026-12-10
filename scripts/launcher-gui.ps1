@@ -1586,7 +1586,7 @@ function Get-SelfTestSchemaFixture {
       "label_key": "setting.mnk_mode.label", "label_fallback": "Mouse & Keyboard",
       "about_key": "setting.mnk_mode.about", "about_fallback": "Mouse and keyboard backend.",
       "key": "VICTORY_MNK", "read_keys": ["VICTORY_MNK"],
-      "kind": "choice", "default": "off", "restart_needed": true,
+      "kind": "choice", "default": "on", "restart_needed": true,
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off"], "writes": [{"key": "VICTORY_MNK", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on"], "writes": [{"key": "VICTORY_MNK", "value": "1"}]},

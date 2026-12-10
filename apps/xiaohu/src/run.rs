@@ -223,12 +223,8 @@ pub fn run(
             if style == xiaohu_game::prompts::Style::KeyCaps
                 && xiaohu_hle::modules::gameinput::mouse::mnk_enabled()
             {
-                let keys = if xiaohu_hle::modules::gameinput::mouse::foxhound_active() {
-                    xiaohu_hle::modules::gameinput::foxhound::bound_keys()
-                } else {
-                    xiaohu_hle::modules::gameinput::mouse::bound_keys()
-                };
-                xiaohu_game::prompts::use_bound_keys(keys);
+                use xiaohu_hle::modules::gameinput::mouse;
+                xiaohu_game::prompts::use_bound_keys(mouse::binding_revision, mouse::prompt_keys);
             }
             
             // The outcome also goes to the log file, so a player's report shows why
@@ -891,7 +887,12 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
 /// DualSense/DS4, else stock Xbox prompts (`None`) in controller mode.
 fn auto_prompt_style() -> Option<xiaohu_game::prompts::Style> {
     use xiaohu_hle::modules::gameinput::{self, mouse::ControlsMode};
-    let mode = gameinput::mouse::controls_mode();
+    let mut mode = gameinput::mouse::controls_mode();
+    // Mouse & keyboard on only by the 3.1.12 default: the prompts follow the connected pad (PlayStation / Xbox),
+    // key caps only when no pad is connected.
+    if mode == ControlsMode::Mnk && gameinput::mouse::mnk_on_by_default() {
+        mode = ControlsMode::Auto;
+    }
     let style = pick_prompt_style(
         mode,
         gameinput::playstation_pad_present,

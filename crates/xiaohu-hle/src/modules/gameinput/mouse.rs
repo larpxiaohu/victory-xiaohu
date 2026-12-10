@@ -305,7 +305,9 @@ fn resolve_mnk_backend_with_preset(
             "foxhound" => return MnkBackend::FoxHound,
             "mapper" => return MnkBackend::Mapper,
             s if is_standard_mnk(s) => return MnkBackend::Standard,
-            s if is_mnk_falsy(s) || s == "auto" => return MnkBackend::Off,
+            // `auto` = the default, which is mouse & keyboard ON since 3.1.12 (owner, 10 Dec 2026).
+            s if s == "auto" => return MnkBackend::Standard,
+            s if is_mnk_falsy(s) => return MnkBackend::Off,
             _ => {}
         }
     }
@@ -317,7 +319,39 @@ fn resolve_mnk_backend_with_preset(
     }) {
         return MnkBackend::Standard;
     }
-    MnkBackend::Off
+    // Default ON since 3.1.12 (owner, 10 Dec 2026): mouse & keyboard work out of the box with the Suggested layout;
+    // `VICTORY_MNK=0` / `XIAOHU_CONTROLS=pad` (F1 / launcher "Off") turns them off.
+    MnkBackend::Standard
+}
+
+/// True when nothing chose the mouse & keyboard backend (no `VICTORY_MNK`, controls `auto` or unset, no bindings
+/// file, no preset): mouse & keyboard are then on only by the 3.1.12 default, and the button prompts follow the
+/// connected pad instead of showing key caps.
+fn mnk_chosen_by_default(
+    victory_mnk: Option<&str>,
+    controls: Option<&str>,
+    victory_bindings: Option<&OsStr>,
+    mnk_preset: Option<&str>,
+) -> bool {
+    let blank = |v: Option<&str>| v.map(str::trim).is_none_or(str::is_empty);
+    blank(victory_mnk)
+        && (blank(controls) || controls.is_some_and(|c| c.trim().eq_ignore_ascii_case("auto")))
+        && victory_bindings.is_none_or(OsStr::is_empty)
+        && blank(mnk_preset)
+}
+
+/// Mouse & keyboard are on only because of the default (see [`mnk_chosen_by_default`]).
+pub fn mnk_on_by_default() -> bool {
+    static DEFAULTED: OnceLock<bool> = OnceLock::new();
+    *DEFAULTED.get_or_init(|| {
+        let victory_mnk = std::env::var("VICTORY_MNK").ok();
+        let controls = std::env::var("VICTORY_CONTROLS").or_else(|_| std::env::var("XIAOHU_CONTROLS")).ok();
+        let bindings = std::env::var_os("VICTORY_MNK_BINDINGS");
+        let preset = std::env::var("XIAOHU_MNK_PRESET").or_else(|_| std::env::var("VICTORY_MNK_PRESET")).ok();
+        // The launcher wires bindings.ini when it applied the default itself and says so.
+        std::env::var("XIAOHU_MNK_DEFAULTED").is_ok_and(|v| v.trim() == "1")
+            || mnk_chosen_by_default(victory_mnk.as_deref(), controls.as_deref(), bindings.as_deref(), preset.as_deref())
+    })
 }
 
 pub fn mnk_backend() -> MnkBackend {
@@ -456,6 +490,8 @@ fn default_controls_save_path() -> Option<PathBuf> {
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+static ZOOM_PULSE: Mutex<ZoomPulse> = Mutex::new(ZoomPulse { axis: 0.0, until: 0 });
+
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 /// WndProc key-down latch (256 bits, one per Windows virtual key `0..=255`).
 ///
@@ -909,8 +945,37 @@ impl FlightBinds {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum ZoomInput {
+    #[default]
+    None,
+    WheelUp,
+    WheelDown,
+    Key(u8),
+}
+
+impl ZoomInput {
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "wheel_up" => Self::WheelUp,
+            "wheel_down" => Self::WheelDown,
+            name => parse_vk(name).map_or(Self::None, Self::Key),
+        }
+    }
+
+    fn pressed(self, wheel: i32, keys: &[KeyState], mb: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::WheelUp => wheel > 0,
+            Self::WheelDown => wheel < 0,
+            Self::Key(vk) => input_held(keys, mb, vk),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
+    binocular_zoom: [ZoomInput; 2],
     // Map of virtual key code (keyboard or mouse button 0x01..=0x06) -> button bit
     buttons: Vec<(u8, u32)>,
     /// Keys or mouse buttons that press LS + RS simultaneously (Focus / Special).
@@ -1282,8 +1347,7 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
-    // `gameinput::host::keys()` omits generic VK_SHIFT/CONTROL/MENU
-    // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
+    // Generic modifier bindings accept side-specific host reports.
     match vk {
         0x10 => keys
             .iter()
@@ -1405,6 +1469,10 @@ fn build_bindings(
     };
     let optional_keys = |names: &[&str]| -> Vec<u8> { parse_list(names).unwrap_or_default() };
 
+    let binocular_zoom = ["binocular_zoom_in", "binocular_zoom_out"].map(|key| {
+        custom.get(key).map_or(ZoomInput::None, |value| ZoomInput::parse(value))
+    });
+
     if is_victory_bindings && !custom.is_empty() {
         let mut buttons: Vec<(u8, u32)> = Vec::new();
         let push_explicit = |buttons: &mut Vec<(u8, u32)>, names: &[&str], bit: u32| {
@@ -1431,6 +1499,7 @@ fn build_bindings(
         push_explicit(&mut buttons, &["dpadright", "dpad_right", "interact"], RIGHT);
 
         let bindings = Bindings {
+            binocular_zoom,
             buttons,
             focus_vks: optional_keys(&["focus"]),
             left_trigger_vks: parse_list(&["lt", "aim_key"]).unwrap_or_default(),
@@ -1540,6 +1609,7 @@ fn build_bindings(
     }
 
     let bindings = Bindings {
+        binocular_zoom,
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
         left_trigger_vks: key_for(&["lt", "aim_key"], b'Z'),
@@ -1671,6 +1741,8 @@ impl Profile {
 /// camera, persistent radial weapon-wheel cursor + wheel-to-LT/RT variant
 /// cycling, EMA right-stick smoothing, and half-speed WASD on the map/menus.
 const SUGGESTED_PRESET: &[(&str, &str)] = &[
+    ("binocular_zoom_in", "wheel_up"),
+    ("binocular_zoom_out", "wheel_down"),
     ("move_up", "W"),
     ("move_down", "S"),
     ("move_left", "A"),
@@ -1916,7 +1988,7 @@ fn has_binding(entries: &HashMap<String, String>, key: &str) -> bool {
 fn with_preset_additions(entries: &HashMap<String, String>, p: Profile) -> HashMap<String, String> {
     let mut filled = entries.clone();
     for &(k, v) in p.preset() {
-        if PRESET_ADDITIONS.contains(&k) && !has_binding(entries, k) {
+        if (PRESET_ADDITIONS.contains(&k) || k.starts_with("binocular_zoom_")) && !has_binding(entries, k) {
             filled.insert(k.to_owned(), v.to_owned());
         }
     }
@@ -1929,7 +2001,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names.extend(["binocular_zoom_in", "binocular_zoom_out", "melee", "confirm", "cancel", "pause", "map"]);
     names
 }
 
@@ -2036,12 +2108,12 @@ fn load_profile(
     if is_victory_bindings {
         return profile;
     }
-    if profile == Profile::Classic {
+    if matches!(profile, Profile::Classic | Profile::Suggested) {
         if matches_preset(entries, profile) {
             // Older Classic files may omit the puzzle and flight keys.
             let mut added = 0usize;
             for &(key, value) in profile.preset() {
-                if PRESET_ADDITIONS.contains(&key) && !has_binding(entries, key) {
+                if (PRESET_ADDITIONS.contains(&key) || key.starts_with("binocular_zoom_")) && !has_binding(entries, key) {
                     entries.insert(key.to_owned(), value.to_owned());
                     *raw_text = upsert_ini_key(raw_text, key, &[], value);
                     added += 1;
@@ -2051,10 +2123,10 @@ fn load_profile(
                 tracing::info!(
                     profile = profile.as_str(),
                     added,
-                    "controls profile: new preset bindings taken (puzzle drag, flight keys)"
+                    "controls profile: added new preset bindings"
                 );
             }
-        } else if matches_previous_classic(entries) {
+        } else if profile == Profile::Classic && matches_previous_classic(entries) {
             apply_profile_to(raw_text, entries, Profile::Classic);
             tracing::info!(
                 profile = profile.as_str(),
@@ -2197,18 +2269,6 @@ fn startup_profile(
         }
         None => (None, ProfileSource::Chosen),
     }
-}
-
-/// Applies an environment preset override (`XIAOHU_MNK_PRESET`) to an in-memory
-/// entries map without touching any file on disk.
-fn apply_preset_override_entries(entries: &mut HashMap<String, String>, preset: Profile) {
-    let mut names = binding_key_names();
-    names.extend_from_slice(BEHAVIOR_KEYS);
-    entries.retain(|k, _| !names.contains(&k.as_str()));
-    for &(k, v) in preset.preset().iter().chain(preset.behavior().iter()) {
-        entries.insert(k.to_owned(), v.to_owned());
-    }
-    entries.insert("profile".to_owned(), preset.as_str().to_owned());
 }
 
 struct LiveStore {
@@ -2495,7 +2555,7 @@ fn store() -> &'static Mutex<LiveStore> {
                     "mouse & keyboard preset: none chosen, default preset applied (in-memory; controls file unchanged)"
                 );
             } else {
-                apply_preset_override_entries(&mut custom, preset);
+                apply_profile_to(&mut raw_text, &mut custom, preset);
                 tracing::info!(
                     profile = preset.as_str(),
                     source = profile_source.as_str(),
@@ -2936,6 +2996,14 @@ pub(crate) fn set_ads_sensitivity(mult: f32) -> Result<PathBuf, String> {
     })
 }
 
+fn binding_display_name(vk: u8) -> String {
+    #[cfg(windows)]
+    if let Some(name) = xiaohu_game::prompts::printed_binding(vk) {
+        return name;
+    }
+    vk_name(vk)
+}
+
 pub(crate) fn format_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
@@ -2952,7 +3020,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             } else {
                 let names: Vec<String> = trimmed
                     .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
+                    .filter_map(|p| parse_vk(p.trim()).map(binding_display_name))
                     .collect();
                 if names.is_empty() {
                     meta.default_text.to_owned()
@@ -2962,7 +3030,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             }
         }
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| binding_display_name(vk)).collect();
             if names.is_empty() {
                 "(unbound)".to_owned()
             } else {
@@ -3037,7 +3105,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         s.raw_text = upsert_ini_key(&s.raw_text, write_key, &all_aliases, &name);
         mark_custom(s);
     })?;
-    Ok((name, path))
+    Ok((binding_display_name(vk), path))
 }
 
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
@@ -3223,6 +3291,82 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     })
 }
 
+// The same right-stick and trigger icons are used for different actions.
+// Sample context only when a UI movie requests its imported icons.
+const PROMPT_BINOCULARS: u64 = 1;
+const PROMPT_RADIAL: u64 = 2;
+
+pub fn binding_revision() -> u64 {
+    if foxhound_active() {
+        return 0;
+    }
+    let cfg = load_config();
+    let mut revision = CONFIG_REV.load(Ordering::Acquire) << 2;
+    if mouse_captured() && !is_map_open_fast() {
+        if wheel_mode() == WheelMode::Radial && crate::mousehook::is_radial_wheel_active() {
+            revision |= PROMPT_RADIAL;
+        } else if cfg.binocular_zoom != [ZoomInput::None; 2] && crate::vehicle::binoculars_equipped() {
+            revision |= PROMPT_BINOCULARS;
+        }
+    }
+    revision
+}
+
+pub fn prompt_keys(revision: u64) -> Vec<(xiaohu_core::pad::PadControl, Vec<xiaohu_game::prompts::PromptKey>)> {
+    use xiaohu_game::prompts::PromptKey;
+    if foxhound_active() {
+        return super::foxhound::bound_keys().into_iter().map(|(control, keys)| {
+            (control, keys.into_iter().map(PromptKey::Virtual).collect())
+        }).collect();
+    }
+    let store = store().lock().unwrap_or_else(|e| e.into_inner());
+    prompt_keys_of(&store.bindings, &store.entries, store.wheel_invert, store.wheel_mode, revision)
+}
+
+fn prompt_keys_of(
+    cfg: &Bindings,
+    entries: &HashMap<String, String>,
+    wheel_invert: bool,
+    wheel_mode: WheelMode,
+    revision: u64,
+) -> Vec<(xiaohu_core::pad::PadControl, Vec<xiaohu_game::prompts::PromptKey>)> {
+    use xiaohu_core::pad::PadControl as C;
+    use xiaohu_game::prompts::PromptKey;
+    let physical_wheel = |positive: bool| {
+        if positive != wheel_invert { PromptKey::WheelUp } else { PromptKey::WheelDown }
+    };
+    bound_keys_of(cfg).into_iter().map(|(control, vks)| {
+        let mut keys: Vec<_> = vks.into_iter().map(PromptKey::Virtual).collect();
+        // A trigger has a legacy mouse fallback even after rebinding it to a
+        // key. Prefer the configured key when the player supplied one.
+        let trigger = match control {
+            C::LeftTrigger => Some(("aim_key", "lt", &cfg.left_trigger_vks)),
+            C::RightTrigger => Some(("shoot_key", "rt", &cfg.right_trigger_vks)),
+            _ => None,
+        };
+        if let Some((name, alias, vks)) = trigger
+            && (entries.contains_key(name) || entries.contains_key(alias))
+            && let Some(&vk) = vks.first()
+        {
+            keys.insert(0, PromptKey::Virtual(vk));
+        }
+        if revision & PROMPT_BINOCULARS != 0 && matches!(control, C::RightStickUp | C::RightStickDown) {
+            let input = cfg.binocular_zoom[usize::from(control == C::RightStickDown)];
+            match input {
+                ZoomInput::WheelUp => keys.insert(0, physical_wheel(true)),
+                ZoomInput::WheelDown => keys.insert(0, physical_wheel(false)),
+                ZoomInput::Key(vk) => keys.insert(0, PromptKey::Virtual(vk)),
+                ZoomInput::None => {}
+            }
+        } else if revision & PROMPT_RADIAL != 0 && matches!(control, C::LeftTrigger | C::RightTrigger) {
+            keys.insert(0, physical_wheel(control == C::LeftTrigger));
+        } else if wheel_mode == WheelMode::Dpad && matches!(control, C::Left | C::Right) {
+            keys.push(physical_wheel(control == C::Left));
+        }
+        (control, keys)
+    }).collect()
+}
+
 /// The keys mouse & keyboard binds to each gamepad control (`controls.txt` when
 /// FoxHound is active, else `bindings.ini` / `controls.ini`), first choice
 /// first: what the key-cap prompts show (`xiaohu_game::prompts::use_bound_keys`).
@@ -3391,8 +3535,8 @@ pub fn weapon_read_wanted() -> bool {
     if foxhound_active() {
         return false;
     }
-    let _ = load_config();
-    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
+    load_config().binocular_zoom != [ZoomInput::None; 2]
+        || LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
 }
 
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `XIAOHU_VEHICLE_AUTO_CENTER`).
@@ -3573,17 +3717,11 @@ fn resolve_keydown_vk(wparam: usize, lparam: isize) -> Option<u8> {
     let scancode = ((lparam >> 16) & 0xFF) as u32;
     let extended = (lparam & (1 << 24)) != 0;
     let vk = match raw {
-        0x10 => {
-            if scancode != 0 {
-                map_vsc_to_vk_ex(scancode).unwrap_or(match scancode {
-                    0x2A => 0xA0,
-                    0x36 => 0xA1,
-                    _ => 0x10,
-                })
-            } else {
-                0x10
-            }
-        }
+        0x10 => match scancode {
+            0x2A => 0xA0,
+            0x36 => 0xA1,
+            _ => 0x10,
+        },
         0x11 => {
             if scancode != 0 || extended {
                 if extended { 0xA3 } else { 0xA2 }
@@ -3749,6 +3887,7 @@ pub(super) fn clear_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    *ZOOM_PULSE.lock().unwrap_or_else(|e| e.into_inner()) = ZoomPulse::default();
     clear_key_latch();
     ARMED_AIMING.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
@@ -5679,6 +5818,50 @@ fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool
     )
 }
 
+#[derive(Default)]
+struct ZoomPulse {
+    axis: f32,
+    until: u64,
+}
+
+impl ZoomPulse {
+    /// A wheel notch outlives the input poll so the next title frame can see
+    /// the right stick. A bound keyboard key instead tracks the physical hold.
+    fn sample(
+        &mut self,
+        bindings: [ZoomInput; 2],
+        wheel: i32,
+        keys: &[KeyState],
+        mb: u32,
+        now: u64,
+        binocular_view: impl FnOnce() -> bool,
+    ) -> (f32, bool) {
+        let pressed = bindings.map(|input| input.pressed(wheel, keys, mb));
+        let pending = now < self.until;
+        if (!pending && !pressed.contains(&true)) || !binocular_view() {
+            *self = Self::default();
+            return (0.0, false);
+        }
+        let mut key_axis = 0.0;
+        let mut wheel_axis = 0.0;
+        for ((input, down), axis) in bindings.into_iter().zip(pressed).zip([1.0, -1.0]) {
+            if down {
+                match input {
+                    ZoomInput::WheelUp | ZoomInput::WheelDown => wheel_axis += axis,
+                    ZoomInput::Key(_) => key_axis += axis,
+                    ZoomInput::None => {}
+                }
+            }
+        }
+        if wheel_axis != 0.0 {
+            self.axis = wheel_axis;
+            self.until = now.saturating_add(100_000);
+        }
+        let pulse = if now < self.until { self.axis } else { 0.0 };
+        ((key_axis + pulse).clamp(-1.0, 1.0), wheel_axis != 0.0)
+    }
+}
+
 /// Builds a `PadState` from Standard Mouse & Keyboard (`VICTORY_MNK=1` /
 /// `bindings.ini` / `controls.ini`).
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
@@ -5746,14 +5929,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     let wheel_mode = WheelMode::from_u8(WHEEL_MODE.load(Ordering::Relaxed));
-    if wheel_mode == WheelMode::Dpad {
-        if wheel > 0 {
-            buttons |= LEFT;
-        } else if wheel < 0 {
-            buttons |= RIGHT;
-        }
-    }
-
     // Triggers: in `bindings.ini` mode honor explicit trigger VKs only; in
     // `controls.ini` mode, hard LMB/RMB claims stand only when that trigger is
     // not itself bound to a mouse button and, in the pilot's seat, while no
@@ -5778,6 +5953,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         flying,
         &cfg.flight,
     );
+    let (zoom_axis, used_wheel) = ZOOM_PULSE.lock().unwrap_or_else(|e| e.into_inner()).sample(
+        cfg.binocular_zoom, wheel, keys, mb, super::now(), || {
+            captured && !wheel_open && !map_open && left_trigger > 0.5
+                && !crate::mousehook::is_menu_or_paused() && crate::vehicle::binoculars_equipped()
+        },
+    );
+    if wheel_mode == WheelMode::Dpad && !used_wheel {
+        if wheel > 0 {
+            buttons |= LEFT;
+        } else if wheel < 0 {
+            buttons |= RIGHT;
+        }
+    }
+
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -5916,6 +6105,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
     }
 
+    if zoom_axis != 0.0 {
+        ry = zoom_axis;
+    }
+
     if !driving && !flying && any_input_held(keys, mb, &cfg.walk_vks) {
         let scale = match WALK_SCALE_BITS.load(Ordering::Relaxed) {
             0 => DEFAULT_WALK_SCALE,
@@ -6017,6 +6210,7 @@ mod tests {
 
     fn default_bindings() -> Bindings {
         Bindings {
+            binocular_zoom: [ZoomInput::None; 2],
             buttons: vec![
                 (0x1B, MENU),
                 (b'V', VIEW),
@@ -6112,6 +6306,33 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    fn zoom_caps_use_the_configured_key_or_physical_wheel_direction() {
+        use xiaohu_core::pad::PadControl as C;
+        use xiaohu_game::prompts::PromptKey;
+        let mut entries = preset_entries(Profile::Suggested);
+        entries.insert("binocular_zoom_out".into(), "Mouse4".into());
+        let cfg = build_bindings(&entries, false, 1.0, None).0;
+        for inverted in [false, true] {
+            let bindings = prompt_keys_of(&cfg, &entries, inverted, WheelMode::Radial, PROMPT_BINOCULARS);
+            let key = |control| bindings.iter().find(|(c, _)| *c == control).unwrap().1[0];
+            assert_eq!(key(C::RightStickUp), if inverted { PromptKey::WheelDown } else { PromptKey::WheelUp });
+            assert_eq!(key(C::RightStickDown), PromptKey::Virtual(VK_XBUTTON1));
+        }
+    }
+
+    #[test]
+    fn classic_phone_cancel_prompt_follows_the_key_used_by_input() {
+        use xiaohu_core::pad::PadControl;
+        let mut entries = preset_entries(Profile::Classic);
+        for (name, expected) in [("CTRL", 0x11), ("E", b'E'), ("Mouse4", VK_XBUTTON1)] {
+            entries.insert("reload".into(), name.into());
+            let cfg = build_bindings(&entries, false, 1.0, None).0;
+            assert_eq!(keys_of(&bound_keys_of(&cfg), PadControl::B)[0], expected);
+            assert!(cfg.buttons.contains(&(expected, B)));
+        }
     }
 
     #[test]
@@ -6461,8 +6682,16 @@ mod tests {
             resolve_mnk_backend(Some("pad"), None, None),
             MnkBackend::Off
         );
-        assert_eq!(resolve_mnk_backend(Some(""), None, None), MnkBackend::Off);
-        assert_eq!(resolve_mnk_backend(None, None, None), MnkBackend::Off);
+        // Unset / blank = the default, ON since 3.1.12.
+        assert_eq!(resolve_mnk_backend(Some(""), None, None), MnkBackend::Standard);
+        assert_eq!(resolve_mnk_backend(None, None, None), MnkBackend::Standard);
+        assert_eq!(resolve_mnk_backend(None, Some("auto"), None), MnkBackend::Standard);
+        assert!(mnk_chosen_by_default(None, None, None, None));
+        assert!(mnk_chosen_by_default(Some(" "), Some("auto"), None, None));
+        assert!(!mnk_chosen_by_default(Some("1"), None, None, None));
+        assert!(!mnk_chosen_by_default(None, Some("mnk"), None, None));
+        assert!(!mnk_chosen_by_default(None, None, Some(OsStr::new("b.ini")), None));
+        assert!(!mnk_chosen_by_default(None, None, None, Some("suggested")));
         assert_eq!(
             resolve_mnk_backend(None, Some("mnk"), None),
             MnkBackend::Standard
@@ -8257,12 +8486,12 @@ mod tests {
 
         // In-memory override replaces bindings/behavior while preserving unrelated user keys.
         let mut entries = parse_ini_text("jump = J\nsensitivity = 1.50\n");
-        apply_preset_override_entries(&mut entries, Profile::Suggested);
+        apply_profile_to(&mut String::new(), &mut entries, Profile::Suggested);
         assert_eq!(infer_profile(&entries, false), Profile::Suggested);
         assert_eq!(entries.get("jump").map(String::as_str), Some("SPACE"));
         assert_eq!(entries.get("sensitivity").map(String::as_str), Some("1.50"));
 
-        apply_preset_override_entries(&mut entries, Profile::Modern);
+        apply_profile_to(&mut String::new(), &mut entries, Profile::Modern);
         assert_eq!(infer_profile(&entries, false), Profile::Modern);
         assert_eq!(BehaviorSettings::from_entries(&entries), BehaviorSettings::default());
     }
@@ -8428,6 +8657,26 @@ mod tests {
             let _ = ema_mouse_stick_step(&mut s_decay, 0.0, 0.0, p);
         }
         assert_eq!(ema_mouse_stick_step(&mut s_decay, 0.0, 0.0, p), (0.0, 0.0));
+    }
+
+    #[test]
+    fn binocular_zoom_routes_only_bound_inputs_in_view() {
+        let mut entries = preset_entries(Profile::Suggested);
+        let stock = build_bindings(&entries, false, 1.0, None).0.binocular_zoom;
+        let mut pulse = ZoomPulse::default();
+        assert_eq!(pulse.sample(stock, 120, &[], 0, 0, || false), (0.0, false));
+        assert_eq!(pulse.sample(stock, 120, &[], 0, 1, || true), (1.0, true));
+        assert_eq!(pulse.sample(stock, 0, &[], 0, 50_000, || true), (1.0, false));
+        assert_eq!(pulse.sample(stock, -120, &[], 0, 60_000, || true), (-1.0, true));
+        assert_eq!(pulse.sample(stock, 0, &[], 0, 160_000, || unreachable!()), (0.0, false));
+        pulse.sample(stock, -120, &[], 0, 200_000, || true);
+        assert_eq!(pulse.sample(stock, 0, &[], 0, 200_001, || false), (0.0, false));
+        assert_eq!(pulse.sample(stock, 0, &[], 0, 200_002, || unreachable!()), (0.0, false));
+        entries.insert("binocular_zoom_in".into(), "K".into());
+        entries.insert("binocular_zoom_out".into(), "none".into());
+        let edited = build_bindings(&entries, false, 1.0, None).0.binocular_zoom;
+        assert_eq!(pulse.sample(edited, 120, &[ks(b'K')], 0, 300_000, || true), (1.0, false));
+        assert_eq!(pulse.sample(edited, -120, &[], 0, 300_001, || unreachable!()), (0.0, false));
     }
 
     #[test]

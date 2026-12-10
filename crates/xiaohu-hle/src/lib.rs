@@ -40,6 +40,7 @@ pub mod mapmouse;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
+mod process_memory;
 pub mod weather;
 
 pub use host::HostPolicy;

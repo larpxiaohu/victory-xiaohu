@@ -2,13 +2,12 @@
 //! button pictures.
 //!
 //! The title draws a control's prompt as an icon of one UI movie, picked by
-//! an icon number, and has icons for gamepad controls only. [`key_caps`]
+//! an icon number, and has icons for gamepad controls only. [`draw_caps`]
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding or a device change,
-//! and the title's animated prompts keep their own pictures.
+//! of it is kept here. The title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -23,6 +22,17 @@ use xiaohu_formats::gfx::{
 
 #[cfg(windows)]
 mod font;
+#[cfg(windows)]
+mod keyboard;
+
+/// The printable legend for a layout-dependent virtual key captured in F1.
+#[cfg(windows)]
+pub fn printed_binding(vk: u8) -> Option<String> {
+    (vk.is_ascii_uppercase() || vk.is_ascii_digit() || matches!(vk, 0xBA..=0xE2))
+        .then(|| keyboard::printed_key(vk, keyboard::active_layout()))
+        .flatten()
+}
+
 #[cfg(windows)]
 pub mod hook;
 mod playstation;
@@ -58,24 +68,6 @@ pub fn chosen_style() -> Option<Option<Style>> {
         2 => Some(Some(Style::KeyCaps)),
         3 => Some(Some(Style::PlayStation)),
         _ => None,
-    }
-}
-
-impl Style {
-    /// `movie` redrawn in this style, its lettering from `glyph`.
-    #[cfg_attr(
-        not(any(windows, test)),
-        expect(dead_code, reason = "only the Windows hook redraws the movie")
-    )]
-    pub(crate) fn redraw(
-        self,
-        movie: &[u8],
-        glyph: &dyn Fn(char) -> Option<Glyph>,
-    ) -> Result<Vec<u8>, Refusal> {
-        match self {
-            Self::KeyCaps => key_caps(movie, glyph),
-            Self::PlayStation => playstation::playstation(movie, glyph),
-        }
     }
 }
 
@@ -240,90 +232,82 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
             DIGITS.get(at..=at)?
         }
         b'A'..=b'Z' => {
-            // As the player's keyboard prints it ([`use_printed_letters`]).
-            let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
-            let at = usize::from(letter.wrapping_sub(b'A'));
+            let at = usize::from(virtual_key - b'A');
             LETTERS.get(at..=at)?
         }
         _ => return None,
     })
 }
 
-/// The letter the player's keyboard prints where the US layout has each of A to Z, for
-/// the letters read by their place (`xiaohu_core::pad::LETTER_POSITIONS`): on AZERTY the
-/// prompt for forward shows Z, the key pressed, not W. Unset: the US letters.
-static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
-
-/// Has the prompts name letters as `printed` gives them (`gameinput::printed_letters`).
-/// Called before the hook is placed; `false` when given already.
-pub fn use_printed_letters(printed: [u8; 26]) -> bool {
-    PRINTED.set(printed).is_ok()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKey {
+    Virtual(u8),
+    WheelUp,
+    WheelDown,
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
-/// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+type BoundKeys = Vec<(PadControl, Vec<PromptKey>)>;
+struct BindingSource {
+    revision: fn() -> u64,
+    keys: fn(u64) -> BoundKeys,
+}
+static BOUND_KEYS: OnceLock<BindingSource> = OnceLock::new();
 
-/// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all)
-/// keeps its gamepad picture.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+/// Resolve the input poller's bindings when a movie needs a new set of caps.
+pub fn use_bound_keys(revision: fn() -> u64, keys: fn(u64) -> BoundKeys) {
+    let _ = BOUND_KEYS.set(BindingSource { revision, keys });
 }
 
 #[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    labels_for(None, controls)
 }
 
-/// The first virtual key bound to `control` that has a label; without custom
-/// bindings, the stand-in pad's key.
-fn control_key(bound: Option<&[(PadControl, Vec<u8>)]>, control: PadControl) -> Option<u8> {
+#[cfg(test)]
+fn control_label(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    control: PadControl,
+) -> Option<&'static str> {
     match bound {
         Some(bound) => bound
             .iter()
-            .filter(|(bound_to, _)| *bound_to == control)
-            .flat_map(|(_, keys)| keys)
+            .find(|(c, _)| *c == control)?
+            .1
+            .iter()
             .copied()
-            .find(|&key| key_label(key).is_some()),
-        None => Some(fallback_key(control)).filter(|&key| key_label(key).is_some()),
+            .find_map(key_label),
+        None => key_label(fallback_key(control)),
     }
 }
 
-/// Labels for `controls` with the bound keys given: with them, a control shows
-/// the first of its keys that has a label; without, the stand-in pad's key.
+#[cfg(test)]
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
-    controls
-        .iter()
-        .map(|&control| control_key(bound, control).and_then(key_label))
-        .collect()
+    controls.iter().map(|&c| control_label(bound, c)).collect()
 }
 
 /// Split layout for a multi-control prompt icon so controls render as separate
 /// monochrome keycaps instead of concatenating into a single label (such as
 /// `XM4` or `TAlt`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MultiLayout {
+enum MultiLayout<'a> {
     /// Two separated keycaps side by side: left, then right.
-    Horizontal2([&'static str; 2]),
+    Horizontal2([&'a str; 2]),
     /// Two separated keycaps stacked vertically: top, then bottom.
-    Vertical2([&'static str; 2]),
+    Vertical2([&'a str; 2]),
     /// Inverted-T 4-way cluster: `up` centred above `left`, `down`, `right`.
     FourWay {
-        up: &'static str,
-        left: &'static str,
-        down: &'static str,
-        right: &'static str,
+        up: &'a str,
+        left: &'a str,
+        down: &'a str,
+        right: &'a str,
     },
 }
 
-impl MultiLayout {
-    fn slots(&self) -> Vec<(&'static str, [f64; 4])> {
+impl<'a> MultiLayout<'a> {
+    fn slots(&self) -> Vec<(&'a str, [f64; 4])> {
         match *self {
             Self::Horizontal2([left, right]) => {
                 // Spans -110..=1390 (narrower than PlayStation Touchpad's -128..=1408)
@@ -394,15 +378,23 @@ impl MultiLayout {
 /// Resolves a multi-control prompt (`controls.len() >= 2`) into its split
 /// directional layout, mapping both `PAD` (`[Up, Down, Left, Right]`) and
 /// stick groups (`[Up, Left, Down, Right]`) onto physical directions.
+#[cfg(test)]
 fn multi_layout_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
-) -> Option<MultiLayout> {
+) -> Option<MultiLayout<'static>> {
+    multi_layout(controls, &|c| control_label(bound, c))
+}
+
+fn multi_layout<'a>(
+    controls: &[PadControl],
+    label: &impl Fn(PadControl) -> Option<&'a str>,
+) -> Option<MultiLayout<'a>> {
     use PadControl as C;
     match controls {
         [a, b] => {
-            let sa = control_key(bound, *a).and_then(key_label)?;
-            let sb = control_key(bound, *b).and_then(key_label)?;
+            let sa = label(*a)?;
+            let sb = label(*b)?;
             let vertical = matches!(
                 (a, b),
                 (C::Up, C::Down)
@@ -418,7 +410,7 @@ fn multi_layout_for(
         [_, _, _, _] => {
             let (mut up, mut left, mut down, mut right) = (None, None, None, None);
             for &control in controls {
-                let text = control_key(bound, control).and_then(key_label)?;
+                let text = label(control)?;
                 match control {
                     C::Up | C::LeftStickUp | C::RightStickUp => up = Some(text),
                     C::Left | C::LeftStickLeft | C::RightStickLeft => left = Some(text),
@@ -449,7 +441,9 @@ fn cap_in_box([left, top, right, bottom]: [f64; 4]) -> Contour {
     let radius = (((high_x - low_x).min(high_y - low_y) as f64) * 0.21)
         .round()
         .max(1.0) as i32;
-    let radius = radius.min((high_x - low_x) / 2 - 1).min((high_y - low_y) / 2 - 1);
+    let radius = radius
+        .min((high_x - low_x) / 2 - 1)
+        .min((high_y - low_y) / 2 - 1);
     let point = |x, y| Point { x, y };
     let corner = |cx, cy, x, y| Edge::Curve {
         control: point(cx, cy),
@@ -529,7 +523,7 @@ fn label_in_box(
 /// into `shapes` (back to front) as monochrome `WHITE` keycaps and `BLACK` glyphs.
 /// Returns `None` if fewer than 2 shapes are available or any glyph is missing.
 fn render_multi_icon(
-    layout: MultiLayout,
+    layout: MultiLayout<'_>,
     shapes: &[u16],
     glyphs: &HashMap<char, Glyph>,
 ) -> Option<Vec<ShapeBody>> {
@@ -780,25 +774,42 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
 )]
+#[cfg(test)]
 pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    key_caps_with_bound(movie, BOUND_KEYS.get().map(Vec::as_slice), glyph)
+    key_caps_with_bound(movie, None, glyph)
 }
 
+#[cfg(test)]
 fn key_caps_with_bound(
     movie: &[u8],
     bound: Option<&[(PadControl, Vec<u8>)]>,
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    draw_caps(movie, &|c| control_label(bound, c), glyph)
+}
+
+fn draw_caps<'a>(
+    movie: &[u8],
+    label_for: &impl Fn(PadControl) -> Option<&'a str>,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let labels = |controls: &[PadControl]| {
+        controls
+            .iter()
+            .copied()
+            .map(label_for)
+            .collect::<Option<Vec<_>>>()
+    };
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| labels_for(bound, controls(number)?))
+        .filter_map(|&(number, _)| labels(controls(number)?))
         .flatten()
         .flat_map(str::chars)
     {
@@ -814,7 +825,7 @@ fn key_caps_with_bound(
             continue;
         };
         if icon_controls.len() >= 2 {
-            if let Some(layout) = multi_layout_for(bound, icon_controls)
+            if let Some(layout) = multi_layout(icon_controls, label_for)
                 && let Some(multi_bodies) = render_multi_icon(layout, shapes, &glyphs)
             {
                 bodies.extend(multi_bodies);
@@ -826,7 +837,7 @@ fn key_caps_with_bound(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = labels_for(bound, icon_controls) else {
+        let Some(keys) = labels(icon_controls) else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -994,7 +1005,9 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{
+        Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label,
+    };
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -1548,7 +1561,10 @@ mod tests {
             lr_w.low.x < 0 && lr_w.high.x > 1280,
             "horizontal pair spans left & right: {lr_w:?}"
         );
-        assert_eq!((lr_e.low, lr_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+        assert_eq!(
+            (lr_e.low, lr_e.high),
+            (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
+        );
 
         // Icon 10 ([Up=T, Down=Alt]): vertical monochrome keycaps (WHITE + BLACK + empty).
         let ud_w = parsed.shape_look(1000).unwrap();
@@ -1560,7 +1576,10 @@ mod tests {
             ud_w.low.y < 100 && ud_w.high.y > 1200,
             "vertical pair spans top & bottom: {ud_w:?}"
         );
-        assert_eq!((ud_e.low, ud_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+        assert_eq!(
+            (ud_e.low, ud_e.high),
+            (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
+        );
 
         // Icon 8 (4-way D-Pad: T / X Alt M4): inverted-T monochrome keycaps.
         let pad_w = parsed.shape_look(800).unwrap();
@@ -1576,13 +1595,19 @@ mod tests {
             pad_w.low.y < 100 && pad_w.high.y > 1200,
             "four-way cluster spans top & bottom: {pad_w:?}"
         );
-        assert_eq!((pad_e.low, pad_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+        assert_eq!(
+            (pad_e.low, pad_e.high),
+            (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
+        );
 
         // Icon 26 (4-way Stick: W / A S D): monochrome inverted-T keycaps.
         assert_eq!(parsed.shape_look(2600).unwrap().rgba, Some(WHITE));
         assert_eq!(parsed.shape_look(2601).unwrap().rgba, Some(BLACK));
         let stick_e = parsed.shape_look(2602).unwrap();
-        assert_eq!((stick_e.low, stick_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+        assert_eq!(
+            (stick_e.low, stick_e.high),
+            (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
+        );
 
         // Icon 19 (2-shape horizontal A + LMB): monochrome WHITE keycaps + BLACK glyphs.
         let h2_w = parsed.shape_look(1900).unwrap();
@@ -1594,7 +1619,12 @@ mod tests {
         // Direct check: dual-mouse labels (`RMB` + `LMB`) and missing-glyph handling.
         let dual_mouse = MultiLayout::Horizontal2(["RMB", "LMB"]);
         let glyphs = squares("RLMB");
-        assert_eq!(render_multi_icon(dual_mouse, &[1, 2, 3], &glyphs).unwrap().len(), 3);
+        assert_eq!(
+            render_multi_icon(dual_mouse, &[1, 2, 3], &glyphs)
+                .unwrap()
+                .len(),
+            3
+        );
         assert!(render_multi_icon(dual_mouse, &[1, 2], &squares("RLM")).is_none());
         assert!(render_multi_icon(dual_mouse, &[1], &glyphs).is_none());
     }
@@ -1610,8 +1640,8 @@ mod tests {
             (PadControl::LeftStickLeft, vec![b'A']),
             (PadControl::LeftStickDown, vec![b'S']),
         ];
-        let redrawn = key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &square)
-            .unwrap();
+        let redrawn =
+            key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &square).unwrap();
         redrawn_only(&redrawn, |id| matches!(id / 100, 12 | 13 | 14 | 18));
     }
 }

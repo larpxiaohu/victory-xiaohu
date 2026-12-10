@@ -2152,12 +2152,26 @@ mod host {
         if !focused() {
             return Vec::new();
         }
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
-            // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        key_states(held_virtual_keys(async_down))
+    }
+
+    fn async_down(vk: u8) -> bool {
+        // SAFETY: plain query. Only the physical down bit is used.
+        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+    }
+
+    fn held_virtual_keys(mut down: impl FnMut(u8) -> bool) -> impl Iterator<Item = u8> {
+        // Preserve side-specific bindings and report generic Shift once if the
+        // host only supplies VK_SHIFT. Sample both sides just once per poll.
+        let left = down(0xA0);
+        let right = down(0xA1);
+        (0x08..=0xFE).filter(move |&vk| match vk {
+            0x10 => !left && !right && down(vk),
+            0x11 | 0x12 => false,
+            0xA0 => left,
+            0xA1 => right,
+            _ => down(vk),
+        })
     }
 
     /// Stack-allocated fallback key query for `current_reading`: `fallback()`
@@ -2171,26 +2185,20 @@ mod host {
         let mut stack = [KeyState::default(); INLINE];
         let mut n = 0usize;
         let mut spill: Vec<KeyState> = Vec::new();
-        for vk in 0x08..=0xFE_u8 {
-            if (0x10..=0x12).contains(&vk) {
-                continue;
-            }
-            // SAFETY: plain key-state query.
-            if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
-                let ks = KeyState {
-                    virtual_key: vk,
-                    ..Default::default()
-                };
-                if n < INLINE {
-                    stack[n] = ks;
-                    n += 1;
-                } else {
-                    if spill.is_empty() {
-                        spill.reserve(INLINE + 8);
-                        spill.extend_from_slice(&stack);
-                    }
-                    spill.push(ks);
+        for vk in held_virtual_keys(async_down) {
+            let ks = KeyState {
+                virtual_key: vk,
+                ..Default::default()
+            };
+            if n < INLINE {
+                stack[n] = ks;
+                n += 1;
+            } else {
+                if spill.is_empty() {
+                    spill.reserve(INLINE + 8);
+                    spill.extend_from_slice(&stack);
                 }
+                spill.push(ks);
             }
         }
         if spill.is_empty() {
@@ -2203,6 +2211,19 @@ mod host {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn mouse_shift_binding_tracks_either_side_and_generic_only_with_w() {
+            for (snapshot, expected) in [
+                (&[0x10, 0xA0, b'W'][..], &[b'W', 0xA0][..]),
+                (&[0x10, 0xA0, 0xA1, b'W'], &[b'W', 0xA0, 0xA1]),
+                (&[0x10, 0xA1, b'W'], &[b'W', 0xA1]),
+                (&[0x10, b'W'], &[0x10, b'W']),
+                (&[b'W'], &[b'W']),
+            ] {
+                assert_eq!(held_virtual_keys(|vk| snapshot.contains(&vk)).collect::<Vec<_>>(), expected);
+            }
+        }
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {
