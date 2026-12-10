@@ -654,7 +654,7 @@ fn resolve_asked(
     if auto_enabled && fast_physical_cores > 0 && fast_physical_cores <= AUTO_NATIVE_MAX_FAST_CORES {
         tracing::info!(
             fast_cores = fast_physical_cores,
-            "recording threads: XIAOHU_SUBRENDER_WORKERS_AUTO (default on) keeps native {BUILT} for <= {AUTO_NATIVE_MAX_FAST_CORES} fast/physical cores (async compute stays on)"
+            "recording threads: XIAOHU_SUBRENDER_WORKERS_AUTO=1 keeps native {BUILT} for <= {AUTO_NATIVE_MAX_FAST_CORES} fast/physical cores (async compute stays on)"
         );
         return None;
     }
@@ -666,13 +666,14 @@ fn resolve_asked(
 /// `XIAOHU_SUBRENDER_WORKERS_AUTO=1` sees <= 6 fast/physical cores, else `most`.
 fn asked(most: usize) -> Option<usize> {
     let explicit = std::env::var("XIAOHU_SUBRENDER_WORKERS").ok();
-    // Default ON since 9 Dec 2026 (owner): `XIAOHU_SUBRENDER_WORKERS_AUTO=0` turns it off.
-    let off = |k: &str| {
+    // Default OFF again since 3.1.10 (10 Dec 2026): on 9 Dec it was turned on by default without a measurement; the
+    // bench then showed 5 threads (async compute on) 5-11 % slower with more hitches, and 6-core players reported black
+    // screens and slow starts on 3.1.9. `XIAOHU_SUBRENDER_WORKERS_AUTO=1` turns it on.
+    let on = |k: &str| {
         std::env::var(k)
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     };
-    let auto_enabled =
-        !(off("XIAOHU_SUBRENDER_WORKERS_AUTO") || off("VICTORY_SUBRENDER_WORKERS_AUTO"));
+    let auto_enabled = on("XIAOHU_SUBRENDER_WORKERS_AUTO") || on("VICTORY_SUBRENDER_WORKERS_AUTO");
     let fast_cores = if explicit.is_none() && auto_enabled {
         xiaohu_hle::modules::placement::topology().p_core_physical_count
     } else {
