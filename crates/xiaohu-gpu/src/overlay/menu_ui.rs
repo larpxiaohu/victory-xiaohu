@@ -109,6 +109,8 @@ pub struct MenuView {
     pub close_keys: String,
     pub close_label: String,
     pub page_badge: Option<String>,
+    /// Session and total playtime, drawn left of the close pill (`None`: not shown).
+    pub playtime: Option<String>,
     /// Top page navigation tabs (empty on sub-screens like Controls / Import).
     pub page_tabs: Vec<PageTab>,
     /// Previous-page button label shown at the left end of the top tab bar (`LB`, `L1`, `PgUp`).
@@ -310,6 +312,23 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
         [152, 162, 184],
         None,
     );
+    // Session and total playtime, dim, ending a gap left of the pill.
+    if let Some(line) = view.playtime.as_deref() {
+        let (w, _) = font::measure_proportional(line, pill_h_px, Weight::Regular, 0, traditional_cjk);
+        let x = (pill_x0 - sc(14.0) - w as f32).round() as i32;
+        draw_text_centered_y(
+            &mut c,
+            x,
+            header_cy,
+            line,
+            pill_h_px,
+            Weight::Regular,
+            0,
+            traditional_cjk,
+            [152, 162, 184],
+            Some((pill_x0 - sc(14.0)).round() as i32),
+        );
+    }
 
     // Header bottom divider.
     c.fill_rect(
@@ -2945,6 +2964,7 @@ mod tests {
             close_keys: "F1 / ESC / B".to_owned(),
             close_label: "CLOSE".to_owned(),
             page_badge: None,
+            playtime: Some("Session 0:15   Total 2:30".to_owned()),
             page_tabs: vec![
                 PageTab {
                     icon: MenuIcon::Monitor,
@@ -3240,6 +3260,7 @@ mod tests {
                         close_keys: "F1 / ESC".to_owned(),
                         close_label: "CLOSE".to_owned(),
                         page_badge: None,
+                        playtime: None,
                         page_tabs: Vec::new(),
                         prev_page_hint: None,
                         next_page_hint: None,

@@ -172,6 +172,14 @@ impl Fence {
     }
 }
 
+/// `XIAOHU_TARGETED_FENCE_WAIT` (default on; `0` turns it off): a fence wait
+/// whose signal is already queued behind the flights waits for that signal
+/// instead of settling every late submission first.
+pub(crate) fn targeted_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "XIAOHU_TARGETED_FENCE_WAIT", "wait for the queued title fence signal")
+}
+
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = xiaohu_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
@@ -180,7 +188,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // With submissions sent to the card and not waited for
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
-            if crate::host::late() {
+            if crate::host::late() && !(targeted_wait() && crate::host::signal_pending(this as usize, value)) {
                 crate::host::settle_for_fence();
             }
         });

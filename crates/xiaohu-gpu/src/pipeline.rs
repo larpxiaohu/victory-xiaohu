@@ -1156,7 +1156,8 @@ pub(crate) fn removal_note() -> String {
 }
 
 /// `dump` prints every thread's stack (`xiaohu_loader::dump_stacks`); the
-/// stall observer calls it once a run, at its second report of a stall
+/// stall observer calls it once a run, at its first report of a stall past
+/// boot or else at its second
 /// (`crate::stall`).
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
@@ -1187,6 +1188,12 @@ pub fn feed_watchdog_at(at: usize) {
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
+}
+
+/// When the title got its input, the hold above over
+/// (`make::input_given_at`); `None` before.
+pub fn input_given_at() -> Option<std::time::Instant> {
+    make::input_given_at()
 }
 
 /// Holds the calling title thread until every queued pipeline is made

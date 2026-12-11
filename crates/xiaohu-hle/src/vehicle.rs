@@ -161,6 +161,15 @@ thread_local! {
     static AC_CALLS: RefCell<Vec<(u64, u64, f32, f32)>> = const { RefCell::new(Vec::new()) };
 }
 
+fn seat_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = xiaohu_core::switch::on("XIAOHU_SEAT_TRACE") || xiaohu_core::switch::on("VICTORY_SEAT_TRACE");
+        tracing::info!(enabled, "XIAOHU_SEAT_TRACE");
+        enabled
+    })
+}
+
 /// Where the local player sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Seat {
@@ -440,15 +449,65 @@ pub fn gameplay_state() -> GameplayState {
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
+    let reason;
+    let mut ped_handle = 0u32;
+    let mut vehicle_handle = 0u32;
+    let seat = if base == 0 {
+        reason = "hook_not_installed";
         Seat::None
-    } else {
-        // SAFETY: `BASE` is set only for build 1.0.2.1.
+    } else if !in_play(base) {
+        reason = "not_in_play";
+        Seat::None
+    } else if !seat_trace() {
+        reason = "in_play";
+        // SAFETY: BASE identifies the verified title build.
         unsafe { seat_in(base) }
+    } else {
+        // SAFETY: the 1.0.2.1 image's local player, then its entity state,
+        // each pointer checked before it is read through.
+        unsafe {
+            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+            if !ptr_ok(player) {
+                reason = "invalid_local_player";
+                Seat::None
+            } else {
+                ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+                match vehicle_ped_is_in(base, player, ped_handle) {
+                    None => {
+                        reason = "no_vehicle_component_or_invalid_ped_handle";
+                        Seat::None
+                    }
+                    Some(veh) => {
+                        vehicle_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+                        if is_driver_of(base, veh, player) {
+                            reason = "driver";
+                            if is_aircraft(veh) {
+                                Seat::AircraftPilot
+                            } else {
+                                Seat::Driver
+                            }
+                        } else {
+                            reason = "not_driver_or_seat_component_unavailable";
+                            Seat::Passenger
+                        }
+                    }
+                }
+            }
+        }
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+        if !seat_trace() {
+            tracing::debug!(?seat, "vehicle controls: seat changed");
+            return seat;
+        }
+        tracing::debug!(
+            ?seat,
+            reason,
+            ped_handle = %format!("{ped_handle:#010x}"),
+            vehicle_handle = %format!("{vehicle_handle:#010x}"),
+            "vehicle controls: seat changed"
+        );
     }
     seat
 }

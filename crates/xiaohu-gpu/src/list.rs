@@ -139,6 +139,9 @@ struct List {
     /// Work units recorded into the current host list since its open or last
     /// length cut (`XIAOHU_LIST_CUT`).
     cut_units: u32,
+    /// With `XIAOHU_THIN_LISTS=1`, the stream the title's calls are written
+    /// into ([`thin`]); null otherwise.
+    thin: std::sync::atomic::AtomicPtr<thin::Front>,
 }
 
 #[derive(Default)]
@@ -161,6 +164,12 @@ static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::ne
 
 impl Drop for List {
     fn drop(&mut self) {
+        let front = std::mem::replace(self.thin.get_mut(), std::ptr::null_mut());
+        if !front.is_null() {
+            // SAFETY: made by `new_list` with `Box::into_raw`; the list was
+            // settled at its release (`thin`).
+            drop(unsafe { Box::from_raw(front) });
+        }
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
         if keep_command_memory() {
             let mut kept = Vec::new();
@@ -186,6 +195,37 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
+mod thin;
+
+/// With `XIAOHU_THIN_LISTS=1`: before the layer touches title list `this`,
+/// what the title recorded into it so far is translated ([`thin`]).
+/// Nothing on the thread translating it, nothing with the switch off.
+#[inline(always)]
+fn settle(this: This) {
+    if thin::ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        thin::settle_list(this);
+    }
+}
+
+/// The queue submits `lists` (`crate::queue`): with `XIAOHU_THIN_LISTS=1`
+/// each is translated to its end first; nothing otherwise.
+#[inline]
+pub(crate) fn thin_submitted(lists: &[This]) {
+    if thin::ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        thin::submitted(lists);
+    }
+}
+
+/// View descriptors `[dst, dst + len)` are about to be written by the
+/// device: with `XIAOHU_THIN_LISTS=1`, recordings that bound a persistent
+/// table there are translated first ([`thin`]); nothing otherwise.
+#[inline]
+pub(crate) fn thin_before_view_write(dst: u64, len: u64) {
+    if thin::ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        thin::before_view_write(dst, len);
+    }
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[inline(always)]
@@ -193,6 +233,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     if this.is_null() {
         return;
     }
+    settle(this);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     if crate::perf_flags::list_state_unlocked() {
@@ -227,6 +268,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         if this.is_null() {
             continue;
         }
+        settle(this);
         // SAFETY: the title passes our lists.
         if crate::perf_flags::list_state_unlocked() {
             let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -250,6 +292,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     if this.is_null() {
         return Vec::new();
     }
+    settle(this);
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
@@ -263,6 +306,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
+    settle(this);
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_deref() }
 }
@@ -275,6 +319,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     if this.is_null() {
         return Vec::new();
     }
+    settle(this);
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
@@ -294,9 +339,13 @@ pub(crate) fn with_recording<R>(
     // SAFETY: the title passes a command list, ours or not: an object whose first field is
     // its function table.
     let table = unsafe { this.cast::<*const ()>().read() };
-    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+    if table != LIST_FUNCTIONS.0.as_ptr().cast()
+        && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast()
+        && !thin::is_thin_table(table)
+    {
         return None;
     }
+    settle(this);
     if crate::perf_flags::list_state_unlocked() {
         // SAFETY: one of our lists, by its table; recording is single-threaded per list.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -1092,6 +1141,7 @@ pub(crate) fn cut_list(this: This) -> bool {
     if this.is_null() {
         return false;
     }
+    settle(this);
     // SAFETY: one of our lists, closed and submitted: nothing records
     // into it.
     waits_in(unsafe { &*this.cast::<List>() })
@@ -1113,6 +1163,9 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// it has no wait and its host lists are in the entry being filled;
 /// otherwise the second naming is dropped (logged once).
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    for &this in lists {
+        settle(this);
+    }
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
@@ -1298,6 +1351,9 @@ thread_local! {
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     if lists.is_empty() {
         return (Vec::new(), Vec::new());
+    }
+    for &this in lists {
+        settle(this);
     }
     if crate::perf_flags::list_detach_fast() {
         if crate::perf_flags::list_detach_batch() {
@@ -1690,7 +1746,21 @@ fn new_list(
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         cut_units: 0,
+        thin: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
     });
+    if thin::on() {
+        // Calls are written down from here on; the list is open, as after
+        // a reset, and its table is the one that writes them.
+        let mut list = list;
+        list.object = Object::new(thin::table_for(crate::device::newer()));
+        let this: This = std::ptr::from_ref::<List>(&list).cast();
+        let front = Box::into_raw(thin::Front::new());
+        *list.thin.get_mut() = front;
+        // SAFETY: just made; the list's heap place does not move when it is
+        // handed out.
+        unsafe { (*front).begin(this) };
+        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
@@ -3094,9 +3164,20 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    clear_rtv_with(this, crate::descriptor::rtv_record(handle), color, count, rects);
+}
+
+/// [`clear_rtv`] with the view the handle named at the call (`thin`).
+fn clear_rtv_with(
+    this: This,
+    record: Option<crate::descriptor::RtvRecord>,
+    color: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
     let _zone = xiaohu_tracy::zone_fine!("list: clear");
     maybe_cut(this, 1);
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
+    let (Some(list), Some(record)) = (host_list(this), record)
     else {
         return;
     };
@@ -3146,10 +3227,23 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    clear_dsv_with(this, crate::descriptor::dsv_record(handle), flags, depth, stencil, count, rects);
+}
+
+/// [`clear_dsv`] with the view the handle named at the call (`thin`).
+fn clear_dsv_with(
+    this: This,
+    record: Option<crate::descriptor::RtvRecord>,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    count: u32,
+    rects: *const Rect,
+) {
     let _zone = xiaohu_tracy::zone_fine!("list: clear");
     maybe_cut(this, 1);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
+    let (Some(list), Some(record)) = (host_list(this), record)
     else {
         return;
     };
@@ -3553,7 +3647,7 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `XIAOHU_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
-    fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+    pub(super) fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
         #[cfg(feature = "diagnostics")]
         {
@@ -3585,6 +3679,17 @@ mod state {
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
+    /// [`root_size`], for a call written down (`super::thin`): taken at the
+    /// call, on the title's thread.
+    pub(super) fn root_size_now(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+        root_size(compute, uav, slot, address)
+    }
+    /// A root shader resource or unordered access view with the size taken
+    /// at its call (`super::thin`), as [`compute_srv`] and the others bind it.
+    pub(super) fn root_view_sized(this: This, compute: bool, slot: u32, address: u64, size: u64) {
+        let _zone = xiaohu_tracy::zone_fine!("list: root view");
+        with_state(this, |_, s| s.set_view(compute, slot, address, size));
+    }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = xiaohu_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
@@ -3604,6 +3709,39 @@ mod state {
                 s.set_vertex_buffers(start, items(views, count));
             }
         });
+    }
+    /// [`vertex_buffers`] with whether views were given apart from where
+    /// they are (`super::thin`: a copy of none may be no place at all).
+    pub(super) fn vertex_buffers_given(this: This, start: u32, count: u32, views: *const VertexView, given: bool) {
+        let _zone = xiaohu_tracy::zone_fine!("list: vertex buffers");
+        with_state(this, |_, s| {
+            if given {
+                s.set_vertex_buffers(start, items(views, count));
+            } else {
+                s.clear_vertex_buffers(start, count);
+            }
+        });
+    }
+    /// The handles [`targets`] sets, as it reads them.
+    pub(super) fn target_handles(count: u32, handles: *const u64, one_range: i32) -> Vec<u64> {
+        if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+        } else {
+            items(handles, count).to_vec()
+        }
+    }
+    /// [`targets`] with each view as it was at the call (`super::thin`).
+    pub(super) fn targets_resolved(
+        this: This,
+        handles: &[u64],
+        views: &[Option<crate::descriptor::RtvRecord>],
+        depth: u64,
+        depth_view: Option<crate::descriptor::RtvRecord>,
+    ) {
+        let _zone = xiaohu_tracy::zone_fine!("list: targets");
+        with_state(this, |list, s| s.set_targets_resolved(list, handles, views, depth, depth_view));
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
     /// follow the first at the render target view size (128 bytes).
@@ -4492,6 +4630,7 @@ mod pix_table_tests {
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             cut_units: 0,
+            thin: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         })
     }
 

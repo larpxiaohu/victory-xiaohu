@@ -4159,6 +4159,27 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// When the menu's hold ended ([`holding_input`]); unset until then. Set
+/// once and never cleared: the title is held once a process.
+static INPUT_GIVEN: OnceLock<Instant> = OnceLock::new();
+
+/// Ends the menu's hold: opens the world-load window ([`note_hold_ended`]),
+/// gives the title its input, and only then publishes the moment
+/// ([`input_given_at`]), so whoever sees the moment also sees the hold over.
+fn end_hold() {
+    note_hold_ended();
+    HOLD.store(false, Ordering::Release);
+    let _ = INPUT_GIVEN.set(Instant::now());
+}
+
+/// When the title got its input: the end of the menu's hold
+/// ([`holding_input`]), however long the pipelines took. `None` while the
+/// hold has not ended, or not begun; it begins at the title's first
+/// creation of a pipeline. Once `Some`, [`holding_input`] reads `false`.
+pub fn input_given_at() -> Option<Instant> {
+    INPUT_GIVEN.get().copied()
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -4303,8 +4324,7 @@ fn progress() {
                     HOLD_EMPTY
                 };
                 if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= hold_empty {
-                    note_hold_ended();
-                    HOLD.store(false, Ordering::Release);
+                    end_hold();
                     {
                         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                         AVAILABLE.notify_all();
@@ -4370,8 +4390,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        note_hold_ended();
-        HOLD.store(false, Ordering::Release);
+        end_hold();
         super::blobs::set_preload_priority(false);
         maybe_start_tier2_trickle();
     }

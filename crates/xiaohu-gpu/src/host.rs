@@ -4291,6 +4291,13 @@ pub(crate) struct HostList {
     /// A mesh pipeline is currently bound on this host list
     /// ([`HostList::mesh_bound`], [`HostList::leave_mesh`]).
     mesh_bound: std::sync::atomic::AtomicBool,
+    /// The stamp of the newest heap pass of a frame (`crate::draw`'s
+    /// `heap_buffers`) this list's binds of views picked by index rely on,
+    /// 0 for none since its reset ([`HostList::note_heap_pass`]).
+    heap_pass_at: std::sync::atomic::AtomicU64,
+    /// The stamp of the heap pass this list made itself, 0 for none since
+    /// its reset ([`HostList::note_heap_pass_made`]).
+    heap_pass_made: std::sync::atomic::AtomicU64,
     /// Number of times the rest pipeline replaced a mesh pipeline on this list
     /// since its last reset ([`crate::mesh_rest`]): a draw state that saw a
     /// different count re-binds its pipeline, graphics root signature, and root
@@ -5874,6 +5881,218 @@ enum Step {
     /// title memory, as they take a `Refresh`; it is never done on the card
     /// behind the flights ([`plan_card_order`]).
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+}
+
+// The frame's heap pass and the order of submissions.
+//
+// Once a frame the first list that binds views picked by index
+// (`crate::draw`'s `heap_buffers`) makes the heap pass: it mirrors the
+// title's buffer views and asks a refresh of every host copy they read,
+// the copies of streamed geometry, which no write-watch covers, among them
+// (those once a frame, `Shadow::whole_due`). That refresh is a step of the
+// list that made the pass and goes up with ITS submission. Every other
+// list of the frame that binds such views relies on it and asks nothing.
+// "First" is first to record, on whichever of the title's recording
+// threads: nothing makes it the first to be submitted. A list of the frame
+// submitted before it (another queue's, a part held behind a wait for a
+// value, a recording thread that ran late with the processors busy) runs
+// with what the previous pass brought up: geometry streamed since is not
+// on the card yet.
+//
+// [`heap_pass_order`] counts such submissions in every build, and with
+// `XIAOHU_HEAP_PASS_AT_SUBMIT` (default on, `=0` turns it off) hands the pass's refresh to the first
+// submission that holds a list relying on the pass, whichever list made it.
+
+/// The copies a heap pass refreshes (`crate::draw`'s `heap_buffers`), as
+/// that pass asked for them on its list: the batched hold
+/// (`XIAOHU_HEAP_SPANS_BATCH_HOLD`), the spans with the batched refresh
+/// (`true`), or the spans one by one (`false`).
+pub(crate) enum HeapPassSpans {
+    Batch(std::sync::Arc<HeldSpanBatch>),
+    Spans(std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>, bool),
+}
+
+impl HeapPassSpans {
+    /// Asks on `list` what the pass asks: with `refresh`, a refresh of each
+    /// copy that is not the layer's own (an unwatched one only if it is due
+    /// at `frame`, [`crate::shadow::Shadow::whole_due`]) and the hold of the
+    /// others; without, only the hold (the refresh goes with a submission,
+    /// [`heap_pass_order`]).
+    pub(crate) fn ask(&self, list: &HostList, frame: u64, refresh: bool) {
+        let due = |shadow: &crate::shadow::Shadow| !shadow.unwatched() || shadow.whole_due(frame);
+        match self {
+            HeapPassSpans::Batch(batch) if refresh => list.refresh_heap_spans_batched(batch, due),
+            HeapPassSpans::Batch(batch) => list.refresh_heap_spans_batched(batch, |_| false),
+            HeapPassSpans::Spans(spans, true) if refresh => list.refresh_heap_spans(spans, due),
+            HeapPassSpans::Spans(spans, true) => list.refresh_heap_spans(spans, |shadow| shadow.only_held()),
+            HeapPassSpans::Spans(spans, false) => {
+                for (shadow, from, to) in spans.iter() {
+                    if refresh {
+                        if shadow.unwatched() && !shadow.whole_due(frame) {
+                            continue;
+                        }
+                    } else if !shadow.only_held() {
+                        continue;
+                    }
+                    shadow.refresh(list, *from, to - from, Ask::sized(crate::askwhy::Who::HeapViews, to - from));
+                }
+            }
+        }
+    }
+}
+
+/// With `XIAOHU_HEAP_PASS_AT_SUBMIT`: the stamp of the newest heap pass
+/// whose refresh went with a submission, and the newest pass whose refresh
+/// has not (its stamp, its frame, its copies).
+struct HeapPassLate {
+    sent: u64,
+    pending: Option<(u64, u64, HeapPassSpans)>,
+}
+
+static HEAP_PASS_LATE: std::sync::Mutex<HeapPassLate> =
+    std::sync::Mutex::new(HeapPassLate { sent: 0, pending: None });
+
+/// Without `XIAOHU_HEAP_PASS_AT_SUBMIT`: the stamp of the newest heap pass
+/// whose list has been submitted (its refresh went with it).
+static HEAP_PASS_SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Submissions holding a list that relies on a heap pass whose refresh had
+/// not gone up (the list that made the pass not submitted yet), and with
+/// `XIAOHU_HEAP_PASS_AT_SUBMIT` how many of them took the refresh along.
+pub(crate) static HEAP_PASS_AHEAD: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// `XIAOHU_HEAP_PASS_AT_SUBMIT` (or `VICTORY_HEAP_PASS_AT_SUBMIT`, default
+/// on; `0`/`off`/`false`/`no` turns it off): the frame's heap pass refresh
+/// goes with the first submission that holds a list relying on it
+/// ([`heap_pass_order`]).
+pub(crate) fn heap_pass_at_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_HEAP_PASS_AT_SUBMIT")
+            .or_else(|_| std::env::var("VICTORY_HEAP_PASS_AT_SUBMIT"))
+            .ok();
+        let on = parse_heap_pass_at_submit(raw.as_deref());
+        tracing::info!(
+            on,
+            "heap pass: its refresh goes with the first submission that relies on it, not with the list that made it \
+             (default on; XIAOHU_HEAP_PASS_AT_SUBMIT=0 turns it off)"
+        );
+        on
+    })
+}
+
+/// On unless the value is an off word (`0`, `off`, `false`, `no`); unset is on.
+fn parse_heap_pass_at_submit(raw: Option<&str>) -> bool {
+    !matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// A heap pass made by `list` (`crate::draw`'s `heap_buffers`), stamped
+/// `stamp`, at frame `frame`, asking for the copies `spans`. Without
+/// `XIAOHU_HEAP_PASS_AT_SUBMIT` the list asks their refresh, as it always
+/// did; with it the list only holds them and the refresh waits for the
+/// first submission that relies on the pass ([`heap_pass_order`]). Called
+/// before the pass is marked done, so a list that finds it done finds it
+/// here.
+pub(crate) fn heap_pass_made(list: &HostList, stamp: u64, frame: u64, spans: HeapPassSpans) {
+    list.note_heap_pass_made(stamp);
+    let late = heap_pass_at_submit();
+    spans.ask(list, frame, !late);
+    if late {
+        HEAP_PASS_LATE.lock().unwrap_or_else(|e| e.into_inner()).publish(stamp, frame, spans);
+    }
+}
+
+impl HeapPassLate {
+    /// A pass stamped `stamp` made at `frame`: its refresh waits for a
+    /// submission, unless a newer one's does already. (A newer pass's
+    /// refresh serves the lists of an older one: a refresh brings the bytes
+    /// up to date at its submission, as the older list's would have.)
+    fn publish(&mut self, stamp: u64, frame: u64, spans: HeapPassSpans) {
+        if stamp > self.sent && self.pending.as_ref().is_none_or(|p| p.0 < stamp) {
+            self.pending = Some((stamp, frame, spans));
+        }
+    }
+
+    /// A submission whose lists rely on the pass stamped `need`: the
+    /// refresh it is to take along (the newest one waiting), if that pass's
+    /// refresh or a newer one's has not gone up yet.
+    fn take(&mut self, need: u64) -> Option<(u64, u64, HeapPassSpans)> {
+        if need <= self.sent {
+            return None;
+        }
+        let taken = self.pending.take()?;
+        self.sent = self.sent.max(taken.0);
+        Some(taken)
+    }
+}
+
+/// Without `XIAOHU_HEAP_PASS_AT_SUBMIT`: a submission whose lists rely on
+/// the pass stamped `need` and made the one stamped `made` (0: none), with
+/// `submitted` the newest pass whose list went before: whether it runs
+/// ahead of its pass's refresh, and the newest pass submitted now.
+fn heap_pass_ahead(submitted: &std::sync::atomic::AtomicU64, need: u64, made: u64) -> (bool, u64) {
+    let now = submitted.fetch_max(made, Ordering::AcqRel).max(made);
+    (need > now, now)
+}
+
+/// The newest heap pass `runs` rely on, and the newest one a list of them
+/// made: (0, _) if none binds views picked by index.
+fn heap_pass_needs(runs: &[&HostList]) -> (u64, u64) {
+    runs.iter().fold((0, 0), |(need, made), r| {
+        (need.max(r.heap_pass_at.load(Ordering::Relaxed)), made.max(r.heap_pass_made.load(Ordering::Relaxed)))
+    })
+}
+
+/// At a submission of `runs`, under the submission lock and before
+/// anything reads their steps: whether a list of them relies on a heap pass
+/// whose refresh has not gone up (counted, [`HEAP_PASS_AHEAD`]); with
+/// `XIAOHU_HEAP_PASS_AT_SUBMIT` that refresh is asked on the first of them,
+/// so it goes up ahead of every list of this submission, and every later
+/// submission's queue waits for it as for any refresh (`Host::behind_copies`).
+fn heap_pass_order(runs: &[&HostList]) {
+    let (need, made) = heap_pass_needs(runs);
+    if need == 0 {
+        return;
+    }
+    if heap_pass_at_submit() {
+        let taken = HEAP_PASS_LATE.lock().unwrap_or_else(|e| e.into_inner()).take(need);
+        let Some((_, frame, spans)) = taken else {
+            return;
+        };
+        if made < need {
+            HEAP_PASS_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+            HEAP_PASS_AHEAD[1].fetch_add(1, Ordering::Relaxed);
+            say_heap_pass_ahead(need, made, true);
+        }
+        if let Some(first) = runs.first() {
+            spans.ask(first, frame, true);
+        }
+    } else {
+        let (ahead, before) = heap_pass_ahead(&HEAP_PASS_SUBMITTED, need, made);
+        if ahead {
+            HEAP_PASS_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+            say_heap_pass_ahead(need, before, false);
+        }
+    }
+}
+
+/// Says a submission that relies on a heap pass whose refresh had not gone
+/// up: the first 8, then at each power of two.
+fn say_heap_pass_ahead(need: u64, have: u64, moved: bool) {
+    let n = HEAP_PASS_AHEAD[0].load(Ordering::Relaxed);
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            times = n,
+            pass = need,
+            submitted = have,
+            moved,
+            "heap pass: a submission holds lists that rely on the frame's heap pass before the list that made it was \
+             submitted (the pass's refresh of the copies picked views read, streamed geometry among them, had not \
+             gone up){}",
+            if moved { "; the refresh goes with this submission (XIAOHU_HEAP_PASS_AT_SUBMIT)" } else { "" }
+        );
+    }
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
@@ -8215,6 +8434,14 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
 }
 
+/// A queued matching signal wakes the fence waiter after preceding flights land.
+/// The relay makes progress without the submission lock.
+pub(crate) fn signal_pending(fence: usize, wanted: u64) -> bool {
+    line().line.iter().any(|item| {
+        matches!(item, Late::Signal(address, value) if *address == fence && *value >= wanted)
+    })
+}
+
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
@@ -9358,6 +9585,8 @@ impl Host {
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                heap_pass_at: std::sync::atomic::AtomicU64::new(0),
+                heap_pass_made: std::sync::atomic::AtomicU64::new(0),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -12575,6 +12804,10 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        // The frame's heap pass refresh, if these lists rely on one that has
+        // not gone up: counted, and with `XIAOHU_HEAP_PASS_AT_SUBMIT` asked
+        // on the first of them before anything below reads their steps.
+        heap_pass_order(runs);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -13831,6 +14064,8 @@ impl HostList {
             self.has_away.store(false, Ordering::Relaxed);
         }
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.heap_pass_at.store(0, Ordering::Relaxed);
+        self.heap_pass_made.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         if !clear_fast || mask & CLEAR_TWINS != 0 {
             if reuse_sparse_map() {
@@ -15750,6 +15985,24 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// The list's binds of views picked by index rely on the frame's heap
+    /// pass stamped `stamp` (`crate::draw`'s `heap_buffers`): that pass's
+    /// refresh of the copies those views read must have gone up before the
+    /// list runs ([`heap_pass_order`]).
+    pub(crate) fn note_heap_pass(&self, stamp: u64) {
+        if stamp != 0 {
+            self.heap_pass_at.fetch_max(stamp, Ordering::Relaxed);
+        }
+    }
+
+    /// The list made the frame's heap pass stamped `stamp`, and relies on
+    /// it: without `XIAOHU_HEAP_PASS_AT_SUBMIT` the pass's refresh goes up
+    /// with this list's submission, whenever that is.
+    pub(crate) fn note_heap_pass_made(&self, stamp: u64) {
+        self.heap_pass_made.fetch_max(stamp, Ordering::Relaxed);
+        self.note_heap_pass(stamp);
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -21507,6 +21760,19 @@ impl Host {
                 })
                 .flatten();
             let overlay_shown = crate::overlay::shown();
+            // Streamline's DLSS-G generates from this back buffer: with one of
+            // our panels about to be drawn over it, the picture without the
+            // panel is copied first and tagged as the HUD-less colour, so the
+            // panel is not moved with the scene in the generated frames
+            // (`crate::slfg::copy_overlay_hudless`).
+            let sl_hudless = if streamline && overlay_shown && crate::slfg::overlay_hudless_now() {
+                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                }
+                crate::slfg::copy_overlay_hudless(list, &back)
+            } else {
+                None
+            };
             let (to_overlay, to_present) =
                 present_back_end_transitions(state, overlay_shown || !crate::perf_flags::opt_fast_present());
             if let Some((before, after)) = to_overlay {
@@ -21567,7 +21833,7 @@ impl Host {
                 }
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless.as_ref());
                 } else if crate::dlssfg::generated_each() != 0 {
                     // Frame generation stepped aside for this real frame: tell Anti-Lag 2 it is not interpolated.
                     crate::antilag2::set_frame_gen_frame_type(false);
@@ -21585,6 +21851,11 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
+            // The meter counts the title's frames, whatever the swap chain
+            // said of this one: its per-second sums are of the work done
+            // for them, and under frame generation a frame is counted
+            // before its present is made at all. What follows the swap
+            // chain is the count of presents ([`presented`]).
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -22086,8 +22357,9 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// Calls `swap_chain.Present(0, present_flags())` with automatic tearing-refusal
 /// fallback: if DXGI rejects a tearing present (`DXGI_PRESENT_ALLOW_TEARING`),
 /// latches [`crate::dxgi::mark_tearing_refused`] and retries once with
-/// `Present(0, 0)` so subsequent presents never fail silently.
-pub(crate) fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
+/// `Present(0, 0)` so subsequent presents never fail silently. Whether
+/// the swap chain took the picture ([`presented`]).
+pub(crate) fn present_swap_chain(swap_chain: &IDXGISwapChain3) -> bool {
     let flags = present_flags();
     let used_tearing = flags == DXGI_PRESENT_ALLOW_TEARING;
     // SAFETY: live swap chain serialized by the caller with its current back
@@ -22100,24 +22372,31 @@ pub(crate) fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
         let _ = crate::dxgi::handle_present_result(hr, crate::frame::current(), true);
         // SAFETY: retry once without `DXGI_PRESENT_ALLOW_TEARING`.
         let retry = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
-        presented(retry);
-        return;
+        return presented(retry);
     }
-    presented(hr);
+    presented(hr)
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
+/// The result of a swap chain's Present, and whether it took the picture:
+/// only `S_OK` does. Every other result is not a shown picture, the other
+/// success codes too (`DXGI_STATUS_OCCLUDED`,
+/// `DXGI_STATUS_MODE_CHANGE_IN_PROGRESS` and the like are positive and show
+/// nothing). Only a present that took the picture is counted as one: the
+/// overlay's presents here, frame generation's by what this returns. The
+/// meter's frames and `crate::queue`'s frame index are counts of the
+/// title's frames and do not follow it. A lost device is handled first
+/// (frame generation's helpers are told, then the run fails). A result
+/// other than `S_OK` is said once for each result, since a swap chain that
+/// shows nothing says why only there.
+pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
     if crate::dxgi::is_device_removed_hr(result) {
         crate::antilag2::on_device_lost();
         crate::xell::on_device_lost();
     }
     crate::dxgi::check_present_hr_or_fail(result, crate::frame::current());
-    if result.0 == 0 {
-        return;
+    if took(result) {
+        crate::overlay::perf::presented();
+        return true;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -22128,6 +22407,37 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             message = %result.message(),
             "swap chain: Present did not plainly succeed (said once per result)"
         );
+    }
+    false
+}
+
+/// Whether a Present with this result took the picture ([`presented`]).
+fn took(result: windows::core::HRESULT) -> bool {
+    result.0 == 0
+}
+
+#[cfg(test)]
+mod present_count_tests {
+    use super::{presented, took};
+    use windows::core::HRESULT;
+
+    #[test]
+    fn only_a_present_the_swap_chain_took_is_counted() {
+        // DXGI_STATUS_OCCLUDED and DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        // (success codes that showed nothing) and DXGI_ERROR_DEVICE_REMOVED.
+        // A removed device fails the run in `presented`, so that one is
+        // only asked of `took`. The count itself is the process's, which
+        // another test may raise: it is read only where it has to have grown.
+        for refused in [HRESULT(0x087A_0001), HRESULT(0x087A_0008), HRESULT(0x887A_0005_u32 as i32)] {
+            assert!(!took(refused));
+        }
+        for refused in [HRESULT(0x087A_0001), HRESULT(0x087A_0008)] {
+            assert!(!presented(refused));
+        }
+        assert!(took(HRESULT(0)));
+        let before = crate::overlay::perf::presents();
+        assert!(presented(HRESULT(0)));
+        assert!(crate::overlay::perf::presents() > before);
     }
 }
 
@@ -23228,7 +23538,11 @@ extern "system" fn window_proc(
         return LRESULT(0);
     }
     if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(0);
+        // A handled WM_SETCURSOR must return TRUE to stop child-window fallback.
+        return LRESULT(isize::from(message == WM_SETCURSOR));
+    }
+    if erase_background(hwnd.0, message, wparam.0) {
+        return LRESULT(1);
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -23584,6 +23898,45 @@ fn report_key_switch(switched: Option<&fn(bool)>) {
     }
 }
 
+/// For the procedure of a window the picture may be shown in (the title's,
+/// through `xiaohu-hle`, or ours), before anything else sees `message`: true
+/// if it is `WM_ERASEBKGND`, which is then answered here and goes no
+/// further (the procedure returns 1, erased). The client area is filled
+/// black in the device context the message names; without a usable
+/// context or client rectangle nothing is erased and this is false.
+///
+/// The default procedure erases with the class's brush, and a title's
+/// class may name `COLOR_WINDOW + 1`, white in the light theme. The window
+/// is erased whenever part of it is uncovered again, as when Alt+Tab
+/// brings it back, and what the brush paints can show until the swap
+/// chain's next picture: SDR white over an HDR10 picture, most visible
+/// where the title presents slowly, as on its pause screen.
+pub fn erase_background(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize) -> bool {
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, FillRect, GetStockObject, HBRUSH, HDC};
+    if message != WM_ERASEBKGND {
+        return false;
+    }
+    let hdc = HDC(wparam as *mut std::ffi::c_void);
+    let mut client = RECT::default();
+    // SAFETY: the device context and window the system named for this
+    // message, on the window's thread; a stock brush, never deleted.
+    unsafe {
+        if hdc.is_invalid() || GetClientRect(HWND(hwnd), &mut client).is_err() {
+            return false;
+        }
+        FillRect(hdc, &client, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(
+            hwnd = format_args!("{hwnd:p}"),
+            shown_in = hwnd as usize == SHOWN_IN.load(Ordering::Acquire),
+            "window: background erased black, not with its class's brush (first 8 said)"
+        );
+    }
+    true
+}
+
 /// How a window was before [`switch_borderless`] made it cover its monitor.
 struct Windowed {
     hwnd: usize,
@@ -23816,7 +24169,7 @@ mod presenter_window_proc_tests {
 
     use super::{
         HWND, LPARAM, LRESULT, SC_KEYMENU, SC_RESTORE, SHOWN_IN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-        WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WPARAM, WindowMessageHandler,
+        WM_SETCURSOR, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WPARAM, WindowMessageHandler,
         dispatch_presenter_message, handle_presenter_window_proc, on_presenter_message,
         window_proc,
     };
@@ -23829,7 +24182,7 @@ mod presenter_window_proc_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((hwnd as usize, message, wparam, lparam));
-        message == WM_LBUTTONDOWN
+        matches!(message, WM_LBUTTONDOWN | WM_SETCURSOR)
     }
 
     struct RestoreGuard {
@@ -23882,6 +24235,15 @@ mod presenter_window_proc_tests {
                 (0x5050, WM_LBUTTONDOWN, 0x33, 0x44),
                 (0x5050, WM_MOUSEMOVE, 0x55, 0x66),
             ]
+        );
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // A child asks its parent to set the cursor. Returning FALSE would
+        // let DefWindowProc restore the child's class cursor over our choice.
+        let hit_client = LPARAM(super::HTCLIENT as isize);
+        assert_eq!(
+            window_proc(HWND(fake_hwnd), WM_SETCURSOR, WPARAM(0x6060), hit_client),
+            LRESULT(1)
         );
         RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
@@ -24125,6 +24487,7 @@ pub fn apply_window_icon(hwnd: *mut std::ffi::c_void) -> (usize, usize) {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
     const CLASS: PCWSTR = crate::dxgi::WINDOW_CLASS_WIDE;
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
@@ -24138,6 +24501,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             hIcon: icon_big,
             hIconSm: icon_small,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
         RegisterClassExW(&class);
@@ -24164,6 +24528,61 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         )?;
         let _ = apply_window_icon_if_unset(hwnd, true);
         Ok(hwnd)
+    }
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetPixel, GetStockObject, PatBlt, ReleaseDC, SelectObject, WHITENESS,
+    };
+
+    #[test]
+    fn erase_background_answers_only_its_message_and_fills_black() {
+        let hwnd = make_window(64, 48).expect("a window");
+        // SAFETY: the test's own window, a memory device context, all
+        // released before the test ends.
+        unsafe {
+            assert_eq!(
+                GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND),
+                GetStockObject(BLACK_BRUSH).0 as usize,
+                "the layer's own window class erases black"
+            );
+            let screen = GetDC(Some(hwnd));
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 64, 48);
+            let old = SelectObject(dc, bitmap.into());
+            assert!(PatBlt(dc, 0, 0, 64, 48, WHITENESS).as_bool());
+            assert!(!erase_background(hwnd.0, WM_PAINT, dc.0 as usize));
+            assert!(
+                !erase_background(hwnd.0, WM_ERASEBKGND, 0),
+                "no device context: nothing erased"
+            );
+            assert_ne!(
+                GetPixel(dc, 4, 4).0,
+                0,
+                "other messages leave the surface alone"
+            );
+            assert!(erase_background(hwnd.0, WM_ERASEBKGND, dc.0 as usize));
+            assert_eq!(GetPixel(dc, 4, 4).0, 0, "erased black");
+            assert!(PatBlt(dc, 0, 0, 64, 48, WHITENESS).as_bool());
+            assert_eq!(
+                SendMessageW(hwnd, WM_ERASEBKGND, Some(WPARAM(dc.0 as usize)), None),
+                LRESULT(1)
+            );
+            assert_eq!(
+                GetPixel(dc, 4, 4).0,
+                0,
+                "the layer's window procedure erases black"
+            );
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(Some(hwnd), screen);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
 
@@ -24710,6 +25129,97 @@ mod initialized_host_tests {
 }
 
 #[cfg(test)]
+mod heap_pass_order_tests {
+    use super::*;
+
+    fn no_spans() -> HeapPassSpans {
+        HeapPassSpans::Spans(Vec::<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>::new().into(), true)
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_turned_off() {
+        for on in ["1", "on", "true", "yes", " ON ", ""] {
+            assert!(parse_heap_pass_at_submit(Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", " OFF ", "false", "no", "0\r"] {
+            assert!(!parse_heap_pass_at_submit(Some(off)), "{off:?}");
+        }
+        assert!(parse_heap_pass_at_submit(None), "default on");
+    }
+
+    /// The order the hangs need: the list that made frame 5's pass (A) is
+    /// recorded first and submitted last; B and C of the same frame, which
+    /// only bind the pass's views, go to the card first.
+    #[test]
+    fn without_the_switch_a_list_submitted_before_the_pass_maker_is_ahead() {
+        let submitted = std::sync::atomic::AtomicU64::new(0);
+        // Frame 4: its maker went first; nothing ahead.
+        assert_eq!(heap_pass_ahead(&submitted, 4, 4), (false, 4));
+        assert_eq!(heap_pass_ahead(&submitted, 4, 0), (false, 4));
+        // Frame 5: B (relies on 5, made none) before A.
+        assert_eq!(heap_pass_ahead(&submitted, 5, 0), (true, 4));
+        // C, also before A.
+        assert_eq!(heap_pass_ahead(&submitted, 5, 0), (true, 4));
+        // A itself, then a later list of frame 5: in order.
+        assert_eq!(heap_pass_ahead(&submitted, 5, 5), (false, 5));
+        assert_eq!(heap_pass_ahead(&submitted, 5, 0), (false, 5));
+        // A submission holding B and A together carries the refresh.
+        assert_eq!(heap_pass_ahead(&submitted, 6, 6), (false, 6));
+        // A list that relies on nothing is never ahead.
+        assert_eq!(heap_pass_ahead(&submitted, 0, 0), (false, 6));
+    }
+
+    #[test]
+    fn with_the_switch_the_first_submission_that_relies_on_a_pass_takes_its_refresh() {
+        let mut late = HeapPassLate { sent: 0, pending: None };
+        late.publish(5, 4, no_spans());
+        // B, before A: it takes frame 5's refresh, with frame 4 for the
+        // unwatched copies' once-a-frame stamp.
+        let taken = late.take(5).expect("the first dependent takes the refresh");
+        assert_eq!((taken.0, taken.1), (5, 4));
+        assert_eq!(late.sent, 5);
+        // C and then A (the maker): nothing more for frame 5.
+        assert!(late.take(5).is_none());
+        assert!(late.take(5).is_none());
+        // A pass already sent is not published again.
+        late.publish(5, 4, no_spans());
+        assert!(late.pending.is_none());
+        // Two passes before any submission of theirs: the newer one waits,
+        // and serves a list of the older one; the newer one's lists then
+        // find it gone up.
+        late.publish(6, 5, no_spans());
+        late.publish(7, 6, no_spans());
+        late.publish(6, 5, no_spans());
+        assert_eq!(late.pending.as_ref().map(|p| p.0), Some(7));
+        let taken = late.take(6).expect("an older pass's list takes the newest refresh");
+        assert_eq!((taken.0, taken.1), (7, 6));
+        assert!(late.take(7).is_none());
+        assert!(late.take(3).is_none());
+        // Nothing waiting and a newer need (a pass not published yet cannot
+        // be relied on): nothing taken, nothing marked sent.
+        assert!(late.take(8).is_none());
+        assert_eq!(late.sent, 7);
+    }
+
+    #[test]
+    fn a_list_notes_the_pass_it_relies_on_and_forgets_it_at_its_reset() {
+        let (a, _log_a) = pix_test_support::mock_host_list();
+        let (b, _log_b) = pix_test_support::mock_host_list();
+        assert_eq!(heap_pass_needs(&[&a, &b]), (0, 0));
+        b.note_heap_pass(0);
+        assert_eq!(heap_pass_needs(&[&a, &b]), (0, 0));
+        b.note_heap_pass(5);
+        b.note_heap_pass(4);
+        assert_eq!(heap_pass_needs(&[&a, &b]), (5, 0));
+        a.note_heap_pass_made(6);
+        assert_eq!(heap_pass_needs(&[&a, &b]), (6, 6));
+        assert_eq!(heap_pass_needs(&[&b]), (5, 0));
+        a.clear();
+        assert_eq!(heap_pass_needs(&[&a]), (0, 0));
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod pix_test_support {
     use super::*;
     use std::ffi::c_void;
@@ -24933,6 +25443,8 @@ pub(crate) mod pix_test_support {
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             mesh_bound: std::sync::atomic::AtomicBool::new(false),
+            heap_pass_at: std::sync::atomic::AtomicU64::new(0),
+            heap_pass_made: std::sync::atomic::AtomicU64::new(0),
             rests: std::sync::atomic::AtomicU64::new(0),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),

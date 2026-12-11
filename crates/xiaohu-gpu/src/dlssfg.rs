@@ -1998,8 +1998,9 @@ fn present_swap_chain(swap_chain: &IDXGISwapChain3, interpolated: bool) {
     crate::antilag2::set_frame_gen_frame_type(interpolated);
     // SAFETY: our swap chain, serialized by `SWAP_PRESENT`, whose current
     // buffer a list on the queue writes.
-    crate::host::present_swap_chain(swap_chain);
-    PRESENTED.fetch_add(1, Relaxed);
+    if crate::host::present_swap_chain(swap_chain) {
+        PRESENTED.fetch_add(1, Relaxed);
+    }
 }
 
 impl Presenting {

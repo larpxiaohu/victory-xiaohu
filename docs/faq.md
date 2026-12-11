@@ -64,6 +64,7 @@ Two possibilities:
 ### 7. Copying saves crashed Xiaohu or started a new game from scratch!
 - **Started from scratch:** The active profile directory is normally `Xiaohu\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `XIAOHU_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `XIAOHU_DATA_DIR` (or `VICTORY_DATA_DIR`); `victory.exe config` prints the effective `data_dir` when run in the same environment. If unset, the Windows default is `%LOCALAPPDATA%\victory\data`. Copy **both** `saves\` **and** `storage\` into that profile directory, with no extra nested folder.
 - **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Xiaohu\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+- **F10 playtime:** the menu header shows this session's and the total time with the title running (loading, pause and minimised time included). The total is kept in `playtime.txt` beside the profile's `settings.ini` (normally `Xiaohu\data\7952987A\playtime.txt`), saved once a minute and at exit. With Xiaohu closed, copy that file to back the total up, or delete it to start from zero.
 
 ---
 

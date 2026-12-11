@@ -1,0 +1,1762 @@
+//! Deferred translation of the title's command lists (`XIAOHU_THIN_LISTS=1`,
+//! default off).
+//!
+//! Why: on a six-core CPU the frame waits for one title worker that records
+//! the lighting phase (13.6 ms, 59 % of it this layer's translation of the
+//! list calls, ~22 % the driver below it, ~8 % the title's own code). With
+//! the switch on, a list call made by the title only writes its arguments,
+//! and copies of what they point at, into a stream of words of the list's
+//! (a few tens of nanoseconds); threads of ours (`xiaohu-thin-N`) make the
+//! very calls there were before, from the stream, in order, on the SAME
+//! title list object ([`List`]). The title's worker goes on to its next job
+//! while its list is translated beside it.
+//!
+//! What stays exactly as it was:
+//! - Every list method runs the same code with the same arguments in the
+//!   same order on the same list: the stream holds the call and the
+//!   translator calls the method the table had before.
+//! - What D3D12 reads at the call is read at the call: arrays and
+//!   structures passed by pointer are copied into the stream; render-target
+//!   and depth views (title descriptor slots the title may write again at
+//!   once) are resolved at the call ([`crate::descriptor::rtv_record`]).
+//! - What the title's thread told the layer just before a call, in
+//!   thread-local state, is taken at the call: the table a fill just made
+//!   (`crate::tablefill::noted`), a root view's size (`crate::rootsize`),
+//!   the frame number (`crate::frame::current`, replayed per call), the
+//!   phase the title records (`crate::cardzones`).
+//! - Anything else that touches a title list first waits until everything
+//!   recorded into it so far is translated, and translates it itself if no
+//!   thread of ours has begun ([`settle_list`]): the queue's submission
+//!   ([`submitted`]), the list's reset (made at once after the wait), an
+//!   upscaler's or ray-tracing build's recording through
+//!   `crate::list::with_state` / `with_recording`, and the list's release.
+//! - A rewrite of a persistent descriptor table (`CopyDescriptorsSimple`
+//!   into one of the title's global blocks' tables, once a frame) first
+//!   waits for every recording that bound that table and is not yet
+//!   translated ([`before_view_write`]): a draw recorded before the rewrite
+//!   reads the table as it was, as when it was translated at its call.
+//! - COM objects named by pointer (pipelines, resources, heaps, query heaps,
+//!   signatures) are held (`AddRef`) from the call until the recording is
+//!   translated, so a release by the title in between cannot free one under
+//!   the translator.
+//!
+//! What may differ (and why it does not change the picture): the moment of
+//! translation lies between the call and the submission instead of at the
+//! call. Memory the console's card reads (descriptor heaps, tables,
+//! constants, upload memory, indirect arguments) must stay as it is until
+//! the list has run on the console, which is after its submission, so it
+//! reads the same at both moments; caches of the layer that are shared
+//! between lists are already met in any order by the title's eight
+//! recording threads.
+
+use super::*;
+use std::cell::{Cell, UnsafeCell};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use crate::descriptor::RtvRecord;
+use crate::draw::{IndexView, VertexView};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+/// Whether the switch is on (set once, before the first thin list is made).
+pub(crate) static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Words of a standard block of a stream (32 KiB).
+const BLOCK_WORDS: usize = 4096;
+/// Words written after which the writer makes them visible to translators.
+const PUBLISH_EVERY: u64 = 64;
+/// Words written after which the writer asks a translator to run.
+const KICK_EVERY: u64 = 512;
+/// The most standard blocks kept for reuse (8 MiB).
+const POOL_MOST: usize = 256;
+/// The most translating threads.
+const MOST_THREADS: usize = 16;
+
+/// Whether the title's lists are translated by threads of ours
+/// (`XIAOHU_THIN_LISTS=1`, also `VICTORY_THIN_LISTS`; default off). Decided
+/// and said once, when the first list is made (after the host device).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("XIAOHU_THIN_LISTS")
+            .or_else(|_| std::env::var("VICTORY_THIN_LISTS"))
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let wanted = matches!(asked.as_str(), "1" | "on" | "true" | "yes");
+        if !wanted {
+            tracing::info!(on = false, "perf: deferred list translation by threads of ours (XIAOHU_THIN_LISTS)");
+            return false;
+        }
+        if crate::host::host().is_none() {
+            tracing::warn!("perf: XIAOHU_THIN_LISTS asked for before the host device was made: off for this run");
+            return false;
+        }
+        let threads = threads();
+        crate::frame::enable_override();
+        ACTIVE.store(true, Ordering::SeqCst);
+        start(threads);
+        tracing::info!(
+            on = true,
+            threads,
+            "perf: deferred list translation by threads of ours (XIAOHU_THIN_LISTS)"
+        );
+        true
+    })
+}
+
+/// Translating threads: `XIAOHU_THIN_THREADS` (1-16), else half the logical
+/// processors the process may run on, 2 to 6.
+fn threads() -> usize {
+    if let Some(n) = std::env::var("XIAOHU_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return n.min(MOST_THREADS);
+    }
+    (allowed_processors() / 2).clamp(2, 6)
+}
+
+/// Logical processors in the process's affinity mask (the bench pins runs
+/// to 4 or 12), else all of them.
+fn allowed_processors() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: the current process's pseudo-handle and two out-parameters.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0;
+    if ok && process != 0 {
+        return process.count_ones() as usize;
+    }
+    std::thread::available_parallelism().map_or(8, |n| n.get())
+}
+
+// ---------------------------------------------------------------------------
+// Streams.
+
+/// A block of a stream's words. The writer writes past what it published;
+/// readers read only what was published.
+struct Block {
+    next: AtomicPtr<Block>,
+    words: *mut u64,
+    cap: usize,
+}
+
+// SAFETY: the words are written by one thread before they are published
+// (release) and read by others after (acquire).
+unsafe impl Send for Block {}
+unsafe impl Sync for Block {}
+
+impl Block {
+    fn new(cap: usize) -> Box<Block> {
+        let words = Box::into_raw(vec![0u64; cap].into_boxed_slice()).cast::<u64>();
+        Box::new(Block { next: AtomicPtr::new(std::ptr::null_mut()), words, cap })
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: made by `Block::new` from a boxed slice of `cap` words.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.words, self.cap)) });
+    }
+}
+
+static POOL: Mutex<Vec<Box<Block>>> = Mutex::new(Vec::new());
+
+fn take_block(words: usize) -> *mut Block {
+    let block = if words <= BLOCK_WORDS {
+        held(&POOL).pop().unwrap_or_else(|| Block::new(BLOCK_WORDS))
+    } else {
+        Block::new(words)
+    };
+    block.next.store(std::ptr::null_mut(), Ordering::Relaxed);
+    Box::into_raw(block)
+}
+
+/// Frees a chain of blocks from `first` on (standard ones kept for reuse).
+fn give_back(mut first: *mut Block) {
+    let mut keep = Vec::new();
+    while !first.is_null() {
+        // SAFETY: made by `take_block`; nobody reads the chain any more.
+        let block = unsafe { Box::from_raw(first) };
+        first = block.next.load(Ordering::Acquire);
+        if block.cap == BLOCK_WORDS {
+            keep.push(block);
+        }
+    }
+    if !keep.is_empty() {
+        let mut pool = held(&POOL);
+        let room = POOL_MOST.saturating_sub(pool.len());
+        pool.extend(keep.into_iter().take(room));
+    }
+}
+
+fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A small number for the calling thread (the address of a thread-local).
+fn me() -> usize {
+    thread_local! { static ME: u8 = const { 0 }; }
+    ME.with(|m| std::ptr::from_ref(m) as usize)
+}
+
+const IDLE: u8 = 0;
+const QUEUED: u8 = 1;
+const RUNNING: u8 = 2;
+
+/// Where a translator stands in a stream.
+struct Reader {
+    block: *mut Block,
+    pos: usize,
+    total: u64,
+    /// The frame and the title's phase the calls read so far were made in.
+    frame: u64,
+    scope: Option<&'static str>,
+}
+
+/// One recording of a title list: its stream, how far it is published and
+/// translated, and who translates it.
+pub(super) struct Rec {
+    list: usize,
+    /// The list's front, for a writer that waits on itself
+    /// ([`before_view_write`]); valid while the recording is registered.
+    front: *mut Front,
+    first: *mut Block,
+    published: AtomicU64,
+    translated: AtomicU64,
+    state: AtomicU8,
+    reader: UnsafeCell<Reader>,
+    /// Its close was translated.
+    done: AtomicBool,
+    /// Persistent tables it bound (index modulo 128).
+    tables: [AtomicU64; 2],
+    registered: AtomicBool,
+    /// The thread writing it ([`me`]).
+    writer: AtomicUsize,
+    waiters: AtomicU32,
+    lock: Mutex<()>,
+    moved: Condvar,
+    /// Objects held for the calls, released once the close is translated.
+    refs: Mutex<Vec<usize>>,
+}
+
+// SAFETY: the reader is touched only by the thread that set `state` to
+// RUNNING; the rest is atomic or locked.
+unsafe impl Send for Rec {}
+unsafe impl Sync for Rec {}
+
+impl Drop for Rec {
+    fn drop(&mut self) {
+        give_back(self.first);
+        release_refs(std::mem::take(self.refs.get_mut().unwrap_or_else(|e| e.into_inner())));
+    }
+}
+
+impl Rec {
+    fn table_bits(&self) -> u128 {
+        u128::from(self.tables[0].load(Ordering::Acquire)) | u128::from(self.tables[1].load(Ordering::Acquire)) << 64
+    }
+}
+
+/// What a title list keeps for its calls: the recording it writes.
+pub(super) struct Front {
+    rec: Option<Arc<Rec>>,
+    block: *mut Block,
+    pos: usize,
+    written: u64,
+    published: u64,
+    kicked: u64,
+    frame: u64,
+    scope: Option<&'static str>,
+    refs: Vec<usize>,
+    last_ref: usize,
+    tables: u128,
+    /// The last table bound with no fill, and its bit (0: not persistent).
+    last_table: (u64, u128),
+    /// A recording is open (reset and not closed).
+    open: bool,
+    /// The thread that wrote the last call ([`me`]): a list may be reset on
+    /// one thread and recorded on another.
+    writer: usize,
+}
+
+impl Front {
+    pub(super) fn new() -> Box<Front> {
+        Box::new(Front {
+            rec: None,
+            block: std::ptr::null_mut(),
+            pos: 0,
+            written: 0,
+            published: 0,
+            kicked: 0,
+            frame: 0,
+            scope: None,
+            refs: Vec::new(),
+            last_ref: 0,
+            tables: 0,
+            last_table: (0, 0),
+            open: false,
+            writer: 0,
+        })
+    }
+
+    fn rec(&self) -> &Arc<Rec> {
+        self.rec.as_ref().expect("an open recording")
+    }
+
+    /// Holds `object` until the recording is translated.
+    #[inline]
+    fn retain(&mut self, object: This) {
+        if object.is_null() || object as usize == self.last_ref {
+            return;
+        }
+        // SAFETY: an object of ours the title passes in a call.
+        unsafe { com_add_ref(object) };
+        self.refs.push(object as usize);
+        self.last_ref = object as usize;
+    }
+
+    /// Room for `n` words in the current block (keeping one for a link).
+    fn reserve(&mut self, n: usize) -> *mut u64 {
+        // SAFETY: the writer's block of an open recording.
+        let block = unsafe { &*self.block };
+        if self.pos + n + 1 > block.cap {
+            // SAFETY: the word at `pos` is free (one is always kept).
+            unsafe { block.words.add(self.pos).write(u64::from(NEXT)) };
+            self.written += 1;
+            let fresh = take_block(n + 1);
+            block.next.store(fresh, Ordering::Release);
+            self.block = fresh;
+            self.pos = 0;
+        }
+        // SAFETY: as above.
+        unsafe { (*self.block).words.add(self.pos) }
+    }
+
+    /// Writes a call: `op`, its words, then the bytes of some things.
+    fn put(&mut self, op: u16, args: &[u64], blobs: &[&[u8]]) {
+        let mine = me();
+        if mine != self.writer {
+            self.writer = mine;
+            self.rec().writer.store(mine, Ordering::SeqCst);
+        }
+        if crate::frame::global_plus_one() != self.frame {
+            self.frame = crate::frame::global_plus_one();
+            self.raw(FRAME, &[self.frame], &[]);
+        }
+        let scope = crate::cardzones::recording_scope();
+        if scope.map(str::as_ptr) != self.scope.map(str::as_ptr) {
+            self.scope = scope;
+            let (at, len) = scope.map_or((0, 0), |s| (s.as_ptr() as u64, s.len() as u64));
+            self.raw(SCOPE, &[at, len], &[]);
+        }
+        self.raw(op, args, blobs);
+        if self.written - self.published >= PUBLISH_EVERY {
+            self.publish();
+        }
+        if self.written - self.kicked >= KICK_EVERY {
+            self.kick();
+        }
+    }
+
+    fn raw(&mut self, op: u16, args: &[u64], blobs: &[&[u8]]) {
+        let n = args.len() + blobs.iter().map(|b| b.len().div_ceil(8)).sum::<usize>();
+        let at = self.reserve(1 + n);
+        // SAFETY: `reserve` made room for 1 + n words past `at`, which no
+        // reader reads before they are published.
+        unsafe {
+            at.write(u64::from(op) | (n as u64) << 16);
+            std::ptr::copy_nonoverlapping(args.as_ptr(), at.add(1), args.len());
+            let mut to = at.add(1 + args.len());
+            for blob in blobs {
+                let words = blob.len().div_ceil(8);
+                if words > 0 {
+                    to.add(words - 1).write(0);
+                    std::ptr::copy_nonoverlapping(blob.as_ptr(), to.cast::<u8>(), blob.len());
+                }
+                to = to.add(words);
+            }
+        }
+        self.pos += 1 + n;
+        self.written += 1 + n as u64;
+    }
+
+    fn publish(&mut self) {
+        self.published = self.written;
+        self.rec().published.store(self.written, Ordering::SeqCst);
+    }
+
+    fn kick(&mut self) {
+        self.publish();
+        self.kicked = self.written;
+        schedule(self.rec());
+    }
+
+    /// Starts a recording (the list was reset at once).
+    pub(super) fn begin(&mut self, list: This) {
+        let first = take_block(BLOCK_WORDS);
+        let frame = crate::frame::global_plus_one();
+        let scope = crate::cardzones::recording_scope();
+        let rec = Arc::new(Rec {
+            list: list as usize,
+            front: std::ptr::from_mut(self),
+            first,
+            published: AtomicU64::new(0),
+            translated: AtomicU64::new(0),
+            state: AtomicU8::new(IDLE),
+            reader: UnsafeCell::new(Reader { block: first, pos: 0, total: 0, frame, scope }),
+            done: AtomicBool::new(false),
+            tables: [AtomicU64::new(0), AtomicU64::new(0)],
+            registered: AtomicBool::new(false),
+            writer: AtomicUsize::new(me()),
+            waiters: AtomicU32::new(0),
+            lock: Mutex::new(()),
+            moved: Condvar::new(),
+            refs: Mutex::new(Vec::new()),
+        });
+        self.rec = Some(rec);
+        self.block = first;
+        self.pos = 0;
+        self.written = 0;
+        self.published = 0;
+        self.kicked = 0;
+        self.frame = frame;
+        self.scope = scope;
+        self.last_ref = 0;
+        self.tables = 0;
+        self.last_table = (0, 0);
+        self.open = true;
+        self.writer = me();
+    }
+
+    /// Lets go of the recording there is (translated to its end first:
+    /// [`settle_list`]).
+    fn end(&mut self) {
+        if let Some(rec) = self.rec.take() {
+            unregister(&rec);
+            release_refs(std::mem::take(&mut *held(&rec.refs)));
+        }
+        release_refs(std::mem::take(&mut self.refs));
+        self.block = std::ptr::null_mut();
+        self.open = false;
+        self.last_ref = 0;
+    }
+
+    /// Notes that the recording bound the table at `handle` with no fill
+    /// before it: a persistent table's bit ([`before_view_write`]).
+    fn bound_table(&mut self, handle: u64) {
+        let bit = if self.last_table.0 == handle && handle != 0 {
+            self.last_table.1
+        } else {
+            let bit = match crate::tablefill::unfilled(handle) {
+                crate::tablefill::Described::Persistent(i) => 1u128 << (i % 128),
+                _ => 0,
+            };
+            self.last_table = (handle, bit);
+            bit
+        };
+        if bit == 0 || self.tables & bit != 0 {
+            return;
+        }
+        self.tables |= bit;
+        let rec = self.rec();
+        let lane = usize::from(bit >> 64 != 0);
+        rec.tables[lane].fetch_or((bit >> (64 * lane)) as u64, Ordering::SeqCst);
+        if !rec.registered.swap(true, Ordering::SeqCst) {
+            held(&TABLE_RECS).push(rec.clone());
+        }
+    }
+}
+
+impl Drop for Front {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Recordings that bound a persistent table and are not translated to
+/// their close ([`before_view_write`]).
+static TABLE_RECS: Mutex<Vec<Arc<Rec>>> = Mutex::new(Vec::new());
+
+fn unregister(rec: &Arc<Rec>) {
+    if rec.registered.swap(false, Ordering::SeqCst) {
+        held(&TABLE_RECS).retain(|r| !Arc::ptr_eq(r, rec));
+    }
+}
+
+/// Calls `AddRef` (slot 1 of an object's table).
+///
+/// # Safety
+/// `object` is a live object of ours.
+unsafe fn com_add_ref(object: This) {
+    // SAFETY: every object of ours begins with its table; slot 1 is AddRef.
+    let add_ref: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*object).table().add(1)) };
+    add_ref(object);
+}
+
+fn release_refs(refs: Vec<usize>) {
+    for object in refs {
+        let object = object as This;
+        // SAFETY: held by `Front::retain`; slot 2 is Release.
+        let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*object).table().add(2)) };
+        release(object);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the waits cost (a line every 10 s).
+
+/// Submissions; of their lists, those not translated to their end when
+/// submitted; microseconds the submitting thread waited or translated;
+/// waits before a persistent-table rewrite and their microseconds; other
+/// waits (a reset, an upscaler's recording, ...) and their microseconds.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum N {
+    Submissions,
+    ListsBehind,
+    SubmitUs,
+    RewriteWaits,
+    RewriteUs,
+    OtherWaits,
+    OtherUs,
+}
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+fn add(n: N, v: u64) {
+    COUNTS[n as usize].fetch_add(v, Ordering::Relaxed);
+}
+
+/// Says the counts since the last line, at most every 10 s (from the
+/// submitting thread).
+fn report() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    {
+        let mut last = held(&LAST);
+        match *last {
+            Some(t) if now.duration_since(t) < std::time::Duration::from_secs(10) => return,
+            None => {
+                *last = Some(now);
+                return;
+            }
+            _ => *last = Some(now),
+        }
+    }
+    let c: [u64; 7] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let subs = c[N::Submissions as usize].max(1) as f64;
+    tracing::info!(
+        submissions = c[N::Submissions as usize],
+        lists_behind = c[N::ListsBehind as usize],
+        submit_wait_us_per_submission = format_args!("{:.1}", c[N::SubmitUs as usize] as f64 / subs),
+        submit_wait_ms_total = format_args!("{:.1}", c[N::SubmitUs as usize] as f64 / 1000.0),
+        rewrite_waits = c[N::RewriteWaits as usize],
+        rewrite_wait_ms_total = format_args!("{:.1}", c[N::RewriteUs as usize] as f64 / 1000.0),
+        other_waits = c[N::OtherWaits as usize],
+        other_wait_ms_total = format_args!("{:.1}", c[N::OtherUs as usize] as f64 / 1000.0),
+        "deferred lists (XIAOHU_THIN_LISTS): waits for translation over the last 10 s"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Translating.
+
+static READY: Mutex<VecDeque<Arc<Rec>>> = Mutex::new(VecDeque::new());
+static WORK: Condvar = Condvar::new();
+
+thread_local! {
+    /// The title list this thread translates now (0: none).
+    static TRANSLATING: Cell<usize> = const { Cell::new(0) };
+}
+
+fn schedule(rec: &Arc<Rec>) {
+    if rec.state.load(Ordering::SeqCst) == IDLE
+        && rec.state.compare_exchange(IDLE, QUEUED, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+    {
+        held(&READY).push_back(rec.clone());
+        WORK.notify_one();
+    }
+}
+
+fn start(n: usize) {
+    for i in 0..n {
+        let worker = move || loop {
+            let rec = {
+                let mut ready = held(&READY);
+                loop {
+                    if let Some(r) = ready.pop_front() {
+                        break r;
+                    }
+                    ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if rec.state.compare_exchange(QUEUED, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                run(&rec);
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name(format!("xiaohu-thin-{i}")).spawn(worker) {
+            tracing::warn!(error = %e, "deferred lists: a translating thread less");
+        }
+    }
+}
+
+/// Translates what is published of `rec`; the caller set its state to
+/// RUNNING. Leaves it IDLE.
+fn run(rec: &Arc<Rec>) {
+    let before = TRANSLATING.replace(rec.list);
+    let frame_before = crate::frame::set_override(0);
+    let scope_before = crate::cardzones::title_records(None);
+    loop {
+        // SAFETY: this thread set the state to RUNNING; nobody else touches
+        // the reader until it is IDLE again.
+        let reader = unsafe { &mut *rec.reader.get() };
+        crate::frame::set_override(reader.frame);
+        crate::cardzones::title_records(reader.scope);
+        let target = rec.published.load(Ordering::Acquire);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate(rec, reader, target))).is_err() {
+            crate::host::fail(format_args!("a thread that translates lists panicked"));
+        }
+        let total = reader.total;
+        rec.translated.store(total, Ordering::SeqCst);
+        if rec.waiters.load(Ordering::SeqCst) != 0 {
+            let _g = held(&rec.lock);
+            rec.moved.notify_all();
+        }
+        rec.state.store(IDLE, Ordering::SeqCst);
+        if rec.published.load(Ordering::SeqCst) > total
+            && rec.state.compare_exchange(IDLE, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+        {
+            continue;
+        }
+        break;
+    }
+    crate::cardzones::title_records(scope_before);
+    crate::frame::set_override(frame_before);
+    TRANSLATING.set(before);
+}
+
+/// Waits until `rec` is translated up to `target` (at most what is
+/// published), translating it here if no thread of ours has begun.
+fn settle_rec(rec: &Arc<Rec>, target: u64) {
+    loop {
+        if rec.translated.load(Ordering::Acquire) >= target {
+            return;
+        }
+        let state = rec.state.load(Ordering::Acquire);
+        if state != RUNNING
+            && rec.state.compare_exchange(state, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+        {
+            run(rec);
+            continue;
+        }
+        let guard = held(&rec.lock);
+        rec.waiters.fetch_add(1, Ordering::SeqCst);
+        if rec.translated.load(Ordering::SeqCst) < target {
+            let _ = rec.moved.wait_timeout(guard, std::time::Duration::from_millis(1));
+        }
+        rec.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The front of a title list, if its calls are written down.
+fn front_of<'a>(this: This) -> Option<&'a mut Front> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: one of our lists; the front is made with it and freed with it.
+    let front = unsafe { (*this.cast::<List>()).thin.load(Ordering::Relaxed) };
+    // SAFETY: as above.
+    (!front.is_null()).then(|| unsafe { &mut *front })
+}
+
+/// Before the layer touches title list `this` from outside its stream:
+/// everything recorded into it so far is translated (here, if no thread of
+/// ours has begun). Nothing on the thread that translates it.
+pub(crate) fn settle_list(this: This) {
+    if TRANSLATING.get() == this as usize {
+        return;
+    }
+    let Some(front) = front_of(this) else {
+        return;
+    };
+    let Some(rec) = front.rec.clone() else {
+        return;
+    };
+    let target = if front.open && rec.writer.load(Ordering::Relaxed) == me() {
+        front.publish();
+        front.written
+    } else {
+        rec.published.load(Ordering::Acquire)
+    };
+    if rec.translated.load(Ordering::Acquire) < target {
+        let t0 = std::time::Instant::now();
+        settle_rec(&rec, target);
+        add(N::OtherWaits, 1);
+        add(N::OtherUs, t0.elapsed().as_micros() as u64);
+    }
+}
+
+/// The queue submits `lists`: each translated to its end first, the
+/// submitting thread translating those no thread of ours has begun.
+pub(crate) fn submitted(lists: &[This]) {
+    let t0 = std::time::Instant::now();
+    add(N::Submissions, 1);
+    let mut pending: Vec<(Arc<Rec>, u64)> = Vec::new();
+    for &l in lists {
+        let Some(front) = front_of(l) else {
+            continue;
+        };
+        let Some(rec) = front.rec.clone() else {
+            continue;
+        };
+        let target = if front.open && rec.writer.load(Ordering::Relaxed) == me() {
+            front.publish();
+            front.written
+        } else {
+            rec.published.load(Ordering::Acquire)
+        };
+        if rec.translated.load(Ordering::Acquire) < target {
+            pending.push((rec, target));
+        }
+    }
+    if pending.is_empty() {
+        report();
+        return;
+    }
+    add(N::ListsBehind, pending.len() as u64);
+    while !pending.is_empty() {
+        // Those no thread has begun, here, in order.
+        for (rec, target) in &pending {
+            if rec.translated.load(Ordering::Acquire) >= *target {
+                continue;
+            }
+            let state = rec.state.load(Ordering::Acquire);
+            if state != RUNNING
+                && rec.state.compare_exchange(state, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+            {
+                run(rec);
+            }
+        }
+        pending.retain(|(rec, target)| rec.translated.load(Ordering::Acquire) < *target);
+        if let Some((rec, target)) = pending.first() {
+            let guard = held(&rec.lock);
+            rec.waiters.fetch_add(1, Ordering::SeqCst);
+            if rec.translated.load(Ordering::SeqCst) < *target && rec.state.load(Ordering::SeqCst) == RUNNING {
+                let _ = rec.moved.wait_timeout(guard, std::time::Duration::from_millis(1));
+            }
+            rec.waiters.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    add(N::SubmitUs, t0.elapsed().as_micros() as u64);
+    report();
+}
+
+/// Before view descriptors `[dst, dst + len)` are written by the device
+/// (`CopyDescriptorsSimple`): if they fall in persistent tables, every
+/// recording that bound one of those tables is translated up to what it
+/// recorded so far, so its draws read the tables as they were.
+pub(crate) fn before_view_write(dst: u64, len: u64) {
+    let mask = crate::tablefill::persistent_bits(dst, len);
+    if mask != 0 {
+        wait_for_tables(mask);
+    }
+}
+
+/// Every recording that bound one of the persistent tables in `mask` is
+/// translated up to what it recorded so far (this thread's own, all of it).
+fn wait_for_tables(mask: u128) {
+    let mine = me();
+    let pending: Vec<Arc<Rec>> = held(&TABLE_RECS)
+        .iter()
+        .filter(|r| r.table_bits() & mask != 0 && !r.done.load(Ordering::Acquire))
+        .cloned()
+        .collect();
+    for rec in pending {
+        let target = if rec.writer.load(Ordering::Relaxed) == mine && rec.registered.load(Ordering::Acquire) {
+            // SAFETY: this thread writes the recording: its list is alive and
+            // its front is this thread's to touch.
+            let front = unsafe { &mut *rec.front };
+            match &front.rec {
+                Some(r) if Arc::ptr_eq(r, &rec) && front.open => {
+                    front.publish();
+                    front.written
+                }
+                _ => rec.published.load(Ordering::Acquire),
+            }
+        } else {
+            rec.published.load(Ordering::Acquire)
+        };
+        if rec.translated.load(Ordering::Acquire) < target {
+            let t0 = std::time::Instant::now();
+            settle_rec(&rec, target);
+            add(N::RewriteWaits, 1);
+            add(N::RewriteUs, t0.elapsed().as_micros() as u64);
+        }
+    }
+}
+
+/// The thin tables, for `with_recording`'s check that an object is a list
+/// of ours.
+pub(super) fn is_thin_table(table: *const ()) -> bool {
+    table == THIN_FUNCTIONS.0.as_ptr().cast() || table == NEWER_THIN_FUNCTIONS.0.as_ptr().cast()
+}
+
+/// The table for a new list.
+pub(super) fn table_for(newer: bool) -> &'static Table<160> {
+    if newer { &NEWER_THIN_FUNCTIONS } else { &THIN_FUNCTIONS }
+}
+
+// ---------------------------------------------------------------------------
+// The calls, as words.
+
+const NEXT: u16 = 0;
+const FRAME: u16 = 1;
+const SCOPE: u16 = 2;
+const CLOSE: u16 = 3;
+const TOPOLOGY: u16 = 4;
+const VIEWPORTS: u16 = 5;
+const SCISSORS: u16 = 6;
+const BLEND_FACTOR: u16 = 7;
+const STENCIL_REF: u16 = 8;
+const DEPTH_BOUNDS: u16 = 9;
+const QUAD_MASK: u16 = 10;
+const HEAPS: u16 = 11;
+const TABLE: u16 = 12;
+const CONSTANT: u16 = 13;
+const CONSTANTS: u16 = 14;
+const CBV: u16 = 15;
+const ROOT_VIEW: u16 = 16;
+const INDEX_BUFFER: u16 = 17;
+const VERTEX_BUFFERS: u16 = 18;
+const TARGETS: u16 = 19;
+const DRAW: u16 = 20;
+const DRAW_INDEXED: u16 = 21;
+const DISPATCH: u16 = 22;
+const DISPATCH_X: u16 = 23;
+const DISPATCH_MESH: u16 = 24;
+const DISPATCH_MESH_X: u16 = 25;
+const SET_PIPELINE: u16 = 26;
+const BARRIER: u16 = 27;
+const BARRIER_GROUPS: u16 = 28;
+const COPY_BUFFER: u16 = 29;
+const COPY_TEXTURE: u16 = 30;
+const COPY_RESOURCE: u16 = 31;
+const RESOLVE: u16 = 32;
+const CLEAR_RTV: u16 = 33;
+const CLEAR_DSV: u16 = 34;
+const BEGIN_QUERY: u16 = 35;
+const END_QUERY: u16 = 36;
+const RESOLVE_QUERIES: u16 = 37;
+const EXECUTE_INDIRECT: u16 = 38;
+const COPY_MEMORY: u16 = 39;
+const WRITE32: u16 = 40;
+const WRITE64: u16 = 41;
+const WAIT32: u16 = 42;
+const WAIT64: u16 = 43;
+const SYNC_CACHE: u16 = 44;
+const SYNC_WAIT: u16 = 45;
+const UPLOAD: u16 = 46;
+const MARKER: u16 = 47;
+
+/// The bytes of `count` things at `items` (none if null).
+fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
+    if items.is_null() || count == 0 {
+        return &[];
+    }
+    // SAFETY: the title passes `count` items.
+    unsafe { std::slice::from_raw_parts(items.cast(), count * size_of::<T>()) }
+}
+
+/// Words that hold a `T` (plain data).
+const fn words_of<T>() -> usize {
+    size_of::<T>().div_ceil(8)
+}
+
+/// The `T` at word `from` of `w` (plain data, copied out).
+fn read_at<T: Copy>(w: &[u64], from: usize) -> T {
+    assert!(from + words_of::<T>() <= w.len(), "a call's words are short");
+    // SAFETY: in bounds (checked); plain data the writer copied there.
+    unsafe { w.as_ptr().add(from).cast::<T>().read_unaligned() }
+}
+
+/// A pointer to `count` things at word `from` of `w` (null for none).
+fn ptr_at<T>(w: &[u64], from: usize, count: usize) -> *const T {
+    if count == 0 || from >= w.len() { std::ptr::null() } else { w[from..].as_ptr().cast() }
+}
+
+/// An optional view record as words: present, then the record.
+const RECORD_WORDS: usize = words_of::<RtvRecord>();
+fn record_bytes(record: &Option<RtvRecord>) -> &[u8] {
+    match record {
+        Some(r) => bytes_of(std::ptr::from_ref(r), 1),
+        None => &[],
+    }
+}
+fn record_at(w: &[u64], present: bool, from: usize) -> Option<RtvRecord> {
+    present.then(|| read_at::<RtvRecord>(w, from))
+}
+
+/// A `TARGETS` call's words: count, depth handle, depth present, depth
+/// record, then per target its handle, present and record.
+struct Targets {
+    handles: Vec<u64>,
+    views: Vec<Option<RtvRecord>>,
+    depth: u64,
+    depth_view: Option<RtvRecord>,
+}
+
+impl Targets {
+    fn words(handles: &[u64], views: &[Option<RtvRecord>], depth: u64, depth_view: &Option<RtvRecord>) -> Vec<u64> {
+        let step = 2 + RECORD_WORDS;
+        let mut words = Vec::with_capacity(3 + RECORD_WORDS + handles.len() * step);
+        words.extend_from_slice(&[handles.len() as u64, depth, u64::from(depth_view.is_some())]);
+        push_record(&mut words, depth_view);
+        for (&h, view) in handles.iter().zip(views) {
+            words.extend_from_slice(&[h, u64::from(view.is_some())]);
+            push_record(&mut words, view);
+        }
+        words
+    }
+
+    fn read(w: &[u64]) -> Targets {
+        let count = w[0] as usize;
+        let step = 2 + RECORD_WORDS;
+        let (handles, views) = (0..count)
+            .map(|i| {
+                let at = 3 + RECORD_WORDS + i * step;
+                (w[at], record_at(w, w[at + 1] != 0, at + 2))
+            })
+            .unzip();
+        Targets { handles, views, depth: w[1], depth_view: record_at(w, w[2] != 0, 3) }
+    }
+}
+
+/// A block handed out by [`allocate_upload`]: the list takes it in order.
+struct Upload {
+    block: Vec<u8>,
+    at: u64,
+    size: u64,
+}
+
+/// Runs the calls of `rec`'s stream up to `target` on its list.
+fn translate(rec: &Rec, r: &mut Reader, target: u64) {
+    let this = rec.list as This;
+    while r.total < target {
+        // SAFETY: published words of a live block.
+        let head = unsafe { (*r.block).words.add(r.pos).read() };
+        let (op, len) = ((head & 0xffff) as u16, (head >> 16) as usize);
+        if op == NEXT {
+            // SAFETY: the writer linked the next block before publishing past this word.
+            r.block = unsafe { (*r.block).next.load(Ordering::Acquire) };
+            r.pos = 0;
+            r.total += 1;
+            continue;
+        }
+        // SAFETY: published words of a live block.
+        let w = unsafe { std::slice::from_raw_parts((*r.block).words.add(r.pos + 1), len) };
+        r.pos += 1 + len;
+        r.total += 1 + len as u64;
+        call(rec, r, this, op, w);
+    }
+}
+
+fn call(rec: &Rec, r: &mut Reader, this: This, op: u16, w: &[u64]) {
+    let b = |i: usize| w[i] != 0;
+    let lo = |i: usize| w[i] as u32;
+    let hi = |i: usize| (w[i] >> 32) as u32;
+    match op {
+        FRAME => {
+            r.frame = w[0];
+            crate::frame::set_override(w[0]);
+        }
+        SCOPE => {
+            r.scope = (w[0] != 0).then(|| {
+                // SAFETY: a `&'static str` the writer split into address and length.
+                unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(w[0] as *const u8, w[1] as usize)) }
+            });
+            crate::cardzones::title_records(r.scope);
+        }
+        CLOSE => {
+            super::close(this);
+            rec.done.store(true, Ordering::SeqCst);
+            // `rec` is an `Arc`'s inside; unregistering compares pointers.
+            let refs = std::mem::take(&mut *held(&rec.refs));
+            if rec.registered.swap(false, Ordering::SeqCst) {
+                held(&TABLE_RECS).retain(|x| !std::ptr::eq(Arc::as_ptr(x), rec));
+            }
+            release_refs(refs);
+        }
+        TOPOLOGY => state::topology(this, lo(0)),
+        VIEWPORTS => state::viewports(this, lo(0), ptr_at::<D3D12_VIEWPORT>(w, 1, w[0] as usize)),
+        SCISSORS => state::scissors(this, lo(0), ptr_at::<RECT>(w, 1, w[0] as usize)),
+        BLEND_FACTOR => state::blend_factor(this, ptr_at::<[f32; 4]>(w, 1, usize::from(b(0)))),
+        STENCIL_REF => state::stencil_ref(this, lo(0)),
+        DEPTH_BOUNDS => state::depth_bounds(this, f32::from_bits(lo(0)), f32::from_bits(hi(0))),
+        QUAD_MASK => state::quad_mask(this, w[0]),
+        HEAPS => state::heaps(this, lo(0), ptr_at::<This>(w, 1, w[0] as usize)),
+        TABLE => {
+            // w: compute | noted << 1, slot, handle, layout
+            let (compute, noted) = (w[0] & 1 != 0, w[0] & 2 != 0);
+            crate::tablefill::replay_note(w[2], if noted { w[3] } else { 0 });
+            if compute {
+                state::compute_table(this, lo(1), w[2]);
+            } else {
+                state::graphics_table(this, lo(1), w[2]);
+            }
+        }
+        CONSTANT => {
+            // w: compute, slot, value, offset
+            if b(0) {
+                state::compute_constant(this, lo(1), lo(2), lo(3));
+            } else {
+                state::graphics_constant(this, lo(1), lo(2), lo(3));
+            }
+        }
+        CONSTANTS => {
+            // w: compute, slot, count, offset, values
+            let values = ptr_at::<u32>(w, 4, w[2] as usize);
+            if b(0) {
+                state::compute_constants(this, lo(1), lo(2), values, lo(3));
+            } else {
+                state::graphics_constants(this, lo(1), lo(2), values, lo(3));
+            }
+        }
+        CBV => {
+            if b(0) {
+                state::compute_view(this, lo(1), w[2]);
+            } else {
+                state::graphics_view(this, lo(1), w[2]);
+            }
+        }
+        ROOT_VIEW => {
+            // w: compute, slot, address, size (taken at the call)
+            let (compute, slot, address, size) = (b(0), lo(1), w[2], w[3]);
+            state::root_view_sized(this, compute, slot, address, size);
+        }
+        INDEX_BUFFER => state::index_buffer(this, ptr_at::<IndexView>(w, 1, usize::from(b(0)))),
+        VERTEX_BUFFERS => {
+            // w: start, count, given, views
+            let views = if b(2) { ptr_at::<VertexView>(w, 3, w[1] as usize) } else { std::ptr::null() };
+            state::vertex_buffers_given(this, lo(0), lo(1), views, b(2));
+        }
+        TARGETS => {
+            let t = Targets::read(w);
+            state::targets_resolved(this, &t.handles, &t.views, t.depth, t.depth_view);
+        }
+        DRAW => state::draw(this, lo(0), lo(1), lo(2), lo(3)),
+        DRAW_INDEXED => state::draw_indexed(this, lo(0), lo(1), lo(2), lo(3) as i32, lo(4)),
+        DISPATCH => state::dispatch(this, lo(0), lo(1), lo(2)),
+        DISPATCH_X => super::dispatch_x(this, lo(0), lo(1), lo(2), lo(3)),
+        DISPATCH_MESH => state::dispatch_mesh(this, lo(0), lo(1), lo(2)),
+        DISPATCH_MESH_X => state::dispatch_mesh_x(this, lo(0), w[1], w[2], w[3]),
+        SET_PIPELINE => {
+            let pipeline = w[0] as This;
+            with_state(this, |_, s| s.set_pipeline(pipeline));
+        }
+        BARRIER => {
+            // w: count, given, barriers. (Given with none: an empty slice,
+            // as null: nothing recorded either way.)
+            super::barrier(this, lo(0), if b(1) { ptr_at::<Barrier>(w, 2, w[0] as usize) } else { std::ptr::null() });
+        }
+        BARRIER_GROUPS => {
+            // w: count, carried (0: groups null), then per group (kind |
+            // count << 32, records given), then the records.
+            let count = lo(0);
+            match read_groups(w) {
+                None => super::barrier_groups(this, count, std::ptr::null()),
+                Some(groups) => super::barrier_groups(this, count, groups.as_ptr().cast()),
+            }
+        }
+        COPY_BUFFER => super::copy_buffer_region(this, w[0] as This, w[1], w[2] as This, w[3], w[4]),
+        COPY_TEXTURE => {
+            // w: x, y, z, dst given, src given, box given, then each.
+            let step = words_of::<CopyLocation>();
+            let dst = if b(3) { ptr_at::<CopyLocation>(w, 6, 1) } else { std::ptr::null() };
+            let src_at = 6 + if b(3) { step } else { 0 };
+            let src = if b(4) { ptr_at::<CopyLocation>(w, src_at, 1) } else { std::ptr::null() };
+            let box_at = src_at + if b(4) { step } else { 0 };
+            let source_box = if b(5) { ptr_at::<[u32; 6]>(w, box_at, 1) } else { std::ptr::null() };
+            super::copy_texture_region(this, dst, lo(0), lo(1), lo(2), src, source_box);
+        }
+        COPY_RESOURCE => super::copy_resource(this, w[0] as This, w[1] as This),
+        RESOLVE => super::resolve(this, w[0] as This, lo(1), w[2] as This, lo(3), lo(4)),
+        CLEAR_RTV => {
+            // w: record present, color given, count, record, color, rects
+            let record = record_at(w, b(0), 3);
+            let color = if b(1) { ptr_at::<[f32; 4]>(w, 3 + RECORD_WORDS, 1) } else { std::ptr::null() };
+            let rects_at = 3 + RECORD_WORDS + 2;
+            super::clear_rtv_with(this, record, color, lo(2), ptr_at::<Rect>(w, rects_at, w[2] as usize));
+        }
+        CLEAR_DSV => {
+            // w: record present, flags, depth, stencil, count, record, rects
+            let record = record_at(w, b(0), 5);
+            let rects_at = 5 + RECORD_WORDS;
+            super::clear_dsv_with(
+                this,
+                record,
+                lo(1),
+                f32::from_bits(lo(2)),
+                w[3] as u8,
+                lo(4),
+                ptr_at::<Rect>(w, rects_at, w[4] as usize),
+            );
+        }
+        BEGIN_QUERY => super::begin_query(this, w[0] as This, lo(1), lo(2)),
+        END_QUERY => super::end_query(this, w[0] as This, lo(1), lo(2)),
+        RESOLVE_QUERIES => super::resolve_queries(this, w[0] as This, lo(1), lo(2), lo(3), w[4] as This, w[5]),
+        EXECUTE_INDIRECT => super::execute_indirect(this, w[0] as This, lo(1), w[2] as This, w[3], w[4] as This, w[5]),
+        COPY_MEMORY => super::copy_memory(this, w[0], w[1], w[2], lo(3)),
+        WRITE32 => super::write32(this, w[0], lo(1), lo(2), lo(3)),
+        WRITE64 => super::write64(this, w[0], w[1], lo(2), lo(3)),
+        WAIT32 => super::wait_value(this, w[0], lo(1), lo(2), lo(3), lo(4)),
+        WAIT64 => super::wait_value64(this, w[0], lo(1), w[2]),
+        SYNC_CACHE => super::sync_cache(this, lo(0), lo(1), w[2], w[3]),
+        SYNC_WAIT => super::sync_wait(this, lo(0), lo(1), w[2], w[3]),
+        UPLOAD => {
+            // SAFETY: made by `allocate_upload`, named once.
+            let Upload { block, at, size } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+            // SAFETY: the list this thread translates.
+            let uploads = unsafe { &(*this.cast::<List>()).uploads };
+            uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+            with_state(this, |_, s| s.upload_block(at, size));
+        }
+        MARKER => {
+            // SAFETY: made by the marker methods below, named once.
+            let marker = *unsafe { Box::from_raw(w[0] as *mut crate::pix::DecodedMarker) };
+            super::apply_pix_marker_if(this, marker, true);
+        }
+        _ => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::error!(op, "deferred lists: a call of no known kind (said once)"));
+        }
+    }
+}
+
+/// `D3D12_BARRIER_GROUP` as `crate::barriers` reads it.
+#[repr(C)]
+struct GroupCopy {
+    kind: u32,
+    count: u32,
+    records: *const u8,
+}
+const _: () = assert!(size_of::<GroupCopy>() == 16);
+
+/// The groups of a `BARRIER_GROUPS` call's words, pointing into them (none:
+/// the title passed null groups or too many).
+fn read_groups(w: &[u64]) -> Option<Vec<GroupCopy>> {
+    if w[1] == 0 {
+        return None;
+    }
+    let n = w[0] as usize;
+    let mut groups: Vec<GroupCopy> = Vec::with_capacity(n);
+    let mut from = 2 + 2 * n;
+    for k in 0..n {
+        let (head, given) = (w[2 + 2 * k], w[3 + 2 * k]);
+        let (kind, records) = (head as u32, (head >> 32) as u32);
+        let bytes = if given == 1 { group_record_size(kind).unwrap_or(0) * records as usize } else { 0 };
+        let at: *const u8 = match given {
+            0 => std::ptr::null(),
+            1 if bytes > 0 => w[from..].as_ptr().cast(),
+            // Given and never read (`crate::barriers` takes the group as a
+            // full barrier by its kind or count): any non-null place.
+            _ => std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast(),
+        };
+        groups.push(GroupCopy { kind, count: records, records: at });
+        from += bytes.div_ceil(8);
+    }
+    Some(groups)
+}
+
+/// A group's record size by kind (global, texture, buffer), as
+/// `crate::barriers` reads them.
+fn group_record_size(kind: u32) -> Option<usize> {
+    match kind {
+        0 => Some(16),
+        1 => Some(64),
+        2 => Some(40),
+        _ => None,
+    }
+}
+/// `crate::barriers`' limits: past them a call or group is taken as a full
+/// barrier without its records being read.
+const MOST_GROUPS: u32 = 256;
+const MOST_RECORDS: u32 = 1024;
+
+// ---------------------------------------------------------------------------
+// The methods that write their calls down.
+
+/// The front of an open recording of `this`, or (not open: a call outside
+/// a recording, as the title may make) none, after the list is settled: the
+/// caller then makes the call at once, as without the switch.
+#[inline]
+fn open_front<'a>(this: This) -> Option<&'a mut Front> {
+    let front = front_of(this)?;
+    if front.open && front.rec.is_some() {
+        return Some(front);
+    }
+    settle_list(this);
+    None
+}
+
+macro_rules! plain {
+    ($($name:ident = $was:path, $op:ident, ($($a:ident: $t:ty),*) => [$($w:expr),*] $(, retain($($r:ident),*))?;)*) => {
+        $(extern "system" fn $name(this: This $(, $a: $t)*) {
+            let Some(f) = open_front(this) else {
+                return $was(this $(, $a)*);
+            };
+            $($(f.retain($r);)*)?
+            f.put($op, &[$($w),*], &[]);
+        })*
+    };
+}
+
+plain! {
+    t_topology = state::topology, TOPOLOGY, (v: u32) => [u64::from(v)];
+    t_stencil_ref = state::stencil_ref, STENCIL_REF, (v: u32) => [u64::from(v)];
+    t_depth_bounds = state::depth_bounds, DEPTH_BOUNDS, (min: f32, max: f32) => [u64::from(min.to_bits()) | u64::from(max.to_bits()) << 32];
+    t_quad_mask = state::quad_mask, QUAD_MASK, (mask: u64) => [mask];
+    t_compute_constant = state::compute_constant, CONSTANT, (slot: u32, value: u32, offset: u32) => [1, u64::from(slot), u64::from(value), u64::from(offset)];
+    t_graphics_constant = state::graphics_constant, CONSTANT, (slot: u32, value: u32, offset: u32) => [0, u64::from(slot), u64::from(value), u64::from(offset)];
+    t_compute_view = state::compute_view, CBV, (slot: u32, address: u64) => [1, u64::from(slot), address];
+    t_graphics_view = state::graphics_view, CBV, (slot: u32, address: u64) => [0, u64::from(slot), address];
+    t_draw = state::draw, DRAW, (vertices: u32, instances: u32, first: u32, first_instance: u32) => [u64::from(vertices), u64::from(instances), u64::from(first), u64::from(first_instance)];
+    t_draw_indexed = state::draw_indexed, DRAW_INDEXED, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) => [u64::from(indices), u64::from(instances), u64::from(first), u64::from(base as u32), u64::from(first_instance)];
+    t_dispatch = state::dispatch, DISPATCH, (x: u32, y: u32, z: u32) => [u64::from(x), u64::from(y), u64::from(z)];
+    t_dispatch_x = super::dispatch_x, DISPATCH_X, (x: u32, y: u32, z: u32, flags: u32) => [u64::from(x), u64::from(y), u64::from(z), u64::from(flags)];
+    t_dispatch_mesh = state::dispatch_mesh, DISPATCH_MESH, (x: u32, y: u32, z: u32) => [u64::from(x), u64::from(y), u64::from(z)];
+    t_dispatch_mesh_x = state::dispatch_mesh_x, DISPATCH_MESH_X, (x: u32, flags: u64, indirect: u64, payload: u64) => [u64::from(x), flags, indirect, payload];
+    t_copy_buffer_region = super::copy_buffer_region, COPY_BUFFER, (dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) => [dst as u64, dst_offset, src as u64, src_offset, len], retain(dst, src);
+    t_copy_resource = super::copy_resource, COPY_RESOURCE, (dst: This, src: This) => [dst as u64, src as u64], retain(dst, src);
+    t_resolve = super::resolve, RESOLVE, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) => [dst as u64, u64::from(dst_sub), src as u64, u64::from(src_sub), u64::from(format)], retain(dst, src);
+    t_begin_query = super::begin_query, BEGIN_QUERY, (heap: This, kind: u32, index: u32) => [heap as u64, u64::from(kind), u64::from(index)], retain(heap);
+    t_end_query = super::end_query, END_QUERY, (heap: This, kind: u32, index: u32) => [heap as u64, u64::from(kind), u64::from(index)], retain(heap);
+    t_resolve_queries = super::resolve_queries, RESOLVE_QUERIES, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) => [heap as u64, u64::from(kind), u64::from(first), u64::from(count), buffer as u64, offset], retain(heap, buffer);
+    t_execute_indirect = super::execute_indirect, EXECUTE_INDIRECT, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64) => [signature as u64, u64::from(max), arguments as u64, offset, count as u64, count_offset], retain(signature, arguments, count);
+    t_copy_memory = super::copy_memory, COPY_MEMORY, (dst: u64, src: u64, len: u64, flags: u32) => [dst, src, len, u64::from(flags)];
+    t_write32 = super::write32, WRITE32, (address: u64, value: u32, flush: u32, flags: u32) => [address, u64::from(value), u64::from(flush), u64::from(flags)];
+    t_write64 = super::write64, WRITE64, (address: u64, value: u64, flush: u32, flags: u32) => [address, value, u64::from(flush), u64::from(flags)];
+    t_wait_value = super::wait_value, WAIT32, (address: u64, comparison: u32, reference: u32, mask: u32, flags: u32) => [address, u64::from(comparison), u64::from(reference), u64::from(mask), u64::from(flags)];
+    t_wait_value64 = super::wait_value64, WAIT64, (address: u64, comparison: u32, reference: u64) => [address, u64::from(comparison), reference];
+    t_sync_cache = super::sync_cache, SYNC_CACHE, (flags: u32, control: u32, address: u64, size: u64) => [u64::from(flags), u64::from(control), address, size];
+    t_sync_wait = super::sync_wait, SYNC_WAIT, (flags: u32, control: u32, address: u64, size: u64) => [u64::from(flags), u64::from(control), address, size];
+}
+
+extern "system" fn t_copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    t_copy_resource(this, dst, src);
+}
+
+extern "system" fn t_close(this: This) -> HRESULT {
+    let Some(f) = open_front(this) else {
+        return super::close(this);
+    };
+    // The objects held go with the recording, released when its close is
+    // translated.
+    let refs = std::mem::take(&mut f.refs);
+    held(&f.rec().refs).extend(refs);
+    f.put(CLOSE, &[], &[]);
+    f.open = false;
+    f.kick();
+    S_OK
+}
+
+extern "system" fn t_reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(front) = front_of(this) else {
+        return super::reset(this, allocator, pipeline);
+    };
+    // What was recorded before is translated (a list reset unsubmitted is
+    // translated as it was at its calls), then the reset is made here, at
+    // once, as without the switch.
+    settle_list(this);
+    front.end();
+    let hr = super::reset(this, allocator, pipeline);
+    front.begin(this);
+    hr
+}
+
+extern "system" fn t_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    t_reset(this, allocator, pipeline)
+}
+
+extern "system" fn t_release(this: This) -> u32 {
+    // The last reference frees the list: nothing may be translating it.
+    // (Other releases wait for nothing.)
+    if !this.is_null() && object::references(this) <= 1 {
+        settle_list(this);
+    }
+    super::list_release(this)
+}
+
+extern "system" fn t_set_pipeline(this: This, pipeline: This) {
+    let Some(f) = open_front(this) else {
+        return super::set_pipeline(this, pipeline);
+    };
+    // (Noted for the compilers at the call, as before.)
+    crate::pipeline::bound(pipeline);
+    f.retain(pipeline);
+    f.put(SET_PIPELINE, &[pipeline as u64], &[]);
+}
+
+extern "system" fn t_viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
+    let Some(f) = open_front(this) else {
+        return state::viewports(this, count, items);
+    };
+    let count = if items.is_null() { 0 } else { count };
+    f.put(VIEWPORTS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+}
+
+extern "system" fn t_scissors(this: This, count: u32, items: *const RECT) {
+    let Some(f) = open_front(this) else {
+        return state::scissors(this, count, items);
+    };
+    let count = if items.is_null() { 0 } else { count };
+    f.put(SCISSORS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+}
+
+extern "system" fn t_blend_factor(this: This, factor: *const [f32; 4]) {
+    let Some(f) = open_front(this) else {
+        return state::blend_factor(this, factor);
+    };
+    let given = !factor.is_null();
+    f.put(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
+}
+
+extern "system" fn t_heaps(this: This, count: u32, items: *const This) {
+    let Some(f) = open_front(this) else {
+        return state::heaps(this, count, items);
+    };
+    let count = if items.is_null() { 0 } else { count };
+    for &heap in bytes_as::<This>(items, count as usize) {
+        f.retain(heap);
+    }
+    f.put(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+}
+
+/// `count` things at `items` as a slice (none if null).
+fn bytes_as<'a, T>(items: *const T, count: usize) -> &'a [T] {
+    if items.is_null() || count == 0 {
+        return &[];
+    }
+    // SAFETY: the title passes `count` items.
+    unsafe { std::slice::from_raw_parts(items, count) }
+}
+
+fn table(this: This, compute: bool, slot: u32, handle: u64) {
+    let Some(f) = open_front(this) else {
+        return if compute { state::compute_table(this, slot, handle) } else { state::graphics_table(this, slot, handle) };
+    };
+    // The note of the fill this thread made just before, taken now (it is
+    // this thread's), as the bind would have taken it.
+    let noted = crate::tablefill::noted(handle);
+    if noted.is_none() {
+        f.bound_table(handle);
+    }
+    f.put(
+        TABLE,
+        &[u64::from(compute) | u64::from(noted.is_some()) << 1, u64::from(slot), handle, noted.unwrap_or(0)],
+        &[],
+    );
+}
+extern "system" fn t_compute_table(this: This, slot: u32, handle: u64) {
+    table(this, true, slot, handle);
+}
+extern "system" fn t_graphics_table(this: This, slot: u32, handle: u64) {
+    table(this, false, slot, handle);
+}
+
+fn constants(this: This, compute: bool, slot: u32, count: u32, values: *const u32, offset: u32) {
+    let Some(f) = open_front(this) else {
+        return if compute {
+            state::compute_constants(this, slot, count, values, offset)
+        } else {
+            state::graphics_constants(this, slot, count, values, offset)
+        };
+    };
+    let count = if values.is_null() { 0 } else { count };
+    f.put(
+        CONSTANTS,
+        &[u64::from(compute), u64::from(slot), u64::from(count), u64::from(offset)],
+        &[bytes_of(values, count as usize)],
+    );
+}
+extern "system" fn t_compute_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+    constants(this, true, slot, count, values, offset);
+}
+extern "system" fn t_graphics_constants(this: This, slot: u32, count: u32, values: *const u32, offset: u32) {
+    constants(this, false, slot, count, values, offset);
+}
+
+/// A root shader resource or unordered access view, with the size the
+/// engine's setter stored on this thread, taken now.
+fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
+    let Some(f) = open_front(this) else {
+        return match (compute, uav) {
+            (true, false) => state::compute_srv(this, slot, address),
+            (false, false) => state::graphics_srv(this, slot, address),
+            (true, true) => state::compute_uav(this, slot, address),
+            (false, true) => state::graphics_uav(this, slot, address),
+        };
+    };
+    let size = state::root_size_now(compute, uav, slot, address);
+    f.put(ROOT_VIEW, &[u64::from(compute), u64::from(slot), address, size], &[]);
+}
+extern "system" fn t_compute_srv(this: This, slot: u32, address: u64) {
+    root_view(this, true, false, slot, address);
+}
+extern "system" fn t_graphics_srv(this: This, slot: u32, address: u64) {
+    root_view(this, false, false, slot, address);
+}
+extern "system" fn t_compute_uav(this: This, slot: u32, address: u64) {
+    root_view(this, true, true, slot, address);
+}
+extern "system" fn t_graphics_uav(this: This, slot: u32, address: u64) {
+    root_view(this, false, true, slot, address);
+}
+
+extern "system" fn t_index_buffer(this: This, view: *const IndexView) {
+    let Some(f) = open_front(this) else {
+        return state::index_buffer(this, view);
+    };
+    let given = !view.is_null();
+    f.put(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
+}
+
+extern "system" fn t_vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
+    let Some(f) = open_front(this) else {
+        return state::vertex_buffers(this, start, count, views);
+    };
+    let given = !views.is_null();
+    f.put(
+        VERTEX_BUFFERS,
+        &[u64::from(start), u64::from(count), u64::from(given)],
+        &[bytes_of(views, if given { count as usize } else { 0 })],
+    );
+}
+
+extern "system" fn t_targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
+    let Some(f) = open_front(this) else {
+        return state::targets(this, count, handles, one_range, depth);
+    };
+    // The handles as the method takes them, then each one's view as it is
+    // now (the title may write the slot again at once).
+    let handles: Vec<u64> = state::target_handles(count, handles, one_range);
+    // SAFETY: the title passes a handle or null.
+    let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+    let depth_view = crate::descriptor::dsv_record(depth);
+    let views: Vec<Option<RtvRecord>> = handles.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
+    f.put(TARGETS, &Targets::words(&handles, &views, depth, &depth_view), &[]);
+}
+
+/// A record's words (zeros for none), always [`RECORD_WORDS`] of them.
+fn push_record(words: &mut Vec<u64>, record: &Option<RtvRecord>) {
+    let from = words.len();
+    words.resize(from + RECORD_WORDS, 0);
+    let bytes = record_bytes(record);
+    // SAFETY: the words just made hold the record's bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words[from..].as_mut_ptr().cast::<u8>(), bytes.len()) };
+}
+
+extern "system" fn t_barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let Some(f) = open_front(this) else {
+        return super::barrier(this, count, barriers);
+    };
+    let given = !barriers.is_null();
+    let items = bytes_as(barriers, if given { count as usize } else { 0 });
+    for b in items {
+        f.retain(b.first);
+        if b.kind == 1 {
+            f.retain(b.second as This);
+        }
+    }
+    f.put(BARRIER, &[u64::from(count), u64::from(given)], &[bytes_of(barriers, items.len())]);
+    0
+}
+
+extern "system" fn t_barrier_groups(this: This, count: u32, groups: *const u8) {
+    let Some(f) = open_front(this) else {
+        return super::barrier_groups(this, count, groups);
+    };
+    // As `crate::barriers` reads them: null groups or too many, a full
+    // barrier read from nothing.
+    if groups.is_null() || count > MOST_GROUPS {
+        f.put(BARRIER_GROUPS, &[u64::from(count), 0], &[]);
+        return;
+    }
+    let gs = bytes_as(groups.cast::<GroupCopy>(), count as usize);
+    let mut words = Vec::with_capacity(2 + 2 * gs.len());
+    words.extend_from_slice(&[u64::from(count), 1]);
+    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
+    for g in gs {
+        // 0: records null; 1: copied; 2: given and not read.
+        let readable = !g.records.is_null() && g.count != 0 && g.count <= MOST_RECORDS;
+        let size = group_record_size(g.kind);
+        let given = match (g.records.is_null(), readable, size) {
+            (true, _, _) => 0,
+            (false, true, Some(_)) => 1,
+            _ => 2,
+        };
+        words.extend_from_slice(&[u64::from(g.kind) | u64::from(g.count) << 32, given]);
+        if given == 1 {
+            let size = size.unwrap_or(0);
+            let bytes = bytes_of(g.records, size * g.count as usize);
+            let resource_at = match g.kind {
+                1 => Some(24usize),
+                2 => Some(16usize),
+                _ => None,
+            };
+            if let Some(off) = resource_at {
+                for record in bytes.chunks_exact(size) {
+                    let raw = usize::from_ne_bytes(record[off..off + 8].try_into().unwrap_or([0; 8]));
+                    f.retain(raw as This);
+                }
+            }
+            blobs.push(bytes);
+        }
+    }
+    f.put(BARRIER_GROUPS, &words, &blobs);
+}
+
+extern "system" fn t_copy_texture_region(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+) {
+    let Some(f) = open_front(this) else {
+        return super::copy_texture_region(this, dst, x, y, z, src, source_box);
+    };
+    // SAFETY: the title passes copy locations or null.
+    unsafe {
+        if let Some(d) = dst.as_ref() {
+            f.retain(d.resource);
+        }
+        if let Some(s) = src.as_ref() {
+            f.retain(s.resource);
+        }
+    }
+    let (d, s, b) = (!dst.is_null(), !src.is_null(), !source_box.is_null());
+    f.put(
+        COPY_TEXTURE,
+        &[u64::from(x), u64::from(y), u64::from(z), u64::from(d), u64::from(s), u64::from(b)],
+        &[bytes_of(dst, usize::from(d)), bytes_of(src, usize::from(s)), bytes_of(source_box, usize::from(b))],
+    );
+}
+
+#[allow(clippy::too_many_arguments)] // the method's own arguments
+extern "system" fn t_copy_texture_region_x(
+    this: This,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+    _flags: u32,
+) {
+    t_copy_texture_region(this, dst, x, y, z, src, source_box);
+}
+
+extern "system" fn t_clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
+    let Some(f) = open_front(this) else {
+        return super::clear_rtv(this, handle, color, count, rects);
+    };
+    let record = crate::descriptor::rtv_record(handle);
+    let rects_count = if rects.is_null() { 0 } else { count as usize };
+    let mut words = vec![u64::from(record.is_some()), u64::from(!color.is_null()), u64::from(count)];
+    push_record(&mut words, &record);
+    let mut color_words = [0u64; 2];
+    if !color.is_null() {
+        // SAFETY: the title passes four floats.
+        unsafe { std::ptr::copy_nonoverlapping(color.cast::<u8>(), color_words.as_mut_ptr().cast::<u8>(), 16) };
+    }
+    words.extend_from_slice(&color_words);
+    f.put(CLEAR_RTV, &words, &[bytes_of(rects, rects_count)]);
+}
+
+extern "system" fn t_clear_dsv(
+    this: This,
+    handle: u64,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    count: u32,
+    rects: *const Rect,
+) {
+    let Some(f) = open_front(this) else {
+        return super::clear_dsv(this, handle, flags, depth, stencil, count, rects);
+    };
+    let record = crate::descriptor::dsv_record(handle);
+    let rects_count = if rects.is_null() { 0 } else { count as usize };
+    let mut words = vec![
+        u64::from(record.is_some()),
+        u64::from(flags),
+        u64::from(depth.to_bits()),
+        u64::from(stencil),
+        u64::from(count),
+    ];
+    push_record(&mut words, &record);
+    f.put(CLEAR_DSV, &words, &[bytes_of(rects, rects_count)]);
+}
+
+extern "system" fn t_allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    // (Both 32 bits wide, as the method takes them.)
+    let (size64, align) = (u64::from(size), (alignment as usize).max(16));
+    let Some(len) = usize::try_from(size64).ok().and_then(|s| s.checked_add(align)) else {
+        return std::ptr::null_mut();
+    };
+    if this.is_null() || !align.is_power_of_two() {
+        return std::ptr::null_mut();
+    }
+    let Some(f) = open_front(this) else {
+        return super::allocate_upload(this, size, alignment);
+    };
+    // The block is made now (the title writes it at once); the list takes
+    // it, and its state is told its range, in order.
+    let mut block = vec![0u8; len];
+    let start = block.as_mut_ptr();
+    // SAFETY: the offset is below `align`, so `size` bytes fit after it.
+    let at = unsafe { start.add(start.align_offset(align)) };
+    // (Moving the vector keeps its heap block where it is.)
+    let upload = Box::new(Upload { block, at: at as u64, size: size64 });
+    f.put(UPLOAD, &[Box::into_raw(upload) as u64], &[]);
+    at
+}
+
+/// A PIX marker: forwarded to the host list in order when markers are
+/// forwarded; else only logged at the call, as before.
+fn marker(this: This, decoded: Option<crate::pix::DecodedMarker>) {
+    let Some(decoded) = decoded else {
+        return;
+    };
+    if !crate::pix::forward_enabled() {
+        // Logged only (`apply_pix_marker_if` touches no list unforwarded).
+        super::apply_pix_marker_if(this, decoded, false);
+        return;
+    }
+    let Some(f) = open_front(this) else {
+        return super::apply_pix_marker(this, decoded);
+    };
+    // (Logged when it is applied, in order.)
+    f.put(MARKER, &[Box::into_raw(Box::new(decoded)) as u64], &[]);
+}
+
+extern "system" fn t_set_marker(this: This, metadata: u32, data: *const std::ffi::c_void, size: u32) {
+    // SAFETY: the title passes `data` readable for `size` bytes (or null/0).
+    marker(this, unsafe { crate::pix::decode_marker_ptr(crate::pix::EventKind::SetMarker, metadata, data, size) });
+}
+extern "system" fn t_begin_event(this: This, metadata: u32, data: *const std::ffi::c_void, size: u32) {
+    // SAFETY: as above.
+    marker(this, unsafe { crate::pix::decode_marker_ptr(crate::pix::EventKind::BeginEvent, metadata, data, size) });
+}
+extern "system" fn t_end_event(this: This) {
+    if crate::pix::enabled() {
+        marker(this, Some(crate::pix::DecodedMarker::end_event()));
+    }
+}
+extern "system" fn t_insert_gpu_marker(this: This, opcode: u8, data: *const std::ffi::c_void, size: u32) {
+    // SAFETY: as above.
+    marker(this, unsafe { crate::pix::decode_gpu_marker_ptr(opcode, data, size) });
+}
+
+// ---------------------------------------------------------------------------
+// The tables.
+
+/// The table of a list whose calls are written down: the plain list's with
+/// the methods that touch the list replaced (slots as in [`super::METHODS`]).
+const fn thin_table(newer: bool) -> [*const (); 160] {
+    let mut f = super::list_table(newer);
+    let mut i = 0;
+    while i < MINE.len() {
+        let (slot, method) = MINE[i];
+        f[if newer { newer_slot(slot) } else { slot }] = method;
+        i += 1;
+    }
+    if newer {
+        let mut i = 0;
+        while i < MINE_NEWER.len() {
+            f[MINE_NEWER[i].0] = MINE_NEWER[i].1;
+            i += 1;
+        }
+    }
+    f
+}
+
+static THIN_FUNCTIONS: Table<160> = Table(thin_table(false));
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin_table(true));
+
+/// Slots in the older titles' numbering (as [`super::METHODS`]).
+const MINE: [(usize, *const ()); 56] = [
+    (2, t_release as *const ()),
+    (9, t_close as *const ()),
+    (10, t_reset as *const ()),
+    (12, t_draw as *const ()),
+    (13, t_draw_indexed as *const ()),
+    (14, t_dispatch as *const ()),
+    (15, t_copy_buffer_region as *const ()),
+    (16, t_copy_texture_region as *const ()),
+    (17, t_copy_resource as *const ()),
+    (19, t_resolve as *const ()),
+    (20, t_topology as *const ()),
+    (21, t_viewports as *const ()),
+    (22, t_scissors as *const ()),
+    (23, t_blend_factor as *const ()),
+    (24, t_stencil_ref as *const ()),
+    (25, t_set_pipeline as *const ()),
+    (26, t_barrier as *const ()),
+    (28, t_begin_query as *const ()),
+    (29, t_end_query as *const ()),
+    (30, t_resolve_queries as *const ()),
+    (32, t_heaps as *const ()),
+    (35, t_compute_table as *const ()),
+    (36, t_graphics_table as *const ()),
+    (37, t_compute_constant as *const ()),
+    (38, t_graphics_constant as *const ()),
+    (39, t_compute_constants as *const ()),
+    (40, t_graphics_constants as *const ()),
+    (41, t_compute_view as *const ()),
+    (42, t_graphics_view as *const ()),
+    (43, t_compute_srv as *const ()),
+    (44, t_graphics_srv as *const ()),
+    (45, t_compute_uav as *const ()),
+    (46, t_graphics_uav as *const ()),
+    (47, t_index_buffer as *const ()),
+    (48, t_vertex_buffers as *const ()),
+    (50, t_targets as *const ()),
+    (51, t_clear_dsv as *const ()),
+    (52, t_clear_rtv as *const ()),
+    (56, t_set_marker as *const ()),
+    (57, t_begin_event as *const ()),
+    (58, t_end_event as *const ()),
+    (59, t_execute_indirect as *const ()),
+    (60, t_copy_memory as *const ()),
+    (68, t_depth_bounds as *const ()),
+    (69, t_write32 as *const ()),
+    (70, t_write64 as *const ()),
+    (71, t_wait_value as *const ()),
+    (72, t_wait_value64 as *const ()),
+    (78, t_dispatch_x as *const ()),
+    (83, t_copy_texture_region_x as *const ()),
+    (84, t_copy_resource_x as *const ()),
+    (98, t_dispatch_mesh_x as *const ()),
+    (127, t_dispatch_mesh as *const ()),
+    (129, t_sync_cache as *const ()),
+    (130, t_sync_wait as *const ()),
+    (137, t_reset_x as *const ()),
+];
+
+/// Slots only newer titles' lists have (absolute, as [`super::NEWER_METHODS`]).
+const MINE_NEWER: [(usize, *const ()); 4] = [
+    (59, t_insert_gpu_marker as *const ()),
+    (142, t_quad_mask as *const ()),
+    (146, t_barrier_groups as *const ()),
+    (148, t_allocate_upload as *const ()),
+];
+
+#[cfg(test)]
+mod tests;

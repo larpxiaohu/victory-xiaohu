@@ -2648,6 +2648,11 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     if dst == 0 || src == 0 {
         return;
     }
+    // `XIAOHU_THIN_LISTS`: draws recorded before this write into a
+    // persistent table are translated first, reading it as it was.
+    if kind == VIEWS_KIND {
+        crate::list::thin_before_view_write(dst, len);
+    }
     let mode = crate::perf_flags::fast_view_copy();
     if mode != crate::perf_flags::SwitchMode::Off && count > 0 && step > 0 {
         let dst_range = shader_slot(dst).filter(|(heap, _)| dst.saturating_add(len) <= heap.end());

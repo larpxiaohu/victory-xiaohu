@@ -706,6 +706,7 @@ function Read-LastRunSummary {
 $Modes = @(
     @{ Id = '1'; Num = '1'; Title = 'Series X 1440p + frame gen'; Sub = '2560x1440 output with frame generation 2x.'; Tag = '1440P'; Kind = '' }
     @{ Id = '2'; Num = '2'; Title = 'Series X 1440p (no frame gen)'; Sub = '2560x1440 output without frame generation.'; Tag = ''; Kind = '' }
+    @{ Id = '9'; Num = '9'; Title = 'Series X 1080p + frame gen'; Sub = 'Series X detail at 1920x1080 output with frame generation 2x.'; Tag = '1080P'; Kind = '' }
     @{ Id = '3'; Num = '3'; Title = 'Series S 1080p + frame gen'; Sub = '1080p output with frame generation.'; Tag = ''; Kind = '' }
     @{ Id = '4'; Num = '4'; Title = 'Series X 1440p + frame gen (alt)'; Sub = 'Same as Mode 1 (uses Render scale above).'; Tag = ''; Kind = '' }
     @{ Id = '5'; Num = '5'; Title = 'EXTREME Series S 1080p'; Sub = '1080p + frame gen + uncapped FPS + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
@@ -1167,8 +1168,17 @@ function Get-FgNeedsUpscalerHint([string]$UpscalerId, [string]$FrameGenId) {
     return ''
 }
 
+# A hint only (no setting changes): on a card with under 10 GB of its own memory, ray tracing on takes card memory
+# that streamed textures could use. $CardMB 0 = not known yet (no hint).
+function Get-RtSmallCardHint([string]$RtId, [int64]$CardMB, [int64]$BelowMB = 10000) {
+    if ($RtId -ieq 'on' -and $CardMB -gt 0 -and $CardMB -lt $BelowMB) {
+        return 'This card has under 10 GB of memory: turning ray tracing off frees card memory for textures (sharper, fewer late textures).'
+    }
+    return ''
+}
+
 # Builds the structured settings model from the JSON schema, victory-settings.txt entries, locale catalog, and launcher.ini.
-function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '') {
+function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '', [int64]$CardMB = 0, [int64]$Card8BelowMB = 10000) {
     $msgs = $LocaleInfo.Messages
     $keyMap = Get-EntriesKeyMap $Entries
     $managed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -1272,6 +1282,9 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     $fgNeedsUpscalerHint = Get-FgNeedsUpscalerHint $upCurId $fgCurId
     if ($itemsById.ContainsKey('frame_generation')) {
         $itemsById['frame_generation'].Hint = $fgNeedsUpscalerHint
+    }
+    if ($itemsById.ContainsKey('ray_tracing')) {
+        $itemsById['ray_tracing'].Hint = Get-RtSmallCardHint ([string]$itemsById['ray_tracing'].CurrentId) $CardMB $Card8BelowMB
     }
 
     return [pscustomobject]@{
@@ -3090,6 +3103,20 @@ function Invoke-SelfTestHeadless {
         $mDef = New-F1SettingsModel $schema (Read-SettingsFile $sp) $locEn @{}
         & $check ($mDef.ItemsById['upscaler'].CurrentId -eq 'default') 'upscaler=default clears stale VICTORY_MENU_DLSS=off cleanly'
         & $check ((-not $mDef.FgNeedsUpscalerHint) -and (-not $mDef.ItemsById['frame_generation'].Hint)) 'restoring upscaler clears frame-generation-needs-upscaler hint'
+        # Ray tracing on a card under 10 GB: a hint only, no setting written.
+        & $check (((Get-RtSmallCardHint 'on' 8188) -match 'ray tracing off frees card memory for textures') -and
+            (-not (Get-RtSmallCardHint 'off' 8188)) -and (-not (Get-RtSmallCardHint 'on' 12282)) -and
+            (-not (Get-RtSmallCardHint 'on' 0)) -and (-not (Get-RtSmallCardHint 'default' 8188))) 'ray-tracing small-card hint: on + under 10 GB only'
+        $rtHintEntries = Read-SettingsFile (Join-Path $tmp 'rt-hint-none.txt')
+        Apply-F1SettingToEntries $model0.ItemsById['ray_tracing'].Spec 'on' $rtHintEntries $model0.Header
+        $rtEntriesBefore = @($rtHintEntries) | ConvertTo-Json -Compress -Depth 4
+        $mRt8 = New-F1SettingsModel $schema $rtHintEntries $locEn @{} 'NVIDIA GeForce RTX 5060' -CardMB 8188
+        $mRt12 = New-F1SettingsModel $schema $rtHintEntries $locEn @{} 'NVIDIA GeForce RTX 4070' -CardMB 12282
+        $mRtUnknown = New-F1SettingsModel $schema $rtHintEntries $locEn @{}
+        $rtEntriesAfter = @($rtHintEntries) | ConvertTo-Json -Compress -Depth 4
+        & $check (($mRt8.ItemsById['ray_tracing'].CurrentId -eq 'on') -and ($mRt8.ItemsById['ray_tracing'].Hint -match 'under 10 GB') -and
+            (-not $mRt12.ItemsById['ray_tracing'].Hint) -and (-not $mRtUnknown.ItemsById['ray_tracing'].Hint) -and
+            ($rtEntriesBefore -ceq $rtEntriesAfter)) 'ray-tracing small-card hint on the 8 GB model row only, entries untouched'
         & $check (((Get-FgNeedsUpscalerHint 'off' '2x') -match 'frame generation needs an upscaler') -and (-not (Get-FgNeedsUpscalerHint 'off' 'off')) -and (-not (Get-FgNeedsUpscalerHint 'off' 'default')) -and (-not (Get-FgNeedsUpscalerHint 'fsr' '2x'))) 'Get-FgNeedsUpscalerHint fires only when upscaler=off and frame_generation is enabled'
 
         # 7. Old launcher.ini fallback & one-time migration (keeping mode=7 untouched).
@@ -4887,7 +4914,6 @@ $Xaml = @'
           </Border>
           <ControlTemplate.Triggers>
             <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#3C465E"/></Trigger>
-            <Trigger Property="IsReadOnly" Value="True"><Setter TargetName="Bd" Property="Background" Value="#10141D"/></Trigger>
             <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#F59E0B"/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
@@ -5439,13 +5465,13 @@ $Xaml = @'
                   <TextBlock Text="SAVE FOLDER" Style="{StaticResource Caps}" Margin="0,12,0,4"/>
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="SavesPathText" IsReadOnly="True" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
+                    <TextBox x:Name="SavesPathText" Tag="readonly" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
                     <Button x:Name="SavesOpenBtn" Grid.Column="1" Content="Open Save Folder" Margin="10,0,0,0"/>
                   </Grid>
                   <TextBlock Text="BACKUPS FOLDER" Style="{StaticResource Caps}" Margin="0,12,0,4"/>
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="BackupsPathText" IsReadOnly="True" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
+                    <TextBox x:Name="BackupsPathText" Tag="readonly" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
                     <Button x:Name="BackupsOpenBtn" Grid.Column="1" Content="Open Backups Folder" Margin="10,0,0,0"/>
                   </Grid>
                   <TextBlock x:Name="SavesInfoText" Style="{StaticResource Muted}" FontSize="13" Margin="2,10,0,0" Text="Checking save folder..."/>
@@ -5460,7 +5486,7 @@ $Xaml = @'
                     <Button x:Name="SavesImportZipBtn" Style="{StaticResource AccentBtn}" Content="Import Save Zip" Margin="0,0,10,6" AutomationProperties.Name="Import Save Zip" ToolTip="Select a .zip save archive and run victory.exe import-save"/>
                   </WrapPanel>
                   <TextBlock x:Name="SavesStatus" Style="{StaticResource Muted}" FontSize="13" Margin="2,2,0,8" Text="Ready to import."/>
-                  <TextBox x:Name="SavesOutput" IsReadOnly="True" FontFamily="Consolas" FontSize="12.5" TextWrapping="Wrap" AcceptsReturn="True" MinHeight="110" MaxHeight="260" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="10,8" AutomationProperties.Name="Save import output"/>
+                  <TextBox x:Name="SavesOutput" Tag="readonly" FontFamily="Consolas" FontSize="12.5" TextWrapping="Wrap" AcceptsReturn="True" MinHeight="110" MaxHeight="260" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="10,8" AutomationProperties.Name="Save import output"/>
                 </StackPanel>
               </Border>
             </StackPanel>
@@ -5499,7 +5525,7 @@ $Xaml = @'
                   <TextBlock Text="MODS FOLDER" Style="{StaticResource Caps}" Margin="0,0,0,6"/>
                   <Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="ModsPathText" IsReadOnly="True" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center" AutomationProperties.Name="Mods folder path"/>
+                    <TextBox x:Name="ModsPathText" Tag="readonly" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center" AutomationProperties.Name="Mods folder path"/>
                     <Button x:Name="ModsOpenFolderBtn" Grid.Column="1" Content="Open mods folder" Margin="10,0,0,0"/>
                   </Grid>
                   <WrapPanel Margin="0,12,0,0">
@@ -5534,7 +5560,7 @@ $Xaml = @'
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <TextBlock Text="FILE" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="2,0,12,0"/>
-                  <TextBox x:Name="SetPath" Grid.Column="1" IsReadOnly="True" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
+                  <TextBox x:Name="SetPath" Grid.Column="1" Tag="readonly" FontFamily="Consolas" FontSize="13" VerticalContentAlignment="Center"/>
                   <Button x:Name="SetOpenFolder" Grid.Column="2" Content="Show in folder" Margin="10,0,0,0"/>
                   <Button x:Name="SetReload" Grid.Column="3" Content="Reload" Margin="8,0,0,0"/>
                 </Grid>
@@ -5724,7 +5750,7 @@ $Xaml = @'
               <Button x:Name="RepCopy" Content="Copy" IsEnabled="False" Margin="0,0,12,0"/>
               <TextBlock x:Name="RepStatus" Style="{StaticResource Muted}" VerticalAlignment="Center" FontSize="13"/>
             </WrapPanel>
-            <TextBox x:Name="RepText" Grid.Row="3" IsReadOnly="True" FontFamily="Consolas" FontSize="13" TextWrapping="NoWrap" AcceptsReturn="True"
+            <TextBox x:Name="RepText" Grid.Row="3" Tag="readonly" FontFamily="Consolas" FontSize="13" TextWrapping="NoWrap" AcceptsReturn="True"
                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="12,10" AutomationProperties.Name="Report text"/>
           </Grid>
 
@@ -5883,6 +5909,11 @@ $Xaml = $Xaml.Replace('@@PRESETS@@', $presetXaml)
 
 try {
     $window = [Windows.Markup.XamlReader]::Parse($Xaml)
+    # Read-only text boxes are set here, not in the XAML: one player's Windows refused IsReadOnly in the XAML
+    # ("Cannot set unknown member 'System.Windows.Controls.TextBox.IsReadOnly'") and the whole window failed to build.
+    foreach ($roName in 'SavesPathText', 'BackupsPathText', 'SavesOutput', 'ModsPathText', 'SetPath', 'RepText') {
+        try { $roBox = $window.FindName($roName); if ($roBox) { $roBox.IsReadOnly = $true; $roBox.Background = [Windows.Media.BrushConverter]::new().ConvertFrom('#10141D') } } catch { }
+    }
 } catch {
     Show-Fatal "The launcher window could not be built: $($_.Exception.Message)`r`nPLAY_FRAMEGEN.cmd still works."
     exit 1
@@ -7409,6 +7440,18 @@ function Show-F1SubPage([string]$PageId) {
     Update-F1SearchFilter
 }
 
+# The card's own memory as the PC readings have it (0 until they arrive) and the 8 GB profile's limit.
+function Get-F1CardMB {
+    $mb = [int64]0; $below = [int64]10000
+    try {
+        if ($script:Readings) {
+            if ($script:Readings.CardMB) { $mb = [int64]$script:Readings.CardMB }
+            if ($script:Readings.Card8BelowMB) { $below = [int64]$script:Readings.Card8BelowMB }
+        }
+    } catch { }
+    return @{ CardMB = $mb; BelowMB = $below }
+}
+
 function Build-F1SettingsUi($Entries) {
     if (-not $script:F1Schema) { return }
     $langReq = Get-DesiredLocaleTag $Entries
@@ -7416,7 +7459,8 @@ function Build-F1SettingsUi($Entries) {
     $script:F1LocaleTag = $loc.Tag
     $ini = Read-LauncherIni $script:SettingsDir
     $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
-    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi
+    $cardMbForUi = Get-F1CardMB
+    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
 
     # One-time migration of any F1 setting previously stored in launcher.ini (never in read-only snapshot mode).
     if (-not $script:ReadOnlyMode -and $model.LegacyMigrations -and $model.LegacyMigrations.Count -gt 0) {
@@ -7424,7 +7468,7 @@ function Build-F1SettingsUi($Entries) {
             $moved = Invoke-LegacyIniMigration $script:SettingsDir $model $Entries
             if ($moved -gt 0) {
                 $Entries = Read-SettingsFile (Get-SettingsPath)
-                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir) $gpuNameForUi
+                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir) $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
                 $ui.SetStatus.Text = "Moved $moved setting(s) from launcher.ini into victory-settings.txt."
             }
         } catch { }
@@ -7469,7 +7513,8 @@ function Sync-F1ControlsFromEntries($Entries) {
     }
     $loc = Read-LocaleCatalog $repo $wantLang
     $ini = Read-LauncherIni $script:SettingsDir
-    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini
+    $cardMbForUi = Get-F1CardMB
+    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
     $script:F1Syncing = $true
     try {
         foreach ($id in @($script:F1Controls.Keys)) {
@@ -8756,7 +8801,7 @@ function Invoke-SelfTest {
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
     & $check ($missing.Count -eq 0) "all $($need.Count) named elements found$(if ($missing.Count) { ": missing $($missing -join ', ')" })"
-    & $check (@($Modes).Count -eq 8 -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_FRAMEGEN.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_16GB.cmd'))) '8 mode cards; PLAY_FRAMEGEN.cmd and PLAY_16GB.cmd are here'
+    & $check (@($Modes).Count -eq 9 -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_FRAMEGEN.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'PLAY_16GB.cmd'))) '9 mode cards; PLAY_FRAMEGEN.cmd and PLAY_16GB.cmd are here'
     & $check ((Test-Path -LiteralPath (Join-Path $repo 'Get-NVIDIA-DLSS.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-AMD-FSR.cmd')) -and (Test-Path -LiteralPath (Join-Path $repo 'Get-D3D12.cmd'))) 'Get-NVIDIA-DLSS.cmd, Get-AMD-FSR.cmd, and Get-D3D12.cmd present'
     & $check ((Test-Path -LiteralPath (Join-Path $repo 'Fix-NVIDIA-ShaderHeap.cmd')) -and (Test-Path -LiteralPath (Join-Path $scripts 'fix-nvidia-shader-heap.ps1'))) 'Fix-NVIDIA-ShaderHeap.cmd and scripts\fix-nvidia-shader-heap.ps1 present'
     & $check ($window.Title -eq $script:LauncherTitle -and $ui.HeaderBrandText.Text -eq $script:XiaohuBrand -and (Test-Path -LiteralPath (Join-Path $repo 'Xiaohu-Launcher.cmd'))) "$($script:LauncherTitle) branding and Xiaohu-Launcher.cmd present"

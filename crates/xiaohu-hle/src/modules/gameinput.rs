@@ -615,7 +615,11 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
     let (held, pad_buttons, raw_vks) = menu_poll_state(&pads, &keys);
-    if menu::input_with_state(held, pad_buttons, &raw_vks) {
+    let taken = menu::input_with_state(held, pad_buttons, &raw_vks);
+    // The mouse wheel turned over the open menu since the last poll: it
+    // scrolls the menu (and never reaches the title while the menu is open).
+    menu::wheel(mouse::take_menu_wheel_steps());
+    if taken {
         mouse::clear_key_latch();
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {

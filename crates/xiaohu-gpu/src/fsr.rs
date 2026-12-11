@@ -63,7 +63,7 @@ struct DispatchUpscale {
     command_list: *mut c_void,
     /// Colour, depth, motion vectors, exposure, reactive, transparency and
     /// composition, output.
-    resources: [ffx::Resource; 7],
+    resources: [ffx::Resource; RESOURCE_COUNT],
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     render: [u32; 2],
@@ -88,10 +88,33 @@ const _: () = {
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
+fn stack_slots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = xiaohu_core::switch::on("XIAOHU_FSR_STACK_SLOTS") || xiaohu_core::switch::on("VICTORY_FSR_STACK_SLOTS");
+        tracing::info!(enabled, "XIAOHU_FSR_STACK_SLOTS");
+        enabled
+    })
+}
+
+const RESOURCE_COUNT: usize = 7;
 const OUTPUT: usize = 6;
-/// The inputs the dispatch cannot do without: colour, depth, motion
-/// vectors.
-const REQUIRED: [usize; 3] = [0, 1, 2];
+/// Colour, depth, motion vectors and output must all have host resources.
+const REQUIRED: [usize; 4] = [0, 1, 2, OUTPUT];
+
+fn missing_slots<'a, T>(
+    host: &[Option<T>; RESOURCE_COUNT],
+    slots: &'a mut [usize; REQUIRED.len()],
+) -> &'a [usize] {
+    let mut count = 0;
+    for i in REQUIRED {
+        if host[i].is_none() {
+            slots[count] = i;
+            count += 1;
+        }
+    }
+    &slots[..count]
+}
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
@@ -564,22 +587,44 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
+        let candidates = (0..RESOURCE_COUNT)
             .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
             .filter(|&i| title.resources[i].state & needs(i) == 0)
             .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .filter(|&(_, from, to)| from != to)
-            .collect();
-        for &(i, from, to) in &moved {
+            .filter(|&(_, from, to)| from != to);
+        let stack = stack_slots();
+        let mut transitions = [(0, 0, 0); RESOURCE_COUNT];
+        let heap;
+        let moved = if stack {
+            let mut count = 0;
+            for entry in candidates { transitions[count] = entry; count += 1; }
+            &transitions[..count]
+        } else {
+            heap = candidates.collect::<Vec<_>>();
+            heap.as_slice()
+        };
+        for &(i, from, to) in moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        let resource = |i: usize| match i {
+            OUTPUT => crate::dlss::output_resource(list, named[i]),
+            _ => crate::dlss::input_resource(list, named[i]),
+        };
+        let stack_host;
+        let heap_host;
+        let host: &[_; RESOURCE_COUNT] = if stack {
+            stack_host = std::array::from_fn(resource);
+            &stack_host
+        } else {
+            heap_host = (0..RESOURCE_COUNT).map(resource).collect::<Vec<_>>();
+            heap_host.as_slice().try_into().unwrap()
+        };
+        let mut slots = [0; REQUIRED.len()];
+        let heap_missing;
+        let missing = if stack { missing_slots(host, &mut slots) } else {
+            heap_missing = REQUIRED.into_iter().filter(|&i| host[i].is_none()).collect::<Vec<_>>();
+            heap_missing.as_slice()
+        };
         let mut result = None;
         if missing.is_empty() {
             list.leave_mesh();
@@ -622,7 +667,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
+        for &(i, from, to) in moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some(result) = result else { return };
@@ -768,6 +813,15 @@ mod tests {
         // Stale VICTORY_VFG_X does not hijack VICTORY_FRAMEGEN=1 or VICTORY_FRAMEGEN=3.
         assert_eq!(plan_victory_fg_env(false, None, None, Some("4"), Some("1"), None), None);
         assert_eq!(plan_victory_fg_env(false, None, None, Some("4"), Some("3"), None), None);
+    }
+    #[test]
+    fn missing_slots_report_only_absent_required_resources_in_dispatch_order() {
+        let mut slots = [0; REQUIRED.len()];
+        for mask in 0u8..128 {
+            let host: [_; RESOURCE_COUNT] = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(()));
+            let expected: Vec<_> = [0, 1, 2, 6].into_iter().filter(|&i| host[i].is_none()).collect();
+            assert_eq!(missing_slots(&host, &mut slots), expected, "presence mask {mask:#09b}");
+        }
     }
 
     #[test]

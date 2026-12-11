@@ -382,9 +382,45 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
-/// Frames begun so far (frame waits that ended).
+/// Frames begun so far (frame waits that ended): on a thread that
+/// translates a title list's calls later (`XIAOHU_THIN_LISTS`), the count
+/// when the call was made.
+#[inline]
 pub fn current() -> u64 {
+    if OVERRIDE_ON.load(Ordering::Relaxed) {
+        let at = FRAME_AT.get();
+        if at != 0 {
+            return at - 1;
+        }
+    }
     FRAME.load(Ordering::Relaxed)
+}
+
+/// Whether some thread may stand at another frame than [`FRAME`]
+/// ([`set_override`]).
+static OVERRIDE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// The frame this thread's work belongs to, plus one (0: [`FRAME`]).
+    static FRAME_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Lets threads stand at a frame of their own ([`set_override`]).
+pub(crate) fn enable_override() {
+    OVERRIDE_ON.store(true, Ordering::SeqCst);
+}
+
+/// [`FRAME`] plus one, as [`set_override`] takes it: what the title's
+/// thread sees at a call.
+#[inline]
+pub(crate) fn global_plus_one() -> u64 {
+    FRAME.load(Ordering::Relaxed) + 1
+}
+
+/// From now on this thread's [`current`] is `plus_one - 1` (0: the count
+/// itself); what it was is returned.
+pub(crate) fn set_override(plus_one: u64) -> u64 {
+    FRAME_AT.replace(plus_one)
 }
 
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a

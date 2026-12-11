@@ -60,11 +60,12 @@ echo   5. EXTREME Series S 1080p: frame gen + uncapped FPS + big pools + High pr
 echo   6. EXTREME Series X 1440p: frame gen + uncapped FPS + big pools + High priority
 echo   7. LOW SPEC (8 GB cards): Series S 1080p + frame gen, less texture memory
 echo   8. 16 GB RAM PCs: Series S 1080p, no frame gen, lower memory caps (same as PLAY_16GB.cmd)
+echo   9. Series X 1080p + frame gen: Series X detail at 1920x1080
 echo   R. Report of the last run, to paste for whoever helps you
 echo   Q. Quit
 echo.
 set "PICK="
-set /p "PICK=Choose 1-8, R or Q [Enter = 3, Recommended]: "
+set /p "PICK=Choose 1-9, R or Q [Enter = 3, Recommended]: "
 if "%PICK%"=="" set "PICK=3"
 if /i "%PICK%"=="Q" goto :end
 if /i "%PICK%"=="R" goto :report
@@ -76,6 +77,7 @@ if "%PICK%"=="5" goto :run
 if "%PICK%"=="6" goto :run
 if "%PICK%"=="7" goto :run
 if "%PICK%"=="8" goto :ram16
+if "%PICK%"=="9" goto :run
 echo Invalid choice "%PICK%". Starting default Mode 3 (Recommended).
 set "PICK=3"
 

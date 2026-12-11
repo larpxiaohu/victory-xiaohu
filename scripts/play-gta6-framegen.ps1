@@ -12,10 +12,11 @@
 #        6 EXTREME: Series X 1440p + frame generation 2x + uncapped FPS + big pools + High priority
 #        7 LOW SPEC (8 GB cards): Series S 1080p + frame generation 2x + the 8 GB profile
 #          (less texture memory, a little softer; it turns itself on anyway on a card under 10 GB)
+#        9 Series X 1080p + frame generation 2x (Series X detail at 1920x1080 output)
 # Render scale (DLSS and FSR): -RenderScale medium|high (or GTA6_RENDER_SCALE=medium|high|0.33..1.0).
 #   medium = 0.5 (Recommended, default); high = 0.75 (sharper, slower with ray tracing on).
 param(
-    [ValidateSet('1', '2', '3', '4', '5', '6', '7')][string]$Mode = '3',
+    [ValidateSet('1', '2', '3', '4', '5', '6', '7', '9')][string]$Mode = '3',
     [string]$GameDir = '',
     # Render scale for DLSS and FSR: medium (0.5, Recommended) or high (0.75), or 0.33..1.0. Reads GTA6_RENDER_SCALE if empty.
     [string]$RenderScale = '',
@@ -150,6 +151,7 @@ if ($Ram16) {
         '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, frame generation 2x, no cap, big pools, High priority' }
         '6' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, frame generation 2x, no cap, big pools, High priority' }
         '7' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S 1080p, frame generation 2x, the 8 GB profile (less texture memory)' }
+        '9' { $opts = @{ Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 1920x1080, frame generation 2x (Series X detail at 1080p)' }
     }
 }
 $slDefault = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'

@@ -465,6 +465,7 @@ pub(crate) fn probe_view_limit() {
         );
         xiaohu_shader::emit::set_view_title_limit(end);
         crate::slowtrace::init();
+        crate::fence::targeted_wait();
         crate::pipeline::host::log_pipeline_trace_startup(host, views);
     });
 }

@@ -245,6 +245,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     crate::modules::gameinput::stop_rumble();
     tracing::info!(code, from = %host::callers(), "title: exits");
+    crate::playtime::checkpoint();
     host::exit(code)
 }
 
@@ -340,6 +341,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         crate::modules::gameinput::stop_rumble();
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        crate::playtime::checkpoint();
     }
     host::terminate_process(process, code)
 }

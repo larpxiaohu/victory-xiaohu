@@ -181,6 +181,14 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+/// What the title records on this thread now, when lists take timestamps
+/// (none otherwise): for a call translated later on another thread
+/// (`XIAOHU_THIN_LISTS`).
+#[inline]
+pub(crate) fn recording_scope() -> Option<&'static str> {
+    if on() { SCOPE.get() } else { None }
+}
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,

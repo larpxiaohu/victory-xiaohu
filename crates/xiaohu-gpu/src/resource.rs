@@ -2060,6 +2060,24 @@ impl LayoutTracker {
         }
     }
 
+    fn stated(&self, shape: [u32; 3], mut sub: [u32; 6], layout: u32, fast: bool, bound_ranges: bool) {
+        // A zero mip count encodes a flat index or WHOLE. Rectangular ranges can
+        // cover all remaining subresources, even when the first index is nonzero.
+        if bound_ranges && sub[1] != 0 {
+            for (range, limit) in sub.chunks_exact_mut(2).zip(shape) {
+                range[1] = range[1].min(limit.saturating_sub(range[0]));
+                if range[1] == 0 {
+                    return;
+                }
+            }
+        }
+        if fast {
+            self.stated_fast(shape, sub, layout);
+        } else {
+            self.stated_legacy(shape, sub, layout);
+        }
+    }
+
     #[inline]
     fn is_whole_range(sub: [u32; 6], [mips, slices, planes]: [u32; 3]) -> bool {
         if sub[1] == 0 {
@@ -2267,11 +2285,13 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     #[inline]
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        if crate::perf_flags::texture_stated_fast() {
-            self.layouts.stated_fast(self.shape, sub, layout);
-        } else {
-            self.layouts.stated_legacy(self.shape, sub, layout);
-        }
+        self.layouts.stated(
+            self.shape,
+            sub,
+            layout,
+            crate::perf_flags::texture_stated_fast(),
+            crate::perf_flags::texture_range_bounds(),
+        );
     }
 
     /// Its mips, array slices and planes.
@@ -4607,6 +4627,19 @@ mod resource_desc1_tests {
                 E_NOTIMPL
             );
             assert!(placed_out.is_null());
+        }
+    }
+
+    #[test]
+    fn texture_range_bounds_keeps_remaining_mips_slices_and_planes() {
+        for fast in [false, true] {
+            let tracker = LayoutTracker::new(0);
+            tracker.stated([3, 2, 2], [1, u32::MAX, 1, u32::MAX, 1, u32::MAX], 7, fast, true);
+            // An out-of-range mip must not become a flat index after clamping.
+            tracker.stated([3, 2, 2], [3, 1, 0, 1, 0, 1], 9, fast, true);
+            let ranges = if fast { tracker.layouts_fast() } else { tracker.layouts_legacy() };
+            let layouts: Vec<_> = ranges.iter().map(|(_, layout)| *layout).collect();
+            assert_eq!(layouts, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 7]);
         }
     }
 

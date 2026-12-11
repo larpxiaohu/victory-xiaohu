@@ -41,6 +41,9 @@ const JUMP_RESTART_PAD_BUTTON: u32 = 0x20;
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Most mouse-wheel notches applied in one poll ([`wheel`]): a fast spin moves
+/// the selection at most this many rows a poll.
+const WHEEL_MOST_A_POLL: u32 = 8;
 /// Duration the non-interactive restart reminder notice remains on screen after closing the menu.
 const RESTART_NOTICE_DURATION: Duration = Duration::from_secs(6);
 
@@ -113,7 +116,7 @@ const PAGE_COUNT: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
-    PerformancePreset,
+    RestoreLegacyPreset,
     ControlsEditor,
     SaveAndRestart,
     ExitGame,
@@ -145,7 +148,8 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("ray_tracing"),
     Page0Item::Opt("exposure"),
     Page0Item::Opt("texture_detail"),
-    Page0Item::Action(Action::PerformancePreset),
+    Page0Item::Extra("performance_preset"),
+    Page0Item::Action(Action::RestoreLegacyPreset),
     Page0Item::Section("menu.section.framegen"),
     Page0Item::Opt("frame_generation"),
     Page0Item::Opt("mfg_unlocker"),
@@ -298,6 +302,9 @@ fn page_button_hints(style: MenuPromptStyle) -> (&'static str, &'static str, Opt
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    /// The session and total minutes shown last (the menu is shown again when
+    /// they change while it is open).
+    playtime: Option<crate::playtime::Minutes>,
     /// 0 = Xiaohu curated F1 page, 1 = Picture (all Xiaohu Picture opts), 2 = Untested.
     page: usize,
     /// Per page: index of the currently selected selectable item (0-based among selectable items).
@@ -355,6 +362,7 @@ pub(super) fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
                             out.push(Entry::Extra(i));
                         }
                     }
+                    Page0Item::Action(Action::RestoreLegacyPreset) if !performance_backup_available(s) => {}
                     Page0Item::Action(action) => out.push(Entry::Action(action)),
                 }
             }
@@ -566,15 +574,91 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
+    // The playtime line moves once a minute: shown again then, too.
+    let minutes = crate::playtime::minutes(now);
+    let minute_passed = s.menu.playtime != minutes;
+    s.menu.playtime = minutes;
     if act != 0 {
         act_on(s, act);
         if s.menu.open {
             show(s);
         }
-    } else if input_changed {
+    } else if input_changed || (minute_passed && s.menu.open) {
         show(s);
     }
     true
+}
+
+/// The mouse wheel over the open menu: `steps` whole notches, up positive.
+/// Each notch moves the selection one row, as Up / Down does (the list
+/// scrolls with it), on the settings pages, in the Controls editor and in
+/// the save import picker; it stops at the first and the last row instead
+/// of wrapping round as the keys do, and never changes a value. Nothing
+/// while the menu is closed or a key is being bound. Returns whether the
+/// menu changed.
+pub fn wheel(steps: i32) -> bool {
+    if steps == 0 {
+        return false;
+    }
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    wheel_in(s, steps)
+}
+
+fn wheel_in(s: &mut State, steps: i32) -> bool {
+    let binding = s.menu.controls_editor.as_ref().is_some_and(|e| e.capturing.is_some());
+    if steps == 0 || !s.menu.open || binding {
+        return false;
+    }
+    let up = steps > 0;
+    let mut moved = false;
+    for _ in 0..steps.unsigned_abs().min(WHEEL_MOST_A_POLL) {
+        if at_list_end(s, up) {
+            break;
+        }
+        act_on(s, if up { UP } else { DOWN });
+        moved = true;
+    }
+    if moved {
+        s.menu.last_input = InputDevice::Keyboard;
+        show(s);
+    }
+    moved
+}
+
+/// The selection is on the first (`up`) or the last row of the list shown,
+/// where one more Up / Down would wrap round ([`act_on`]).
+fn at_list_end(s: &State, up: bool) -> bool {
+    let end = |cursor: usize, total: usize| if up { cursor == 0 } else { cursor + 1 >= total };
+    if let Some(ed) = &s.menu.controls_editor {
+        return end(ed.cursor, controls_editor_rows());
+    }
+    if let Some(picker) = &s.menu.import_picker {
+        return end(picker.cursor, picker.items.len() + 1);
+    }
+    let page = s.menu.page;
+    let sel = selectable_rows(&entries_for_page(s, page));
+    if sel.is_empty() {
+        return true;
+    }
+    let at = s.menu.cursor[page].min(sel.len() - 1);
+    if pending_restarts(s).is_empty() {
+        return end(at, sel.len());
+    }
+    // The "Save & Restart now" row sits above the first setting.
+    let on_top = s.menu.on_pending_restart[page];
+    if up { on_top } else { !on_top && at + 1 == sel.len() }
+}
+
+/// `Session h:mm   Total h:mm` for the menu's header (the total `?` when
+/// the saved total could not be read); `None` before the title runs.
+fn playtime_line() -> Option<String> {
+    let minutes = crate::playtime::minutes(Instant::now())?;
+    let time = |minutes: u64| format!("{}:{:02}", minutes / 60, minutes % 60);
+    let total = minutes.total.map_or_else(|| "?".to_owned(), time);
+    Some(xiaohu_core::i18n::format("menu.playtime", &[&time(minutes.session), &total]))
 }
 
 fn close(s: &mut State) {
@@ -725,6 +809,11 @@ fn try_clear_selected_control(s: &mut State) -> bool {
     true
 }
 
+/// Rows of the Controls editor: its option rows, one per control, Reset, Back.
+fn controls_editor_rows() -> usize {
+    CTRL_OPT_ROWS + crate::modules::gameinput::mouse::CONTROLS.len() + 2
+}
+
 fn act_on_controls_editor(s: &mut State, act: u32) {
     use crate::modules::gameinput::mouse::{
         self, AutoCenterMode, MouseLookMode, Profile, WheelMode,
@@ -735,7 +824,7 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
     let ctrl_count = mouse::CONTROLS.len();
     let reset_row = CTRL_OPT_ROWS + ctrl_count;
     let back_row = reset_row + 1;
-    let total = back_row + 1;
+    let total = controls_editor_rows();
     let slots = VISIBLE.saturating_sub(1);
 
     if act & BACK != 0 {
@@ -1127,6 +1216,7 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "XIAOHU_HW_RT",
     "VICTORY_HW_RT",
     "XIAOHU_MFG_UNLOCKER",
+    "XIAOHU_PERFORMANCE_PRESET",
     "VICTORY_MFG_UNLOCKER",
 ];
 
@@ -1339,9 +1429,9 @@ fn act_on(s: &mut State, act: u32) {
                     step_entry(s, current, 1);
                 }
             }
-            Entry::Action(Action::PerformancePreset) => {
+            Entry::Action(Action::RestoreLegacyPreset) => {
                 s.menu.confirm_action = None;
-                toggle_performance_preset(s);
+                restore_performance_preset(s);
                 return;
             }
             Entry::Action(Action::ControlsEditor) => {
@@ -1456,10 +1546,7 @@ fn act_on(s: &mut State, act: u32) {
     }
 }
 
-const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "ultra performance"),
-    ("texture_detail", "2 levels down"),
-];
+const LEGACY_BACKUP_KEYS: &[&str] = &["upscaler_mode", "texture_detail"];
 const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
 
 fn performance_backup_key(key: &str) -> String {
@@ -1470,46 +1557,6 @@ fn performance_backup_available(s: &State) -> bool {
     s.file.get(PERFORMANCE_BACKUP_MARKER) == Some("1")
 }
 
-/// Apply only the two graphics options with a documented, direct performance
-/// trade-off. Save their previous values in settings.ini for later restore.
-fn apply_performance_preset(s: &mut State) {
-    let had_backup = performance_backup_available(s);
-    let targets: Vec<(usize, &str, Pick)> = PERFORMANCE_SETTINGS
-        .iter()
-        .filter_map(|&(key, value)| {
-            let index = s.opts.iter().position(|o| o.def.key == key)?;
-            let opt = &s.opts[index];
-            if opt.env.is_some() {
-                return None;
-            }
-            Some((index, key, super::parse(opt.def, value)?))
-        })
-        .collect();
-
-    if targets.is_empty() {
-        s.menu.note = Some(xiaohu_core::i18n::text("look.preset.performance.fixed").to_owned());
-        return;
-    }
-
-    if !had_backup {
-        for &(index, key, _) in &targets {
-            let opt = &s.opts[index];
-            let previous = opt.wanted.map_or_else(
-                || "default".to_owned(),
-                |i| opt.def.choices[i].text.to_owned(),
-            );
-            s.file.set_in_section(&performance_backup_key(key), &previous, "xiaohu");
-        }
-        s.file.set_in_section(PERFORMANCE_BACKUP_MARKER, "1", "xiaohu");
-        let _ = save(&s.path, &s.file.text());
-    }
-
-    for (index, _, value) in targets {
-        change_opt(s, index, value);
-    }
-    s.menu.note = Some(xiaohu_core::i18n::text("look.preset.performance.applied").to_owned());
-}
-
 /// Restore the exact values captured before the first preset application.
 fn restore_performance_preset(s: &mut State) {
     if !performance_backup_available(s) {
@@ -1517,9 +1564,9 @@ fn restore_performance_preset(s: &mut State) {
         return;
     }
 
-    let previous: Vec<(usize, Pick)> = PERFORMANCE_SETTINGS
+    let previous: Vec<(usize, Pick)> = LEGACY_BACKUP_KEYS
         .iter()
-        .filter_map(|&(key, _)| {
+        .filter_map(|&key| {
             let value = s.file.get(&performance_backup_key(key))?.to_owned();
             let index = s.opts.iter().position(|o| o.def.key == key)?;
             Some((index, super::parse(s.opts[index].def, &value)?))
@@ -1529,20 +1576,12 @@ fn restore_performance_preset(s: &mut State) {
     for (index, value) in previous {
         change_opt(s, index, value);
     }
-    for &(key, _) in PERFORMANCE_SETTINGS {
+    for &key in LEGACY_BACKUP_KEYS {
         s.file.remove(&performance_backup_key(key));
     }
     s.file.remove(PERFORMANCE_BACKUP_MARKER);
     let _ = save(&s.path, &s.file.text());
     s.menu.note = Some(xiaohu_core::i18n::text("look.preset.performance.restored").to_owned());
-}
-
-fn toggle_performance_preset(s: &mut State) {
-    if performance_backup_available(s) {
-        restore_performance_preset(s);
-    } else {
-        apply_performance_preset(s);
-    }
 }
 
 /// Returns an immediate F1 menu hint when the player's change leaves frame
@@ -1964,7 +2003,7 @@ fn extra_icon(key: &str) -> MenuIcon {
 
 fn action_icon(a: Action) -> MenuIcon {
     match a {
-        Action::PerformancePreset => MenuIcon::Gauge,
+        Action::RestoreLegacyPreset => MenuIcon::Gauge,
         Action::ControlsEditor => MenuIcon::Keyboard,
         Action::SaveAndRestart => MenuIcon::Restart,
         Action::ExitGame => MenuIcon::Power,
@@ -1978,8 +2017,8 @@ fn action_icon(a: Action) -> MenuIcon {
 
 fn action_label(a: Action) -> &'static str {
     match a {
-        Action::PerformancePreset => xiaohu_core::i18n::lookup("look.start.graphics_preset.label")
-            .unwrap_or("Performance preset"),
+        Action::RestoreLegacyPreset => xiaohu_core::i18n::lookup("look.preset.performance.restore")
+            .unwrap_or("Restore previous"),
         Action::ControlsEditor => "Keybinds & M&K Controls",
         Action::SaveAndRestart => xiaohu_core::i18n::lookup("menu.action.save_restart")
             .unwrap_or("Save & Restart"),
@@ -1999,7 +2038,7 @@ fn action_badge(a: Action, confirming: bool) -> &'static str {
         return "Press Again";
     }
     match a {
-        Action::PerformancePreset => "Enter Toggles",
+        Action::RestoreLegacyPreset => "Enter",
         Action::ControlsEditor => "Enter Opens",
         Action::SaveAndRestart => "Enter Restarts",
         Action::ExitGame => "Enter Exits",
@@ -2014,9 +2053,7 @@ fn action_badge(a: Action, confirming: bool) -> &'static str {
 fn action_about(a: Action) -> String {
     let brand = xiaohu_core::version::brand();
     match a {
-        Action::PerformancePreset => xiaohu_core::i18n::lookup("look.start.graphics_preset.about")
-            .unwrap_or("Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.")
-            .to_owned(),
+        Action::RestoreLegacyPreset => "Restore the upscaling and texture detail choices saved by the older Performance preset.".to_owned(),
         Action::ControlsEditor => "Live M&K controls editor: profile (Modern/Classic/Custom), sensitivity, keyboard driving, vehicle auto-center, ADS sens, and press-a-key rebinding.".to_owned(),
         Action::SaveAndRestart => "Saves all changes, closes cleanly (flushing saves & shader blobs), and relaunches Xiaohu.".to_owned(),
         Action::ExitGame => "Closes the game cleanly to desktop without restarting (flushes saves & pipeline cache). Press Enter/A twice.".to_owned(),
@@ -2209,6 +2246,7 @@ fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
         close_keys: "ESC / B".to_owned(),
         close_label: "BACK".to_owned(),
         page_badge: Some("SAVES".to_owned()),
+        playtime: playtime_line(),
         page_tabs: Vec::new(),
         prev_page_hint: None,
         next_page_hint: None,
@@ -2493,6 +2531,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         close_keys: "ESC / B".to_owned(),
         close_label: "BACK".to_owned(),
         page_badge: Some("M&K".to_owned()),
+        playtime: playtime_line(),
         page_tabs: Vec::new(),
         prev_page_hint: None,
         next_page_hint: None,
@@ -2663,20 +2702,7 @@ fn build_menu_view(s: &State) -> MenuView {
             }
             Entry::Action(action) => {
                 let confirming = s.menu.confirm_action == Some(action);
-                let badge = if action == Action::PerformancePreset {
-                    if performance_backup_available(s) {
-                        xiaohu_core::i18n::lookup("look.preset.performance.restore")
-                            .unwrap_or("Restore previous")
-                            .to_owned()
-                    } else {
-                        super::title_case_choice(
-                            xiaohu_core::i18n::lookup("menu.choice.performance")
-                                .unwrap_or("performance"),
-                        )
-                    }
-                } else {
-                    action_badge(action, confirming).to_owned()
-                };
+                let badge = action_badge(action, confirming).to_owned();
                 rows.push(MenuRow::Item {
                     icon: action_icon(action),
                     label: action_label(action).to_owned(),
@@ -2863,6 +2889,7 @@ fn build_menu_view(s: &State) -> MenuView {
         close_keys,
         close_label: "CLOSE".to_owned(),
         page_badge,
+        playtime: playtime_line(),
         page_tabs,
         prev_page_hint: Some(prev_hint.to_owned()),
         next_page_hint: Some(next_hint.to_owned()),
@@ -3175,21 +3202,16 @@ mod tests {
     }
 
     #[test]
-    fn performance_preset_only_uses_known_picture_settings() {
-        for &(key, value) in PERFORMANCE_SETTINGS {
-            let setting = xiaohu_game::settings::SETTINGS
-                .iter()
-                .find(|setting| setting.key == key)
-                .unwrap();
-            assert_eq!(
-                setting.page,
-                xiaohu_game::settings::Page::Picture,
-                "{key} must remain a tested picture setting"
-            );
-            assert!(
-                super::super::parse(setting, value).is_some(),
-                "{key} must offer {value}"
-            );
+    fn performance_caps_only_lower_selected_title_values() {
+        use super::super::performance_cap;
+        assert_eq!(performance_cap("grass_lod", 1.0), Some(0.5));
+        assert_eq!(performance_cap("grass_lod", 0.25), None);
+        for key in ["directional_shadow_quality", "local_shadow_quality", "water_simulation_quality"] {
+            assert_eq!(performance_cap(key, 2.0), Some(0.0));
+            assert_eq!(performance_cap(key, 0.0), None);
+        }
+        for key in ["texture_detail", "texture_quality", "upscaler_mode", "bvh_quality"] {
+            assert_eq!(performance_cap(key, 3.0), None);
         }
     }
 
@@ -3883,6 +3905,105 @@ mod tests {
         assert!(ini_off.contains("vsync = off"), "{ini_off}");
         assert!(vic_off.contains("XIAOHU_VSYNC=0"), "{vic_off}");
         assert_eq!(reparsed_off, Some(Some(0)));
+    }
+
+    #[test]
+    fn wheel_moves_the_selection_stops_at_both_ends_and_changes_no_value() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("menu-wheel");
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        assert!(pending_restarts(&s).is_empty());
+        let values = |s: &State| {
+            (
+                s.opts.iter().map(|o| o.wanted).collect::<Vec<_>>(),
+                s.extras.iter().map(|e| e.wanted).collect::<Vec<_>>(),
+            )
+        };
+        let before = values(&s);
+        let rows = selectable_rows(&entries_for_page(&s, 0)).len();
+        assert!(rows > WHEEL_MOST_A_POLL as usize + 4, "{rows}");
+        s.menu.page = 0;
+        s.menu.cursor[0] = 0;
+
+        // Up on the first row: nothing (the keys wrap round to the last row; the wheel does not).
+        assert!(!wheel_in(&mut s, 1));
+        assert_eq!(s.menu.cursor[0], 0);
+        // Down three notches: three rows.
+        assert!(wheel_in(&mut s, -3));
+        assert_eq!(s.menu.cursor[0], 3);
+        assert_eq!(s.menu.last_input, InputDevice::Keyboard);
+        // A fast spin moves at most WHEEL_MOST_A_POLL rows a poll.
+        assert!(wheel_in(&mut s, -1000));
+        assert_eq!(s.menu.cursor[0], 3 + WHEEL_MOST_A_POLL as usize);
+        // Down to the last row, and no further (no wrap to the first).
+        while wheel_in(&mut s, -1) {}
+        assert_eq!(s.menu.cursor[0], rows - 1);
+        assert!(!wheel_in(&mut s, -5));
+        assert_eq!(s.menu.cursor[0], rows - 1);
+        assert!(wheel_in(&mut s, 2));
+        assert_eq!(s.menu.cursor[0], rows - 3);
+        assert_eq!(values(&s), before, "the wheel changed a value");
+
+        // Closed: nothing.
+        s.menu.open = false;
+        assert!(!wheel_in(&mut s, -1));
+        assert_eq!(s.menu.cursor[0], rows - 3);
+        s.menu.open = true;
+
+        // Controls editor: same rule; nothing while a key is being bound.
+        s.menu.controls_editor = Some(ControlsEditor::default());
+        assert!(!wheel_in(&mut s, 1));
+        assert!(wheel_in(&mut s, -2));
+        assert_eq!(s.menu.controls_editor.as_ref().map(|e| e.cursor), Some(2));
+        for _ in 0..controls_editor_rows() {
+            wheel_in(&mut s, -1);
+        }
+        assert_eq!(s.menu.controls_editor.as_ref().map(|e| e.cursor), Some(controls_editor_rows() - 1));
+        if let Some(ed) = s.menu.controls_editor.as_mut() {
+            ed.cursor = 1;
+            ed.capturing = Some(0);
+        }
+        assert!(!wheel_in(&mut s, -1));
+        assert_eq!(s.menu.controls_editor.as_ref().map(|e| e.cursor), Some(1));
+        s.menu.controls_editor = None;
+
+        // Save import picker: its items and the Back row.
+        s.menu.import_picker =
+            Some(ImportPicker { items: vec!["a".into(), "b".into()], cursor: 0, top: 0, confirm: None });
+        assert!(!wheel_in(&mut s, 1));
+        assert!(wheel_in(&mut s, -5));
+        assert_eq!(s.menu.import_picker.as_ref().map(|p| p.cursor), Some(2));
+        s.menu.import_picker = None;
+        assert_eq!(values(&s), before, "the wheel changed a value");
+    }
+
+    #[test]
+    fn wheel_reaches_the_pending_restart_row_at_the_top_and_stops_there() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("menu-wheel-pending");
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        let rt = find_extra(&s, "ray_tracing").unwrap();
+        s.extras[rt].wanted = 1;
+        assert!(!pending_restarts(&s).is_empty());
+        let rows = selectable_rows(&entries_for_page(&s, 0)).len();
+        s.menu.page = 0;
+        s.menu.cursor[0] = 1;
+        s.menu.on_pending_restart[0] = false;
+        // Two notches up: the first setting, then the "Save & Restart now" row; then no further.
+        assert!(wheel_in(&mut s, 2));
+        assert!(s.menu.on_pending_restart[0]);
+        assert!(!wheel_in(&mut s, 1));
+        assert!(s.menu.on_pending_restart[0]);
+        // Down from it: the first setting; at the last row it stops (the keys go round to the top row).
+        assert!(wheel_in(&mut s, -1));
+        assert!(!s.menu.on_pending_restart[0]);
+        assert_eq!(s.menu.cursor[0], 0);
+        s.menu.cursor[0] = rows - 1;
+        assert!(!wheel_in(&mut s, -1));
+        assert!(!s.menu.on_pending_restart[0]);
+        assert_eq!(s.menu.cursor[0], rows - 1);
     }
 
     #[test]

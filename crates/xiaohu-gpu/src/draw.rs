@@ -3969,6 +3969,11 @@ impl<'a> HeapPass<'a> {
     fn finish(self) {
         self.completed.store(self.stamp, Ordering::Release);
     }
+
+    /// The pass's stamp: `frame + 1` ([`HeapPass::begin`]).
+    fn stamp(&self) -> u64 {
+        self.stamp
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -6579,6 +6584,42 @@ impl State {
         self.targets_viewed(list);
     }
 
+    /// [`State::set_targets`] with each handle's view as it was when the
+    /// title set them (`crate::list`'s deferred translation,
+    /// `XIAOHU_THIN_LISTS`): `views[i]` is `rtv_record(handles[i])` and
+    /// `depth_view` `dsv_record(depth)`, read at the call.
+    pub(crate) fn set_targets_resolved(
+        &mut self,
+        list: &HostList,
+        handles: &[u64],
+        views: &[Option<crate::descriptor::RtvRecord>],
+        depth: u64,
+        depth_view: Option<crate::descriptor::RtvRecord>,
+    ) {
+        if crate::host::host().is_none() {
+            return;
+        }
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        self.target_views.clear();
+        for (&h, view) in handles.iter().zip(views) {
+            match view {
+                Some(record) => self.target_views.push(*record),
+                None => once!(
+                    handle = format_args!("{h:#x}"),
+                    "render target: no recorded view"
+                ),
+            }
+        }
+        self.depth_view = depth_view;
+        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        self.targets_viewed(list);
+    }
+
     /// The targets the title set last, set on `list`: host views of the
     /// views its handles named then.
     fn targets_viewed(&mut self, list: &HostList) {
@@ -8701,6 +8742,10 @@ impl State {
             if mid_frame {
                 self.heap_tables_epoch = crate::descriptor::host::buffer_changes_epoch();
             }
+            // The list relies on the newest pass made (this frame's, or the
+            // one it waited for): its refresh goes up before the list runs
+            // (`crate::host::heap_pass_order`).
+            list.note_heap_pass(FRAME.load(Ordering::Acquire));
             return Some(gpu);
         };
         let _full_zone = xiaohu_tracy::zone!("heap_pass: full");
@@ -9220,20 +9265,20 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
+        // Every list of the frame that binds such views relies on this
+        // refresh; it goes up with this list's submission, or with
+        // `XIAOHU_HEAP_PASS_AT_SUBMIT` with the first submission that holds
+        // a list relying on it (`crate::host::heap_pass_made`). Handed over
+        // before the pass is marked done, so a list that finds it done
+        // finds its refresh there.
         {
             let _z = xiaohu_tracy::zone!("heap_pass: refresh_heap_spans");
-            if let Some(ref batch) = span_batch {
-                list.refresh_heap_spans_batched(batch, |shadow| !shadow.unwatched() || shadow.whole_due(frame));
-            } else if opt_pass {
-                list.refresh_heap_spans(spans.as_ref().unwrap(), |shadow| !shadow.unwatched() || shadow.whole_due(frame));
-            } else {
-                for (shadow, from, to) in spans.as_ref().unwrap().iter() {
-                    if shadow.unwatched() && !shadow.whole_due(frame) {
-                        continue;
-                    }
-                    shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-                }
-            }
+            let asked = match (&span_batch, &spans) {
+                (Some(batch), _) => crate::host::HeapPassSpans::Batch(batch.clone()),
+                (None, Some(spans)) => crate::host::HeapPassSpans::Spans(spans.clone(), opt_pass),
+                (None, None) => unreachable!("a pass publishes its spans or its batch"),
+            };
+            crate::host::heap_pass_made(list, pass.stamp(), frame, asked);
         }
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);

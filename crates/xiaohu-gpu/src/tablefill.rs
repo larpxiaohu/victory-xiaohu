@@ -117,6 +117,31 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
     }
 }
 
+/// On a thread that translates a title list's calls later
+/// (`XIAOHU_THIN_LISTS`): the note the title's thread had at the bind
+/// (`layout` 0: none), for the bind made now to take as it would have.
+pub(crate) fn replay_note(table: u64, layout: u64) {
+    NOTE.set((table, layout));
+}
+
+/// The persistent tables `[dst, dst + len)` touches, as bits of their
+/// index modulo 128 (none before the tables are known).
+pub(crate) fn persistent_bits(dst: u64, len: u64) -> u128 {
+    let Some(p) = PERSISTENT.get() else {
+        return 0;
+    };
+    let end = dst.saturating_add(len);
+    if end <= p.low || dst >= p.high {
+        return 0;
+    }
+    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+    p.tables[from..]
+        .iter()
+        .take_while(|t| t.start < end)
+        .filter(|t| t.end > dst)
+        .fold(0u128, |bits, t| bits | 1u128 << (t.index % 128))
+}
+
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
 pub(crate) fn unfilled(table: u64) -> Described {

@@ -105,6 +105,12 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The presents counted so far.
+#[cfg(test)]
+pub(crate) fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// The frame line's figures of its last second, as f32 bits (NaN before
 /// the first): the card's busy share in percent (NaN too while it is not
 /// known), and the megabytes of title memory a frame copied.
@@ -616,6 +622,31 @@ mod sampler {
         }
     }
 
+    fn memory_usage_text(used: u64, total: u64) -> String {
+        format!("{:.1} / {:.1} GB", gb(used), gb(total))
+    }
+
+fn show_physical_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = xiaohu_core::switch::on("XIAOHU_OVERLAY_PHYSICAL_RAM") || xiaohu_core::switch::on("VICTORY_OVERLAY_PHYSICAL_RAM");
+        tracing::info!(enabled, "XIAOHU_OVERLAY_PHYSICAL_RAM");
+        enabled
+    })
+}
+
+    /// Available and total physical RAM, sampled only when the F9 panel refreshes.
+    fn physical_memory() -> Option<(u64, u64)> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        // SAFETY: MEMORYSTATUSEX is plain data filled by the Win32 call.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: dwLength is initialized to the exact structure size.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        ok.then_some((status.ullAvailPhys, status.ullTotalPhys))
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
             let mut rows = vec![Row {
@@ -700,6 +731,16 @@ mod sampler {
                 rows.push(line(
                     "GPU",
                     format!("{busy}  {copied:.0} MB/frame"),
+                    Tone::Value,
+                ));
+            }
+            // System physical RAM (used / installed), separate from the
+            // process's committed private memory below.
+            if show_physical_memory() && let Some((available, total)) = physical_memory() {
+                let used = total.saturating_sub(available);
+                rows.push(line(
+                    "RAM",
+                    memory_usage_text(used, total),
                     Tone::Value,
                 ));
             }
@@ -819,6 +860,25 @@ mod sampler {
             assert!(should_emit_log(None, 0));
             assert!(!should_emit_log(Some(1_000), 10_000));
             assert!(should_emit_log(Some(1_000), 31_000));
+        }
+    }
+
+    #[cfg(test)]
+    mod physical_memory_tests {
+        use super::{memory_usage_text, physical_memory};
+
+        #[test]
+        fn memory_usage_text_shows_used_and_total_in_gib() {
+            const GIB: u64 = 1 << 30;
+            assert_eq!(memory_usage_text(8 * GIB, 32 * GIB), "8.0 / 32.0 GB");
+        }
+
+        #[test]
+        fn physical_memory_reports_sane_totals() {
+            let (available, total) =
+                physical_memory().expect("GlobalMemoryStatusEx should report physical memory");
+            assert!(total > 0);
+            assert!(available <= total);
         }
     }
 }

@@ -94,6 +94,8 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Xiaohu\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
 2. Edit any key or sensitivity value and restart the game. The four `right_stick_*` bindings can also be changed live in **F10 → Controls**. They act only while the mouse is idle, and only in mouse & keyboard mode (with `XIAOHU_CONTROLS=pad` the keyboard stand-in pad keeps `I` `J` `K` `L`).
 
+The menu saves `controls.ini` as UTF-8. It reads UTF-16 files with a byte order mark and converts them to UTF-8 on the first save. Editing a setting or binding keeps an existing UTF-8 byte order mark. When no `controls.ini` was read at start, the first save makes a new file and never writes over one that appeared since (or one that could not be read); the save then fails with a note instead.
+
 ### Showing PC Key-Cap Button Prompts In-Game
 To replace in-game Xbox controller icons with PC Keyboard key caps, set in `Xiaohu\bin\launch.ps1`:
 ```powershell

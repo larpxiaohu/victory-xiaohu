@@ -491,6 +491,44 @@ static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static ZOOM_PULSE: Mutex<ZoomPulse> = Mutex::new(ZoomPulse { axis: 0.0, until: 0 });
+/// Wheel turn over the open F1/F10 menu (`WM_MOUSEWHEEL` units, up positive,
+/// as the mouse sends it: [`WHEEL_INVERT`] is the title's setting): taken in
+/// whole notches by the menu's poll ([`take_menu_wheel_steps`]). While the
+/// menu is open the wheel goes here only, never to [`WHEEL_ACCUM`].
+static MENU_WHEEL: AtomicI32 = AtomicI32::new(0);
+/// One notch of a mouse wheel (`WHEEL_DELTA`).
+const WHEEL_NOTCH: i32 = 120;
+
+/// Splits a wheel turn into whole notches and the rest of one (smooth wheels
+/// send parts of a notch): `(notches, rest)`, both with the turn's sign.
+fn wheel_notches(turn: i32) -> (i32, i32) {
+    (turn / WHEEL_NOTCH, turn % WHEEL_NOTCH)
+}
+
+/// A `WM_MOUSEWHEEL` while the settings menu is open: its turn is the menu's.
+fn menu_wheel_message(wparam: usize) {
+    let turn = i32::from(((wparam >> 16) as u16) as i16);
+    let _ = MENU_WHEEL.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |was| {
+        Some(was.saturating_add(turn).clamp(-WHEEL_NOTCH * 64, WHEEL_NOTCH * 64))
+    });
+}
+
+/// The whole notches the wheel turned over the open settings menu since the
+/// last call (up positive), keeping the rest of a notch; none, and what was
+/// turned is dropped, while the menu is closed.
+pub(crate) fn take_menu_wheel_steps() -> i32 {
+    if !crate::settings::is_open() {
+        MENU_WHEEL.store(0, Ordering::Relaxed);
+        return 0;
+    }
+    let mut steps = 0;
+    let _ = MENU_WHEEL.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |turn| {
+        let (notches, rest) = wheel_notches(turn);
+        steps = notches;
+        (notches != 0).then_some(rest)
+    });
+    steps
+}
 
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 /// WndProc key-down latch (256 bits, one per Windows virtual key `0..=255`).
@@ -1096,7 +1134,7 @@ fn parse_vk(name: &str) -> Option<u8> {
         "SHIFT" => Some(0x10),
         "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
         "RSHIFT" | "RIGHT_SHIFT" | "RIGHTSHIFT" => Some(0xA1),
-        "CTRL" | "CONTROL" => Some(0x11),
+        "CTRL" | "CNTRL" | "CONTROL" => Some(0x11),
         "LCTRL" | "LCONTROL" | "LEFT_CTRL" | "LEFTCTRL" => Some(0xA2),
         "RCTRL" | "RCONTROL" | "RIGHT_CTRL" | "RIGHTCTRL" => Some(0xA3),
         "ALT" | "MENU" => Some(0x12),
@@ -1303,11 +1341,18 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     let mut joined = out_lines.join(eol);
     joined.push_str(eol);
+    // A UTF-8 byte order mark the file had stays on its first line.
+    if text.starts_with('\u{FEFF}') {
+        joined.insert(0, '\u{FEFF}');
+    }
     joined
 }
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Set (under `SAVE_LOCK`) once the live store has saved its file: from then
+/// on the file is ours and may be replaced.
+static STORE_SAVED: AtomicBool = AtomicBool::new(false);
 
 fn temp_save_path(path: &Path) -> PathBuf {
     let mut name = path
@@ -1320,6 +1365,37 @@ fn temp_save_path(path: &Path) -> PathBuf {
 }
 
 fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    save_atomic_as(path, text, true)
+}
+
+/// Publish a complete first save without replacing a file the store never read.
+#[cfg(windows)]
+fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    // canonicalize supplies the extended-length prefix for long Windows paths.
+    let from = tmp.canonicalize()?;
+    let to = from.with_file_name(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let (from, to) = (wide(&from), wide(&to));
+    // SAFETY: both buffers are NUL-terminated and live for the duration of the call.
+    // MoveFileW (no MOVEFILE_REPLACE_EXISTING) fails when the target is there.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, path)
+}
+
+/// `can_replace == false`: the store never read a file at `path` (none was
+/// there, or it could not be read), so a file that is there now is left as it
+/// is and the save fails instead of writing over it.
+fn save_atomic_as(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()> {
     #[cfg(test)]
     xiaohu_core::test_home::assert_safe_write_path(path, "controls/bindings");
     use std::io::Write;
@@ -1339,11 +1415,11 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    let published = if can_replace { std::fs::rename(&tmp, path) } else { publish_new(&tmp, path) };
+    // (After a rename the temp name is gone; after a hard link or a refused
+    // move it is still there.)
+    let _ = std::fs::remove_file(&tmp);
+    published
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
@@ -1572,7 +1648,13 @@ fn build_bindings(
     push_bind(&mut buttons, &["menu", "start"], 0x1B, MENU);
     push_secondary(&mut buttons, &["pause"], b'P', MENU);
     push_bind(&mut buttons, &["view", "back", "select"], b'V', VIEW);
-    push_secondary(&mut buttons, &["map"], b'M', MENU);
+    // The built-in M -> Menu default stays. Only an explicitly bound `map`
+    // key is routed to View; `none` / `unbound` give no key.
+    let map_has_explicit_keys = custom
+        .get("map")
+        .is_some_and(|raw| raw.split(',').any(|part| parse_vk(part.trim()).is_some()));
+    let map_bit = if map_has_explicit_keys { VIEW } else { MENU };
+    push_secondary(&mut buttons, &["map"], b'M', map_bit);
     push_bind(&mut buttons, &["a", "sprint"], 0x10, A);
     push_secondary(&mut buttons, &["confirm"], 0x0D, A);
     push_bind(&mut buttons, &["x", "jump"], 0x20, X);
@@ -2025,6 +2107,9 @@ fn remove_ini_keys(text: &str, names: &[&str]) -> String {
     if !joined.is_empty() {
         joined.push_str(eol);
     }
+    if text.starts_with('\u{FEFF}') {
+        joined.insert(0, '\u{FEFF}');
+    }
     joined
 }
 
@@ -2273,6 +2358,9 @@ fn startup_profile(
 
 struct LiveStore {
     path: Option<PathBuf>,
+    /// The store's text was read from a file at start (so a save may replace
+    /// the file at `path`); otherwise only after the store's own first save.
+    loaded_from_disk: bool,
     raw_text: String,
     entries: HashMap<String, String>,
     is_victory_bindings: bool,
@@ -2696,6 +2784,9 @@ fn store() -> &'static Mutex<LiveStore> {
         );
 
         let live = LiveStore {
+            // (A read-only file read elsewhere counts too: its text is what the
+            // save carries to the user folder, as before.)
+            loaded_from_disk: loaded_path.is_some(),
             path: save_path.or_else(default_controls_save_path),
             raw_text,
             entries: custom,
@@ -2759,7 +2850,7 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     // Serialises disk writes across the window thread (`[`/`]`/`F8`) and the
     // input-poll thread (`F1 -> Controls`) so concurrent saves never race.
     let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (path, text) = {
+    let (path, text, loaded) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
         let (bindings, _, _) = build_bindings(
@@ -2770,14 +2861,23 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
         );
         guard.bindings = Arc::new(bindings);
         sync_atomics(&guard);
-        (guard.path.clone(), guard.raw_text.clone())
+        (guard.path.clone(), guard.raw_text.clone(), guard.loaded_from_disk)
     };
     let Some(path) = path else {
         return Err("no user config folder (LOCALAPPDATA / VICTORY_HOME unset)".to_owned());
     };
-    save_atomic(&path, &text)
+    save_store(&path, &text, loaded)
         .map(|()| path)
         .map_err(|e| e.to_string())
+}
+
+/// Writes the live store's text. Call with `SAVE_LOCK` held. Until the store
+/// has saved once, a store that read no file at start never writes over a
+/// file that is there now (one it could not read, or one made since).
+fn save_store(path: &Path, text: &str, loaded_from_disk: bool) -> std::io::Result<()> {
+    save_atomic_as(path, text, loaded_from_disk || STORE_SAVED.load(Ordering::Relaxed))?;
+    STORE_SAVED.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 pub(crate) fn controls_path() -> Option<PathBuf> {
@@ -3171,7 +3271,7 @@ pub(crate) fn set_profile(p: Profile) -> Result<(PathBuf, Option<PathBuf>), Stri
         None
     };
 
-    let (save_path, text) = {
+    let (save_path, text, loaded) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut *guard;
         if let Some(saved) = restored_custom {
@@ -3221,12 +3321,12 @@ pub(crate) fn set_profile(p: Profile) -> Result<(PathBuf, Option<PathBuf>), Stri
         );
         s.bindings = Arc::new(bindings);
         sync_atomics(&s);
-        (s.path.clone(), s.raw_text.clone())
+        (s.path.clone(), s.raw_text.clone(), s.loaded_from_disk)
     };
     let Some(save_path) = save_path else {
         return Err("no user config folder (LOCALAPPDATA / VICTORY_HOME unset)".to_owned());
     };
-    save_atomic(&save_path, &text)
+    save_store(&save_path, &text, loaded)
         .map(|()| (save_path, backup_written))
         .map_err(|e| e.to_string())
 }
@@ -4259,31 +4359,93 @@ fn picture_center_in_client(w: i32, h: i32, pic: [f32; 4]) -> (i32, i32) {
 /// relative Raw Input deltas; a 1x1 centre-lock matches relative-mouse FPS games.
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let Some(clip) = centre_clip(hwnd) else {
+        return false;
+    };
+    // SAFETY: plain calls with a local rectangle.
+    unsafe {
+        let _ = wm::SetCursorPos(clip.left, clip.top);
+        wm::ClipCursor(&clip) != 0
+    }
+}
+
+/// The 1x1 clip on screen at the picture's centre in the window's client
+/// area, where a captured cursor is kept ([`clip_cursor_to_client_center`]);
+/// `None` for an empty client area (a minimized window).
+#[cfg(windows)]
+fn centre_clip(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     let mut area = RECT::default();
     let mut origin = POINT::default();
-    // SAFETY: local geometry queries and 1x1 centre clip on `hwnd`.
+    // SAFETY: local geometry queries on `hwnd`.
     unsafe {
         if wm::GetClientRect(hwnd, &mut area) == 0
             || ClientToScreen(hwnd, &mut origin) == 0
             || area.right <= 0
             || area.bottom <= 0
         {
-            return false;
+            return None;
         }
-        let pic = xiaohu_gpu::present_picture_rect_norm();
-        let (dx, dy) = picture_center_in_client(area.right, area.bottom, pic);
-        let center = (origin.x + dx, origin.y + dy);
-        let clip = RECT {
-            left: center.0,
-            top: center.1,
-            right: center.0 + 1,
-            bottom: center.1 + 1,
-        };
-        let _ = wm::SetCursorPos(center.0, center.1);
-        wm::ClipCursor(&clip) != 0
+    }
+    let pic = xiaohu_gpu::present_picture_rect_norm();
+    let (dx, dy) = picture_center_in_client(area.right, area.bottom, pic);
+    let center = (origin.x + dx, origin.y + dy);
+    Some(RECT {
+        left: center.0,
+        top: center.1,
+        right: center.0 + 1,
+        bottom: center.1 + 1,
+    })
+}
+
+/// When the captured cursor's clip was last checked (us, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often [`keep_clipped`] checks the clip at most, unless forced.
+const CLIP_CHECK_US: u64 = 50_000;
+
+/// Whether a check of the clip is due at `now`, the last at `last` (us).
+fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
+    force || now.saturating_sub(last) >= CLIP_CHECK_US
+}
+
+/// Puts the captured cursor's clip back if it is not the window's any more,
+/// at most every [`CLIP_CHECK_US`] unless `force`, and only while the
+/// window is in front. `set_capture` clips the cursor once (and the capture
+/// timer every 250 ms), but Windows drops or replaces a clip whenever
+/// another window takes the front even for a moment (a notification, an
+/// overlay, a launcher) or the window moves or changes display. The hidden
+/// cursor then went where the mouse took it, and clicks landed on the
+/// windows behind the game.
+#[cfg(windows)]
+fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = super::now();
+    if !clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), force) {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return;
+    }
+    let Some(want) = centre_clip(hwnd) else {
+        return;
+    };
+    let mut clip = RECT::default();
+    // SAFETY: a local out value.
+    let same = unsafe { GetClipCursor(&mut clip) } != 0
+        && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+    if !same {
+        let _ = os_clip_center(hwnd);
     }
 }
 
@@ -4747,6 +4909,11 @@ pub(crate) fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             let _ = set_capture(hwnd, false);
         }
+        // The wheel scrolls the open settings menu with a pad too.
+        if message == wm::WM_MOUSEWHEEL && crate::settings::is_open() {
+            menu_wheel_message(wparam);
+            return WindowAction::Handled(0);
+        }
         // SAFETY: plain foreground check on the window thread.
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
         if should_hide_pad_cursor(message, lparam, foreground) {
@@ -4886,6 +5053,12 @@ fn handle_mnk_window_message(
             }
             return WindowAction::PassThrough;
         }
+        wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => {
+            if owns_capture(target) {
+                keep_clipped(hwnd, true);
+            }
+            return WindowAction::PassThrough;
+        }
         _ => {}
     }
 
@@ -4930,6 +5103,11 @@ fn handle_mnk_window_message(
             && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         {
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+        }
+        // The wheel scrolls the menu, and only the menu (`take_menu_wheel_steps`).
+        if message == wm::WM_MOUSEWHEEL {
+            menu_wheel_message(wparam);
+            return WindowAction::Handled(0);
         }
         return WindowAction::PassThrough;
     }
@@ -5055,6 +5233,9 @@ fn handle_mnk_window_message(
         }
         wm::WM_MOUSEHWHEEL => WindowAction::DefProc,
         wm::WM_INPUT => {
+            if owns_capture(target) {
+                keep_clipped(hwnd, false);
+            }
             if owns_capture(target)
                 || (foxhound_active()
                     && !is_captured()
@@ -6154,11 +6335,60 @@ mod tests {
 
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    #[test]
+    fn the_clip_is_checked_at_most_every_50_ms_unless_forced() {
+        assert!(clip_check_due(1_000_000, 0, false));
+        assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
+        assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
+        assert!(clip_check_due(1_000_001, 1_000_000, true));
+    }
+
     fn ks(vk: u8) -> KeyState {
         KeyState {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn modern_map_default_keeps_menu_without_an_explicit_map_entry() {
+        let (cfg, _, _) = build_bindings(&HashMap::new(), false, 1.0, None);
+        let pressed_m = eval_buttons(&cfg, &[ks(b'M')], 0, false, false, false);
+        assert_ne!(pressed_m & MENU, 0, "default M should press menu: {pressed_m:#x}");
+        assert_eq!(pressed_m & VIEW, 0, "default M should not press view: {pressed_m:#x}");
+    }
+
+    #[test]
+    fn reported_keyboard_bindings_do_not_cross_wire() {
+        assert_eq!(parse_vk("cntrl"), Some(0x11));
+        let custom = HashMap::from([
+            ("map".to_owned(), "m".to_owned()),
+            ("sprint".to_owned(), "shift".to_owned()),
+            ("jump".to_owned(), "space".to_owned()),
+            ("crouch".to_owned(), "cntrl".to_owned()),
+        ]);
+        let (cfg, _, _) = build_bindings(&custom, false, 1.0, None);
+        let pressed = |vk| eval_buttons(&cfg, &[ks(vk)], 0, false, false, false);
+
+        let map = pressed(b'M');
+        assert_ne!(map & VIEW, 0, "map key should open the map, not menu: {map:#x}");
+        assert_eq!(map & MENU, 0, "map key must not press menu: {map:#x}");
+
+        let sprint = pressed(0xA0); // left Shift; right Shift uses 0xA1
+        assert_ne!(sprint & A, 0, "sprint key should press A: {sprint:#x}");
+        assert_eq!(sprint & X, 0, "sprint key must not press X: {sprint:#x}");
+
+        let jump = pressed(0x20);
+        assert_ne!(jump & X, 0, "jump key should press X: {jump:#x}");
+        assert_eq!(jump & A, 0, "jump key must not press A: {jump:#x}");
+
+        let crouch = pressed(0xA2); // left Ctrl; right Ctrl uses 0xA3
+        assert_ne!(crouch & LEFT_STICK, 0, "crouch key should press L3: {crouch:#x}");
+        assert_eq!(crouch & A, 0, "crouch key must not press A: {crouch:#x}");
+
+        let menu = pressed(0x1B);
+        assert_ne!(menu & MENU, 0, "menu key should press menu: {menu:#x}");
+        assert_eq!(menu & VIEW, 0, "menu key must not press view: {menu:#x}");
     }
 
     #[test]
@@ -6831,6 +7061,50 @@ mod tests {
         assert_eq!(stray_tmps, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn first_controls_save_creates_a_missing_file_and_preserves_an_unread_file() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-controls-first-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        save_atomic_as(&path, "jump = E", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jump = E");
+        // Another writer won after our complete first save was staged.
+        let other = dir.join("other.new");
+        std::fs::write(&other, "invert_y = 1").unwrap();
+        assert!(publish_new(&other, &path).is_err());
+        assert!(save_atomic_as(&path, "invert_y = 1", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jump = E");
+        // A refused first save leaves no temp file behind.
+        let stray_tmps = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(stray_tmps, 0);
+        // Once the file is the store's, a save replaces it.
+        save_atomic_as(&path, "invert_y = 1", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invert_y = 1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editing_controls_keeps_the_utf8_bom_and_updates_the_first_key_once() {
+        let raw = "\u{FEFF}invert_y = off\r\njump = E\r\ninvert_y = on\r\n";
+        let edited = upsert_ini_key(raw, "invert_y", &[], "0");
+        assert_eq!(edited, "\u{FEFF}invert_y = 0\r\njump = E\r\n");
+        assert_eq!(remove_ini_keys(&edited, &["jump"]), "\u{FEFF}invert_y = 0\r\n");
+    }
+
+    #[test]
+    fn editing_a_later_key_keeps_one_utf8_bom_on_the_first_line() {
+        let raw = "\u{FEFF}jump = E\r\ninvert_y = off\r\n";
+        let edited = upsert_ini_key(raw, "invert_y", &[], "1");
+        assert_eq!(edited, "\u{FEFF}jump = E\r\ninvert_y = 1\r\n");
+        assert_eq!(remove_ini_keys(&edited, &["invert_y"]), "\u{FEFF}jump = E\r\n");
+    }
+
     #[test]
     fn modern_default_binds_no_flight_or_drag_keys() {
         let b = build_bindings(&HashMap::new(), false, 1.0, None).0;
@@ -7334,6 +7608,64 @@ mod tests {
             RAW_DY.store(self.raw_dy, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wheel_notches_keep_the_sign_and_the_rest_of_a_notch() {
+        assert_eq!(wheel_notches(0), (0, 0));
+        assert_eq!(wheel_notches(60), (0, 60));
+        assert_eq!(wheel_notches(120), (1, 0));
+        assert_eq!(wheel_notches(250), (2, 10));
+        assert_eq!(wheel_notches(-130), (-1, -10));
+        assert_eq!(wheel_notches(-119), (0, -119));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wheel_goes_to_the_open_menu_only_and_to_the_title_otherwise() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        MENU_WHEEL.store(0, Ordering::Relaxed);
+
+        const TEST_RAW: usize = 0x1002;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let up = |notches: i16| ((notches * 120) as u16 as usize) << 16;
+        assert!(set_capture(hwnd, true));
+
+        // Menu closed, captured: the title's wheel (binocular zoom, D-pad), never the menu's.
+        assert!(!handle_presenter_message(hwnd, wm::WM_MOUSEWHEEL, up(1), 0));
+        assert_eq!(WHEEL_ACCUM.load(Ordering::Relaxed), 120);
+        assert_eq!(MENU_WHEEL.load(Ordering::Relaxed), 0);
+        assert_eq!(take_menu_wheel_steps(), 0);
+
+        // Menu open: the wheel is the menu's only, handled, and the title sees nothing of it.
+        WHEEL_ACCUM.store(0, Ordering::Relaxed);
+        crate::settings::set_menu_open_for_test(true);
+        assert!(handle_presenter_message(hwnd, wm::WM_MOUSEWHEEL, up(2), 0));
+        assert!(handle_presenter_message(hwnd, wm::WM_MOUSEWHEEL, up(-1), 0));
+        // A smooth wheel's part of a notch is kept for the next poll.
+        assert!(handle_presenter_message(hwnd, wm::WM_MOUSEWHEEL, (60u16 as usize) << 16, 0));
+        assert_eq!(WHEEL_ACCUM.load(Ordering::Relaxed), 0);
+        assert_eq!(take_menu_wheel_steps(), 1);
+        assert_eq!(take_menu_wheel_steps(), 0);
+        assert!(handle_presenter_message(hwnd, wm::WM_MOUSEWHEEL, (60u16 as usize) << 16, 0));
+        assert_eq!(take_menu_wheel_steps(), 1);
+        assert_eq!(WHEEL_ACCUM.load(Ordering::Relaxed), 0);
+
+        // Turned, then the menu closed before the poll: dropped, never applied later.
+        assert!(handle_presenter_message(hwnd, wm::WM_MOUSEWHEEL, up(3), 0));
+        crate::settings::set_menu_open_for_test(false);
+        assert_eq!(take_menu_wheel_steps(), 0);
+        crate::settings::set_menu_open_for_test(true);
+        assert_eq!(take_menu_wheel_steps(), 0);
+        crate::settings::set_menu_open_for_test(false);
+        MENU_WHEEL.store(0, Ordering::Relaxed);
     }
 
     #[cfg(windows)]

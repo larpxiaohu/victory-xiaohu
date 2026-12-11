@@ -55,3 +55,23 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
   `=1` brings back the 3.1.9 behaviour (5 threads on CPUs with 6 or fewer fast cores).
 - MFG Unlocker: with FSR or MVFG chosen as the frame generator, the unlocker and Streamline are no longer loaded.
   `XIAOHU_MFG_ANY_GENERATOR=1` brings back the old behaviour (only to compare).
+
+## Changed defaults in 3.1.13 (no switch needed; `=0` turns each off to compare)
+- `XIAOHU_TARGETED_FENCE_WAIT`: a wait for a GPU signal that is already queued no longer waits for all late work first.
+  Fewer long frames while streaming.
+- `XIAOHU_MIP_READ_ALLOC_AHEAD`: texture-streaming read buffers are allocated before the shared streaming lock is taken.
+- `XIAOHU_TEXTURE_RANGE_BOUNDS`: a texture state change for "the rest of the mips / slices" is clamped to the texture,
+  fixing a source of texture flicker.
+- Graphics cards with less than 10 GB: streamed textures use 32 MB blocks automatically (as `XIAOHU_SMALL_TEXTURE_HEAPS=1`
+  does on any card).
+
+## Changed defaults in 3.2.0 (no switch needed; `=0` turns each off to compare)
+- `XIAOHU_HEAP_PASS_AT_SUBMIT`: the frame's refresh of streamed geometry and other picked buffers goes up with the first
+  submission that needs it, not with the list that made it. Fixes a GPU hang (device removed) seen on 4-core settings.
+  A WARN line `heap pass: a submission holds lists ...` counts how often the order would have been wrong.
+- `XIAOHU_SL_OVERLAY_HUDLESS` (Streamline frame generation only): the layer's own menus and panels stay out of
+  generated frames, so they no longer jitter while the camera moves.
+
+## Multi-threaded list translation (CPU-limited PCs; test)
+- `XIAOHU_THIN_LISTS=1`: the title's command lists are recorded on threads of ours and replayed in order. Off by default.
+  On the owner's PC it gave about 9 % more fps when the processor is the limit. Send the log if you try it.

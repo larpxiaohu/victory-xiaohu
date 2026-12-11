@@ -30,7 +30,7 @@ type Words = [u32; 10];
 
 /// Every static sampler of the title's shaders and of `shaders/replace`.
 /// Append only: an entry's index is its place, which blobs are named by.
-const TITLE: [Words; 25] = [
+const TITLE: [Words; 27] = [
     [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -56,12 +56,26 @@ const TITLE: [Words; 25] = [
     [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
+
+fn title() -> &'static [Words] {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    let count = COUNT.get_or_init(|| {
+        let extended = xiaohu_core::switch::on("XIAOHU_STATIC_SAMPLERS_27")
+            || xiaohu_core::switch::on("VICTORY_STATIC_SAMPLERS_27");
+        tracing::info!(extended, "static sampler table selection");
+        if extended { TITLE.len() } else { 25 }
+    });
+    &TITLE[..*count]
+}
 
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
 struct Made {
     samplers: Vec<Words>,
+    placed: usize,
     _roots: Vec<ID3D12RootSignature>,
 }
 
@@ -80,21 +94,20 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let mut roots = Vec::with_capacity(title().len());
+    for w in title() {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
-                // The places after it would be off: [`places`] then names
-                // every blob for this run alone.
-                tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                // Only the prefix placed before the refusal is stable across runs.
+                tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, later sampler places are per-run");
+                let _ = MADE.set(Mutex::new(Made { placed: roots.len(), samplers: title()[..roots.len()].to_vec(), _roots: roots }));
                 return;
             }
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    let _ = MADE.set(Mutex::new(Made { placed: roots.len(), samplers: title().to_vec(), _roots: roots }));
     PRIMED_ALL.store(true, std::sync::atomic::Ordering::Release);
 }
 
@@ -108,7 +121,7 @@ fn places_title_fast(samplers: &[StaticSampler]) -> Option<Vec<u8>> {
     out.extend_from_slice(b"sampler places");
     for s in samplers {
         let w = words(s);
-        let place = TITLE.iter().position(|m| *m == w)?;
+        let place = title().iter().position(|m| *m == w)?;
         out.extend_from_slice(&(place as u32).to_le_bytes());
     }
     Some(out)
@@ -129,9 +142,10 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         return fast;
     }
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let Made { samplers: list, _roots: roots } = &mut *made;
+    let Made { samplers: list, placed, _roots: roots } = &mut *made;
     places_in(
         list,
+        *placed,
         samplers,
         || {
             RUN_OWN.set(true);
@@ -150,6 +164,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
 /// a sampler whose place is not its index in [`TITLE`].
 fn places_in(
     made: &mut Vec<Words>,
+    placed: usize,
     samplers: &[StaticSampler],
     run: impl Fn() -> u128,
     mut unlisted: impl FnMut(&Words),
@@ -163,7 +178,7 @@ fn places_in(
             made.push(w);
             made.len() - 1
         });
-        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
+        places.push((place as u32, (place >= placed).then(&run)));
     }
     encode(&places)
 }
@@ -207,7 +222,7 @@ pub(crate) fn identity() -> &'static [u8] {
         return b"unordered";
     };
     let made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.samplers.starts_with(&TITLE) {
+    if made.placed == title().len() {
         b"title places"
     } else {
         b"this run's places"
@@ -222,12 +237,12 @@ pub(crate) fn mix_fingerprint(h: &mut blake3::Hasher) {
         return;
     };
     h.update(b"sampler places v1");
-    let primed_all = made.lock().unwrap_or_else(|e| e.into_inner()).samplers.len() >= TITLE.len();
-    if !primed_all {
-        h.update(&run().to_le_bytes());
-        return;
+    let placed = made.lock().unwrap_or_else(|e| e.into_inner()).placed;
+    if placed < title().len() {
+        h.update(b"partial");
+        h.update(&(placed as u32).to_le_bytes());
     }
-    for w in &TITLE {
+    for w in title() {
         for word in w {
             h.update(&word.to_le_bytes());
         }
@@ -318,6 +333,15 @@ mod tests {
         assert_eq!(distinct.len(), TITLE.len());
     }
 
+    #[test]
+    fn refused_sampler_at_expected_index_is_still_per_run() {
+        for placed in 0..TITLE.len() {
+            let mut list = TITLE[..placed].to_vec();
+            let key = places_in(&mut list, placed, &[sampler(&TITLE[placed])], || 9, |_| {});
+            assert_eq!(key, encode(&[(placed as u32, Some(9))]));
+        }
+    }
+
     /// A blob written before static-sampler ordering had only the serialized
     /// root signature with no `"sampler places"` tag. With [`encode`], every
     /// pipeline with static samplers names another blob, while a pipeline
@@ -368,36 +392,36 @@ mod tests {
             run_id
         };
         let made_now = Cell::new(0);
-        let mut made = TITLE.to_vec();
+        let mut made = title().to_vec();
 
-        for (i, w) in TITLE.iter().enumerate() {
-            let now = places_in(&mut made, &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
+        for (i, w) in title().iter().enumerate() {
+            let now = places_in(&mut made, title().len(), &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
             assert_eq!(now, tag(&[i as u32]));
             assert_ne!(named(&now), pre_order);
         }
-        let two = places_in(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
+        let two = places_in(&mut made, title().len(), &[sampler(&title()[3]), sampler(&title()[5])], run, |_| unreachable!());
         assert_eq!(two, tag(&[3, 5]));
         assert_ne!(named(&two), pre_order);
-        assert_eq!((runs.get(), made_now.get(), made.len()), (0, 0, TITLE.len()));
+        assert_eq!((runs.get(), made_now.get(), made.len()), (0, 0, title().len()));
 
-        let mut other = TITLE[0];
+        let mut other = title()[0];
         other[4] = 0.25f32.to_bits();
-        let first = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
+        let first = places_in(&mut made, title().len(), &[sampler(&title()[2]), sampler(&other)], run, |w| {
             assert_eq!(*w, other);
             made_now.set(made_now.get() + 1);
         });
-        let mut own = tag(&[2, TITLE.len() as u32]);
+        let mut own = tag(&[2, title().len() as u32]);
         own.extend(run_id.to_le_bytes());
         assert_eq!(first, own);
-        assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
-        let again = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |_| unreachable!());
+        assert_eq!((runs.get(), made_now.get(), made.len(), made[title().len()]), (1, 1, title().len() + 1, other));
+        let again = places_in(&mut made, title().len(), &[sampler(&title()[2]), sampler(&other)], run, |_| unreachable!());
         assert_eq!(again, first);
-        assert_eq!((runs.get(), made.len()), (2, TITLE.len() + 1));
-        let next_run = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], || run_id ^ 1, |_| unreachable!());
+        assert_eq!((runs.get(), made.len()), (2, title().len() + 1));
+        let next_run = places_in(&mut made, title().len(), &[sampler(&title()[2]), sampler(&other)], || run_id ^ 1, |_| unreachable!());
         assert_ne!(next_run, first);
         assert_ne!(named(&next_run), named(&first));
 
-        let none = places_in(&mut made, &[], run, |_| unreachable!());
+        let none = places_in(&mut made, title().len(), &[], run, |_| unreachable!());
         assert!(none.is_empty());
         assert_eq!(runs.get(), 2);
         assert_eq!(named(&none), pre_order);
@@ -417,12 +441,12 @@ mod tests {
         }
         assert_eq!(identity(), b"title places");
         let _ = take_run_own();
-        for (i, w) in TITLE.iter().enumerate() {
+        for (i, w) in title().iter().enumerate() {
             let name = places(device, &[sampler(w)]);
             assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
             assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
-        let mut other = TITLE[0];
+        let mut other = title()[0];
         other[4] = 0.25f32.to_bits();
         let name = places(device, &[sampler(&other)]);
         assert_eq!(name.len(), 14 + 4 + 16);
@@ -438,14 +462,14 @@ mod tests {
 
     #[test]
     fn title_fast_path_matches_places_in_byte_for_byte() {
-        let mut made = TITLE.to_vec();
-        let listed = [sampler(&TITLE[0]), sampler(&TITLE[7]), sampler(&TITLE[TITLE.len() - 1])];
-        let expected = places_in(&mut made, &listed, || 42, |_| panic!("listed sampler"));
+        let mut made = title().to_vec();
+        let listed = [sampler(&title()[0]), sampler(&title()[7]), sampler(&title()[title().len() - 1])];
+        let expected = places_in(&mut made, title().len(), &listed, || 42, |_| panic!("listed sampler"));
         assert_eq!(places_title_fast(&listed).as_deref(), Some(expected.as_slice()));
         assert_eq!(places_title_fast(&[]).as_deref(), Some(&[][..]));
 
-        let mut unlisted = TITLE[0];
+        let mut unlisted = title()[0];
         unlisted[4] = 0.25f32.to_bits();
-        assert!(places_title_fast(&[sampler(&TITLE[0]), sampler(&unlisted)]).is_none());
+        assert!(places_title_fast(&[sampler(&title()[0]), sampler(&unlisted)]).is_none());
     }
 }

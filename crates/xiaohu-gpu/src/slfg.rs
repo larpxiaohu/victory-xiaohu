@@ -432,6 +432,12 @@ fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
     })
 }
 
+/// Matches Streamline's per-present `setDynamicMFGParams failed` log line on
+/// Wine/dxvk-nvapi, which lacks `NvAPI_D3D_SetReflexSync`.
+fn is_wine_rsync_mfg_noise(text: &str) -> bool {
+    text.contains("setDynamicMFGParams failed")
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -441,6 +447,16 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
+        return;
+    }
+    if is_wine_rsync_mfg_noise(text) && crate::host::on_wine() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                target: "streamline",
+                "{text} (suppressed on subsequent presents: Wine/dxvk-nvapi lacks NvAPI_D3D_SetReflexSync)"
+            );
+        });
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -842,9 +858,108 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// The last present was tagged with a colour without the layer's panels.
+    hudless_tagged: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// `XIAOHU_SL_OVERLAY_HUDLESS` / `VICTORY_SL_OVERLAY_HUDLESS` (on unless `0`):
+/// while one of the layer's panels shows (the F1 / F10 menu, the F9 panel,
+/// the fps pill, a notice), the back buffer is copied just before the panel is
+/// drawn over it, and the copy is tagged as DLSS-G's HUD-less colour, so
+/// DLSS-G treats the panel as interface and does not move it with the scene's
+/// motion vectors in the frames it generates. Without it the panel is part of
+/// the picture DLSS-G warps and shakes while the camera turns. Only this
+/// backend needs it: xiaohu's own frame generation draws the panels over every
+/// shown frame after generation (`crate::dlssfg`, `record_show_from`).
+pub(crate) fn overlay_hudless_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = env_var("XIAOHU_SL_OVERLAY_HUDLESS", "VICTORY_SL_OVERLAY_HUDLESS");
+        let on = overlay_hudless_on(value.as_deref());
+        tracing::info!(
+            on,
+            "Streamline: the layer's panels are kept out of frame generation by a HUD-less colour \
+             (XIAOHU_SL_OVERLAY_HUDLESS)"
+        );
+        on
+    })
+}
+
+/// A panel drawn now would get a HUD-less colour ([`copy_overlay_hudless`]):
+/// Streamline's frame generation is live and asked for, and
+/// [`overlay_hudless_wanted`].
+pub(crate) fn overlay_hudless_now() -> bool {
+    live() && crate::dlssfg::asked_count() != 0 && overlay_hudless_wanted()
+}
+
+fn overlay_hudless_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The textures the picture without the layer's panels is copied to, in turn
+/// (more than the swap chain has buffers, so one is never written while
+/// DLSS-G may still read it for an earlier present).
+struct OverlayHudless {
+    size: [u32; 2],
+    format: i32,
+    textures: Vec<ID3D12Resource>,
+    next: usize,
+}
+
+static OVERLAY_HUDLESS: Mutex<Option<OverlayHudless>> = Mutex::new(None);
+
+/// Records into `list` a copy of `back`, the back buffer of Streamline's swap
+/// chain in `COPY_SOURCE` with the frame's picture and planes but none of the
+/// layer's panels yet, and returns it, for [`before_present`] to tag as the
+/// HUD-less colour. `None` (nothing recorded) when Streamline's frame
+/// generation is not live or not asked for, or [`overlay_hudless_wanted`] is off.
+pub(crate) fn copy_overlay_hudless(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) -> Option<ID3D12Resource> {
+    if !overlay_hudless_now() {
+        return None;
+    }
+    // SAFETY: a live texture.
+    let desc = unsafe { back.GetDesc() };
+    let size = [desc.Width as u32, desc.Height];
+    let mut ring = OVERLAY_HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    if ring.as_ref().is_none_or(|r| r.size != size || r.format != desc.Format.0) {
+        *ring = None;
+        let mut ours = desc;
+        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ours.Alignment = 0;
+        let count = buffers() as usize + 2;
+        let made = (0..count)
+            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+            .collect::<Option<Vec<_>>>();
+        let Some(textures) = made else {
+            once!(warn, ?size, format = desc.Format.0, "Streamline: no texture for the colour without the layer's panels; they stay in the generated frames");
+            return None;
+        };
+        once!(info, ?size, format = desc.Format.0, count, "Streamline: the colour without the layer's panels is tagged as HUD-less while a panel shows");
+        *ring = Some(OverlayHudless { size, format: desc.Format.0, textures, next: 0 });
+    }
+    let r = ring.as_mut()?;
+    let copy = r.textures[r.next].clone();
+    r.next = (r.next + 1) % r.textures.len();
+    // SAFETY: an open list; `back` is in COPY_SOURCE, ours rests in
+    // NON_PIXEL_SHADER_RESOURCE (the state it is tagged with); same size and
+    // format.
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(
+            &copy,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.CopyResource(&copy, back);
+        list.ResourceBarrier(&[crate::host::transition(
+            &copy,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+    }
+    Some(copy)
+}
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
@@ -854,9 +969,11 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
+/// generation switched as the layer's setting asks. `hudless`: the picture
+/// without the layer's panels ([`copy_overlay_hudless`]), tagged as the HUD-less
+/// colour with the frame's depth and motion vectors. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12Resource>) {
     if !live() {
         return;
     }
@@ -892,10 +1009,22 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let tags = [
+        let mut hudless_resource = hudless.map(|t| abi::Resource::texture(t.as_raw(), INPUT_STATE));
+        let mut tags = vec![
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
         ];
+        // The colour without the layer's panels, or (once, after one) none.
+        match hudless_resource.as_mut() {
+            Some(r) => tags.push(abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))),
+            None if state.hudless_tagged => tags.push(abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_HUDLESS_COLOR,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            )),
+            None => {}
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -921,22 +1050,42 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        let count = if state.hudless_tagged { 3 } else { 2 };
         // SAFETY: null tags.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
     }
+    state.hudless_tagged = tagged && hudless.is_some();
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        let retire = retire_inputs();
+        let keep_limit = if retire { kept_limit(buffers()) } else { 4 };
+        while state.kept.len() > keep_limit {
+            let old = state.kept.remove(0);
+            if retire { crate::host::retire(old); }
         }
     }
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+fn retire_inputs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = xiaohu_core::switch::on("XIAOHU_SLFG_RETIRE_INPUTS") || xiaohu_core::switch::on("VICTORY_SLFG_RETIRE_INPUTS");
+        tracing::info!(enabled, "XIAOHU_SLFG_RETIRE_INPUTS");
+        enabled
+    })
+}
+
+/// Keeps enough prior tagged input textures alive to cover the proxy
+/// swapchain depth plus two frames in flight.
+fn kept_limit(swapchain_buffers: u32) -> usize {
+    (swapchain_buffers as usize).saturating_add(2)
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -1170,5 +1319,41 @@ mod tests {
         let sl_variant = Path::new(r"c:/xiaohu/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn overlay_hudless_is_on_unless_switched_off() {
+        assert!(overlay_hudless_on(None));
+        assert!(overlay_hudless_on(Some("1")));
+        assert!(overlay_hudless_on(Some("")));
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert!(!overlay_hudless_on(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn hudless_copies_rest_in_the_state_they_are_tagged_with() {
+        assert_eq!(INPUT_STATE as i32, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+    }
+
+    #[test]
+    fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
+        assert_eq!(kept_limit(0), 2);
+        assert_eq!(kept_limit(2), 4);
+        assert_eq!(kept_limit(4), 6);
+        assert_eq!(kept_limit(u32::MAX), (u32::MAX as usize).saturating_add(2));
+    }
+
+    #[test]
+    fn suppresses_only_wine_rsync_dynamic_mfg_noise() {
+        assert!(is_wine_rsync_mfg_noise(
+            "[20-14-47][streamline][error][tid:612][3s:687ms:391us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "generic.cpp:1408[setReflexSyncFG] NvAPI_D3D_SetReflexSync(...) failed error -3"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "sl.dlss_g: DLSS Frame Generation present failed"
+        ));
     }
 }

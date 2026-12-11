@@ -19,7 +19,7 @@ use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, s
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
-    input_with_keys, input_with_state, is_open,
+    input_with_keys, input_with_state, is_open, wheel,
 };
 pub use schema::menu_schema_json;
 #[cfg(test)]
@@ -105,6 +105,19 @@ pub(super) struct ExtraDef {
 }
 
 pub(super) const EXTRAS: &[ExtraDef] = &[
+    ExtraDef {
+        key: "performance_preset",
+        victory_var: "XIAOHU_PERFORMANCE_PRESET",
+        xiaohu_var: None,
+        label_key: "look.start.graphics_preset.label",
+        label_fallback: "Performance preset",
+        about_key: "look.start.performance_caps.about",
+        about_fallback: "On restart: low sun shadows reduce shadow detail outdoors; low local shadows reduce detail around lights; grass detail distance is capped at 0.5; low water simulation reduces surface detail. Individual settings take priority.",
+        choices: &[("off", "0", "Off"), ("on", "1", "On")],
+        default_idx: 0,
+        live: false,
+        is_toggle: true,
+    },
     ExtraDef {
         key: "dlss_preset",
         victory_var: "VICTORY_DLSS_PRESET",
@@ -1186,6 +1199,16 @@ fn output_size_alias(text: &str) -> &str {
     }
 }
 
+/// One of the title's sizes as a number, from its text (`2560x1440`) or
+/// shorthand (`1440p`); `None` if it is neither.
+fn output_size_value(s: &Setting, text: &str) -> Option<f64> {
+    let key = output_size_alias(text);
+    s.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(key))
+        .map(|c| c.value)
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
@@ -1238,8 +1261,22 @@ fn env_source_for_setting(s: &Setting) -> Source {
 /// The environment's value for `s`, checking both `XIAOHU_*` and `VICTORY_*`.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
+    env_with(s, var, &|name| std::env::var(name).ok())
+}
+
+/// [`env`] with the variable's text taken by `lookup` (a closure, so a test
+/// can inject it and no process-global variable is set).
+fn env_with(
+    s: &Setting,
+    var: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, f64)> {
     let (used_var, text) = if matches!(s.target, Target::OutputSize { .. }) {
-        [
+        // The first variable that is set and whose trimmed text is a value
+        // this option takes; empty/blank values are treated as unset, and
+        // an invalid value logs a warning under its own variable name before
+        // falling through so a valid `XIAOHU_RESOLUTION` still counts.
+        for name in [
             Some("XIAOHU_NATIVE_OUTPUT"),
             Some("VICTORY_NATIVE_OUTPUT"),
             Some("XIAOHU_NATIVE_SIZE"),
@@ -1249,12 +1286,23 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         ]
         .into_iter()
         .flatten()
-        .find_map(|name| {
-            std::env::var(name)
-                .ok()
-                .filter(|t| !t.trim().is_empty())
-                .map(|t| (name, t))
-        })?
+        {
+            let Some(raw) = lookup(name) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(value) = output_size_value(s, trimmed) {
+                return Some((trimmed.to_owned(), value));
+            }
+            tracing::warn!(
+                "settings: {name}={trimmed} is not a value this option takes ({}), not used",
+                env_values(s)
+            );
+        }
+        return None;
     } else if s.target == Target::Vsync {
         [
             Some(var),
@@ -1267,7 +1315,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         .into_iter()
         .flatten()
         .find_map(|name| {
-            let val = std::env::var(name).ok().filter(|t| !t.trim().is_empty())?;
+            let val = lookup(name).filter(|t| !t.trim().is_empty())?;
             if matches!(name, "XIAOHU_NO_TEARING" | "VICTORY_NO_TEARING")
                 && xiaohu_gpu::dxgi::parse_bool_flag(&val) != Some(true)
             {
@@ -1276,11 +1324,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             Some((name, val))
         })?
     } else {
-        match std::env::var(var) {
-            Ok(t) if !t.trim().is_empty() => (var, t),
+        match lookup(var) {
+            Some(t) if !t.trim().is_empty() => (var, t),
             _ => {
                 let alias = victory_env_alias(var)?;
-                let t = std::env::var(alias).ok()?;
+                let t = lookup(alias)?;
                 if t.trim().is_empty() {
                     return None;
                 }
@@ -1354,10 +1402,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => {
-            let key = output_size_alias(&text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
-        }
+        Target::OutputSize { .. } => output_size_value(s, text.trim()),
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
@@ -2359,12 +2404,25 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     }
 }
 
+fn performance_cap(key: &str, title_value: f64) -> Option<f64> {
+    let limit = match key {
+        "directional_shadow_quality" | "local_shadow_quality" | "water_simulation_quality" => 0.0,
+        "grass_lod" => 0.5,
+        _ => return None,
+    };
+    (title_value > limit).then_some(limit)
+}
+
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    let performance = s.extras.iter().any(|ex| ex.def.key == "performance_preset" && ex.running == 1);
+    if performance && !s.applied {
+        tracing::info!("Performance preset enabled: low sun/local shadows, grass LOD up to 0.5, low water simulation; explicit settings take priority");
+    }
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
@@ -2380,7 +2438,8 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        match o.written() {
+        let cap = if performance { performance_cap(o.def.key, was) } else { None };
+        match o.written().or(cap) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -3629,7 +3688,7 @@ mod tests {
 
     use super::{
         EXTRAS, ExtraOpt, Opt, Pick, State, alt_enter_switched_state, applying,
-        display_mode_fixed_by_env, env, env_values, file, get, legacy_ui_size, lod_hold, lod_say,
+        display_mode_fixed_by_env, env, env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say,
         menu, parse, put, state,
     };
 
@@ -4255,6 +4314,102 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
         assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
         assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+    }
+
+    /// The output size read from the three variables in their precedence
+    /// order, with the environment injected (no process-global variable is
+    /// set, so no other test can race it).
+    fn resolution_from_env(lookup: &[(&str, Option<&str>)]) -> Option<(String, f64)> {
+        let def = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let s = Setting {
+            env: Some("XIAOHU_RESOLUTION"),
+            ..*def
+        };
+        env_with(&s, "XIAOHU_RESOLUTION", &|name| {
+            lookup
+                .iter()
+                .find(|(n, _)| *n == name)
+                .and_then(|(_, v)| v.map(str::to_owned))
+        })
+    }
+
+    /// A variable that is set and valid still wins in the documented order:
+    /// `XIAOHU_NATIVE_OUTPUT`, then `XIAOHU_NATIVE_SIZE`, then `XIAOHU_RESOLUTION`.
+    #[test]
+    fn output_size_env_keeps_its_precedence_for_valid_values() {
+        let at = |text: &str| {
+            resolution_from_env(&[("XIAOHU_NATIVE_OUTPUT", Some(text))])
+                .expect("XIAOHU_NATIVE_OUTPUT is used")
+                .1
+        };
+        assert_eq!(
+            resolution_from_env(&[
+                ("XIAOHU_NATIVE_OUTPUT", Some("1280x720")),
+                ("XIAOHU_NATIVE_SIZE", Some("2560x1440")),
+                ("XIAOHU_RESOLUTION", Some("1080p")),
+            ]),
+            Some(("1280x720".to_owned(), at("1280x720")))
+        );
+        assert_eq!(
+            resolution_from_env(&[
+                ("XIAOHU_NATIVE_SIZE", Some("2560x1440")),
+                ("XIAOHU_RESOLUTION", Some("1080p")),
+            ]),
+            Some(("2560x1440".to_owned(), at("2560x1440")))
+        );
+        assert_eq!(
+            resolution_from_env(&[("XIAOHU_RESOLUTION", Some("1080p"))]),
+            Some(("1080p".to_owned(), at("1080p")))
+        );
+    }
+
+    /// Empty, whitespace-only, or invalid values in a higher-priority variable
+    /// no longer hide a valid lower-priority variable, and surrounding
+    /// whitespace around a valid value is trimmed before lookup.
+    #[test]
+    fn output_size_env_falls_past_an_invalid_value() {
+        // Empty or blank higher-priority variable is treated as unset.
+        for blank in ["", "   "] {
+            let got = resolution_from_env(&[
+                ("XIAOHU_NATIVE_OUTPUT", Some(blank)),
+                ("XIAOHU_RESOLUTION", Some("1080p")),
+            ]);
+            assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("1080p"));
+            assert_eq!(got.map(|(_, v)| size_of(v)), Some((1920, 1080)));
+        }
+
+        // Non-empty invalid higher-priority variable falls through to a valid one.
+        let got = resolution_from_env(&[
+            ("XIAOHU_NATIVE_OUTPUT", Some("216p")),
+            ("XIAOHU_RESOLUTION", Some("1080p")),
+        ]);
+        assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("1080p"));
+        assert_eq!(got.map(|(_, v)| size_of(v)), Some((1920, 1080)));
+
+        // Valid value with leading/trailing whitespace is trimmed and wins.
+        let got = resolution_from_env(&[
+            ("XIAOHU_NATIVE_OUTPUT", Some(" 2560x1440 ")),
+            ("XIAOHU_RESOLUTION", Some("1080p")),
+        ]);
+        assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("2560x1440"));
+        assert_eq!(got.map(|(_, v)| size_of(v)), Some((2560, 1440)));
+
+        // An invalid value in every set variable still gives nothing.
+        assert_eq!(
+            resolution_from_env(&[("XIAOHU_NATIVE_OUTPUT", Some("junk"))]),
+            None
+        );
+
+        // The VICTORY_ names in between fall through the same way.
+        let got = resolution_from_env(&[
+            ("VICTORY_NATIVE_OUTPUT", Some("junk")),
+            ("VICTORY_NATIVE_SIZE", Some("1440p")),
+            ("XIAOHU_RESOLUTION", Some("1080p")),
+        ]);
+        assert_eq!(got.map(|(_, v)| size_of(v)), Some((2560, 1440)));
     }
 }
 

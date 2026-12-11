@@ -641,6 +641,34 @@ pub(crate) fn bind_read_seen_fast() -> bool {
     )
 }
 
+/// A list's fills of table constant views at its close checked once over
+/// the span their sources lie in (`crate::fillclose`), each then copied in
+/// place, instead of the region, commit, span and view checks per fill
+/// (`XIAOHU_FILL_CLOSE_BATCH`, default OFF).
+#[inline]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn fill_close_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_FILL_CLOSE_BATCH",
+        "batched source checks of the table constant fills at a list's close",
+    )
+}
+
+/// A loaded level's image from upload memory not yet sent (`mips::level_image`)
+/// copied after the handles' lock is let go, with the upload buffer held, instead
+/// of under it (`XIAOHU_MIP_READ_UNLOCKED`, default OFF).
+#[inline]
+pub(crate) fn mip_read_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_MIP_READ_UNLOCKED",
+        "loaded level images copied from upload memory outside the mip lock",
+    )
+}
+
 /// Per-list dynamic-slot SRV cache for card-buffer constant views
 /// (`HostHeap::raw_at` on `Constants::AtCard`, skipping scratch fills;
 /// `XIAOHU_BIND_RAW_CONST_CACHE`, default OFF).
@@ -1379,6 +1407,14 @@ pub(crate) fn pipeline_ready_fast() -> bool {
     )
 }
 
+/// Clamp partial texture barrier ranges to the texture before adding their counts
+/// (`XIAOHU_TEXTURE_RANGE_BOUNDS`, default on; `0` turns it off).
+#[inline]
+pub(crate) fn texture_range_bounds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "XIAOHU_TEXTURE_RANGE_BOUNDS", "bound partial texture layout ranges before adding counts")
+}
+
 /// Lock-free atomic uniform-layout fast path in `HostTexture::stated` / `layouts`,
 /// plus `each.resize` capacity reuse.
 /// Pure waste removal with identical GPU output; default ON.
@@ -2083,11 +2119,19 @@ pub(crate) fn loaded_tex_ahead() -> bool {
     env_bool_default_off(&ON, "XIAOHU_LOADED_TEX_AHEAD", "prepare loaded textures at placement")
 }
 
+/// Allocate the private streaming read buffer before locking the shared mip registry
+/// (`XIAOHU_MIP_READ_ALLOC_AHEAD`, default on; `0` turns it off).
+pub(crate) fn mip_read_alloc_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "XIAOHU_MIP_READ_ALLOC_AHEAD", "allocate streaming read buffers before locking")
+}
+
 /// Reads and logs the first-use warm-up switches once at startup.
 pub(crate) fn log_warm_switches() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         loaded_tex_ahead();
+        mip_read_alloc_ahead();
         tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");
         tracing::info!(
             "warm switches: XIAOHU_MESH_WARM={} XIAOHU_TEX_AHEAD={}",

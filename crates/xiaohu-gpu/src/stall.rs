@@ -244,6 +244,28 @@ fn after_s() -> u64 {
     *S.get_or_init(|| parse_stall_s(std::env::var("XIAOHU_STALL_S").ok().as_deref()))
 }
 
+/// The stacks' reason at the `said`-th report of one stall at `frame`: the
+/// first report and the second, so a stall that ends before three times
+/// `XIAOHU_STALL_S` - a tester's 20.7 s gap on a 20 s threshold, whose
+/// submitting thread sat between submissions while a DirectStorage thread
+/// held the guards' lock - still dumps every thread's stack, which names the
+/// waiter behind the lock and not only the victim. [`stacks`] keeps it once
+/// per run either way, so the first report dumps only past the boot's first
+/// frames (`BOOT_FRAMES`): a long first start waits 20 s at frame 1 to 4
+/// (111 of 1084 bench logs at frame 1), and dumping there would spend the
+/// one dump before a stall in play.
+fn stack_reason(said: u32, frame: u64) -> Option<&'static str> {
+    match said {
+        1 if frame > BOOT_FRAMES => Some("no frame for a while"),
+        2 => Some("still no frame"),
+        _ => None,
+    }
+}
+
+/// Frames begun while the title boots, before a first-report stall is one
+/// worth the run's stack dump (see [`stack_reason`]).
+const BOOT_FRAMES: u64 = 4;
+
 /// `XIAOHU_STALL_S`'s value in seconds, 20 when unset or not a number.
 /// Trimmed like the other env numbers: `set XIAOHU_STALL_S=0 && ...` in
 /// cmd keeps the space, and a padded `0` must still turn the watcher off.
@@ -253,7 +275,7 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stall_s;
+    use super::{BOOT_FRAMES, parse_stall_s, stack_reason};
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -263,6 +285,23 @@ mod tests {
         assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
         assert_eq!(parse_stall_s(Some("soon")), 20);
         assert_eq!(parse_stall_s(Some("-1")), 20);
+    }
+
+    /// The first report dumps the stacks as well as the second, so a stall
+    /// that ends between `XIAOHU_STALL_S` and three times it still names what
+    /// the threads were waiting on; after the second there is nothing new to
+    /// dump (`stacks` is once per run). A first report while the title boots
+    /// does not spend the run's one dump; a second one still does.
+    #[test]
+    fn both_stall_reports_dump_the_stacks_and_later_ones_do_not() {
+        assert_eq!(stack_reason(1, 1324), Some("no frame for a while"));
+        assert_eq!(stack_reason(2, 1324), Some("still no frame"));
+        assert_eq!(stack_reason(3, 1324), None);
+        assert_eq!(stack_reason(0, 1324), None);
+        assert_eq!(stack_reason(1, 1), None);
+        assert_eq!(stack_reason(1, BOOT_FRAMES), None);
+        assert_eq!(stack_reason(1, BOOT_FRAMES + 1), Some("no frame for a while"));
+        assert_eq!(stack_reason(2, 1), Some("still no frame"));
     }
 }
 
@@ -279,7 +318,7 @@ pub(crate) fn start() {
             let mut since = std::time::Instant::now();
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
-            let mut said = 0;
+            let mut said = 0u32;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -293,8 +332,8 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+                    if let Some(reason) = stack_reason(said, frame) {
+                        stacks(reason);
                     }
                 }
             }
@@ -312,8 +351,10 @@ pub(crate) fn stacks_with(dump: fn()) {
 }
 
 /// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `XIAOHU_STALL_S` without a frame: a
+/// stall (at a lock of ours, the title's, or in the system). At the first
+/// report of a stall past boot (`stack_reason`), `XIAOHU_STALL_S` without a
+/// frame, and at the second, three times it (a no-op when the first
+/// dumped): a
 /// title that has stopped for good says nothing else, and no debugger
 /// attaches from outside under Proton. `XIAOHU_STACKS` (diagnostics
 /// builds) prints them at set times instead.
