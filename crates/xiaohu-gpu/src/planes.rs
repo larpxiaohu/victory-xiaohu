@@ -39,6 +39,7 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float bar_u_scale;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -62,7 +63,21 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    // bar_u_scale > 1: a 16:9 interface plane over a wider native output,
+    // drawn over the whole width; its own area is the middle, and past it
+    // only the interface's opaque black rows (a cinematic's bars) go on,
+    // from its edge column, so the bars span the output (issue #1266).
+    float2 uv = c.uv;
+    bool side = false;
+    if (bar_u_scale > 1.0) {
+        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+        side = uv.x < 0.0 || uv.x > 1.0;
+        uv.x = saturate(uv.x);
+    }
+    float4 col = plane.Sample(stretch, uv);
+    if (side && (col.a < 0.98 || max(col.r, max(col.g, col.b)) > 0.03)) {
+        discard;
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -175,7 +190,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -452,7 +467,45 @@ pub fn present_picture_rect_norm() -> [f32; 4] {
     viewport_rect_norm(buf, present_viewport(buf))
 }
 
-pub(crate) fn record(
+/// For a 16:9 interface plane (`plane`, its size) blended over a wider
+/// native output of `size`: how many times wider the output is than the
+/// plane's centred 16:9 area, the factor the pass's shader maps the plane
+/// with when it draws over the whole width (it keeps the interface in the
+/// middle and carries only its opaque black rows, a cinematic's bars, out
+/// to the sides; issue #1266). 0 (the plane over the whole target, as
+/// before) for an output not wider than 16:9 or a plane that is not 16:9.
+fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
+    if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
+        return 0.0;
+    }
+    let width = size[1] as f32 * 16.0 / 9.0;
+    if width >= size[0] as f32 {
+        return 0.0;
+    }
+    size[0] as f32 / width
+}
+pub(crate) fn record<'a>(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    first: Option<(&'a ID3D12Resource, DXGI_FORMAT)>,
+    overlays: impl Iterator<Item = (&'a ID3D12Resource, DXGI_FORMAT)>,
+) {
+    static REUSE: OnceLock<bool> = OnceLock::new();
+    let mut bound = false;
+    let planes = first.into_iter().map(|(plane, view)| (plane, view, false))
+        .chain(overlays.map(|(plane, view)| (plane, view, true)));
+    for (plane, view, blend) in planes {
+        let bind = !bound || !crate::perf_flags::env_bool_default_off(
+            &REUSE, "XIAOHU_PLANE_HEAP_REUSE", "reuse the descriptor heap across present planes",
+        );
+        bound |= record_plane(host, list, back, size, format, plane, view, blend, bind);
+    }
+}
+
+fn record_plane(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
@@ -461,6 +514,7 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    bind_heap: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -481,7 +535,9 @@ pub(crate) fn record(
     unsafe {
         host.device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        if bind_heap {
+            list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        }
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -495,10 +551,8 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = present_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -506,15 +560,13 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        let mut bar_u_scale = 0.0f32;
         if blend && xiaohu_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                // Darner centers legacy UI at its authored aspect inside the scene.
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
+            bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
         }
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
@@ -542,6 +594,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interface_u_scale_widens_only_past_16_9() {
+        // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
+        assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
+        assert!((interface_u_scale([3440, 1440], [3840, 2160]) - 3440.0 / 2560.0).abs() < 1e-6);
+        // 16:9 and taller outputs keep the plane over the whole target.
+        assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([1920, 1200], [3840, 2160]), 0.0);
+        // A plane that is not 16:9, or an empty size, is left alone.
+        assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
+        assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
+        assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
+    }
+
+    #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
         assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
         assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
@@ -555,7 +622,6 @@ mod tests {
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
     }
-
     #[test]
     fn centred_viewport_places_picture_one_to_one_with_black_bars() {
         // 2560x1440 picture centred inside 3440x1440 monitor-covering swap chain: 440 px bars left & right.
@@ -619,5 +685,10 @@ mod tests {
         assert!((n2[1] - 180.0 / 1440.0).abs() < 1e-6);
         assert!((n2[2] - 1920.0 / 3440.0).abs() < 1e-6);
         assert!((n2[3] - 1080.0 / 1440.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn aspect_viewport_fills_a_native_32_10_window() {
+        assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
     }
 }

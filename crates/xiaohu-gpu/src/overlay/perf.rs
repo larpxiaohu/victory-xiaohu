@@ -105,6 +105,18 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Additional swap chain presents made by a frame generator (such as
+/// Streamline DLSS-G) on top of the title's own present.
+pub(crate) fn presented_more(count: u64) {
+    add_generated(&PRESENTS, count);
+}
+
+fn add_generated(counter: &AtomicU64, count: u64) {
+    if count > 0 {
+        counter.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
 /// The presents counted so far.
 #[cfg(test)]
 pub(crate) fn presents() -> u64 {
@@ -475,10 +487,15 @@ mod sampler {
             let fps = counted as f64 / dt;
             let now_presents = PRESENTS.load(Ordering::Relaxed);
             let prev_presents = PILL_LAST_PRESENTS.swap(now_presents, Ordering::Relaxed);
-            let each = crate::dlssfg::generated_each();
+            let streamline = crate::slfg::live();
+            let each = if streamline {
+                crate::slfg::shown_per_frame() - 1
+            } else {
+                crate::dlssfg::generated_each()
+            };
             let fg_fps = if each > 0 {
                 let dp = now_presents.saturating_sub(prev_presents);
-                let shown = if dp > 0 { dp as f64 / dt } else { fps * f64::from(each + 1) };
+                let shown = if streamline || dp > 0 { dp as f64 / dt } else { fps * f64::from(each + 1) };
                 Some(shown)
             } else {
                 None
@@ -587,6 +604,30 @@ mod sampler {
     const UNNAMED: [u8; 3] = [84, 92, 110];
     const ROW_LEAST: u64 = 64 << 20;
 
+    /// The card's memory as use / the system budget, then the layer's
+    /// target (the kept textures' limit) on its own row and the system
+    /// budget still left. The target can be below the system budget,
+    /// especially with a launch cap: crossing it need not mean the system
+    /// budget has run out.
+    fn vram(rows: &mut Vec<Row>, budget: u64, used: u64, target: Option<u64>) {
+        if budget == 0 {
+            rows.push(line("VRAM", format!("{:.1} GB", gb(used)), Tone::Value));
+            return;
+        }
+        let tone = if used > budget { Tone::Fixed } else { Tone::Value };
+        rows.push(line("VRAM", format!("{:.1} / {:.1} GB", gb(used), gb(budget)), tone));
+        if let Some(target) = target {
+            rows.push(line(
+                xiaohu_core::i18n::text("perf.vram_target"),
+                format!("{:.1} GB", gb(target)),
+                if used > target { Tone::Fixed } else { Tone::Value },
+            ));
+        }
+        // Round down to whole MiB so even a small overrun stays negative.
+        let left = (i128::from(budget) - i128::from(used)) >> 20;
+        rows.push(line(xiaohu_core::i18n::text("perf.budget_left"), format!("{left} MB"), tone));
+    }
+
     fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
         let a = crate::hostmem::now();
         let mut parts: Vec<(&str, u64, [u8; 3])> =
@@ -657,7 +698,12 @@ fn show_physical_memory() -> bool {
                 ],
             }];
 
-            let each = crate::dlssfg::generated_each();
+            let streamline = crate::slfg::live();
+            let each = if streamline {
+                crate::slfg::shown_per_frame() - 1
+            } else {
+                crate::dlssfg::generated_each()
+            };
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
                     Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
@@ -759,9 +805,7 @@ fn show_physical_memory() -> bool {
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             let warn = sample_memory_warning(groups.map(|g| (g[1][1], g[1][0])));
             if let Some(g) = groups {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
+                vram(&mut rows, g[0][0], g[0][1], crate::cardmem::figures().map(|f| f.target()));
                 memory(&mut rows, g[0][0], g[0][1]);
                 let shared_sev = classify_shared_gpu(g[1][1], g[1][0]);
                 if g[1][1] >= (1 << 29) || shared_sev != SharedSeverity::Normal {
@@ -804,6 +848,29 @@ fn show_physical_memory() -> bool {
 
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
+
+        #[test]
+        fn vram_distinguishes_the_target_from_the_system_budget() {
+            let mut rows = Vec::new();
+            vram(&mut rows, 8 << 30, 7 << 30, Some(6 << 30));
+            assert_eq!(rows[0].spans[1].text, "7.0 / 8.0 GB");
+            assert_eq!(rows[1].spans[1].text, "6.0 GB");
+            assert_eq!(rows[1].spans[1].tone, Tone::Fixed);
+            assert_eq!(rows[2].spans[1].text, "1024 MB");
+            assert_eq!(rows[2].spans[1].tone, Tone::Value);
+
+            for (used, left, tone) in [(1 << 30, "0 MB", Tone::Value), ((1 << 30) + 1, "-1 MB", Tone::Fixed)] {
+                rows.clear();
+                vram(&mut rows, 1 << 30, used, None);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[1].spans[1].text, left);
+                assert_eq!(rows[1].spans[1].tone, tone);
+            }
+            rows.clear();
+            vram(&mut rows, 0, 1 << 30, None);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].spans[1].text, "1.0 GB");
+        }
 
         #[test]
         fn shared_gpu_and_low_commit_classifiers_trigger_before_oom() {
@@ -880,5 +947,19 @@ fn show_physical_memory() -> bool {
             assert!(total > 0);
             assert!(available <= total);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presented_more_tracks_generated_swapchain_presents() {
+        let counter = AtomicU64::new(1);
+        add_generated(&counter, 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        add_generated(&counter, 2);
+        assert_eq!(counter.load(Ordering::Relaxed), 1 + 2);
     }
 }

@@ -22,7 +22,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
-use crate::{HleExport, HleModule, hle_export};
+use crate::{HleModule, hle_export};
 
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
@@ -663,6 +663,7 @@ pub extern "system" fn ReadFile(
         // away whole and mapped again to change one page of it, `xmem.rs`).
         // A read that completes later (overlapped) is not held.
         let _held = xiaohu_gpu::title_memory_reading(buffer as usize, len as usize);
+        let _hitch = xiaohu_gpu::hitch_file_read();
         let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
             file, buffer, len, read, overlapped,
         );
@@ -706,7 +707,11 @@ fn fread_total(size: usize, count: usize) -> Option<usize> {
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    let crt_read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    let read = |buffer, size, count, stream| {
+        let _hitch = xiaohu_gpu::hitch_file_read();
+        crt_read(buffer, size, count, stream)
+    };
     // An overflowing request goes to the CRT as-is, like the null-buffer
     // case below, never through the chunked copy with a saturated total:
     // saturating to `usize::MAX` would stream the whole file past the
@@ -939,14 +944,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(remove),
             hle_export!(_wchmod),
             hle_export!(_wutime64),
-            HleExport {
-                name: FIOPEN,
-                address: fiopen as *const () as usize,
-            },
-            HleExport {
-                name: FIOPEN_WIDE,
-                address: fiopen_wide as *const () as usize,
-            },
+            crate::hle_export!(FIOPEN, fiopen),
+            crate::hle_export!(FIOPEN_WIDE, fiopen_wide),
         ],
     }
 }

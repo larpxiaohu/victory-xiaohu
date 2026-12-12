@@ -16,8 +16,35 @@ use anyhow::{Context, Result};
 
 use crate::policy::{ROOT_MARKER, ensure_outside_repo, is_within};
 
+/// Whether an opt-in (default-off) flag is enabled: `1`, `on`, `true`, or `yes`
+/// after trimming ASCII whitespace.
+pub fn flag_on_default_off(value: Option<&OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        })
+}
+
 /// Name of the Xiaohu v2.3 / v3 settings file loaded at startup.
 pub const SETTINGS_FILE_NAME: &str = "victory-settings.txt";
+
+/// Resolve the glass prepass override for both pipeline selection and preload readiness.
+pub fn amd_glass_prepass_with(get: impl Fn(&str) -> Option<String>) -> bool {
+    ["VICTORY_AMD_GLASS_PREPASS", "XIAOHU_AMD_GLASS_PREPASS"]
+        .into_iter()
+        .filter_map(get)
+        .find(|value| !value.trim().is_empty())
+        .is_some_and(|value| value.trim() == "1")
+}
+
+pub fn amd_glass_prepass() -> bool {
+    amd_glass_prepass_with(|key| std::env::var(key).ok())
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
@@ -1536,6 +1563,28 @@ mod pipeline_dir_tests {
         );
     }
 
+    /// Relative and drive-relative Windows paths are as unset, so defaults
+    /// never depend on the current folder.
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_base_ignores_relative_paths_and_uses_priority_order() {
+        let home = env(r"C:\Users\u");
+        let home_cache = Some(PathBuf::from(r"C:\Users\u\.cache"));
+        assert_eq!(default_base(None, env("cache"), home), home_cache);
+        assert_eq!(default_base(None, env(r"E:xdg"), home), home_cache);
+        assert_eq!(
+            default_base(env("cache"), env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"E:\xdg"))
+        );
+        assert_eq!(
+            default_base(None, env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"E:\xdg"))
+        );
+        assert_eq!(
+            default_base(env(r"D:\local"), env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"D:\local"))
+        );
+    }
     #[test]
     fn a_cache_folder_inside_the_source_tree_is_refused() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");

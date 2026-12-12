@@ -6,6 +6,20 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+/// `eprintln!` for this crate without the standard one's panic when the
+/// write fails (a closed pipe, a full disk): this crate runs in the
+/// title's process, where that panic ends the game. As `xiaohu_core::out`,
+/// which this crate does not depend on. Defined before the modules.
+/// (Tests keep the standard one, whose lines the test harness captures.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($line)*);
+    }};
+}
+
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
@@ -73,6 +87,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
@@ -123,6 +138,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/rayquery_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/structural_tests.rs"),
+        include_str!("emit/tail_tests.rs"),
         include_str!("emit/validator.rs"),
     ]
 }
@@ -154,6 +170,8 @@ pub const SWITCHES: &[&str] = &[
     "XIAOHU_HW_RT",
     "XIAOHU_HW_RT_LIFT",
     "XIAOHU_HWRT_MIN_T",
+    "XIAOHU_DEFER_DISCARDS",
+    "VICTORY_DEFER_DISCARDS",
     "XIAOHU_LOOP_REPORT",
     "XIAOHU_MESH_EDGE_FLAGS",
     "XIAOHU_NAN_SCRUB",
@@ -164,6 +182,8 @@ pub const SWITCHES: &[&str] = &[
     "VICTORY_SHADER_CFG_SIMPLIFY",
     "XIAOHU_SHADER_FLOAT_BITCAST_OPT",
     "VICTORY_SHADER_FLOAT_BITCAST_OPT",
+    "XIAOHU_PS_KEEP_WATERFALL",
+    "VICTORY_PS_KEEP_WATERFALL",
     "XIAOHU_SHADER_LOOP_LIMIT",
     "XIAOHU_SHADER_OPT",
     "XIAOHU_TESS_MESH_FIX",

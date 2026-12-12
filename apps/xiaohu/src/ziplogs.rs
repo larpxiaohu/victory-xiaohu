@@ -250,10 +250,40 @@ fn own_profile() -> Option<&'static str> {
 /// exact path ([`redact_profile`]), then profile folders by where they
 /// lie ([`sanitize_text`]).
 fn redact(input: &str, profile: Option<&str>) -> String {
-    match profile {
+    let clean = match profile {
         Some(profile) => sanitize_text(&redact_profile(input, profile)),
         None => sanitize_text(input),
+    };
+    // Older loader errors include the installation path, even outside a profile.
+    const PREFIX: &str = "Error: preparing ";
+    if !clean.contains(PREFIX) {
+        return clean;
     }
+    let mut out = String::with_capacity(clean.len());
+    for line in clean.split_inclusive('\n') {
+        if let Some((before, rest)) = line.split_once(PREFIX) {
+            let path = rest.split_once(": ").map_or(rest.trim_end_matches(['\r', '\n']), |(p, _)| p);
+            if let Some((_, leaf)) = path.rsplit_once(['/', '\\'])
+                && leaf.to_ascii_lowercase().ends_with(".dll")
+            {
+                out.push_str(before);
+                out.push_str(PREFIX);
+                out.push_str("<path> ");
+                out.push_str(leaf);
+                out.push_str(&rest[path.len()..]);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+#[test]
+fn legacy_prepare_error_keeps_only_the_dll_leaf() {
+    let path = std::env::temp_dir().join("sample.dll");
+    let log = format!("Error: preparing {}: malformed image\r\n", path.display());
+    assert_eq!(redact(&log, None), "Error: preparing <path> sample.dll: malformed image\r\n");
 }
 
 #[cfg(test)]
@@ -653,6 +683,37 @@ fn write_zip_unique_with(
         }
     }
 }
+/// The text of a log or settings file whatever its encoding: UTF-16 by its
+/// byte order mark (LE or BE), UTF-8 without its mark, and anything else as
+/// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
+/// the zip for its encoding. A UTF-16 file cut off after an odd byte ends
+/// in U+FFFD for it.
+fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        let mut text: String = char::decode_utf16(words)
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect();
+        if !rest.len().is_multiple_of(2) {
+            text.push('\u{FFFD}');
+        }
+        text
+    };
+    let utf32 = |rest: &[u8], word: fn([u8; 4]) -> u32| {
+        rest.chunks(4).map(|chunk| {
+            chunk.try_into().ok().map(word).and_then(char::from_u32).unwrap_or(char::REPLACEMENT_CHARACTER)
+        }).collect()
+    };
+    match bytes {
+        [0xFF, 0xFE, 0, 0, rest @ ..] => utf32(rest, u32::from_le_bytes),
+        [0, 0, 0xFE, 0xFF, rest @ ..] => utf32(rest, u32::from_be_bytes),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 fn add_text_file(
     entries: &mut Vec<(String, Vec<u8>)>,
     seen: &mut HashSet<String>,
@@ -662,7 +723,11 @@ fn add_text_file(
     if !seen.insert(zip_name.to_ascii_lowercase()) {
         return;
     }
-    if let Ok(text) = fs::read_to_string(path) {
+    if let Ok(bytes) = fs::read(path) {
+        let text = decode_text(&bytes);
+        if text.contains('\0') {
+            return; // Unrecognized wide or binary content cannot be reliably redacted.
+        }
         let clean = redact(&text, own_profile());
         entries.push((zip_name, clean.into_bytes()));
     }
@@ -713,11 +778,14 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<Pat
     }
 }
 
-/// Whether a file in a logs folder goes into the zip: the logs, and the
-/// text files diagnostics leave there (`*.txt`).
+/// Whether a file in a logs folder goes into the zip: the logs, text files
+/// diagnostics leave there (`*.txt`), and a launcher's separate stderr
+/// sidecar (`play.log.err`).
 fn is_log_text(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"))
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("play.log.err"))
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"))
 }
 
 /// The text files the layer keeps beside its compiled pipelines, which a
@@ -806,6 +874,59 @@ fn add_logs(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod launcher_stderr_tests {
+    use super::add_logs;
+    use std::collections::HashSet;
+
+    #[test]
+    fn collects_separate_launcher_stderr_and_preserves_each_log_directory() {
+        let root = std::env::temp_dir().join(format!("xiaohu-zip-stderr-{}", std::process::id()));
+        let bin = root.join("bin");
+        let root_logs = root.join("logs");
+        let bin_logs = bin.join("logs");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root_logs).unwrap();
+        std::fs::create_dir_all(&bin_logs).unwrap();
+
+        std::fs::write(root_logs.join("play.log"), b"stdout\n").unwrap();
+        std::fs::write(root_logs.join("PLAY.LOG.ERR"), b"stderr\n").unwrap();
+        std::fs::write(root_logs.join("unrelated.err"), b"not a log\n").unwrap();
+        std::fs::write(root_logs.join("other.log.err"), b"not the launcher sidecar\n").unwrap();
+        std::fs::write(bin_logs.join("play.log.err"), b"bin stderr\n").unwrap();
+
+        let collect = || {
+            let mut entries = Vec::new();
+            let mut seen = HashSet::new();
+            add_logs(&mut entries, &mut seen, None, &root, &bin);
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        assert_eq!(
+            collect(),
+            vec![
+                ("bin/logs/play.log.err".to_owned(), b"bin stderr\n".to_vec()),
+                ("logs/PLAY.LOG.ERR".to_owned(), b"stderr\n".to_vec()),
+                ("logs/play.log".to_owned(), b"stdout\n".to_vec()),
+            ]
+        );
+
+        // After the launcher merges stderr into stdout, the ordinary log is
+        // still collected and the now-absent sidecar contributes no entry.
+        std::fs::write(root_logs.join("play.log"), b"stdout\nstderr\n").unwrap();
+        std::fs::remove_file(root_logs.join("PLAY.LOG.ERR")).unwrap();
+        assert_eq!(
+            collect(),
+            vec![
+                ("bin/logs/play.log.err".to_owned(), b"bin stderr\n".to_vec()),
+                ("logs/play.log".to_owned(), b"stdout\nstderr\n".to_vec()),
+            ]
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1432,5 +1553,82 @@ mod place_tests {
         assert!(!text.contains("Tester Name"), "username leaked: {text}");
         assert!(text.contains(r"C:\Users\<user>\AppData\Local\victory"));
         assert!(text.contains("sensitivity=1.5"));
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::{add_text_file, decode_text};
+
+    /// A play.log written as UTF-16 LE (with its byte order mark) goes into
+    /// the zip, decoded, with the profile path in it redacted. It was left
+    /// out before: `fs::read_to_string` refused it and nothing said so.
+    #[test]
+    fn a_utf16_play_log_is_included_and_redacted() {
+        let user = "Example User";
+        let text = format!(r"INFO mods: C:\Users\{user}\Xiaohu\bin\xiaohu.exe")
+            + "\r\nERROR device removed\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let dir = std::env::temp_dir().join(format!("xiaohu-ziplogs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &bytes).expect("the log written");
+        let mut entries = Vec::new();
+        add_text_file(&mut entries, &mut std::collections::HashSet::new(), "logs/play.log".to_owned(), &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1, "the log is in the zip");
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert_eq!(
+            got,
+            r"INFO mods: C:\Users\<user>\Xiaohu\bin\xiaohu.exe".to_owned()
+                + "\r\nERROR device removed\r\n"
+        );
+    }
+
+    #[test]
+    fn port2512_archive_scrubs_wide_profile_paths_and_skips_ambiguous_bytes() {
+        let path = std::env::temp_dir().join(format!("ziplogs-wide-{}.log", std::process::id()));
+        let text = r"C:\Users\Example User\play";
+        let words = text.chars().map(u32::from);
+        let le: Vec<_> = words.clone().flat_map(u32::to_le_bytes).collect();
+        let be: Vec<_> = words.flat_map(u32::to_be_bytes).collect();
+        for (bom, body) in [([255,254,0,0], &le), ([0,0,254,255], &be)] {
+            std::fs::write(&path, [bom.as_slice(), body].concat()).unwrap();
+            let mut entries = Vec::new();
+            add_text_file(&mut entries, &mut Default::default(), "log".into(), &path);
+            assert_eq!(entries[0].1.as_slice(), br"C:\Users\<user>\play");
+        }
+        std::fs::write(&path, le).unwrap();
+        let mut entries = Vec::new();
+        add_text_file(&mut entries, &mut Default::default(), "log".into(), &path);
+        assert!(entries.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn every_encoding_decodes() {
+        let be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain("é ok".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert_eq!(decode_text(&be), "é ok", "UTF-16 BE");
+        // Cut off after an odd byte, and a lone surrogate: each a U+FFFD.
+        assert_eq!(
+            decode_text(&[0xFF, 0xFE, b'o', 0, b'k', 0, b'!']),
+            "ok\u{FFFD}"
+        );
+        assert_eq!(decode_text(&[0xFF, 0xFE, 0x00, 0xD8, b'a', 0]), "\u{FFFD}a");
+        assert_eq!(
+            decode_text(b"\xEF\xBB\xBFkey = 1"),
+            "key = 1",
+            "UTF-8 without its mark"
+        );
+        assert_eq!(decode_text("plain é".as_bytes()), "plain é");
+        // A code-page byte (0xE9, é in Windows-1252) is replaced, the rest kept.
+        assert_eq!(
+            decode_text(b"caf\xE9 crash at +0x19f4f58"),
+            "caf\u{FFFD} crash at +0x19f4f58"
+        );
     }
 }

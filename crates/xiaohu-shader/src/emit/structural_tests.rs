@@ -1491,82 +1491,73 @@ fn zero_lds_counted_loop_shadow_shader_uses_exact_lane_pairs() {
     validate_dxil(&mut host.dxil);
 }
 
-#[test]
-fn pr638_cube_array_cmp_gather_tbuffer_d16_and_pixel_loop_limit_validate() {
-    let _hw = HostWave::set(32);
-
-    // 1. Compute shader exercising PR #638 lowering additions:
-    //    - `image_sample` with `dim = 3` (`TextureCubeArray`, `cube_direction` returning `(dir, slice)`)
-    //    - `image_sample_c` with `dim = 1` and non-zero `dmask = 0x2` (`channels = vec![0]`)
-    //    - `image_gather4_l` with `dim = 5` (`Texture2DArray`)
-    //    - `tbuffer_load_format_d16_xyzw` (format 69 = 16_16_16_16_UINT, format 71 = 16_16_16_16_FLOAT)
-    //    - `v_cvt_u16_f16` / `v_cvt_i16_f16` (`is_nan_f32` guard)
-    let make_tex_cs = |words: &[u32]| -> NativeProgram {
-        let tbl = |kind, at, dwords| UsedResource {
-            kind,
-            root: RootType::Table,
-            table_offset_dwords: at,
-            lower_bound: 0,
-            stride: 4,
-            dwords,
-            user_data: 4,
-            slot: 1,
-        };
-        NativeProgram {
-            stage: HwStage::Cs,
-            wave64: false,
-            vgprs: 32,
-            layout: vec![
-                RootParam {
-                    root: RootType::Constants,
-                    table_offset_dwords: 0,
-                    sgprs: 4,
-                    base_register: 0,
-                    user_data: 0,
-                    slot: 0,
-                },
-                RootParam {
-                    root: RootType::Table,
-                    table_offset_dwords: 0,
-                    sgprs: 1,
-                    base_register: 0,
-                    user_data: 4,
-                    slot: 1,
-                },
-                RootParam {
-                    root: RootType::Table,
-                    table_offset_dwords: 0,
-                    sgprs: 1,
-                    base_register: 0,
-                    user_data: 5,
-                    slot: 2,
-                },
-            ],
-            used: vec![
-                tbl(ResourceType::Srv, 0, 8),  // cube array @0 (s[8:15])
-                tbl(ResourceType::Srv, 8, 8),  // 2D shadow @8 (s[16:23])
-                tbl(ResourceType::Srv, 16, 8), // 2D array @16 (s[24:31])
-                tbl(ResourceType::Srv, 24, 4), // buffer SRV @24 (s[32:35])
-                tbl(ResourceType::Uav, 32, 4), // output UAV @32 (s[36:39])
-                UsedResource {
-                    kind: ResourceType::Sampler,
-                    root: RootType::Table,
-                    table_offset_dwords: 0,
-                    lower_bound: 0,
-                    stride: 4,
-                    dwords: 4,
-                    user_data: 5,
-                    slot: 2,
-                },
-            ],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 6 << 1,
-                threads: [32, 1, 1],
-            }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        }
+fn make_tex_cs(words: &[u32]) -> NativeProgram {
+    let tbl = |kind, at, dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: at,
+        lower_bound: 0,
+        stride: 4,
+        dwords,
+        user_data: 4,
+        slot: 1,
     };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 5,
+                slot: 2,
+            },
+        ],
+        used: vec![
+            tbl(ResourceType::Srv, 0, 8),  // cube array @0 (s[8:15])
+            tbl(ResourceType::Srv, 8, 8),  // 2D shadow @8 (s[16:23])
+            tbl(ResourceType::Srv, 16, 8), // 2D array @16 (s[24:31])
+            tbl(ResourceType::Srv, 24, 4), // buffer SRV @24 (s[32:35])
+            tbl(ResourceType::Uav, 32, 4), // output UAV @32 (s[36:39])
+            UsedResource {
+                kind: ResourceType::Sampler,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 5,
+                slot: 2,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 6 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
 
+fn texture_table_setup() -> Vec<u32> {
     // SMEM s_load_dwordx8 / s_load_dwordx4 encoding:
     // w0 = 0xF400_0000 | (op << 18) | (sdst << 6) | (sbase >> 1)
     // w1 = 0xFA00_0000 | (byte_offset & 0x1FFFFF)
@@ -1590,7 +1581,58 @@ fn pr638_cube_array_cmp_gather_tbuffer_d16_and_pixel_loop_limit_validate() {
     w.extend(sload(0x02, 32, 6, 0x60)); // s[32:35] = buffer SRV
     w.extend(sload(0x02, 36, 6, 0x80)); // s[36:39] = output UAV
     w.extend(sload(0x02, 44, 40, 0x00)); // s[44:47] = sampler
+    w
+}
 
+#[test]
+fn a16_sample_grad_dxil_uses_full_gradients_and_packed_coordinates() {
+    let mut w = texture_table_setup();
+    // Four distinct f32 gradients and two distinct f16 coordinates in v11.
+    for (reg, bits) in [
+        (1, 1.0f32.to_bits()), (7, 2.0f32.to_bits()),
+        (5, 3.0f32.to_bits()), (9, 4.0f32.to_bits()), (11, 0x4600_4500),
+    ] {
+        w.extend([vop1(0x01, reg, 255), bits]);
+    }
+    let [op, operands] = mimg_inst(0x22, 1, 1, 12, 1, 8, 44);
+    w.extend([op | 2, operands | (1 << 30), 0x0b09_0507]);
+    w.extend(buffer_store_dword(12, 0, 36));
+    w.push(sopp(0x01, 0));
+
+    for wave64 in [false, true] {
+        let mut native = make_tex_cs(&w);
+        native.wave64 = wave64;
+        let _host = HostWave::set(if wave64 { 64 } else { 32 });
+        lower_native(&native, Vec::new()).expect("lower A16 sample");
+        let listing = super::shader::LISTING.with(|l| l.take());
+        // The first DXIL argument identifies the intrinsic (63 = sampleGrad).
+        let call = listing.lines().find(|line| line.contains(" = Call(") && line.contains("[Int(63), "))
+            .expect("sampleGrad call");
+        let (_, args) = call.split_once('[').unwrap();
+        let args: Vec<_> = args.trim_end_matches("])").split(", ").collect();
+        for (slot, gradient) in [(10, 1.0f32), (11, 2.0), (13, 3.0), (14, 4.0)] {
+            assert_eq!(args[slot], format!("Float({})", gradient.to_bits()), "{call}");
+        }
+        for (coord, half) in [(args[3], 0x4500), (args[4], 0x4600)] {
+            let definition = format!("{coord} = Call(");
+            let conversion = listing.lines().map(str::trim).find(|line| line.starts_with(&definition))
+                .expect("coordinate conversion");
+            assert!(conversion.ends_with(&format!("[Int(131), Int({half})])")), "{conversion}");
+        }
+    }
+}
+
+#[test]
+fn pr638_cube_array_cmp_gather_tbuffer_d16_and_pixel_loop_limit_validate() {
+    let _hw = HostWave::set(32);
+
+    // 1. Compute shader exercising PR #638 lowering additions:
+    //    - `image_sample` with `dim = 3` (`TextureCubeArray`, `cube_direction` returning `(dir, slice)`)
+    //    - `image_sample_c` with `dim = 1` and non-zero `dmask = 0x2` (`channels = vec![0]`)
+    //    - `image_gather4_l` with `dim = 5` (`Texture2DArray`)
+    //    - `tbuffer_load_format_d16_xyzw` (format 69 = 16_16_16_16_UINT, format 71 = 16_16_16_16_FLOAT)
+    //    - `v_cvt_u16_f16` / `v_cvt_i16_f16` (`is_nan_f32` guard)
+    let mut w = texture_table_setup();
     // Coordinates in v[1..4]:
     w.push(vop1(0x01, 1, CONST_0 + 1)); // s / u
     w.push(vop1(0x01, 2, CONST_0 + 1)); // t / v

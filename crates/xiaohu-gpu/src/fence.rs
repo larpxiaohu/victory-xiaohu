@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+mod diag;
+
 pub(crate) const FENCE_IIDS: [Iid; 4] = [
     guid(
         0x0a753dcf,
@@ -33,6 +35,7 @@ struct Fence {
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
+    diagnostic: Option<Box<diag::Publication>>,
     /// Null-event callers inside the wait on `changed`, so tests can tell
     /// when a waiter has blocked. Changed only while holding `waiters`.
     #[cfg(test)]
@@ -58,6 +61,7 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
         changed: Condvar::new(),
+        diagnostic: diag::enabled().then(Box::default),
         #[cfg(test)]
         blocked: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -142,29 +146,45 @@ extern "system" fn release(this: This) -> u32 {
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = xiaohu_tracy::zone_fine!("fence: completed value");
-    fence(this).value.load(Ordering::Acquire)
+    fence(this).observe(0, "poll")
 }
 /// The value, for the layer's own looks.
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+pub(crate) fn queue_observation(this: This, target: u64) -> u64 {
+    fence(this).observe(target, "queue_wait")
+}
+
+pub(crate) use diag::{clock_ns, enabled as diagnostics_enabled, report};
+
 impl Fence {
+    fn observe(&self, target: u64, consumer: &'static str) -> u64 {
+        let Some(publication) = &self.diagnostic else {
+            return self.value.load(Ordering::Acquire);
+        };
+        publication.observe(&self.value, target, consumer, self as *const Fence as usize)
+    }
+
     /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
     /// with a null event handle). Invokes `settle` once without holding
     /// `self.waiters` when `value` has not been reached yet, then waits on
     /// `self.changed` under `self.waiters` so signals from [`set`] cannot be lost.
-    fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
-        if self.value.load(Ordering::Acquire) >= value {
+    /// A true result from `settle` means it already observed the target.
+    fn wait_null_event_with(&self, value: u64, settle: impl FnOnce() -> bool) -> HRESULT {
+        if self.observe(value, "null_wait") >= value {
             return S_OK;
         }
         let _trace = crate::slowtrace::Kind::Fence.enter();
-        settle();
+        if settle() {
+            return S_OK;
+        }
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.blocked.fetch_add(1, Ordering::Relaxed);
         let _waiters = self
             .changed
-            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
+            .wait_while(waiters, |_| self.observe(value, "null_wait") < value)
             .unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.blocked.fetch_sub(1, Ordering::Relaxed);
@@ -180,6 +200,13 @@ pub(crate) fn targeted_wait() -> bool {
     crate::perf_flags::env_bool(&ON, "XIAOHU_TARGETED_FENCE_WAIT", "wait for the queued title fence signal")
 }
 
+pub(crate) fn fence_settle_recheck() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON, "XIAOHU_FENCE_SETTLE_RECHECK", "recheck title fence before draining flights",
+    )
+}
+
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = xiaohu_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
@@ -189,12 +216,16 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // (`crate::host::late`) the signal may be behind them: settle
             // them without holding `fence.waiters` before blocking.
             if crate::host::late() && !(targeted_wait() && crate::host::signal_pending(this as usize, value)) {
+                if fence_settle_recheck() {
+                    return crate::host::settle_unless_fence_reached(|| fence.value.load(Ordering::Acquire) >= value);
+                }
                 crate::host::settle_for_fence();
             }
+            false
         });
     }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    if fence.value.load(Ordering::Acquire) >= value {
+    if fence.observe(value, "event_request") >= value {
         set_event(event as usize);
         return S_OK;
     }
@@ -205,9 +236,17 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
+    publish(this, value, None);
+}
+
+pub(crate) fn publish(this: This, value: u64, observed: Option<u64>) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    if let Some(publication) = &fence.diagnostic {
+        publication.publish(&fence.value, value, observed);
+    } else {
+        fence.value.store(value, Ordering::Release);
+    }
     wake_address((&raw const fence.value).cast());
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
@@ -418,6 +457,7 @@ mod tests {
         let hr = fence(ptr).wait_null_event_with(7, || {
             settle_calls.fetch_add(1, Ordering::Relaxed);
             set(ptr, 7);
+            false
         });
         assert_eq!(hr, S_OK);
         assert_eq!(settle_calls.load(Ordering::Relaxed), 1);
@@ -432,10 +472,28 @@ mod tests {
             });
             let hr = fence(f.ptr()).wait_null_event_with(target, || {
                 std::thread::yield_now();
+                false
             });
             assert_eq!(hr, S_OK);
             signaller.join().unwrap();
         }
+    }
+
+    #[test]
+    fn null_event_accepts_a_target_observed_during_settle_even_after_rewind() {
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let f = TestFence::new(0);
+            let target = 7;
+            let hr = fence(f.ptr()).wait_null_event_with(target, || {
+                set(f.ptr(), target);
+                let reached = value(f.ptr()) >= target;
+                set(f.ptr(), 0);
+                reached
+            });
+            done.send(hr).unwrap();
+        });
+        assert_eq!(result.recv_timeout(HANG_GUARD).unwrap(), S_OK);
     }
 
     #[test]

@@ -13,13 +13,11 @@ affiliated with or endorsed by the game's developer or publisher.
 
 ---
 
-## Quick Start (Xiaohu v3.1.4)
+## Quick Start
 
 ### 1. Recommended: `Xiaohu-Launcher.cmd` (GUI Launcher)
 
-Extract the release package (or build from source) into its own clean folder,
-then double-click **`Xiaohu-Launcher.cmd`**. Nothing extra to install -- it runs on Windows' built-in
-PowerShell and WPF.
+Download the Xiaohu ZIP from GitHub Releases and extract the whole ZIP into its own folder. It includes `target\release\victory.exe`. Double-click **`Xiaohu-Launcher.cmd`**, open **This PC → Game Folder → Browse**, and select `game_scarlett_master.exe` in your unpacked game folder.
 
 - **Play (Mode 3 Recommended):** Pick a preset card and click **PLAY**.
   **Mode 3 (`Series S + DLSS/FSR Quality + frame gen`)** is preselected and

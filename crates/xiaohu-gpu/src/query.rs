@@ -227,6 +227,8 @@ struct Queries {
     chunks: Vec<Chunk>,
     /// Slots taken since the reset, from the first chunk's first on.
     used: u32,
+    /// Prefix needed by deferred additions when resolve trimming is enabled.
+    resolve_end: u32,
     /// The title queries open on the list.
     open: Vec<Open>,
     /// The host slot of the segment open now.
@@ -265,7 +267,19 @@ pub(crate) struct Open {
     lost: bool,
 }
 
+fn trim_resolves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XIAOHU_QUERY_TRIM_RESOLVES").is_some_and(|v| v == "1"))
+}
+
 impl Queries {
+    fn include_flushed_slots(&mut self, slots: &[u32]) {
+        // Segments are appended in order, but nested queries can flush out of order.
+        if let Some(&last) = slots.last() {
+            self.resolve_end = self.resolve_end.max(last + 1);
+        }
+    }
+
     fn hold(&mut self, answers: &Arc<Answers>) {
         if !self.held.iter().any(|a| Arc::ptr_eq(a, answers)) {
             self.held.push(answers.clone());
@@ -278,10 +292,13 @@ impl Queries {
     /// at each segment: a query the title never ends on the list (the
     /// per-item queries of a context whose +0xC is not 1) gets only the old
     /// answer at the close.
-    fn flush(&self, list: &crate::host::HostList, o: &mut Open) {
+    fn flush(&mut self, list: &crate::host::HostList, o: &mut Open) {
         let at = o.answers.answer(o.index) as *mut u8;
         if std::mem::take(&mut o.fresh) {
             list.defer_write(at, crate::queue::Written::Own(0), 8);
+        }
+        if trim_resolves() {
+            self.include_flushed_slots(&o.slots);
         }
         for slot in o.slots.drain(..) {
             let chunk = &self.chunks[(slot / CHUNK) as usize];
@@ -591,7 +608,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
             8,
         );
     });
-    let used = q.used;
+    let used = if trim_resolves() { q.resolve_end } else { q.used };
     for (i, chunk) in q.chunks.iter().enumerate() {
         let from = i as u32 * CHUNK;
         if from >= used {
@@ -613,6 +630,7 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     }
     let mut q = list.queries().state();
     q.used = 0;
+    q.resolve_end = 0;
     q.segment = None;
     q.open.clear();
     q.held.clear();
@@ -749,7 +767,17 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod close_tests {
-    use super::drain_open;
+    use super::{CHUNK, Queries, drain_open};
+
+    #[test]
+    fn resolve_prefix_covers_flushed_segments_across_chunks() {
+        let mut q = Queries::default();
+        q.include_flushed_slots(&[]);
+        assert_eq!(q.resolve_end, 0);
+        q.include_flushed_slots(&[CHUNK - 1, CHUNK]);
+        q.include_flushed_slots(&[1, 2]);
+        assert_eq!(q.resolve_end, CHUNK + 1);
+    }
 
     #[test]
     fn draining_open_queries_keeps_the_vector_allocation() {

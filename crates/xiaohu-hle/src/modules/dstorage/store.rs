@@ -248,6 +248,7 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            crate::modules::placement::place_background_worker();
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
@@ -322,6 +323,7 @@ impl Room {
 }
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
+    let _hitch = xiaohu_gpu::hitch_file_read();
     while !out.is_empty() {
         match file.seek_read(out, at)? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),

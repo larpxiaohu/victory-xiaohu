@@ -492,6 +492,12 @@ fn warn(kind: Warn, what: impl FnOnce() -> String) {
 /// itself stops at a breakpoint. Said, then the process stops.
 fn unreached(address: u64, what: &str) -> ! {
     tracing::error!("mips: the title's branch at {address:#x} was reached ({what}), which is not transcribed; stopping");
+    let wait_for_report = std::env::var("XIAOHU_MIPS_REMOVAL_WAIT")
+        .or_else(|_| std::env::var("VICTORY_MIPS_REMOVAL_WAIT"))
+        .is_ok_and(|v| v.trim() == "1");
+    if wait_for_report && xiaohu_gpu::report_removed_device() {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
     std::process::abort()
 }
 

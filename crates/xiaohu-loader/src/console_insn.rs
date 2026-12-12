@@ -13,12 +13,17 @@
 //!   of per-cache-line exceptions into a single contiguous `write_bytes` pass
 //!   while preserving exact registers, `EFLAGS`, and page-boundary fault
 //!   semantics.
+//! - Fault-time `insertq` native thunk patching ([`insertq_thunk`]) so any
+//!   immediate-form `insertq` not patched ahead of time becomes a `call rel32`
+//!   to an SSE2 thunk on its first fault instead of trapping on every run.
 
 #![cfg(windows)]
 
+mod insertq_thunk;
+
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
 
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_CONTINUE_EXECUTION};
 use windows_sys::Win32::System::Memory::{
@@ -48,6 +53,29 @@ const DEC_FLAGS_MASK: u32 = 0x08D4;
 static EMULATED_COUNT: AtomicU64 = AtomicU64::new(0);
 static VIRTUAL_QUERY_COUNT: AtomicU64 = AtomicU64::new(0);
 static ZEROED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// A thread is replacing an `insertq` site in place ([`insertq_thunk`]).
+static REPLACING: AtomicBool = AtomicBool::new(false);
+
+/// Reads this module's runtime switches; call once before running title code.
+pub(crate) fn configure() {
+    insertq_thunk::configure();
+}
+
+/// Whether native `insertq` patching is allowed by environment switches
+/// (`XIAOHU_PATCH_INSERTQ` / `XIAOHU_INSERTQ_PATCH`, default on).
+pub(crate) fn insertq_patch_allowed_by_env() -> bool {
+    insertq_thunk::env_enabled()
+}
+
+/// `insertq` bit-field insertion on the low 64 bits.
+pub(crate) fn insertq(dst: u64, src: u64, len: u8, index: u8) -> u64 {
+    let n = u32::from(len & 63);
+    let bits = if n == 0 { 64 } else { n };
+    let at_bit = u32::from(index & 63);
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let value = (src & mask) << at_bit;
+    (dst & !(mask << at_bit)) | value
+}
 
 /// Console-instruction categories counted lock-free inside the VEH.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1716,6 +1744,46 @@ pub(crate) unsafe fn emulate_with_options(
         }
     }
 
+    // SSE4a `insertq`: on the first fault of an immediate-form site in mapped
+    // image code, replace it with a `call rel32` to a native SSE2 thunk so it
+    // does not trap again, then complete this first execution.
+    if let Some(insn) = decode_sse4a(&code[..avail], allow_intel_standin)
+        && insn.is_insertq
+    {
+        if insn.immediate {
+            // SAFETY: `ctx.Rip` is the faulting instruction, ending at `ctx.Rip + insn.len`.
+            unsafe {
+                insertq_thunk::patch(
+                    ctx.Rip,
+                    ctx.Rip + insn.len as u64,
+                    insn.dst,
+                    insn.src,
+                    insn.imm.0,
+                    insn.imm.1,
+                );
+            }
+        }
+        // SAFETY: `ctx` is a valid faulting thread context.
+        let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
+        let (len, index) = if insn.immediate {
+            insn.imm
+        } else {
+            let f = xmm[insn.src].High as u64;
+            (f as u8, (f >> 8) as u8)
+        };
+        let dst_low = xmm[insn.dst].Low;
+        let src_low = xmm[insn.src].Low;
+        xmm[insn.dst].Low = insertq(dst_low, src_low, len, index);
+        ctx.Rip += insn.len as u64;
+        record_sse4a(rip);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    // An `insertq` this thread faulted on became a `call` meanwhile: run it.
+    if insertq_thunk::resumes(ctx.Rip) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
     0
 }
 
@@ -2075,69 +2143,81 @@ mod tests {
 
     #[test]
     fn clwb_loop_handles_reversed_cmp_jb_jne_and_rejects_overflow_and_near_misses() {
+        // Keep test code buffers 32-byte aligned so `emulate_with_options`'s
+        // single-page fetch (`(0x1000 - (rip & 0xFFF)).min(MAX_FETCH_BYTES)`)
+        // never truncates a `.rdata` literal that happens to land at the end
+        // of a 4 KiB page.
+        #[repr(align(32))]
+        struct AlignedCode([u8; 32]);
+        let aligned = |src: &[u8]| -> AlignedCode {
+            let mut buf = AlignedCode([0; 32]);
+            buf.0[..src.len()].copy_from_slice(src);
+            buf
+        };
+
         // Reversed `cmp rcx, rax; jae -13` (`0x39` with r/m=rcx, reg=rax).
-        let rev_jae: [u8; 13] = [
+        let rev_jae = aligned(&[
             0x66, 0x0F, 0xAE, 0x30, // clwb [rax]
             0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
             0x48, 0x39, 0xC1, // cmp rcx, rax
             0x73, 0xF3, // jae -13
-        ];
-        let mut ctx = blank_ctx(rev_jae.as_ptr() as usize);
+        ]);
+        let mut ctx = blank_ctx(rev_jae.0.as_ptr() as usize);
         ctx.Rax = 0x1000;
         ctx.Rcx = 0x10BF;
         assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
-        assert_eq!(ctx.Rip, rev_jae.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rip, rev_jae.0.as_ptr() as u64 + 13);
         assert_eq!(ctx.Rax, 0x10C0);
         assert_eq!(ctx.EFlags & STATUS_FLAGS_MASK, sub_flags(ctx.Rcx, ctx.Rax));
 
         // `0x3B` encoding: `cmp rax, rcx; jb -13`.
-        let jb_3b: [u8; 13] = [
+        let jb_3b = aligned(&[
             0x66, 0x0F, 0xAE, 0x30, // clwb [rax]
             0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
             0x48, 0x3B, 0xC1, // cmp rax, rcx (`reg=rax`, `rm=rcx`)
             0x72, 0xF3, // jb -13
-        ];
-        let mut ctx = blank_ctx(jb_3b.as_ptr() as usize);
+        ]);
+        let mut ctx = blank_ctx(jb_3b.0.as_ptr() as usize);
         ctx.Rax = 0x1000;
         ctx.Rcx = 0x1100;
         assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
-        assert_eq!(ctx.Rip, jb_3b.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rip, jb_3b.0.as_ptr() as u64 + 13);
         assert_eq!(ctx.Rax, 0x1100);
 
         // `jne` with aligned distance succeeds.
-        let jne_loop: [u8; 13] = [
+        let jne_loop = aligned(&[
             0x66, 0x0F, 0xAE, 0x30, // clwb [rax]
             0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
             0x48, 0x39, 0xC8, // cmp rax, rcx
             0x75, 0xF3, // jne -13
-        ];
-        let mut ctx = blank_ctx(jne_loop.as_ptr() as usize);
+        ]);
+        let mut ctx = blank_ctx(jne_loop.0.as_ptr() as usize);
         ctx.Rax = 0x1000;
         ctx.Rcx = 0x1200;
         assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
-        assert_eq!(ctx.Rip, jne_loop.as_ptr() as u64 + 13);
+        assert_eq!(ctx.Rip, jne_loop.0.as_ptr() as u64 + 13);
         assert_eq!(ctx.Rax, 0x1200);
 
         // `jne` with misaligned distance MUST refuse and fall back to 4-byte single clwb.
-        let mut ctx = blank_ctx(jne_loop.as_ptr() as usize);
+        let mut ctx = blank_ctx(jne_loop.0.as_ptr() as usize);
         ctx.Rax = 0x1000;
         ctx.Rcx = 0x1201;
         assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
-        assert_eq!(ctx.Rip, jne_loop.as_ptr() as u64 + 4);
+        assert_eq!(ctx.Rip, jne_loop.0.as_ptr() as u64 + 4);
         assert_eq!(ctx.Rax, 0x1000);
 
         // Overflow near u64::MAX MUST refuse and fall back to 4-byte single clwb.
-        let video_loop: [u8; 13] = [
+        let video_loop = aligned(&[
             0x66, 0x0F, 0xAE, 0x30,
             0x48, 0x83, 0xC0, 0x40,
             0x48, 0x39, 0xC8,
             0x76, 0xF3,
-        ];
-        let mut ctx = blank_ctx(video_loop.as_ptr() as usize);
+        ]);
+        let mut ctx = blank_ctx(video_loop.0.as_ptr() as usize);
         ctx.Rax = u64::MAX - 31;
         ctx.Rcx = u64::MAX;
         assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION);
-        assert_eq!(ctx.Rip, video_loop.as_ptr() as u64 + 4);
+        assert_eq!(ctx.Rip, video_loop.0.as_ptr() as u64 + 4);
         assert_eq!(ctx.Rax, u64::MAX - 31);
 
         // Near misses that MUST fall back to single-instruction clwb (Rip += clwb_len, regs/flags untouched):
@@ -2184,12 +2264,13 @@ mod tests {
             ),
         ];
         for &(name, bytes, single_len) in near_misses {
-            let mut ctx = blank_ctx(bytes.as_ptr() as usize);
+            let code = aligned(bytes);
+            let mut ctx = blank_ctx(code.0.as_ptr() as usize);
             ctx.Rax = 0x1000;
             ctx.Rcx = 0x5000;
             ctx.EFlags = 0x246;
             assert_eq!(unsafe { emulate(&mut ctx) }, EXCEPTION_CONTINUE_EXECUTION, "{name}");
-            assert_eq!(ctx.Rip, bytes.as_ptr() as u64 + single_len, "{name}");
+            assert_eq!(ctx.Rip, code.0.as_ptr() as u64 + single_len, "{name}");
             assert_eq!(ctx.Rax, 0x1000, "{name}");
             assert_eq!(ctx.EFlags, 0x246, "{name}");
         }

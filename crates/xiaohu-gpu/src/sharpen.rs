@@ -282,8 +282,19 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+pub(crate) fn prewarm(device: &ID3D12Device) -> windows::core::Result<()> {
+    crate::upscaler_prewarm::publish(&PASS, || Pass::new(device).map(Some))?;
+    if let Some(Some(pass)) = PASS.get() {
+        for hdr in [false, true] {
+            crate::upscaler_prewarm::publish(&pass.pipelines[usize::from(hdr)], || pass.make(device, hdr).map(Some))?;
+        }
+    }
+    Ok(())
+}
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }

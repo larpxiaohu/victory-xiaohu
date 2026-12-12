@@ -285,12 +285,27 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     if old[0] != 0xE8 {
         return Err(DetourError::OtherCode(target));
     }
+    unsafe { redirect_branch(target, old, hook) }
+}
+
+/// Redirects a five-byte direct tail jump to a hook with the destination ABI.
+///
+/// # Safety
+/// The site must be mapped executable code, and no thread may run it during installation.
+pub unsafe fn jump_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    if old[0] != 0xe9 {
+        return Err(DetourError::OtherCode(target));
+    }
+    unsafe { redirect_branch(target, old, hook) }
+}
+
+unsafe fn redirect_branch(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
     // SAFETY: mapped code, by contract.
     if unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut new = [0xE8u8; 5];
+    let mut new = *old;
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }

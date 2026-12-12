@@ -354,17 +354,30 @@ impl Context {
             EnvMode::Analytical => Some(3),
             EnvMode::Auto | EnvMode::Ml | EnvMode::Off => (!fsr4_format_supported(format)).then_some(3),
         };
-        let picked = ffx::pick_provider(&offered, max_major);
-        if mode == EnvMode::Ml && picked.is_some_and(|(_, name)| ffx::parse_semver(name).is_none_or(|(maj, _, _)| maj < 4)) {
-            tracing::info!(
-                format = format.0,
-                selected = picked.map(|(_, name)| name).unwrap_or("default"),
-                "Xiaohu FSR FG: FSR 4 ML provider not available for this card/format; falling back to analytical FSR 3"
-            );
-        }
+        let requested = std::env::var("XIAOHU_FSR_FG_VERSION")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("VICTORY_FSR_FG_VERSION").ok());
+        let pinned = resolve_fg_version_override(requested.as_deref(), &offered);
+        let picked = if pinned.is_some() {
+            None
+        } else {
+            let p = ffx::pick_provider(&offered, max_major);
+            if mode == EnvMode::Ml
+                && p.is_some_and(|(_, name)| ffx::parse_semver(name).is_none_or(|(maj, _, _)| maj < 4))
+            {
+                tracing::info!(
+                    format = format.0,
+                    selected = p.map(|(_, name)| name).unwrap_or("default"),
+                    "Xiaohu FSR FG: FSR 4 ML provider not available for this card/format; falling back to analytical FSR 3"
+                );
+            }
+            p
+        };
 
-        let try_create = |override_id: Option<u64>| -> Result<ffx::Context, u32> {
-            let mut backend = ffx::backend().ok_or(ffx::ERROR)?;
+        let try_create = |override_id: Option<u64>| -> Result<ffx::Context, String> {
+            let mut backend = ffx::backend()
+                .ok_or_else(|| format!("the context could not be made (FidelityFX {})", ffx::ERROR))?;
             let mut version = CreateVersion {
                 header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header },
                 version: HEADERS_VERSION,
@@ -388,22 +401,38 @@ impl Context {
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
             let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-            if result == OK && !handle.is_null() { Ok(handle) } else { Err(result) }
+            if result == OK && !handle.is_null() {
+                Ok(handle)
+            } else {
+                Err(format!("the context could not be made (FidelityFX {result})"))
+            }
         };
 
-        let mut handle = match picked.map(|(id, _)| id) {
-            Some(id) => match try_create(Some(id)) {
+        let mut handle = if let Some(pinned) = pinned.as_ref() {
+            create_fg_context_with_fallback(Some(pinned), &offered, try_create)?
+        } else if let Some((picked_id, picked_name)) = picked {
+            match try_create(Some(picked_id)) {
                 Ok(h) => h,
                 Err(first_err) => {
                     tracing::warn!(
-                        result = first_err,
-                        provider = picked.map(|(_, name)| name).unwrap_or("?"),
-                        "Xiaohu FSR FG: provider override failed; retrying with FidelityFX loader default"
+                        err = %first_err,
+                        provider = picked_name,
+                        "Xiaohu FSR FG: provider override failed; retrying with FidelityFX loader default and older providers"
                     );
-                    try_create(None).map_err(|r| format!("the context could not be made (FidelityFX {r})"))?
+                    let eligible: Vec<(u64, String)> = offered
+                        .iter()
+                        .filter(|(_, name)| {
+                            max_major.is_none_or(|cap| {
+                                ffx::parse_semver(name).is_some_and(|(maj, _, _)| maj <= cap)
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    create_fg_context_with_fallback(None, &eligible, try_create)?
                 }
-            },
-            None => try_create(None).map_err(|r| format!("the context could not be made (FidelityFX {r})"))?,
+            }
+        } else {
+            create_fg_context_with_fallback(None, &offered, try_create)?
         };
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let is_ml = ffx::parse_semver(&provider).is_some_and(|(maj, _, _)| maj >= 4);
@@ -527,6 +556,118 @@ impl Context {
         Ok(())
     }
 }
+fn parse_version_tuple(name: &str) -> Vec<u32> {
+    name.trim()
+        .split('.')
+        .map(|part| part.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+fn version_matches(requested: &str, offered: &str) -> bool {
+    let req = requested.trim();
+    let off = offered.trim();
+    if req.is_empty() {
+        return false;
+    }
+    off.eq_ignore_ascii_case(req)
+        || (off.len() > req.len()
+            && off.get(..req.len()).is_some_and(|p| p.eq_ignore_ascii_case(req))
+            && off.as_bytes().get(req.len()) == Some(&b'.'))
+}
+
+/// Resolves `XIAOHU_FSR_FG_VERSION` against AMD's offered frame-generation providers.
+fn resolve_fg_version_override(
+    requested: Option<&str>,
+    offered: &[(u64, String)],
+) -> Option<(u64, String)> {
+    let req = requested.map(str::trim).filter(|s| !s.is_empty())?;
+    let best = offered
+        .iter()
+        .filter(|(_, name)| version_matches(req, name))
+        .max_by(|(_, a), (_, b)| parse_version_tuple(a).cmp(&parse_version_tuple(b)))
+        .cloned();
+    if let Some((id, name)) = best {
+        tracing::info!(requested = req, selected = %name, id, "FSR frame generation: XIAOHU_FSR_FG_VERSION selected provider");
+        Some((id, name))
+    } else {
+        let list = offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+        tracing::warn!(
+            requested = req,
+            offered = %list,
+            "FSR frame generation: XIAOHU_FSR_FG_VERSION matched no offered provider; using runtime default"
+        );
+        None
+    }
+}
+
+/// Returns older offered AMD FG providers in descending version order, skipping
+/// the highest (default) provider already tried by an unpinned create call.
+fn fallback_fg_providers(offered: &[(u64, String)]) -> Vec<(u64, String)> {
+    if offered.len() <= 1 {
+        return Vec::new();
+    }
+    let mut sorted = offered.to_vec();
+    sorted.sort_by(|(_, a), (_, b)| parse_version_tuple(b).cmp(&parse_version_tuple(a)));
+    sorted.into_iter().skip(1).collect()
+}
+
+/// Attempts context creation with either a pinned `XIAOHU_FSR_FG_VERSION` provider
+/// (retrying once unpinned on failure) or the runtime default (automatically
+/// falling back to older offered AMD FG providers on creation failure).
+fn create_fg_context_with_fallback<T, F>(
+    pinned: Option<&(u64, String)>,
+    offered: &[(u64, String)],
+    mut try_create: F,
+) -> Result<T, String>
+where
+    F: FnMut(Option<u64>) -> Result<T, String>,
+{
+    if let Some((id, name)) = pinned {
+        match try_create(Some(*id)) {
+            Ok(ctx) => return Ok(ctx),
+            Err(err) => {
+                tracing::warn!(
+                    provider = %name,
+                    id,
+                    %err,
+                    "FSR frame generation: pinned XIAOHU_FSR_FG_VERSION provider failed; retrying unpinned"
+                );
+                return try_create(None);
+            }
+        }
+    }
+    match try_create(None) {
+        Ok(ctx) => Ok(ctx),
+        Err(first_err) => {
+            let fallbacks = fallback_fg_providers(offered);
+            if fallbacks.is_empty() {
+                return Err(first_err);
+            }
+            tracing::warn!(
+                err = %first_err,
+                "FSR frame generation: default provider failed context creation; trying older offered providers"
+            );
+            let mut last_err = first_err;
+            for (id, name) in fallbacks {
+                match try_create(Some(id)) {
+                    Ok(ctx) => {
+                        tracing::info!(
+                            provider = %name,
+                            id,
+                            "FSR frame generation: fallback provider succeeded"
+                        );
+                        return Ok(ctx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(provider = %name, id, %err, "FSR frame generation: fallback provider failed");
+                        last_err = err;
+                    }
+                }
+            }
+            Err(last_err)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -569,5 +710,76 @@ mod tests {
             transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, true, Some([0.005, 1000.0, 600.0])),
             (TRANSFER_SCRGB, [0.0, 80.0])
         );
+    }
+
+    #[test]
+    fn resolve_fg_version_override_picks_newest_matching_amd_provider() {
+        let offered = vec![
+            (1, "2.3.4".to_owned()),
+            (2, "3.1.4".to_owned()),
+            (3, "3.1.6".to_owned()),
+            (4, "4.0.1".to_owned()),
+            (5, "4.1.2".to_owned()),
+        ];
+
+        assert_eq!(
+            resolve_fg_version_override(Some("3.1"), &offered),
+            Some((3, "3.1.6".to_owned()))
+        );
+        assert_eq!(
+            resolve_fg_version_override(Some("4"), &offered),
+            Some((5, "4.1.2".to_owned()))
+        );
+        assert_eq!(
+            resolve_fg_version_override(Some("4.0.1"), &offered),
+            Some((4, "4.0.1".to_owned()))
+        );
+        // Must not match "3.1" against "3.10.0" or unknown prefix
+        assert_eq!(
+            resolve_fg_version_override(Some("3.1"), &[(9, "3.10.0".to_owned())]),
+            None
+        );
+        assert_eq!(
+            resolve_fg_version_override(Some("9.9"), &offered),
+            None
+        );
+    }
+
+    #[test]
+    fn create_fg_context_falls_back_from_default_to_older_providers_in_order() {
+        let offered = vec![
+            (10, "2.3.4".to_owned()),
+            (30, "4.0.1".to_owned()),
+            (20, "3.1.6".to_owned()),
+        ];
+        let mut tried = Vec::new();
+        let res = create_fg_context_with_fallback(None, &offered, |ov| {
+            tried.push(ov);
+            match ov {
+                None => Err("FidelityFX 6".to_owned()),
+                Some(20) => Ok("ctx-3.1.6"),
+                other => Err(format!("unexpected {other:?}")),
+            }
+        });
+        assert_eq!(res.as_deref(), Ok("ctx-3.1.6"));
+        // Default (None) failed -> tried 3.1.6 (id 20) next and succeeded.
+        assert_eq!(tried, vec![None, Some(20)]);
+    }
+
+    #[test]
+    fn create_fg_context_pinned_override_retries_unpinned_on_failure() {
+        let offered = vec![(20, "3.1.6".to_owned()), (30, "4.0.1".to_owned())];
+        let pinned = (30, "4.0.1".to_owned());
+        let mut tried = Vec::new();
+        let res = create_fg_context_with_fallback(Some(&pinned), &offered, |ov| {
+            tried.push(ov);
+            match ov {
+                Some(30) => Err("FidelityFX 6".to_owned()),
+                None => Ok("ctx-default"),
+                _ => Err("other".to_owned()),
+            }
+        });
+        assert_eq!(res.as_deref(), Ok("ctx-default"));
+        assert_eq!(tried, vec![Some(30), None]);
     }
 }

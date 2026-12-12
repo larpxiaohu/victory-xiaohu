@@ -345,7 +345,14 @@ pub fn collect_user_switches<'a>(
         if is_launcher_profile_default(&k, trimmed) {
             continue;
         }
-        map.insert(k.clone(), mask_path_value(&k, trimmed));
+        if k.starts_with("XIAOHU_DIAG_")
+            || matches!(k.as_str(), "XIAOHU_HITCH_EXPLAIN" | "XIAOHU_REPORT_DIAGNOSTICS")
+        {
+            let on = xiaohu_core::switch::explicit_on(Some(trimmed.as_ref()));
+            map.insert(k, u8::from(on).to_string());
+        } else {
+            map.insert(k.clone(), mask_path_value(&k, trimmed));
+        }
     }
     map.into_iter().collect()
 }
@@ -1040,6 +1047,18 @@ mod tests {
         assert_eq!(mask_path_value("XIAOHU_FRAME_RATE", "uncapped"), "uncapped");
         assert_eq!(mask_path_value("XIAOHU_HW_RT", "1"), "1");
         assert_eq!(mask_path_value("VICTORY_AMBIENT", "0.45"), "0.45");
+    }
+
+    #[test]
+    fn diagnostic_log_contains_only_effective_booleans() {
+        let env = [
+            ("XIAOHU_DIAG_TOPOLOGY".into(), "private-fixture".into()),
+            ("XIAOHU_HITCH_EXPLAIN".into(), " YeS ".into()),
+        ];
+        assert_eq!(collect_user_switches(env, &[]), vec![
+            ("XIAOHU_DIAG_TOPOLOGY".to_owned(), "0".to_owned()),
+            ("XIAOHU_HITCH_EXPLAIN".to_owned(), "1".to_owned()),
+        ]);
     }
 
     #[test]

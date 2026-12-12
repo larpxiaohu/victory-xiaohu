@@ -950,8 +950,13 @@ void place(uint3 at : SV_DispatchThreadID) {
 
 #ifdef GATHER
 #ifdef AMBIENT_FAST
-groupshared float4 tile_pos[64];
-groupshared float3 tile_lit[64];
+#ifdef AMBIENT_GATHER_TILE128
+#define TILE_CELLS 128
+#else
+#define TILE_CELLS 64
+#endif
+groupshared float4 tile_pos[TILE_CELLS];
+groupshared float3 tile_lit[TILE_CELLS];
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
@@ -967,13 +972,18 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     uint lid = gtid.y * 8 + gtid.x;
-    for (uint base = 0; base < CELLS; base += 64) {
+    for (uint base = 0; base < CELLS; base += TILE_CELLS) {
         uint idx = base + lid;
         tile_pos[lid] = cells[CELLS + 1 + idx];
         tile_lit[lid] = cells[idx].rgb;
+#ifdef AMBIENT_GATHER_TILE128
+        // CELLS is a multiple of 128. The same lanes stage the second half.
+        tile_pos[lid + 64] = cells[CELLS + 1 + idx + 64];
+        tile_lit[lid + 64] = cells[idx + 64].rgb;
+#endif
         GroupMemoryBarrierWithGroupSync();
         if (active) {
-            for (uint k = 0; k < 64; k++) {
+            for (uint k = 0; k < TILE_CELLS; k++) {
                 float4 c = tile_pos[k];
                 float3 L = tile_lit[k];
                 float3 d = c.xyz - p;
@@ -1606,6 +1616,7 @@ fn point_bytes(guarded: bool) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ShaderOpts {
     fast: bool,
+    gather_tile128: bool,
     guard: bool,
     air_room: bool,
     hold: f32,
@@ -1619,6 +1630,7 @@ impl ShaderOpts {
     fn current() -> Self {
         Self {
             fast: fast(),
+            gather_tile128: crate::perf_flags::ambient_gather_tile128(),
             guard: guard(),
             air_room: air_room(),
             hold: hold(),
@@ -1634,6 +1646,9 @@ fn shader_source_for(part: &str, opts: ShaderOpts) -> String {
     let mut src = format!("#define {part}\n");
     if opts.fast {
         src.push_str("#define AMBIENT_FAST 1\n");
+    }
+    if part == "GATHER" && opts.fast && opts.gather_tile128 {
+        src.push_str("#define AMBIENT_GATHER_TILE128 1\n");
     }
     if opts.guard {
         src.push_str("#define AMBIENT_GUARD 1\n");
@@ -2532,6 +2547,7 @@ mod tests {
         ];
         let legacy = ShaderOpts {
             fast: false,
+            gather_tile128: false,
             guard: false,
             air_room: false,
             hold: 0.0,
@@ -2542,6 +2558,7 @@ mod tests {
         };
         let bloom_fix = ShaderOpts {
             fast: true,
+            gather_tile128: false,
             guard: true,
             air_room: true,
             hold: 0.6,
@@ -2557,6 +2574,9 @@ mod tests {
                 assert!(code.is_ok(), "part={part} opts={opts:?}: {:?}", code.err());
             }
         }
+        let wide = ShaderOpts { gather_tile128: true, ..bloom_fix };
+        let src = shader_source_for("GATHER", wide);
+        assert!(crate::host::compile(&src, s!("gather"), s!("cs_5_1")).is_ok());
         assert!(crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1")).is_ok());
     }
 }

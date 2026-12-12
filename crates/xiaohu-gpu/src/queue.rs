@@ -759,11 +759,12 @@ pub(crate) extern "system" fn create(
     };
     tracing::debug!(?desc, "queues: command queue made");
     let queue = Box::new(Queue {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_FUNCTIONS)
-        } else {
-            Object::new(&FUNCTIONS)
-        },
+        object: Object::new(match (crate::device::newer(), *xiaohu_core::mod_api::ENABLED) {
+            (false, false) => &FUNCTIONS,
+            (true, false) => &NEWER_FUNCTIONS,
+            (false, true) => &MOD_FUNCTIONS,
+            (true, true) => &MOD_NEWER_FUNCTIONS,
+        }),
         kind: desc.kind,
         desc,
         held: Default::default(),
@@ -1070,7 +1071,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
-        let now = crate::fence::value(fence);
+        let now = crate::fence::queue_observation(fence, value);
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -1215,6 +1216,9 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// pad state to the presents after it).
 static ON_PRESENT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
+/// Optional HLE diagnostic sampled at the title boundary.
+pub static HLE_COUNT_PRESENT: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
+
 /// Sets what runs after each present.
 pub fn on_present(hook: fn()) {
     let _ = ON_PRESENT.set(hook);
@@ -1253,12 +1257,14 @@ fn base_plane(planes: &[Plane]) -> usize {
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
 /// state.
-extern "system" fn present(
+extern "system" fn present<const MODS: bool>(
     _: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    crate::fence::report();
+    crate::mainwake::present();
     xiaohu_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1291,6 +1297,7 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::hitch::present(frame);
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {
@@ -1360,7 +1367,7 @@ extern "system" fn present(
             .collect();
         let reflex = crate::reflex::present_begin();
         let xell = crate::xell::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = host.present::<MODS>(&texture, &over, frame);
         crate::xell::present_end(xell);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
@@ -1371,6 +1378,9 @@ extern "system" fn present(
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    if let Some(hook) = HLE_COUNT_PRESENT.get() {
+        hook(frame);
+    }
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
@@ -1454,7 +1464,7 @@ const METHODS: [(usize, *const ()); 16] = [
     // 29 (0xe8) `CopyPageMappingsBatchX`: the title's streaming pager calls
     // it, and it does not run (`crate::pager`); a call is said by the
     // slot's report.
-    (30, present as *const ()),              // 0xf0
+    (30, present::<false> as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
     (32, signal2_x as *const ()),            // 0x100
 ];
@@ -1496,12 +1506,28 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
     f
 }
 
+const fn mod_queue_table(newer: bool) -> [*const (); 38] {
+    let mut table = queue_table(newer);
+    table[if newer { newer_slot(30) } else { 30 }] = present::<true> as *const ();
+    table
+}
+static MOD_FUNCTIONS: Table<38> = Table(mod_queue_table(false));
+static MOD_NEWER_FUNCTIONS: Table<38> = Table(mod_queue_table(true));
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mod_api_queue_selects_present_at_construction() {
+        for newer in [false, true] {
+            let slot = if newer { newer_slot(30) } else { 30 };
+            assert_eq!(queue_table(newer)[slot], present::<false> as *const ());
+            assert_eq!(mod_queue_table(newer)[slot], present::<true> as *const ());
+        }
+    }
 
     const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 

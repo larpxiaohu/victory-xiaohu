@@ -424,7 +424,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
-fn min_stride(kind: u32) -> Option<u32> {
+pub(crate) fn min_stride(kind: u32) -> Option<u32> {
     match kind {
         0 => Some(16),
         1 => Some(20),

@@ -80,3 +80,9 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Compare whole-program optimization with release using the same target CPU.
+[profile.release-fat]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

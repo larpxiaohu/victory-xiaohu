@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
-use crate::{HleExport, HleModule};
+use crate::HleModule;
 
 pub mod foxhound;
 pub(crate) mod fox_input;
@@ -400,6 +400,9 @@ impl Packets {
                 (down >> 16 & 1, down >> 17 & 1),
             );
             self.down[slot] = down;
+        }
+        if pad.pressed() {
+            mouse::note_pad_activity();
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
@@ -1198,9 +1201,11 @@ impl State {
         let muted = crate::settings::is_open() || xiaohu_gpu::pipeline::holding_input();
         if muted {
             mouse::clear_motion();
+        } else if !keys.is_empty() {
+            mouse::note_kbm_activity();
         }
         // Until a host pad has pressed something: with a pad in the user's
-        // hands the keyboard is a keyboard — unless M&K is explicitly enabled
+        // hands the keyboard is a keyboard â€” unless M&K is explicitly enabled
         // (`VICTORY_MNK=1|foxhound|mapper` / `XIAOHU_CONTROLS=mnk`).
         let typed = if muted || (!mouse::mnk_enabled() && HOST_PAD_USED.load(Ordering::Relaxed)) {
             PadState::default()
@@ -1319,20 +1324,44 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when `SDL3.dll` is present and starts,
-/// else from XInput + native PlayStation HID (DualSense / DualSense Edge /
-/// DualShock 4 over USB and Bluetooth, no `SDL3.dll` required); the keyboard
-/// either way.
+/// The host's input: pads from SDL when it starts, else from XInput and,
+/// unless `XIAOHU_DUALSENSE=0`, PlayStation pads over HID; the keyboard either
+/// way.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::info!(
-                "host pads: native XInput + PlayStation HID (DualSense / DualSense Edge / DualShock 4 over USB & Bluetooth); SDL3.dll not loaded ({why})"
-            );
+            let hid = playstation::mode() != playstation::Mode::Off;
+            tracing::info!("{}", no_sdl_note(hid, &why));
             Box::new(host::Host::default())
         }
     }
+}
+
+/// The log line when SDL does not start, saying which pads xiaohu's own backend
+/// reads: XInput's, and DualShock 4 / DualSense over HID when `hid`.
+fn no_sdl_note(hid: bool, why: &str) -> String {
+    if hid {
+        format!("host pads: from XInput, and DualShock 4 / DualSense over HID: {why}")
+    } else {
+        format!(
+            "host pads: from XInput only (XIAOHU_DUALSENSE=0 turns off DualShock 4 / DualSense over HID): {why}"
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
+    let on = no_sdl_note(true, "SDL3.dll not loaded from X");
+    assert_eq!(
+        on,
+        "host pads: from XInput, and DualShock 4 / DualSense over HID: SDL3.dll not loaded from X"
+    );
+    let off = no_sdl_note(false, "SDL3.dll not loaded from X");
+    assert!(off.starts_with("host pads: from XInput only"));
+    assert!(off.contains("XIAOHU_DUALSENSE=0"));
+    assert!(off.ends_with(": SDL3.dll not loaded from X"));
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
@@ -1671,7 +1700,7 @@ fn forget(this: This, token: u64) {
 extern "system" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
-/// Stops the callback, then waits up to `timeout` µs for a call of it that
+/// Stops the callback, then waits up to `timeout` Âµs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
@@ -1912,11 +1941,22 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
+            use xiaohu_core::mod_api::{INPUT, Input};
+            let event = Input { kind: 2, message: 0, hwnd: 0, wparam: 0, lparam: 0, pad: std::ptr::from_ref(state).cast() };
+            let consume = INPUT.active() && INPUT.dispatch(&event);
+            unsafe { out.write(if consume { PadState::default() } else { *state }) };
             true
         }
         _ => false,
     }
+}
+// The title also polls GetAsyncKeyState. Mask a consumed key until its release
+// or focus loss so the polled keyboard and its virtual pad see the same input.
+fn clear_mod_keys() {
+    xiaohu_core::mod_api::INPUT.clear_keys();
+}
+fn mod_key_consumed(vk: u8) -> bool {
+    xiaohu_core::mod_api::INPUT.key_consumed(vk)
 }
 /// Kinds our devices do not have: no count, no state.
 extern "system" fn nothing(_: *const c_void) -> usize {
@@ -1956,10 +1996,7 @@ pub(crate) fn module() -> HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
         // Titles import it by ordinal only.
-        exports: vec![HleExport {
-            name: "#1",
-            address: GameInputCreate as *const () as usize,
-        }],
+        exports: vec![crate::hle_export!("#1", GameInputCreate)],
     }
 }
 
@@ -2161,7 +2198,7 @@ mod host {
 
     fn async_down(vk: u8) -> bool {
         // SAFETY: plain query. Only the physical down bit is used.
-        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+        !super::mod_key_consumed(vk) && unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
     }
 
     fn held_virtual_keys(mut down: impl FnMut(u8) -> bool) -> impl Iterator<Item = u8> {

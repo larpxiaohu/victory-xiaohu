@@ -51,6 +51,8 @@ pub(crate) enum ClearEffect {
     /// Fallback path switched descriptor heaps to `FastPass::gpu_heap`: caller
     /// must invalidate cached heaps, roots, pipeline, and root args.
     HeapChanged,
+    /// Hardware clear switched heaps without replacing the current pipeline.
+    HeapOnly,
 }
 
 /// How skipped `CS_RayMiss` fills half-res reflection UAV `u31`.
@@ -390,7 +392,7 @@ fn note_stat(index: usize, effect: ClearEffect) {
         ClearEffect::Preserved | ClearEffect::ComputeState => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
         }
-        ClearEffect::HeapChanged => {
+        ClearEffect::HeapChanged | ClearEffect::HeapOnly => {
             STATS[5].fetch_add(1, Ordering::Relaxed);
         }
         ClearEffect::None => {}
@@ -516,7 +518,17 @@ impl FastPass {
                 list.list.ClearUnorderedAccessViewFloat(gpu, cpu, tex, &clear, &[]);
             }
             crate::barriers::uav_wait(list);
-            ClearEffect::HeapChanged
+            static KEEP_PSO: OnceLock<bool> = OnceLock::new();
+            if crate::perf_flags::env_bool_default_off(
+                &KEEP_PSO,
+                "XIAOHU_REFLECT_CLEAR_KEEP_PSO",
+                "retain the pipeline across hardware reflection clears",
+            ) && crate::mesh_rest::mode() == crate::mesh_rest::Mode::Off {
+                // leave_mesh cannot replace the PSO or consume a tracked mesh bind in this mode.
+                ClearEffect::HeapOnly
+            } else {
+                ClearEffect::HeapChanged
+            }
         }
     }
 

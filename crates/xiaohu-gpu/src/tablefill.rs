@@ -27,7 +27,10 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{self, Relaxed},
+};
 use std::sync::{Mutex, OnceLock};
 
 /// What describes a table bound by address.
@@ -124,6 +127,13 @@ pub(crate) fn replay_note(table: u64, layout: u64) {
     NOTE.set((table, layout));
 }
 
+/// The calling thread's fill note becomes `note`; the one it had is
+/// returned (a title thread that translates a list keeps its own note
+/// across the binds it replays).
+pub(crate) fn swap_note(note: (u64, u64)) -> (u64, u64) {
+    NOTE.replace(note)
+}
+
 /// The persistent tables `[dst, dst + len)` touches, as bits of their
 /// index modulo 128 (none before the tables are known).
 pub(crate) fn persistent_bits(dst: u64, len: u64) -> u128 {
@@ -161,6 +171,11 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
+    Some(append_layout_entries(layout, persistent, out, batch_layout_entries()))
+}
+
+// The layout pointer comes from the title's live table description.
+fn append_layout_entries(layout: u64, persistent: bool, out: &mut Vec<u32>, batch: bool) -> u32 {
     let byte = |at: u64| -> u32 {
         // SAFETY: a layout the title's fill or table object names, title
         // data that lives as long as the program or the object using it.
@@ -176,7 +191,23 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     };
     let mut at = layout + 24;
     out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
+    for (class, mut n) in runs {
+        let class_bits = class << CLASS_SHIFT;
+        if batch {
+            while n >= 8 {
+                // SAFETY: eight layout words remain in this class run. Layout
+                // words may be unaligned, and indices occupy bits 16..25.
+                let raw = unsafe { (at as *const [u32; 8]).read_unaligned() };
+                let indices = raw.map(|word| (word >> 16) & 0x3ff);
+                if indices.iter().any(|&k| k >= count) {
+                    // Preserve the scalar parser's filtering and warning.
+                    break;
+                }
+                out.extend_from_slice(&indices.map(|k| k | class_bits));
+                n -= 8;
+                at += 32;
+            }
+        }
         for _ in 0..n {
             // SAFETY: as above, the layout's words.
             let word = unsafe { (at as *const u32).read_unaligned() };
@@ -197,7 +228,13 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
-    Some(count)
+    count
+}
+
+#[inline]
+fn batch_layout_entries() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(&ON, "XIAOHU_BATCH_LAYOUT_ENTRIES", "batch descriptor layout entries")
 }
 
 /// Live-validates that transient `layout` still has slot count `expected_count`
@@ -413,10 +450,45 @@ struct Persistent {
 }
 
 impl Persistent {
+    /// Index the given persistent descriptor `tables` alongside per-index `layouts`.
+    fn from_tables(mut tables: Vec<Table>, layouts: Box<[u64]>) -> Self {
+        tables.sort_by_key(|t| t.start);
+        let (low, high) =
+            (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
+        let writes = (0..layouts.len()).map(|_| AtomicU64::new(0)).collect();
+        Self { tables, layouts, writes, low, high }
+    }
+
     /// The index of the table that begins at `table`.
     fn at(&self, table: u64) -> Option<u32> {
         let i = self.tables.partition_point(|t| t.start < table);
         self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
+    }
+
+    /// The count of writes into persistent table `i` so far.
+    fn writes(&self, i: u32) -> u64 {
+        self.writes.get(i as usize).map_or(0, |w| w.load(Ordering::Acquire))
+    }
+
+    /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
+    /// persistent table it meets has its count of writes moved.
+    fn written(&self, dst: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = dst.saturating_add(len);
+        if end <= self.low || dst >= self.high {
+            return;
+        }
+        // Tables are disjoint: from the last that begins at or before `dst`.
+        let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+        for t in self.tables[from..].iter().take_while(|t| t.start < end) {
+            if t.end > dst {
+                // Release pairs with `Acquire` in `writes` so table readers
+                // observe descriptor writes committed before the bump.
+                self.writes[t.index as usize].fetch_add(1, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -452,12 +524,13 @@ fn persistent() -> Option<&'static Persistent> {
         // SAFETY: the object's layout, title data.
         let slots = u64::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
         layouts[i] = layout;
-        tables.push(Table { start, end: start + 32 * slots, index: i as u32 });
+        tables.push(Table {
+            start,
+            end: start.saturating_add(32u64.saturating_mul(slots)),
+            index: i as u32,
+        });
     }
-    tables.sort_by_key(|t| t.start);
-    let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
-    let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
-    let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
+    let p = PERSISTENT.get_or_init(|| Persistent::from_tables(tables, layouts));
     tracing::debug!(
         tables = p.tables.len(),
         "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
@@ -470,25 +543,14 @@ fn persistent() -> Option<&'static Persistent> {
 /// The count of writes into persistent table `i` so far.
 #[inline]
 pub(crate) fn writes(i: u32) -> u64 {
-    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+    PERSISTENT.get().map_or(0, |p| p.writes(i))
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
 pub(crate) fn written(dst: u64, len: u64) {
-    let Some(p) = PERSISTENT.get() else {
-        return;
-    };
-    let end = dst + len;
-    if end <= p.low || dst >= p.high {
-        return;
-    }
-    // Tables are disjoint: from the last that begins at or before `dst`.
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
-        }
+    if let Some(p) = PERSISTENT.get() {
+        p.written(dst, len);
     }
 }
 
@@ -701,10 +763,11 @@ pub(crate) fn report(frames: f64) {
         text(&since(&SEEN, frames))
     );
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::thread;
 
     fn make_layout(count: u16, srvs: &[u32], uavs: &[u32], cbvs: &[u32]) -> Vec<u8> {
         let mut buf = vec![0u8; 24 + (srvs.len() + uavs.len() + cbvs.len()) * 4];
@@ -719,6 +782,30 @@ mod tests {
             at += 4;
         }
         buf
+    }
+
+    #[test]
+    fn batch_layout_entries_matches_scalar() {
+        for count in [0, 8, 1024] {
+            for len in 0..26 {
+                let slots: Vec<u32> = (0..len).map(|i| if i == 13 { 1023 } else { i % 7 }).collect();
+                let mut buf = make_layout(count, &slots, &slots, &slots);
+                for persistent in [false, true] {
+                    if persistent {
+                        buf[10] = buf[11] / 2;
+                        buf[11] = buf[11] - buf[10];
+                        buf[12] = buf[13] / 2;
+                        buf[13] = buf[13] - buf[12];
+                    }
+                    let mut scalar = vec![u32::MAX];
+                    let mut batch = scalar.clone();
+                    let ptr = buf.as_ptr() as u64;
+                    assert_eq!(append_layout_entries(ptr, persistent, &mut scalar, false), u32::from(count));
+                    assert_eq!(append_layout_entries(ptr, persistent, &mut batch, true), u32::from(count));
+                    assert_eq!(batch, scalar);
+                }
+            }
+        }
     }
 
     #[test]
@@ -856,5 +943,109 @@ mod tests {
                 dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
             );
         }
+    }
+
+    fn sample_persistent() -> Persistent {
+        Persistent::from_tables(
+            vec![Table { start: 0x2000, end: 0x2200, index: 2 }, Table { start: 0x1000, end: 0x1200, index: 0 }],
+            vec![0xdead_0001, 0, 0xdead_0002, 0].into_boxed_slice(),
+        )
+    }
+
+    #[test]
+    fn written_ignores_zero_length_copies_even_inside_table() {
+        let p = sample_persistent();
+        p.written(0x1000, 0);
+        p.written(0x1080, 0);
+        p.written(0x11ff, 0);
+        p.written(0x1200, 0);
+        p.written(0x2100, 0);
+
+        assert_eq!(p.writes(0), 0);
+        assert_eq!(p.writes(2), 0);
+    }
+
+    #[test]
+    fn written_tracks_overlaps_and_respects_half_open_bounds() {
+        let p = sample_persistent();
+
+        assert_eq!(p.at(0x1000), Some(0));
+        assert_eq!(p.at(0x2000), Some(2));
+        assert_eq!(p.at(0x1100), None);
+        assert_eq!(p.writes(99), 0);
+
+        // Touching exact boundaries or lying strictly in the gap must not invalidate.
+        p.written(0x0e00, 0x200);
+        p.written(0x1200, 0x800);
+        p.written(0x2200, 0x200);
+        assert_eq!(p.writes(0), 0);
+        assert_eq!(p.writes(2), 0);
+
+        // Partial overlap at start of table 0.
+        p.written(0x0f00, 0x101);
+        assert_eq!(p.writes(0), 1);
+        assert_eq!(p.writes(2), 0);
+
+        // Span crossing end of table 0 and start of table 2.
+        p.written(0x11f0, 0x0e20);
+        assert_eq!(p.writes(0), 2);
+        assert_eq!(p.writes(1), 0);
+        assert_eq!(p.writes(2), 1);
+    }
+
+    #[test]
+    fn written_saturates_near_u64_max_without_wrapping_or_panicking() {
+        let empty = Persistent::from_tables(Vec::new(), Box::new([]));
+        empty.written(0, u64::MAX);
+        assert_eq!(empty.writes(0), 0);
+
+        let p = Persistent::from_tables(
+            vec![
+                Table { start: 0x1000, end: 0x1100, index: 1 },
+                Table { start: u64::MAX - 0x40, end: u64::MAX - 0x10, index: 0 },
+            ],
+            vec![0xdead_0001, 0xdead_0002].into_boxed_slice(),
+        );
+
+        p.written(u64::MAX - 0x20, 0x100);
+        assert_eq!(p.writes(0), 1);
+        assert_eq!(p.writes(1), 0);
+
+        // Starting at or after `high` must not invalidate the top table.
+        p.written(u64::MAX - 0x10, 0x100);
+        assert_eq!(p.writes(0), 1);
+    }
+
+    #[test]
+    fn written_and_writes_publish_descriptor_payload_with_release_acquire() {
+        let p = Arc::new(Persistent::from_tables(
+            vec![Table { start: 0x4000, end: 0x4200, index: 0 }],
+            vec![0xdead_0001].into_boxed_slice(),
+        ));
+        let descriptor = Arc::new(AtomicU64::new(0));
+        let p_writer = Arc::clone(&p);
+        let descriptor_writer = Arc::clone(&descriptor);
+
+        let writer = thread::spawn(move || {
+            for seq in 1..=64u64 {
+                descriptor_writer.store(seq, Relaxed);
+                p_writer.written(0x4000, 32);
+                thread::yield_now();
+            }
+        });
+
+        let mut observed = 0u64;
+        while observed < 64 {
+            let writes = p.writes(0);
+            if writes > observed {
+                let value = descriptor.load(Relaxed);
+                assert!(value >= writes, "observed stale descriptor {value} for write generation {writes}");
+                observed = writes;
+            } else {
+                thread::yield_now();
+            }
+        }
+
+        writer.join().expect("writer thread completed");
     }
 }

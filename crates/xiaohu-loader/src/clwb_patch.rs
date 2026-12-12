@@ -1018,6 +1018,7 @@ pub(crate) unsafe fn patch_loaded_image(base: usize, info: &ImageInfo) {
 
     let intel_standin_fallback = intel_test.is_active();
     let allow_intel_aot = !global_patch_off;
+    let allow_insertq_aot = allow_intel_aot && console_insn::insertq_patch_allowed_by_env();
 
     let mut planned: Vec<PlannedPatch> = Vec::new();
     let mut standin_sites: Vec<InsnSite> = Vec::new();
@@ -1113,7 +1114,7 @@ pub(crate) unsafe fn patch_loaded_image(base: usize, info: &ImageInfo) {
             }
             InsnSiteKind::Insertq { .. } if want_sse4a => {
                 let mut queued = false;
-                if allow_intel_aot
+                if allow_insertq_aot
                     && let Some(SiteDetour::InsertqImm {
                         dst,
                         src,

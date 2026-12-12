@@ -3,16 +3,57 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` when
+/// `XIAOHU_FENCE_WAIT_LONG` is enabled (the default). `fence::set()` wakes
+/// waiters immediately via `WakeByAddressAll`, so this ceiling only bounds
+/// recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
+/// wakeups on every 16-35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_LONG_MS: u32 = 25;
+/// Legacy `WaitOnAddress` timeout in `fence_wait_detour` when
+/// `XIAOHU_FENCE_WAIT_LONG=0` (or `VICTORY_FENCE_WAIT_LONG=0`).
+const FENCE_WAIT_TIMEOUT_SHORT_MS: u32 = 1;
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FENCE_WAIT_TIMEOUT_MS: AtomicU32 = AtomicU32::new(FENCE_WAIT_TIMEOUT_LONG_MS);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static FAST_HITS: AtomicU64 = AtomicU64::new(0);
 static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
 static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+fn parse_fence_wait_long(xiaohu: Option<&str>, victory: Option<&str>) -> bool {
+    let raw = xiaohu
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| victory.map(str::trim).filter(|v| !v.is_empty()));
+    match raw {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+fn fence_wait_timeout_ms_from_env() -> (bool, u32) {
+    let xiaohu = std::env::var("XIAOHU_FENCE_WAIT_LONG").ok();
+    let victory = std::env::var("VICTORY_FENCE_WAIT_LONG").ok();
+    let long = parse_fence_wait_long(xiaohu.as_deref(), victory.as_deref());
+    let timeout_ms = if long {
+        FENCE_WAIT_TIMEOUT_LONG_MS
+    } else {
+        FENCE_WAIT_TIMEOUT_SHORT_MS
+    };
+    (long, timeout_ms)
+}
 
 /// Installs the native fence wait on the supported retail build unless disabled via XIAOHU_OPT_FENCE_WAIT=0.
 pub fn fence_wait(blake3_hex: &str, base: usize) {
@@ -23,6 +64,8 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
         tracing::debug!("hook: fence wait is unavailable for this build");
         return;
     };
+    let (long, timeout_ms) = fence_wait_timeout_ms_from_env();
+    FENCE_WAIT_TIMEOUT_MS.store(timeout_ms, Ordering::Relaxed);
     DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
     let f = hook.wait;
     // SAFETY: this build's entry and signature are known, and the title
@@ -32,7 +75,13 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
             base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
         )
     } {
-        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Ok(()) => tracing::info!(
+            timeout_ms,
+            fence_wait_long = long,
+            "hook: installed title fence wait (XIAOHU_FENCE_WAIT_LONG={}, WaitOnAddress timeout {} ms)",
+            if long { "on" } else { "off" },
+            timeout_ms,
+        ),
         Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
     }
 }
@@ -94,9 +143,12 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    let timeout_ms = FENCE_WAIT_TIMEOUT_MS.load(Ordering::Relaxed);
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { xiaohu_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe {
+            xiaohu_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, timeout_ms)
+        };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -170,7 +222,7 @@ pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     total.next_multiple_of(2 << 20) as u32
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -320,15 +372,28 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3440, 1440), 106 << 20);
         assert_eq!(ui_pool_bytes_for(5120, 1440), 124 << 20);
     }
+
+    #[test]
+    fn ui_pool_for_3840x1200_uses_authored_layout_size() {
+        assert_eq!(ui_pool_bytes_for(3840, 1200), 102 << 20);
+    }
 }
 
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The title shifts the page count left by 16 in a 32-bit register.
+fn alias_pages(expanded: bool) -> u32 {
+    if expanded { 0xffff } else { 0x8000 }
+}
+
+#[cfg(test)]
+#[test]
+fn alias_page_count_fits_the_title_byte_count() {
+    assert_eq!(alias_pages(false), 0x8000);
+    assert_eq!(alias_pages(true).checked_mul(1 << 16), Some(0xffff0000));
+}
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -430,7 +495,11 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         c.wc_heap.len()
     );
 
-    let table = match xiaohu_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
+    let expanded = std::env::var("XIAOHU_EXPAND_ALIAS_POOL")
+        .or_else(|_| std::env::var("VICTORY_EXPAND_ALIAS_POOL"))
+        .is_ok_and(|v| v.trim() == "1");
+    let pages_requested = alias_pages(expanded);
+    let table = match xiaohu_loader::near_data(base + c.alias_page_table, pages_requested as usize * 8) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
@@ -477,7 +546,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 code[1..].copy_from_slice(&n.to_le_bytes());
                 code
             };
-            match unsafe { xiaohu_loader::patch(base + rva, &code(count), &code(ALIAS_PAGES)) } {
+            match unsafe { xiaohu_loader::patch(base + rva, &code(count), &code(pages_requested)) } {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
@@ -487,11 +556,11 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         })
         .count();
     if pages > 0 {
-        xiaohu_hle::alias_pool_pages(ALIAS_PAGES as usize);
+        xiaohu_hle::alias_pool_pages(pages_requested as usize);
     }
     tracing::debug!(
-        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
-        ALIAS_PAGES as usize >> 4,
+        "hook: alias pool of {pages_requested:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
+        pages_requested as usize >> 4,
         c.alias_pages.len()
     );
 }
@@ -638,7 +707,123 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod range_allocator_tests {
-    use super::RETAIL_BUILD;
+    use super::{ALLOCATOR_LOCK, ALLOCATOR_LOCK_OBJECT, ALLOCATOR_UNLOCK, RANGE_LOGGED, RETAIL_BUILD, SLOT_ENSURE_ORIGINAL, slot_ensure_locked};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    static LOCK_TIMEOUT: AtomicBool = AtomicBool::new(false);
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static CONTENDED: AtomicBool = AtomicBool::new(false);
+    static UNLOCKED_ENTRY: AtomicBool = AtomicBool::new(false);
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static OVERLAPS: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_VALUE: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct RestoreCallbacks {
+        original: usize,
+        lock: usize,
+        unlock: usize,
+        object: usize,
+        logged: bool,
+    }
+
+    impl Drop for RestoreCallbacks {
+        fn drop(&mut self) {
+            SLOT_ENSURE_ORIGINAL.store(self.original, Ordering::Release);
+            ALLOCATOR_LOCK.store(self.lock, Ordering::Release);
+            ALLOCATOR_UNLOCK.store(self.unlock, Ordering::Release);
+            ALLOCATOR_LOCK_OBJECT.store(self.object, Ordering::Release);
+            RANGE_LOGGED.store(self.logged, Ordering::Release);
+        }
+    }
+
+    unsafe extern "system" fn test_lock(_: usize) {
+        LOCK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while LOCKED.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            if std::time::Instant::now() >= deadline {
+                LOCK_TIMEOUT.store(true, Ordering::Relaxed);
+                return;
+            }
+            std::thread::yield_now();
+        }
+        LOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn test_unlock(_: usize) {
+        UNLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+        LOCKED.store(false, Ordering::Release);
+    }
+
+    unsafe extern "system" fn test_slot_ensure(_: usize, size: u32, slot: usize) -> usize {
+        if !LOCKED.load(Ordering::Acquire) {
+            UNLOCKED_ENTRY.store(true, Ordering::Relaxed);
+        }
+        if ACTIVE.fetch_add(1, Ordering::SeqCst) != 0 {
+            OVERLAPS.fetch_add(1, Ordering::SeqCst);
+        }
+        ENTERED.store(true, Ordering::Release);
+        let old = SLOT_VALUE.load(Ordering::Relaxed);
+        // Keep the first call inside the original until the second worker
+        // has reached the lock callback, so this is actual lock contention.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        if old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) >= 2 {
+            CONTENDED.store(true, Ordering::Relaxed);
+        }
+        SLOT_VALUE.store(old + size as usize, Ordering::Relaxed);
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        slot
+    }
+
+    #[test]
+    fn two_workers_updating_one_slot_enter_the_original_one_at_a_time() {
+        LOCKED.store(false, Ordering::Relaxed);
+        LOCK_TIMEOUT.store(false, Ordering::Relaxed);
+        ENTERED.store(false, Ordering::Relaxed);
+        CONTENDED.store(false, Ordering::Relaxed);
+        UNLOCKED_ENTRY.store(false, Ordering::Relaxed);
+        ACTIVE.store(0, Ordering::Relaxed);
+        OVERLAPS.store(0, Ordering::Relaxed);
+        SLOT_VALUE.store(0, Ordering::Relaxed);
+        LOCK_CALLS.store(0, Ordering::Relaxed);
+        LOCK_ATTEMPTS.store(0, Ordering::Relaxed);
+        UNLOCK_CALLS.store(0, Ordering::Relaxed);
+        let _restore = RestoreCallbacks {
+            original: SLOT_ENSURE_ORIGINAL.swap(test_slot_ensure as *const () as usize, Ordering::AcqRel),
+            lock: ALLOCATOR_LOCK.swap(test_lock as *const () as usize, Ordering::AcqRel),
+            unlock: ALLOCATOR_UNLOCK.swap(test_unlock as *const () as usize, Ordering::AcqRel),
+            object: ALLOCATOR_LOCK_OBJECT.swap(1, Ordering::AcqRel),
+            logged: RANGE_LOGGED.swap(true, Ordering::AcqRel),
+        };
+
+        let (first, second, did_enter) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !ENTERED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let did_enter = ENTERED.load(Ordering::Acquire);
+            let second = did_enter.then(|| scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) }));
+            (first.join(), second.map(|worker| worker.join()), did_enter)
+        });
+        assert!(did_enter, "first worker did not reach the original");
+        assert_eq!(first.unwrap(), 7);
+        assert_eq!(second.unwrap().unwrap(), 7);
+        assert_eq!(LOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(LOCK_ATTEMPTS.load(Ordering::Relaxed), 2);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert!(!LOCK_TIMEOUT.load(Ordering::Relaxed));
+        assert!(CONTENDED.load(Ordering::Relaxed));
+        assert!(!UNLOCKED_ENTRY.load(Ordering::Relaxed));
+        assert_eq!(OVERLAPS.load(Ordering::Relaxed), 0);
+        assert_eq!(SLOT_VALUE.load(Ordering::Relaxed), 2);
+    }
 
     fn range_allocator() -> xiaohu_game::hooks::RangeAllocator {
         xiaohu_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
@@ -1174,12 +1359,13 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client or when `XIAOHU_CARD_TIMES=1` sums
+/// GPU time by render phase: detours the title's call of a render phase in
+/// the image at `base`, if it is a build we have it for, so the zones of
+/// the card's time are grouped by the phase whose work they are. Call
+/// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !xiaohu_tracy::ON {
+    if !xiaohu_hle::cardzones::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1251,15 +1437,30 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
 /// that simulation's end (`xiaohu_gpu::reflex`).
-extern "system" fn ingame_ticking(state: usize) -> usize {
+extern "system" fn ingame_ticking<const MOD_EVENTS: bool>(state: usize) -> usize {
+    use xiaohu_hle::modules::placement::{CriticalFrameRole, hint_critical_frame_role};
+    hint_critical_frame_role(CriticalFrameRole::Simulation);
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     xiaohu_hle::reflex::tick_begin();
     xiaohu_hle::antilag2::tick_begin();
     xiaohu_hle::xell::tick_begin();
+    #[cfg(windows)]
+    let update = if MOD_EVENTS && xiaohu_core::mod_api::GAME_UPDATE.active() {
+        let epoch = crate::mod_api::xiaohu_local_recording_epoch_v1();
+        (epoch != 0).then(|| (epoch, xiaohu_core::mod_api::begin_game_update()))
+    } else {
+        None
+    };
     let result = original(state);
     xiaohu_hle::xell::tick_end();
     xiaohu_hle::reflex::tick_end();
+    #[cfg(windows)]
+    if MOD_EVENTS && let Some((epoch, id)) = update
+        && crate::mod_api::xiaohu_local_recording_epoch_v1() == epoch
+    {
+        xiaohu_core::mod_api::end_game_update(id);
+    }
     result
 }
 
@@ -1272,6 +1473,8 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// title's frame reset (`xiaohu_gpu::dlss` `render_frame_begins`), then
 /// the function, which posts the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
+    use xiaohu_hle::modules::placement::{CriticalFrameRole, hint_critical_frame_role};
+    hint_critical_frame_role(CriticalFrameRole::Render);
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     xiaohu_hle::reflex::frame_posted(token);
@@ -1287,12 +1490,18 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
 /// the render thread's frame begin is where the upscaler asks for a frame reset
 /// (the third place, the frame heaps' flip, is a heap event's hook). Call
 /// before the title runs.
-pub fn reflex(blake3_hex: &str, base: usize) {
+pub fn reflex(blake3_hex: &str, base: usize) -> bool {
+    let mut tick_ready = false;
+    let tick: extern "system" fn(usize) -> usize = if *xiaohu_core::mod_api::ENABLED {
+        ingame_ticking::<true>
+    } else {
+        ingame_ticking::<false>
+    };
     let hooks = xiaohu_game::hooks::hooks(blake3_hex);
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
     let places = [
-        ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
+        ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), tick as *const () as usize, &INGAME_TICK, NO_TICK),
         ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), frame_token_posting as *const () as usize, &POST_FRAME_TOKEN, NO_POST),
     ];
     for (name, function, replacement, original, without) in places {
@@ -1305,6 +1514,7 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { xiaohu_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                if std::ptr::eq(original, &INGAME_TICK) { tick_ready = true; }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     xiaohu_hle::dlss::render_thread_hooked();
                 }
@@ -1312,6 +1522,7 @@ pub fn reflex(blake3_hex: &str, base: usize) {
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
         }
     }
+    tick_ready
 }
 
 /// The two functions that bind a global block's shared table, as they
@@ -2271,8 +2482,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`xiaohu_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`xiaohu_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`xiaohu_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2297,7 +2508,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(xiaohu_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`xiaohu_hle::cardmem::band_drop`).
+    band.saturating_sub(xiaohu_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -3217,7 +3430,10 @@ mod audio_lock_fix_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode};
+    use super::{
+        FENCE_WAIT_TIMEOUT_LONG_MS, FENCE_WAIT_TIMEOUT_SHORT_MS, fence_reached, map_upscaler_mode,
+        parse_fence_wait_long,
+    };
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3225,6 +3441,30 @@ mod tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
+        const {
+            assert!(FENCE_WAIT_TIMEOUT_LONG_MS >= 16);
+            assert!(FENCE_WAIT_TIMEOUT_LONG_MS <= 100);
+            assert!(FENCE_WAIT_TIMEOUT_SHORT_MS == 1);
+        }
+    }
+
+    #[test]
+    fn fence_wait_long_switch_defaults_on_and_accepts_zero_or_off() {
+        assert!(parse_fence_wait_long(None, None));
+        assert!(parse_fence_wait_long(Some(""), Some("")));
+        assert!(parse_fence_wait_long(Some("1"), None));
+        assert!(parse_fence_wait_long(Some("on"), None));
+        assert!(!parse_fence_wait_long(Some("0"), None));
+        assert!(!parse_fence_wait_long(Some(" off "), None));
+        assert!(!parse_fence_wait_long(Some("false"), None));
+        assert!(!parse_fence_wait_long(Some("NO"), None));
+        assert!(!parse_fence_wait_long(None, Some("0")));
+        assert!(parse_fence_wait_long(Some("1"), Some("0")));
+        assert!(!parse_fence_wait_long(Some("0"), Some("1")));
     }
 
     #[test]
@@ -3423,4 +3663,53 @@ mod tests {
             legacy_us_per_frame / fast_us_per_frame.max(0.01)
         );
     }
+}
+
+static GROUP_WAIT: AtomicUsize = AtomicUsize::new(0);
+static GROUP_SIGNAL: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn group_wait(handle: usize) -> u32 {
+    // The original one-argument title thunk supplies INFINITE to its bound import.
+    let wait: extern "system" fn(usize) -> u32 =
+        unsafe { std::mem::transmute(GROUP_WAIT.load(Ordering::Relaxed)) };
+    if !xiaohu_gpu::mainwake::is_main() {
+        return wait(handle);
+    }
+    xiaohu_gpu::mainwake::event('B', handle);
+    let result = wait(handle);
+    xiaohu_gpu::mainwake::event(if result == 0 { 'W' } else { 'F' }, handle);
+    result
+}
+
+extern "system" fn group_signal(handle: usize) -> i32 {
+    let signal: extern "system" fn(usize) -> i32 =
+        unsafe { std::mem::transmute(GROUP_SIGNAL.load(Ordering::Relaxed)) };
+    xiaohu_gpu::mainwake::event('S', handle);
+    let result = signal(handle);
+    if result == 0 {
+        xiaohu_gpu::mainwake::event('X', handle);
+    }
+    result
+}
+
+pub fn mainwake(hash: &str, base: usize) -> Option<xiaohu_gpu::mainwake::Recorder> {
+    use xiaohu_gpu::mainwake;
+    if !mainwake::requested() || hash != RETAIL_BUILD {
+        return None;
+    }
+    // The counter at group+0x48 just transitioned from 0x80000001.
+    // RCX holds the event at group+0x50 at both sites. Start recording only
+    // after both installs succeed. A partial install forwards the original call.
+    GROUP_WAIT.store(base + 0x1784d0, Ordering::Relaxed);
+    GROUP_SIGNAL.store(base + 0x5930, Ordering::Relaxed);
+    // SAFETY: exact retail hash, byte-checked direct branches, before spawn_main.
+    let result = unsafe {
+        xiaohu_loader::call_site(base + 0x5098988, &[0xe8, 0x43, 0xfb, 0x0d, 0xfb], group_wait as *const () as usize)
+            .and_then(|()| xiaohu_loader::jump_site(base + 0x500a24f, &[0xe9, 0xdc, 0xb6, 0xff, 0xfa], group_signal as *const () as usize))
+    };
+    if let Err(error) = result {
+        tracing::warn!("mainwake hooks unavailable: {error}");
+        return None;
+    }
+    mainwake::start()
 }

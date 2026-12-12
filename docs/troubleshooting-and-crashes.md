@@ -1,6 +1,6 @@
 # Troubleshooting, Exit Codes & Crash Address Self-Diagnosis
 
-Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Xiaohu\logs\play.log` and `Xiaohu\data\7952987A\crashes.log`.
+Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Xiaohu\logs\play.log` and `%LOCALAPPDATA%\victory\data\7952987A\crashes.log`.
 
 ---
 
@@ -8,10 +8,11 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `victory.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Xiaohu\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Double-click `Fix-NVIDIA-ShaderHeap.cmd`.<br>**AMD / Low VRAM:** Choose Series S in the launcher, lower `stream_budget`, delete `%LOCALAPPDATA%\victory\cache`. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Both known crashes of AMD's shader compiler are already worked around in this program (nothing to download). Delete the shader cache folder `%LOCALAPPDATA%\victory\cache` and start again; if it still happens, run `REPORT.cmd` and send us its output (see 2.B). |
 | **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
-| **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Xiaohu\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
+| **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `%LOCALAPPDATA%\victory\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
+| **`78`** | `0x4E` | The layer's own stop: `host device: no usable D3D12 device` (no adapter could be used at all; the reason is in brackets, e.g. no enhanced barriers), `host device: the D3D12 device was made, but ... failed` (a setup step: a queue, fence or event, with its HRESULT), or, only with `XIAOHU_REFUSE_UNSUPPORTED_GPU=1`, `host device: unsupported GPU` | No device: update the GPU driver, run on the discrete GPU, and keep the `D3D12\D3D12Core.dll` the package ships beside `victory.exe`. Under Wine/Proton the device comes from vkd3d-proton: keep it and the Vulkan driver current. A failed setup step is no missing feature: update the driver, and report it with the log if it repeats. |
 
 ---
 
@@ -19,15 +20,15 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ### A. `exit -2005270523` (`0x887A0005` / `0x887A0006` Device Removed)
 - **On NVIDIA GPUs:** Almost always caused by NVIDIA's default **512 MiB shader heap** filling up once ~2,200+ ray-tracing/compute pipelines are loaded right after the loading screen.
-  - **Fix:** Open **PowerShell as Administrator** and run one command:
+  - **Fix:** Open **PowerShell as Administrator** in the extracted release folder and run one command:
     ```powershell
-    & "C:\path\to\Xiaohu\bin\victory.exe" nv-profile --mb 2048
+    .\target\release\victory.exe nv-profile --mb 2048
     ```
-    *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\Xiaohu\bin\victory.exe" nv-profile`.
+    *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `.\target\release\victory.exe nv-profile`.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
-  - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
-  - Delete `Xiaohu\cache` after updating drivers or `victory.exe`.
+  - Launch with **Series S (Mode 3)** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
+  - Delete `%LOCALAPPDATA%\victory\cache` after updating drivers or `victory.exe`.
   - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
@@ -47,23 +48,23 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - `Xiaohu host device: skipping adapter without enhanced barriers` or `Xiaohu host device: skipping adapter (D3D12CreateDevice failed)` only means that candidate adapter was rejected; check whether `Xiaohu host device: created on high-performance adapter` or `Xiaohu host device: created on default D3D12 adapter` appears afterward. `host device: no D3D12 device; command lists will not run` is the definitive host-initialization failure line.
 - **If a host device was created successfully**, investigate why the texture/readback copy could not be made:
   - Scroll up above the final `ERROR` in `play.log` for a `WARN` line saying `no host texture`, which includes the creation error, resource description, and layout; include that line in bug reports.
-  - **Laptops & desktop CPUs with an iGPU:** set `Xiaohu\bin\victory.exe` to **High Performance** in **Windows Settings > System > Display > Graphics** so Windows does not route it to integrated graphics.
-  - **Tight VRAM on 6–8 GB GPUs:** use **`series-s.cmd`** (not `series-x.cmd`), keep `stream_budget = default` (on cards with less than 10 GiB of dedicated VRAM, automatic sizing picks one-third of the smaller of dedicated VRAM and the process's current card budget) or set `stream_budget = 2500` for 8–12 GB cards in `Xiaohu\options.ini` (consistent with section 2A; avoid pinning overly low manual values unless testing 6 GB cards), and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+  - **Laptops & desktop CPUs with an iGPU:** set `target\release\victory.exe` to **High Performance** in **Windows Settings > System > Display > Graphics** so Windows does not route it to integrated graphics.
+  - **Tight VRAM on 6–8 GB GPUs:** use **Mode 7 (LOW SPEC)**, keep `stream_budget = default` (on cards with less than 10 GiB of dedicated VRAM, automatic sizing picks one-third of the smaller of dedicated VRAM and the process's current card budget) or set `stream_budget = 2500` for 8–12 GB cards in `Xiaohu\options.ini` (consistent with section 2A; avoid pinning overly low manual values unless testing 6 GB cards), and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
   - **Windows commit pressure:** press `Win+R`, run `SystemPropertiesPerformance.exe`, then open **Advanced > Virtual memory** and choose **System managed size** on an SSD with free space.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `victory.exe` outside the Xiaohu runtime folder (or compiled from source and ran `target\release\victory.exe` directly without `XIAOHU_SHADER_REPLACE`).
-- **Fix:** Copy `victory.exe` into your full Xiaohu package's **`Xiaohu\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`.
+- **Fix:** Extract the whole release ZIP. Check for `target\shader-replace\`, then open `Xiaohu-Launcher.cmd`.
 
 ### E. Command Prompt Opens and Closes Immediately
-- **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `victory.exe` directly.
-- **Fix:** Run `configure.cmd` first, check `Xiaohu\options.ini`, and run `series-s.cmd` from an open Command Prompt window to read any error message printed.
+- Check the game path in **This PC → Game Folder → Browse**. Select `game_scarlett_master.exe`.
+- To read a startup error, run `PLAY_FRAMEGEN.cmd` from an open Command Prompt in the release folder.
 
 ---
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
-Whenever the game exits with **`-2147483645`**, open **`Xiaohu\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file:
+Whenever the game exits with **`-2147483645`**, open **`%LOCALAPPDATA%\victory\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file:
 ```text
 xiaohu: unhandled exception 0x80000003 at xiaohu-image-b99f876b74d4a77f.dll+0x3e42541
 ```
@@ -72,12 +73,12 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x3e42541` — Crashes a Few Seconds After the Title Screen
 - **Registers:** `rcx = 0x1f31873945e`, `rsi = 0xf98c39ca2f0cd62a`, `rdi = 0x29db39a8e9fc1f17`
 - **Exact Cause:** Your game folder is missing **`data\ttdb\graphics\ttdb_graphics.ttpf`** (exact size **`34,411,776` bytes**). Certain repacks/downloads only have `ttdb_peds.ttpf`, `ttdb_props.ttpf`, and `textures_loose.ttpf` inside `data\ttdb\` with no `graphics\` subfolder. When the game looks up a graphics texture database key while entering the world, it hits this exact breakpoint.
-- **Fix:** Check `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf`. Restore/recheck that file from a complete game package, and verify `Xiaohu\game-dir.txt` points to the complete game directory.
+- **Fix:** Check `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf`. Restore/recheck that file from a complete game package, and verify `game_dir.txt` points to the complete game directory.
 
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
-- **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`), so this error now only triggers on older versions or unsupported custom dimensions.
+- **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` in Series X, `1920x1080` in Series S) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`), so this error now only triggers on older versions or unsupported custom dimensions.
 - **Fix:**
-  1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `Xiaohu\data\7952987A\settings.ini` to reset to console default.
+  1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `%LOCALAPPDATA%\victory\data\7952987A\settings.ini` to reset to console default.
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
   3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
 
@@ -86,14 +87,18 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool xiaohu gives it (`rcx`, 2 GiB in v1.3.0 and v1.3.1-rc.2). Seen on Series X at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
 - **Fix:** Fixed on the v1.3.1 release line from v1.3.1-rc.3: the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
 
+### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (≤12 GB Cards)
+- **Cause:** On cards whose DXGI local budget is under 12 GiB (or when the 12 GB profile is active), xiaohu automatically enables shared memory for the render-target alias pool (`XIAOHU_ALIAS_SHARE` / `VICTORY_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges or green/yellow blocks in Focus on Series S.
+- **Workaround:** Set `XIAOHU_ALIAS_SHARE=0` (or `VICTORY_ALIAS_SHARE=0`) to give each alias-pool target its own backing memory.
+
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
 - **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_scale = 1.0`).
-- **Fix:** Open `Xiaohu\data\7952987A\settings.ini` and change `upscaler_scale` to `quality` (`0.67`) or `performance` (`0.5`), or use `series-x.cmd`.
+- **Fix:** Open `%LOCALAPPDATA%\victory\data\7952987A\settings.ini` and change `upscaler_scale` to `quality` (`0.67`) or `performance` (`0.5`), or select Mode 1 (Series X) in the launcher.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files.
-- **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and re-run `configure.cmd`.
+- **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and select the executable again in **This PC → Game Folder → Browse**.
 
 ### `+0x1ce6e13` or `+0x29defb1` — Crashes During Boot or 1–4 Minutes Into Loading Screen
 - **Exact Cause:** Truncated or zero-filled `.rpf` files (often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf` from a paused/resumed torrent download that still shows the right file size).
@@ -105,17 +110,19 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:** Fixed in xiaohu: the game's early return now goes through its own unlocking exit, so the game keeps running. It has no sound while it has no output, and the log says so (`audio: the title found no audio output it could use`); it may stay silent until the playback device changes or you restart the game. What may help: on the one PC where this was seen, the default playback device had never had its spatial sound set, and setting it once (**Settings → System → Sound → your device → Spatial sound → Windows Sonic for Headphones**, then back to **Off** if you like) made the game's setup succeed from then on. Which step of the setup failed there is not known.
 
 ### `+0x2279daa` — Crashes Shortly After the World Appears or at a Scripted Streaming Wait (6–8 GB GPUs)
-- **Seen on:** 6 GB and 8 GB cards (e.g. RTX 3050 6 GB Laptop), or with the streaming budget lowered well below the title's (one report also ran `series-x.cmd` on an 8 GB card).
+- **Seen on:** 6 GB and 8 GB cards (e.g. RTX 3050 6 GB Laptop), or with the streaming budget lowered well below the title's (one report also used Series X on an 8 GB card).
 - **Exact Cause:** The title's own streaming deadlock check (`xmem_stream_pressure_frame_update_q`). The game is paused for a scripted prestream or blocking load while its stream pool (`g_mem_stream_pool_used`) is pinned at `g_mem_stream_pool_budget` with zero evictable objects for 3+ stalled frames, and the title breaks. The pool is full because its budget is far below what the title is sized for (~3,977 MB on Series S, ~6,000 MB on Series X; Series S's non-evictable working set is ~2,130–2,180 MB). On cards with less than 10 GiB of dedicated VRAM, xiaohu lowers it automatically, and a low manual `stream_budget` (or `XIAOHU_STREAM_BUDGET=1500`) can lower it further.
 - **What helps (likely, not certain):**
   1. Remove any low manual `stream_budget` from `Xiaohu\options.ini` (set it to `default`) or raise `XIAOHU_STREAM_BUDGET=2500` in `victory-settings.txt` / before launching **`PLAY_FRAMEGEN.cmd`** on 6 GB cards so the pool stays above the title's working set.
-  2. On 6–8 GB cards keep **Ray Tracing OFF**, use **Series S** (`series-s.cmd`, not `series-x.cmd`), and lower **Texture Detail** in `F10` to save VRAM, rather than lowering `stream_budget`.
+  2. On 6–8 GB cards keep **Ray Tracing OFF**, use **Series S** (Mode 7), and lower **Texture Detail** in `F10` to save VRAM, rather than lowering `stream_budget`.
   3. If it still happens and the card has room (the `card memory` line in `play.log` shows its use below its budget), raise `stream_budget` a few hundred MB above the automatic value at a time.
   4. On 16 GB RAM PCs, give Windows a page file of 16 GB or more on an SSD (one report was nearly out of commit at the crash).
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).
-- **Fix:** Simply relaunch — already-compiled pipeline blobs in `Xiaohu\cache` are kept, so the next start picks up right where it left off.
+- **Fix:** Simply relaunch — already-compiled pipeline blobs in `%LOCALAPPDATA%\victory\cache` are kept, so the next start picks up right where it left off.
+- **Is this start rebuilding the pipelines?** While the game is held at its menu the runtime log says `pipelines: warm start reusing N blobs, K made without (cold rebuild|warm reuse|manifest skip); S already on disk and skipped` (at the first drain, and every 30 s while a long rebuild runs). `N` counts only pipelines loaded from a blob; `S` counts entries found on disk and skipped without loading. `(cold rebuild)` after an update means the blobs are made once again: let it finish and do not delete `%LOCALAPPDATA%\victory\cache`; the next start is short. `(warm reuse)` means at least a quarter came from blobs; `(manifest skip)` means every listed pipeline was already on disk and nothing had to be made.
+- **What the pipeline counter at the top shows:** the progress total counts queued work. **Loaded** means the driver accepted a cached blob. **Skipped** means a graphics cache entry was already on disk, so creation can wait until first use. **New** counts successful creations without a cached blob. These counters are sampled independently and may differ from the progress total. A large total with zero new creations is consistent with cache reuse. First use can still hitch.
 
 ---
 
@@ -123,12 +130,12 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 - **Controller / Keyboard / Mouse Doesn't Respond at Title Screen:**
   - Wait for the pipeline compilation counter at the top of the screen to finish! Input is intentionally held until all queued pipelines finish compiling.
-  - If a controller still doesn't respond afterward, close **Steam** (Steam Input hijacks controllers) and **DS4Windows** (not needed — DualSense & DS4 work natively in Enhanced `victory.exe`).
-- **1440p Monitor Shows a White Picture When Pressing `Alt+Enter` on `series-x.cmd`:**
+  - If a controller still doesn't respond afterward, close **Steam** (Steam Input hijacks controllers) and **DS4Windows** (not needed — DualSense & DS4 work natively in `victory.exe`).
+- **1440p Monitor Shows a White Picture When Pressing `Alt+Enter` in Series X:**
   - Known quirk when stretching a `3840x2160` Series X swapchain via `Alt+Enter` on certain `2560x1440` displays (opening the pause menu temporarily restores it).
-  - **Workaround:** Play in the normal window (Windows DWM scales it cleanly without white-out), use a third-party borderless window utility (e.g. Borderless Gaming), or run `series-s.cmd`.
+  - **Workaround:** Play in the normal window (Windows DWM scales it cleanly without white-out), use a third-party borderless window utility (e.g. Borderless Gaming), or choose a Series S mode in the launcher.
 - **Missing Voices / Audio During Phone Calls:**
-  - **Fixed in this program since v2.5** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `xiaohu-formats`). Replace `Xiaohu\bin\victory.exe` with the latest release.
+  - **Fixed in this program since v2.5** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `xiaohu-formats`). Extract the latest release ZIP into its own folder.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10`.)*
 - **Windows Defender Flagging `victory.exe` / `xiaohu.zip`:**
   - False positive: `victory.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p xiaohu` yourself.
@@ -148,9 +155,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 If your issue isn't solved above, bundle your logs with the following steps. The tool masks common Windows and Linux profile paths in text. Review file names and contents for personal information before sharing.
 
-1. Open **PowerShell** or **Command Prompt** and run:
+1. Open **PowerShell** in the extracted release folder and run:
    ```powershell
-   & "C:\path\to\Xiaohu\bin\victory.exe" zip-logs
+   .\target\release\victory.exe zip-logs
    ```
 2. Find the generated `xiaohu-v3-logs-<timestamp>.zip` inside **`%LOCALAPPDATA%\victory\logs\`** (or **`Xiaohu\logs\`**).
 3. Open a new issue on this project's GitHub page (the **Issues** tab) and attach:

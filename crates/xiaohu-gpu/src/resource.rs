@@ -1346,6 +1346,89 @@ struct Layouts {
     each: Vec<u32>,
 }
 
+impl Layouts {
+    fn new(layout: u32) -> Self {
+        Self { all: layout, each: Vec::new() }
+    }
+
+    fn ranges(&self) -> Vec<([u32; 6], u32)> {
+        if self.each.is_empty() {
+            vec![(crate::barriers::WHOLE, self.all)]
+        } else {
+            self.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+        }
+    }
+
+    fn stated(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            self.all = layout;
+            self.each.clear();
+            return;
+        }
+        let [mips, slices, planes] = shape;
+        let Some(total) = (mips as usize)
+            .checked_mul(slices as usize)
+            .and_then(|n| n.checked_mul(planes as usize))
+        else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        if sub[1] == 0 {
+            let index = sub[0] as usize;
+            if index >= total {
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            if let Some(l) = self.each.get_mut(index) {
+                *l = layout;
+            }
+        } else {
+            // Enhanced-barrier counts can be `u32::MAX` (all remaining), so clamp
+            // with saturating addition before comparing against shape bounds.
+            let p_end = sub[4].saturating_add(sub[5]).min(planes);
+            let s_end = sub[2].saturating_add(sub[3]).min(slices);
+            let m_end = sub[0].saturating_add(sub[1]).min(mips);
+            if sub[4] >= p_end || sub[2] >= s_end || sub[0] >= m_end {
+                return;
+            }
+            if sub[4] == 0 && p_end == planes && sub[2] == 0 && s_end == slices && sub[0] == 0 && m_end == mips {
+                self.all = layout;
+                self.each.clear();
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            let mips_len = mips as usize;
+            let plane_stride = mips_len * (slices as usize);
+            for plane in sub[4]..p_end {
+                for slice in sub[2]..s_end {
+                    let row = (slice as usize) * mips_len + (plane as usize) * plane_stride;
+                    for mip in sub[0]..m_end {
+                        if let Some(l) = self.each.get_mut(row + (mip as usize)) {
+                            *l = layout;
+                        }
+                    }
+                }
+            }
+        }
+        if self.each.iter().all(|&l| l == layout) {
+            self.all = layout;
+            self.each.clear();
+        }
+    }
+}
+
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
@@ -2294,6 +2377,25 @@ impl HostTexture {
         );
     }
 
+    /// The layout of flattened subresource `subresource` after the lists
+    /// submitted so far, or `None` if out of range for `self.shape`.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
+        }
+        let layouts = self.layouts.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::perf_flags::texture_stated_fast() && let Some(layout) = self.layouts.uniform_layout() {
+            return Some(layout);
+        }
+        if layouts.each.is_empty() {
+            Some(layouts.all)
+        } else {
+            layouts.each.get(subresource as usize).copied()
+        }
+    }
+
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
@@ -2628,6 +2730,7 @@ fn host_texture(
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
+                let _hitch = crate::hitch::Kind::Allocation.enter();
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
@@ -2664,6 +2767,7 @@ fn host_texture(
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
         let made = unsafe {
+            let _hitch = crate::hitch::Kind::Allocation.enter();
             device.CreateCommittedResource3(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -4733,5 +4837,162 @@ mod resource_desc1_tests {
             dt_new.as_nanos() as f64 / iters as f64,
             dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
         );
+    }
+}
+
+#[cfg(test)]
+mod target_binding_tests {
+    use super::*;
+    use crate::descriptor::{create_dsv, create_rtv, dsv_record};
+    use crate::host::pix_test_support::{mock_host_list, MockListPixOp, RTV_WRITES};
+    use std::ptr::null;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+
+    struct Target(This);
+
+    impl Target {
+        fn new(format: u32, flags: u32) -> Self {
+            let desc = ResourceDesc {
+                dimension: 3, alignment: 0, width: 4, height: 4, depth_or_array_size: 1,
+                mip_levels: 1, format, sample_count: 1, sample_quality: 0, layout: 0, flags,
+            };
+            let heap = HeapProperties {
+                kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1,
+            };
+            let mut object = null();
+            assert_eq!(create_committed(null(), &heap, 0, &desc, 0, null(), &RESOURCE_IIDS[0], &mut object), S_OK);
+            Self(object)
+        }
+    }
+
+    impl Drop for Target {
+        fn drop(&mut self) {
+            resource_release(self.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 host"]
+    fn mixed_live_and_typed_null_targets() {
+        let host = crate::host::host().expect("a D3D12 host");
+        let a = Target::new(28, 1); // RGBA8 RTV
+        let b = Target::new(28, 1);
+        let depth = Target::new(40, 2); // D32_FLOAT DSV
+        let a_id = host_resource(a.0).unwrap().as_raw() as usize;
+        let b_id = host_resource(b.0).unwrap().as_raw() as usize;
+        let mut slots = [[0u8; 112]; 5];
+        let [ha, hole, typed, hb, hd] = slots.each_mut().map(|s| s.as_mut_ptr() as u64);
+        let color = [28, 4, 0, 0, 0, 0]; // TEXTURE2D RTV
+        create_rtv(null(), a.0, &color, ha);
+        create_rtv(null(), null(), null(), hole);
+        create_rtv(null(), null(), &color, typed);
+        create_rtv(null(), b.0, &color, hb);
+        create_dsv(null(), depth.0, &[40, 3, 0, 0, 0, 0], hd);
+        let dsv_desc = dsv_record(hd).unwrap().depth_desc().unwrap();
+        let depth_handle = host.dsv(host_resource(depth.0).unwrap(), Some(&dsv_desc)).ptr;
+        let stride = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        let null_desc = crate::descriptor::rtv_record(typed).unwrap().desc().unwrap();
+        let base = host.rtv(0, None, Some(&null_desc)).ptr;
+        let (list, log) = mock_host_list();
+        let mut state = crate::draw::State::default();
+        let cases: &[(&[u64], &[Option<usize>], bool)] = &[
+            (&[ha, hole, typed, hb], &[Some(a_id), None, Some(b_id)], true),
+            (&[typed, hb, typed, ha, typed, hb, ha, typed],
+             &[None, Some(b_id), None, Some(a_id), None, Some(b_id), Some(a_id), None], false),
+            (&[hole, hb], &[Some(b_id)], false),
+            (&[], &[], true),
+        ];
+        for &(handles, resources, has_depth) in cases {
+            RTV_WRITES.with_borrow_mut(|capture| *capture = Some(Vec::new()));
+            state.set_targets(&list, handles, if has_depth { hd } else { 0 });
+            let writes = RTV_WRITES.with_borrow_mut(|capture| capture.take().unwrap());
+            let packed: Vec<_> = (0..resources.len()).map(|i| base + i * stride).collect();
+            let expected: Vec<_> = packed.iter().zip(resources)
+                .map(|(&slot, &resource)| (slot, resource, Some(28))).collect();
+            assert_eq!(writes, expected);
+            let range = resources.len() > 1 && crate::perf_flags::opt_target_heap_ranges();
+            assert_eq!(*log.ops.lock().unwrap(), [MockListPixOp::BindTargets {
+                count: resources.len() as u32,
+                handles: if range { vec![base] } else { packed },
+                range,
+                depth: has_depth.then_some(depth_handle),
+            }]);
+            log.ops.lock().unwrap().clear();
+        }
+        log.assert_no_failures();
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Layouts;
+
+    #[test]
+    fn stated_saturates_overflowing_subresource_ranges() {
+        let shape = [4, 3, 2];
+        let mut layouts = Layouts::new(10);
+
+        // Non-zero first mip/slice/plane paired with u32::MAX count must saturate, not overflow/wrap.
+        layouts.stated(shape, [1, u32::MAX, 0, 1, 0, 1], 20);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges.len(), 24);
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[1].1, 20);
+        assert_eq!(ranges[2].1, 20);
+        assert_eq!(ranges[3].1, 20);
+        assert!(ranges[4..].iter().all(|&(_, l)| l == 10));
+
+        layouts.stated(shape, [0, 1, 1, u32::MAX, 0, 1], 30);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[4].1, 30);
+        assert_eq!(ranges[8].1, 30);
+        assert_eq!(ranges[12].1, 10);
+
+        layouts.stated(shape, [0, 1, 0, 1, 1, u32::MAX], 40);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[12].1, 40);
+        assert_eq!(ranges[16].1, 10);
+    }
+
+    #[test]
+    fn stated_collapses_full_ranges_and_whole_barrier() {
+        let shape = [3, 2, 2];
+        let mut layouts = Layouts::new(1);
+
+        layouts.stated(shape, [0, 3, 0, 2, 0, 2], 7);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 7)]);
+
+        // Split one subresource, then collapse via saturating full-range and WHOLE.
+        layouts.stated(shape, [2, 0, 0, 0, 0, 0], 8);
+        assert_eq!(layouts.ranges().len(), 12);
+
+        layouts.stated(shape, [0, u32::MAX, 0, u32::MAX, 0, u32::MAX], 5);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 5)]);
+
+        layouts.stated(shape, [1, 0, 0, 0, 0, 0], 6);
+        assert_eq!(layouts.ranges().len(), 12);
+        layouts.stated(shape, crate::barriers::WHOLE, 9);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 9)]);
+    }
+
+    #[test]
+    fn stated_ignores_empty_out_of_range_and_overflowing_shapes() {
+        let shape = [4, 2, 1];
+        let mut layouts = Layouts::new(1);
+
+        layouts.stated(shape, [99, 0, 0, 0, 0, 0], 2);
+        layouts.stated(shape, [4, 1, 0, 1, 0, 1], 2);
+        layouts.stated(shape, [0, 1, 2, 1, 0, 1], 2);
+        layouts.stated(shape, [0, 1, 0, 1, 1, 1], 2);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 1)]);
+
+        let mut degenerate = Layouts::new(3);
+        degenerate.stated([0, 1, 1], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+
+        degenerate.stated([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
     }
 }

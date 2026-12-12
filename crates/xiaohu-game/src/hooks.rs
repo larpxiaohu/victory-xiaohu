@@ -1507,6 +1507,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             (33, "terrain virtual texture"),
             (34, "height map"),
             (35, "g-buffer"),
+            (36, "sky and environment prepass"),
             (38, "ped damage"),
             (40, "rain update"),
             (41, "rain collision map"),
@@ -1521,12 +1522,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             (64, "end of the frame's draws"),
             (65, "g-buffer, depth prepass"),
             (66, "g-buffer, first"),
+            (67, "g-buffer, opaque"),
             (69, "g-buffer, batch lod"),
             (70, "g-buffer, lod"),
             (73, "g-buffer, cutout"),
             (74, "g-buffer, decals"),
             (76, "g-buffer, trees"),
             (77, "g-buffer, grass"),
+            (78, "g-buffer, ray-tracing structures"),
             (79, "g-buffer, hair"),
             (82, "g-buffer, last"),
         ],
@@ -2069,6 +2072,10 @@ pub struct AudioLockFix {
 /// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
 /// +0xBEE) leaves the camera at the hips; the class
 /// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+///
+/// Its field of view is not this hook's (issue #490): `xiaohu_hle::fov`
+/// widens it, and the third-person one, where the viewport is made from
+/// the camera frame.
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
     /// The camera selector, on the title's camera thread: it picks the
@@ -2116,5 +2123,18 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
+
+    #[test]
+    fn retail_render_phases_include_decoded_labels_in_sorted_order() {
+        let phases = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.render_phases.as_ref())
+            .expect("build 1.0.2.1 render phases");
+        assert!(phases.names.contains(&(36, "sky and environment prepass")));
+        assert!(phases.names.contains(&(67, "g-buffer, opaque")));
+        assert!(phases.names.contains(&(78, "g-buffer, ray-tracing structures")));
+        for pair in phases.names.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
+        }
     }
 }

@@ -262,7 +262,7 @@ fn nvidia_shader_heap_line(read: Option<Option<u32>>) -> Option<String> {
 }
 
 #[cfg(windows)]
-pub fn check(read: Option<(Option<u32>, bool)>) {
+pub fn check(read: Option<(Option<u32>, bool)>, own_exe: Option<&std::path::Path>) {
     let silenced = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
     if silenced("XIAOHU_NO_ADVISOR") || silenced("VICTORY_NO_ADVISOR") {
         return;
@@ -277,10 +277,7 @@ pub fn check(read: Option<(Option<u32>, bool)>) {
         && heap_mb.is_none_or(|mb| mb < 1024)
     {
         eprintln!("[Xiaohu advisor] {}", xiaohu_core::i18n::text("advisor.nv_heap_warn"));
-        eprintln!(
-            "[Xiaohu advisor] {}",
-            nv_heap_fix(std::env::current_exe().ok().as_deref())
-        );
+        eprintln!("[Xiaohu advisor] {}", heap_fix_for(own_exe));
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
@@ -296,6 +293,21 @@ pub fn check(read: Option<(Option<u32>, bool)>) {
         tracing::warn!("{warning}");
         eprintln!("[Xiaohu advisor] {warning}");
     }
+}
+
+/// Resolves the executable path for [`nv_heap_fix`], preferring `own_exe`
+/// captured before `XIAOHU_HOST_NAME` / `VICTORY_HOST_NAME` masks `std::env::current_exe()`.
+#[cfg(any(windows, test))]
+pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
+    let fallback;
+    let exe = match own_exe {
+        Some(path) => Some(path),
+        None => {
+            fallback = std::env::current_exe().ok();
+            fallback.as_deref()
+        }
+    };
+    nv_heap_fix(exe)
 }
 
 /// The shader heap fix with this `victory.exe` named in full (plus the
@@ -335,7 +347,7 @@ fn nv_heap_command(exe: &str) -> String {
 }
 
 #[cfg(not(windows))]
-pub fn check(_read: Option<(Option<u32>, bool)>) {}
+pub fn check(_read: Option<(Option<u32>, bool)>, _own_exe: Option<&std::path::Path>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -559,6 +571,18 @@ mod tests {
                 r"& 'C:\Games\My Xiaohu\bin\victory.exe' nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)"
             ),
             "{hint}"
+        );
+    }
+
+    #[test]
+    fn heap_fix_for_prefers_pre_alias_path() {
+        let own = std::path::Path::new(r"D:\Games\Xiaohu\bin\victory.exe");
+        let cmd = super::heap_fix_for(Some(own));
+        assert!(
+            cmd.ends_with(
+                r"D:\Games\Xiaohu\bin\victory.exe nv-profile --mb 2048 (or double-click Fix-NVIDIA-ShaderHeap.cmd)"
+            ),
+            "{cmd}"
         );
     }
 

@@ -97,34 +97,38 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 The menu saves `controls.ini` as UTF-8. It reads UTF-16 files with a byte order mark and converts them to UTF-8 on the first save. Editing a setting or binding keeps an existing UTF-8 byte order mark. When no `controls.ini` was read at start, the first save makes a new file and never writes over one that appeared since (or one that could not be read); the save then fails with a note instead.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-To replace in-game Xbox controller icons with PC Keyboard key caps, set in `Xiaohu\bin\launch.ps1`:
-```powershell
-$env:XIAOHU_PROMPTS = 'keys'
+To replace in-game Xbox controller icons with PC Keyboard key caps, set in `victory-settings.txt`:
+```ini
+XIAOHU_PROMPTS=keys
 ```
 
 ---
 
 ## 2. PlayStation DualSense / DualSense Edge / DualShock 4
 
-Enhanced `victory.exe` includes **native HID support** over **both USB and Bluetooth** — no third-party remappers needed!
+`victory.exe` includes **native HID support** over **both USB and Bluetooth** — no third-party remappers needed!
 
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
-2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
+2. Connect your DualSense or DualShock 4 via USB or Bluetooth and start the game from `Xiaohu-Launcher.cmd`.
 3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `XIAOHU_PROMPTS=auto` detects a PlayStation controller.
-4. **Adaptive Triggers** (`XIAOHU_DS_TRIGGERS=1`) are enabled by default in `launch.ps1`.
-5. **Optional Customization** (in `Xiaohu\bin\launch.ps1`):
-   - `$env:XIAOHU_DS_LIGHTBAR = 'FF0080'` (hex RGB color, or `'off'` to turn off the LED bar)
-   - `$env:XIAOHU_DS_TRIGGER_RUMBLE = '1'` (mirrors game rumble motors onto adaptive triggers)
-   - `$env:XIAOHU_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
+4. **Adaptive Triggers** (`XIAOHU_DS_TRIGGERS=1`) can be enabled in `victory-settings.txt`. While a resisting effect (`Feedback`, `MultiFeedback`, `Slope`, `Weapon`) holds a trigger, 95% of its travel reads as fully pressed: the Xbox build expects a full pull, and resistance can stop a DualSense trigger just short of its end.
+5. **Optional Customization** (in `victory-settings.txt`):
+   - `XIAOHU_DS_LIGHTBAR=FF0080` (hex RGB color, or `'off'` to turn off the LED bar)
+   - `XIAOHU_DS_TRIGGER_RUMBLE=1` (mirrors game rumble motors onto adaptive triggers)
+   - `XIAOHU_PROMPTS=xbox` (if you prefer Xbox ABXY icons on a PlayStation pad)
+
+When SDL is unavailable, the startup log identifies XInput and the native PlayStation HID reader. With `XIAOHU_DUALSENSE=0`, it reports XInput only.
 
 ---
 
 ## 3. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
-Enhanced `victory.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
+`victory.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 
 1. Create a **`mods`** folder inside your `Xiaohu\` folder (`Xiaohu\mods\`).
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Xiaohu\mods\`.
    - **Script-hook plugin folders:** when a recognized script-hook plugin host DLL is present in a mods folder and loads successfully, `victory.exe` leaves every `.asi` file in that same folder to the host so plugins are not loaded twice or before the host they import. If the host DLL fails to load, `victory.exe` falls back to loading those `.asi` files itself. To have a standalone `.asi` loaded directly without a plugin host in the same folder, put it in another mods folder, such as `%LOCALAPPDATA%\victory\mods`.
 3. **Z-ROX Controller Hold (`XIAOHU_TRAINER=1`):** When `XIAOHU_TRAINER=1` is set, `victory.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:XIAOHU_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+
+With Classic PC controls, hold Tab and press Q to switch item-wheel panels while driving. Q alone still opens the vehicle radio. In a non-gameplay vehicle camera, Ctrl keeps its Back binding and the movement keys can navigate menus.

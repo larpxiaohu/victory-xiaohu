@@ -93,7 +93,9 @@ const DEFAULT_MAP_DRAG_SENS: f32 = 2.5;
 const MIN_MAP_DRAG_SENS: f32 = 0.05;
 const MAX_MAP_DRAG_SENS: f32 = 50.0;
 /// A press moves this far (squared, client pixels) before it is a drag.
-const MAP_DRAG_THRESHOLD_SQ: i32 = 16;
+const MAP_DRAG_THRESHOLD_SQ: i64 = 16;
+/// Client-pixel motion squared needed for mouse to claim the map pointer.
+const MAP_CURSOR_ACTIVATE_SQ: i64 = 4;
 /// A pulsed button is held at least this long and for this many polls of the pad.
 const PULSE_MIN_US: u64 = 60_000;
 const PULSE_MIN_POLLS: u32 = 2;
@@ -176,6 +178,10 @@ static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
 /// The mouse has moved on the open map: the map's cursor follows it.
 static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CLICK_EDGES: LazyLock<bool> = LazyLock::new(|| var_is(&["XIAOHU_MAP_CLICK_EDGES"], "1"));
+static WHEEL_NOTCHES: LazyLock<bool> = LazyLock::new(|| var_is(&["XIAOHU_MAP_WHEEL_NOTCHES"], "1"));
+static PRESERVE_SELECTION: LazyLock<bool> = LazyLock::new(|| var_is(&["XIAOHU_MAP_PRESERVE_SELECTION"], "1"));
+static PAD_RESET_PENDING: AtomicBool = AtomicBool::new(false);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
@@ -226,7 +232,25 @@ struct DragStep {
     dy_px: i32,
 }
 
+// Finite normalized coordinates never encode this NaN pair.
+const NO_EDGE: u64 = u64::MAX;
+static EDGE_POSITION: AtomicU64 = AtomicU64::new(NO_EDGE);
+
 fn cursor_norm() -> [f32; 2] {
+    edge_position(&EDGE_POSITION).unwrap_or_else(pointer_norm)
+}
+
+fn edge_position(position: &AtomicU64) -> Option<[f32; 2]> {
+    let bits = position.load(Ordering::Acquire);
+    (bits != NO_EDGE).then(|| [f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32)])
+}
+
+fn wheel_pivot() -> AlignedVec4 {
+    let [nx, ny] = pointer_norm();
+    AlignedVec4([nx, ny, 0.0, 0.0])
+}
+
+fn pointer_norm() -> [f32; 2] {
     [
         f32::from_bits(CURSOR_NX.load(Ordering::Relaxed)),
         f32::from_bits(CURSOR_NY.load(Ordering::Relaxed)),
@@ -319,7 +343,7 @@ fn forget_map() {
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);
     LAST_MAP_UPDATE_US.store(0, Ordering::Release);
-    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    CURSOR_ACTIVE.store(false, Ordering::Release);
 }
 
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
@@ -377,7 +401,7 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
-    if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+    if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.
@@ -579,7 +603,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
-    let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
+    let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Acquire);
     if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
         return;
     }
@@ -652,8 +676,8 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     let steps = (wheel_delta as f32 / 120.0).clamp(-12.0, 12.0);
                     let factor = 1.24_f32.powf(steps);
                     if factor.is_finite() && factor > 0.0 {
-                        let [nx, ny] = cursor_norm();
-                        let pivot = AlignedVec4([nx, ny, 0.0, 0.0]);
+                        let pivot = wheel_pivot();
+                        let [nx, ny, _, _] = pivot.0;
                         type ZoomStepPivotFn = unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8;
                         let zoom_step: ZoomStepPivotFn = std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
                         let _ = zoom_step(rax, factor, &pivot.0);
@@ -703,25 +727,103 @@ struct Held {
 struct Ui {
     /// The map was open at the last look.
     on_map: bool,
+    /// Last client-space cursor position, used to ignore synthetic stationary moves.
+    last_xy: Option<(i32, i32)>,
     lmb: Option<Held>,
     mmb: Option<Held>,
     /// Buttons held when the map opened: theirs until let go.
     swallow_lmb: bool,
     swallow_mmb: bool,
     swallow_rmb: bool,
+    selected_at: Option<[f32; 2]>,
     pulses: Vec<Pulse>,
+    pending_clicks: [u8; 5],
+    selections: std::collections::VecDeque<[f32; 2]>,
+    active_selection: Option<[f32; 2]>,
+    wheel_remainder: i32,
+    wheel_presses: std::collections::VecDeque<Press>,
 }
 
 impl Ui {
     const fn new() -> Self {
         Self {
             on_map: false,
+            last_xy: None,
             lmb: None,
             mmb: None,
             swallow_lmb: false,
             swallow_mmb: false,
             swallow_rmb: false,
+            selected_at: None,
             pulses: Vec::new(),
+            pending_clicks: [0; 5],
+            selections: std::collections::VecDeque::new(),
+            active_selection: None,
+            wheel_remainder: 0,
+            wheel_presses: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn click(&mut self, press: Press, now: u64, discrete: bool) {
+        if discrete {
+            let count = &mut self.pending_clicks[press as usize];
+            *count = count.saturating_add(1);
+        } else {
+            self.push(press, now);
+        }
+    }
+
+    fn wheel(&mut self, delta: i32, now: u64, discrete: bool) {
+        if discrete {
+            let total = self.wheel_remainder + delta;
+            self.wheel_remainder = total % 120;
+            let steps = total / 120;
+            if let Some(press) = wheel_press(steps) {
+                let room = 512 - self.wheel_presses.len();
+                self.wheel_presses.extend(std::iter::repeat_n(press, room.min(steps.unsigned_abs() as usize)));
+            }
+        } else if let Some(press) = wheel_press(delta) {
+            self.push(press, now);
+        }
+    }
+
+    fn start_pending(&mut self, now: u64) {
+        if !self.pulses.iter().any(|p| p.press == Press::A)
+            && let Some(norm) = self.selections.pop_front()
+        {
+            self.active_selection = Some(norm);
+            self.push(Press::A, now);
+        }
+        for press in [Press::B, Press::X, Press::LeftShoulder, Press::RightShoulder] {
+            let count = &mut self.pending_clicks[press as usize];
+            if *count != 0 && !self.pulses.iter().any(|p| p.press == press) {
+                *count -= 1;
+                self.push(press, now);
+            }
+        }
+        if !self.pulses.iter().any(|p| matches!(p.press, Press::LeftTrigger | Press::RightTrigger))
+            && let Some(press) = self.wheel_presses.pop_front()
+        {
+            self.push(press, now);
+        }
+    }
+
+    fn note_move_xy(&mut self, x: i32, y: i32) -> bool {
+        match self.last_xy {
+            None => {
+                self.last_xy = Some((x, y));
+                false
+            }
+            Some((lx, ly)) => {
+                let dx = i64::from(x) - i64::from(lx);
+                let dy = i64::from(y) - i64::from(ly);
+                if dx * dx + dy * dy >= MAP_CURSOR_ACTIVATE_SQ {
+                    self.last_xy = Some((x, y));
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -734,9 +836,16 @@ impl Ui {
         });
     }
 
+    fn lose_focus(&mut self) {
+        let on_map = self.on_map;
+        *self = Self::new();
+        self.on_map = on_map;
+    }
+
     /// Follows the map opening and closing; true while it is open.
     fn sync(&mut self, on_map: bool) -> bool {
         if on_map != self.on_map {
+            EDGE_POSITION.store(NO_EDGE, Ordering::Release);
             *self = Self::new();
             self.on_map = on_map;
             if on_map {
@@ -752,6 +861,27 @@ impl Ui {
         on_map
     }
 
+    fn move_cursor(&mut self, norm: [f32; 2], owner: &AtomicBool) {
+        if self.selected_at != Some(norm) {
+            self.selected_at = None;
+            owner.store(true, Ordering::Release);
+        }
+    }
+
+    fn select(&mut self, norm: [f32; 2], preserve: bool, now: u64, discrete: bool) {
+        if discrete && self.selections.len() >= u8::MAX as usize {
+            return;
+        }
+        if preserve {
+            self.selected_at = Some(norm);
+        }
+        if discrete {
+            self.selections.push_back(norm);
+        } else {
+            self.push(Press::A, now);
+        }
+    }
+
     /// A move to `(x, y)`: the drag it makes, if any, from `prev_norm`.
     fn moved(&mut self, x: i32, y: i32, norm: [f32; 2]) -> Option<(i32, i32, [f32; 2])> {
         let mut out = None;
@@ -760,7 +890,9 @@ impl Ui {
                 Some((x - held.last.0, y - held.last.1, held.last_norm))
             } else {
                 let (dx, dy) = (x - held.origin.0, y - held.origin.1);
-                (dx * dx + dy * dy >= MAP_DRAG_THRESHOLD_SQ).then(|| {
+                // Signed 16-bit client coordinates can be 65,535 pixels apart.
+                let distance_sq = i64::from(dx).pow(2) + i64::from(dy).pow(2);
+                (distance_sq >= MAP_DRAG_THRESHOLD_SQ).then(|| {
                     held.dragged = true;
                     (dx, dy, held.last_norm)
                 })
@@ -820,35 +952,42 @@ fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
 }
 
 /// The window's mouse messages (its thread). The title still gets them.
-pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
+pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> bool {
     if BASE.load(Ordering::Relaxed) == 0 {
-        return;
+        return false;
     }
     let mut ui = lock(&UI);
     if !ui.sync(is_map_active()) {
-        return;
+        return false;
     }
     let (x, y) = ((lparam & 0xffff) as i16 as i32, ((lparam >> 16) & 0xffff) as i16 as i32);
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
             let Some(norm) = client_norm(hwnd, x, y) else {
-                return;
+                return false;
             };
+            let already_active = CURSOR_ACTIVE.load(Ordering::Relaxed);
+            let moved_enough = ui.note_move_xy(x, y);
+            if !already_active && !moved_enough && ui.lmb.is_none() && ui.mmb.is_none() {
+                return false;
+            }
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            ui.move_cursor(norm, &CURSOR_ACTIVE);
             if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
                 && (dx != 0 || dy != 0)
             {
                 queue_drag(dx, dy, prev_norm, norm);
             }
+            true
         }
         wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
-            let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
+            let norm = client_norm(hwnd, x, y).unwrap_or_else(pointer_norm);
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            ui.selected_at = None;
+            CURSOR_ACTIVE.store(true, Ordering::Release);
             let held = Some(Held {
                 origin: (x, y),
                 last: (x, y),
@@ -862,50 +1001,70 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             } else if !ui.swallow_mmb {
                 ui.mmb = held;
             }
+            true
         }
         wm::WM_LBUTTONUP => {
             ui.swallow_lmb = false;
             if let Some(held) = ui.lmb.take()
                 && !held.dragged
             {
-                ui.push(Press::A, now);
+                let norm = if *CLICK_EDGES {
+                    client_norm(hwnd, x, y).unwrap_or_else(pointer_norm)
+                } else {
+                    pointer_norm()
+                };
+                ui.select(norm, *PRESERVE_SELECTION, now, *CLICK_EDGES);
             }
+            true
         }
         wm::WM_MBUTTONUP => {
             ui.swallow_mmb = false;
             if let Some(held) = ui.mmb.take()
                 && !held.dragged
             {
-                ui.push(Press::X, now);
+                ui.click(Press::X, now, *CLICK_EDGES);
             }
+            true
         }
         wm::WM_RBUTTONDOWN => {
             if !ui.swallow_rmb {
-                ui.push(Press::B, now);
+                ui.click(Press::B, now, *CLICK_EDGES);
             }
+            true
         }
-        wm::WM_RBUTTONUP => ui.swallow_rmb = false,
+        wm::WM_RBUTTONUP => {
+            ui.swallow_rmb = false;
+            true
+        }
         wm::WM_XBUTTONDOWN => match (wparam >> 16) & 0xffff {
-            1 => ui.push(Press::LeftShoulder, now),
-            2 => ui.push(Press::RightShoulder, now),
-            _ => {}
+            1 => { ui.click(Press::LeftShoulder, now, *CLICK_EDGES); true }
+            2 => { ui.click(Press::RightShoulder, now, *CLICK_EDGES); true }
+            _ => false,
         },
         wm::WM_MOUSEWHEEL => {
             let delta = wheel_delta(wparam, *WHEEL_INVERT);
             let wheel_only = *MODE == MapMouse::Wheel;
             if !wheel_only {
-                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+                ui.selected_at = None;
+                CURSOR_ACTIVE.store(true, Ordering::Release);
             }
             if ZOOM_OK.load(Ordering::Relaxed) && !wheel_only {
                 WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
-            } else if let Some(press) = wheel_press(delta) {
+            } else {
                 // No zoom call, or no cursor to zoom around (wheel only): the
                 // triggers zoom.
-                ui.push(press, now);
+                ui.wheel(delta, now, *WHEEL_NOTCHES);
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
+}
+
+pub(crate) fn on_pad_activity() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    WHEEL_DELTA.store(0, Ordering::Relaxed);
+    PAD_RESET_PENDING.store(true, Ordering::Release);
 }
 
 /// A `WM_MOUSEWHEEL`'s turn (its `wparam`'s high word: 120 a notch, up
@@ -929,27 +1088,64 @@ fn wheel_press(delta: i32) -> Option<Press> {
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
     let mut ui = lock(&UI);
-    let on_map = ui.on_map;
-    *ui = Ui::new();
-    ui.on_map = on_map;
+    ui.lose_focus();
+    EDGE_POSITION.store(NO_EDGE, Ordering::Release);
     *lock(&DRAG_STEP) = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
 }
 
 /// The map's share of one poll of the pad: the clicks' pulses.
 pub(crate) fn pad() -> MapPad {
-    let mut pad = MapPad::default();
     if BASE.load(Ordering::Relaxed) == 0 {
-        return pad;
+        return MapPad::default();
     }
     let mut ui = lock(&UI);
-    if !ui.sync(is_map_active()) {
-        return pad;
+    if PAD_RESET_PENDING.swap(false, Ordering::AcqRel) {
+        let on_map = ui.on_map;
+        *ui = Ui::new();
+        ui.on_map = on_map;
+        *lock(&DRAG_STEP) = None;
     }
-    let now = now_us();
+    if !ui.sync(is_map_active()) {
+        return MapPad::default();
+    }
+    poll_map_pad(&mut ui, now_us(), &CURSOR_ACTIVE, &EDGE_POSITION)
+}
+
+fn poll_map_pad(ui: &mut Ui, now: u64, owner: &AtomicBool, position: &AtomicU64) -> MapPad {
+    let previous = ui.active_selection;
+    let pad = poll_pulses(ui, now, owner);
+    if previous != ui.active_selection {
+        let bits = ui.active_selection.map_or(NO_EDGE, |[x, y]| {
+            u64::from(x.to_bits()) << 32 | u64::from(y.to_bits())
+        });
+        position.store(bits, Ordering::Release);
+    }
+    pad
+}
+
+fn poll_pulses(ui: &mut Ui, now: u64, owner: &AtomicBool) -> MapPad {
+    let mut pad = MapPad::default();
+    // Dispatch before expiration so a retrigger always has a released poll.
+    if !ui.selections.is_empty() || ui.pending_clicks != [0; 5] || !ui.wheel_presses.is_empty() {
+        ui.start_pending(now);
+    }
     ui.pulses.retain(|p| {
         let age = now.saturating_sub(p.start_us);
-        age < PULSE_MAX_US && (age < PULSE_MIN_US || p.polls < PULSE_MIN_POLLS)
+        let held = age < PULSE_MAX_US && (age < PULSE_MIN_US || p.polls < PULSE_MIN_POLLS);
+        if !held && p.press == Press::A {
+            ui.active_selection = None;
+        }
+        if !held && p.press == Press::A && ui.selections.is_empty() && ui.selected_at.is_some() {
+            // Keep the pointer over the marker through the A press, then let
+            // the title control the selected marker until new pointer input.
+            if p.polls > 0 {
+                owner.store(false, Ordering::Release);
+            } else {
+                ui.selected_at = None;
+            }
+        }
+        held
     });
     for p in &mut ui.pulses {
         p.polls += 1;
@@ -976,6 +1172,9 @@ pub unsafe fn install(base: usize) {
     if !*ON {
         return;
     }
+    LazyLock::force(&CLICK_EDGES);
+    LazyLock::force(&WHEEL_NOTCHES);
+    LazyLock::force(&PRESERVE_SELECTION);
     if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
         || !bytes_match(base, MAP_BIND_INPUT, &MAP_BIND_PROLOGUE)
         || !bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
@@ -1060,6 +1259,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn map_selection_cursor_after_click() {
+        let pos = [0.25, 0.75];
+        for preserve in [false, true] {
+            for move_during_press in [false, true] {
+                let owner = AtomicBool::new(false);
+                let mut ui = Ui::new();
+                ui.move_cursor(pos, &owner);
+                ui.select(pos, preserve, 0, false);
+                let pressed = MapPad { a: true, ..MapPad::default() };
+                assert_eq!(poll_pulses(&mut ui, 0, &owner), pressed);
+                let stationary = if move_during_press { [0.26, 0.75] } else { pos };
+                ui.move_cursor(stationary, &owner);
+                assert_eq!(poll_pulses(&mut ui, 20_000, &owner), pressed);
+                assert!(owner.load(Ordering::Relaxed));
+                for now in [60_000, 150_000, 1_000_000, 2_000_000] {
+                    assert_eq!(poll_pulses(&mut ui, now, &owner), MapPad::default());
+                    ui.move_cursor(stationary, &owner);
+                    assert_eq!(!owner.load(Ordering::Relaxed), preserve && !move_during_press);
+                }
+                ui.move_cursor([0.27, 0.75], &owner);
+                assert!(owner.load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    #[test]
+    fn expired_unpolled_selection_keeps_mouse_ownership() {
+        for first_poll in [PULSE_MAX_US, PULSE_MAX_US + 1] {
+            let pos = [0.25, 0.75];
+            let owner = AtomicBool::new(false);
+            let mut ui = Ui::new();
+            ui.move_cursor(pos, &owner);
+            ui.select(pos, true, 0, false);
+            assert_eq!(poll_pulses(&mut ui, first_poll, &owner), MapPad::default());
+            assert!(owner.load(Ordering::Relaxed));
+            ui.move_cursor(pos, &owner);
+            assert!(owner.load(Ordering::Relaxed));
+            assert_eq!(ui.selected_at, None);
+        }
+    }
+
+    #[test]
+    fn wheel_pivot_follows_pointer_while_selection_is_held() {
+        let mut ui = Ui::new();
+        let owner = AtomicBool::new(true);
+        ui.select([0.2, 0.4], true, 0, true);
+        assert!(poll_map_pad(&mut ui, 0, &owner, &EDGE_POSITION).a);
+        let live = pointer_norm();
+        let pivot = wheel_pivot();
+        let selection = cursor_norm();
+        EDGE_POSITION.store(NO_EDGE, Ordering::Release);
+        assert_eq!(selection, [0.2, 0.4]);
+        assert_ne!(selection, live);
+        assert_eq!(pivot.0, [live[0], live[1], 0.0, 0.0]);
+    }
+
+    #[test]
+    fn input_exact_click_edges_release_between_presses() {
+        let owner = AtomicBool::new(true);
+        let mut ui = Ui::new();
+        let position = AtomicU64::new(NO_EDGE);
+        let targets = [[0.2, 0.4], [0.8, 0.6]];
+        for target in targets {
+            ui.select(target, true, 0, true);
+            ui.click(Press::LeftShoulder, 0, true);
+        }
+        let pressed = MapPad { a: true, left_shoulder: true, ..MapPad::default() };
+        for (now, held) in [(0, true), (10_000, true), (60_000, false), (61_000, true),
+                             (62_000, true), (121_000, false)] {
+            assert_eq!(poll_map_pad(&mut ui, now + PULSE_MAX_US, &owner, &position), if held { pressed } else { MapPad::default() });
+            assert_eq!(edge_position(&position), held.then_some(targets[usize::from(now >= 61_000)]));
+        }
+    }
+
+    #[test]
+    fn input_exact_focus_loss_cancels_clicks_notches_and_partial_travel() {
+        let owner = AtomicBool::new(false);
+        let mut ui = Ui::new();
+        ui.on_map = true;
+        ui.select([0.3, 0.4], false, 0, true);
+        ui.select([0.3, 0.4], false, 0, true);
+        ui.wheel(270, 0, true);
+        assert!(poll_pulses(&mut ui, 0, &owner).a);
+        ui.lose_focus();
+        ui.wheel(90, 1, true);
+        assert!(ui.on_map);
+        assert_eq!(poll_pulses(&mut ui, 1, &owner), MapPad::default());
+        assert_eq!(poll_pulses(&mut ui, 200_000, &owner), MapPad::default());
+    }
+
+    #[test]
+    fn input_exact_wheel_trigger_sequence_preserves_grouping_and_direction() {
+        let owner = AtomicBool::new(false);
+        for deltas in [vec![30, 30, 30, 30, 360, -120], vec![480, -40, 20, -100]] {
+            let mut ui = Ui::new();
+            for delta in deltas {
+                ui.wheel(delta, 0, true);
+            }
+            for i in 0..5 {
+                let start = i * 100_000;
+                let expected = MapPad { right_trigger: i < 4, left_trigger: i == 4, ..MapPad::default() };
+                assert_eq!(poll_pulses(&mut ui, start, &owner), expected);
+                assert_eq!(poll_pulses(&mut ui, start + 20_000, &owner), expected);
+                assert_eq!(poll_pulses(&mut ui, start + 60_000, &owner), MapPad::default());
+            }
+            assert_eq!(poll_pulses(&mut ui, 500_000, &owner), MapPad::default());
+        }
+    }
+
+    #[test]
     fn map_mouse_is_full_unless_set_to_0_or_wheel() {
         assert_eq!(map_mouse(None), MapMouse::Full);
         assert_eq!(map_mouse(Some("")), MapMouse::Full);
@@ -1128,6 +1437,19 @@ mod tests {
     }
 
     #[test]
+    fn map_drag_distance_handles_signed_message_coordinates() {
+        let lo = i32::from(i16::MIN);
+        let hi = i32::from(i16::MAX);
+        let origin = (lo, hi);
+        for (x, y) in [(lo + 4, hi), (hi, hi), (0, -1), (hi, lo)] {
+            let mut ui = Ui::new();
+            ui.lmb = Some(Held { origin, last: origin, last_norm: [0.0, 1.0], dragged: false });
+            assert_eq!(ui.moved(x, y, [1.0, 0.0]), Some((x - lo, y - hi, [0.0, 1.0])));
+            assert!(ui.lmb.unwrap().dragged);
+        }
+    }
+
+    #[test]
     fn the_drag_turns_with_the_map() {
         let d = map_drag_world_delta(10, 0, 0.0, 1.0, 1.0, false);
         assert!((d[0] + 10.0).abs() < 1e-4 && d[1].abs() < 1e-4);
@@ -1160,5 +1482,52 @@ mod tests {
         assert!(tl[0].abs() < 1e-5 && tl[1].abs() < 1e-5);
         let br = map_client_to_picture_norm(2680, 1260, 3440, 1440, cover_box).unwrap();
         assert!((br[0] - 1.0).abs() < 1e-5 && (br[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn map_cursor_ignores_stationary_motion_and_handles_coordinate_extremes() {
+        let mut ui = Ui::new();
+        assert!(!ui.note_move_xy(500, 300));
+        assert!(!ui.note_move_xy(500, 300));
+        assert!(!ui.note_move_xy(501, 300));
+        assert!(ui.note_move_xy(502, 300));
+
+        // LPARAM coordinates are signed 16-bit values. Their maximum delta
+        // exceeds i16 and would overflow an i32 square at the old code path.
+        let mut extremes = Ui::new();
+        assert!(!extremes.note_move_xy(i16::MIN.into(), i16::MIN.into()));
+        assert!(extremes.note_move_xy(i16::MAX.into(), i16::MAX.into()));
+    }
+
+    #[test]
+    fn pad_activity_clears_mouse_owned_map_cursor_state() {
+        let _guard = crate::modules::gameinput::mouse::test_lock();
+        let was_active = CURSOR_ACTIVE.swap(true, Ordering::Relaxed);
+        let old_wheel = WHEEL_DELTA.swap(120, Ordering::Relaxed);
+        let old_reset_pending = PAD_RESET_PENDING.swap(false, Ordering::Relaxed);
+
+        struct RestoreMapCursorState {
+            cursor_active: bool,
+            wheel_delta: i32,
+            reset_pending: bool,
+        }
+
+        impl Drop for RestoreMapCursorState {
+            fn drop(&mut self) {
+                CURSOR_ACTIVE.store(self.cursor_active, Ordering::Relaxed);
+                WHEEL_DELTA.store(self.wheel_delta, Ordering::Relaxed);
+                PAD_RESET_PENDING.store(self.reset_pending, Ordering::Relaxed);
+            }
+        }
+
+        let _restore = RestoreMapCursorState {
+            cursor_active: was_active,
+            wheel_delta: old_wheel,
+            reset_pending: old_reset_pending,
+        };
+        on_pad_activity();
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+        assert_eq!(WHEEL_DELTA.load(Ordering::Relaxed), 0);
+        assert!(PAD_RESET_PENDING.load(Ordering::Relaxed));
     }
 }

@@ -514,7 +514,14 @@ fn append<K>(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(K, Vec<u8>)]) ->
         out.extend_from_slice(body);
     }
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
+    // Truncate a torn tail, but not a file that already ends at `whole`:
+    // the start may still read a clean catalog through a mapping
+    // (`super::catalog`), and Windows refuses to truncate a mapped file
+    // (setting the same length is otherwise a no-op). A clean file is only
+    // extended, which a mapping allows.
+    if file.metadata()?.len() != whole {
+        file.set_len(whole)?;
+    }
     file.seek(SeekFrom::End(0))?;
     file.write_all(&out)?;
     file.sync_data()?;
@@ -799,6 +806,39 @@ pub(crate) fn container_bytes() -> Vec<u8> {
 
 pub(crate) fn list_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()).unwrap_or_default()
+}
+
+/// [`list_bytes`] for the start's listing (`make::listed`): mapped with
+/// `XIAOHU_CATALOG_MMAP=1` (`super::catalog`), the same copy as before
+/// otherwise. A mapping is of the whole file; the caller cuts it at the
+/// valid length its scan finds ([`super::catalog::Catalog::cut`]).
+pub(crate) fn list_catalog() -> super::catalog::Catalog {
+    catalog_in(FILE, list_bytes, |bytes| bytes.len() as u64)
+}
+
+/// [`container_bytes`] for the start's listing, as [`list_catalog`]; cut at
+/// the last whole container at open.
+pub(crate) fn container_catalog() -> super::catalog::Catalog {
+    catalog_in(SHADERS_FILE, container_bytes, |bytes| scan_shader_entries(bytes).1)
+}
+
+fn catalog_in(
+    file: &str,
+    copy: fn() -> Vec<u8>,
+    valid_len: impl Fn(&[u8]) -> u64,
+) -> super::catalog::Catalog {
+    use super::catalog::Catalog;
+    if !super::catalog::mmap_enabled() {
+        return Catalog::from_vec(copy());
+    }
+    let Some(dir) = super::blobs::dir() else {
+        return Catalog::empty();
+    };
+    // As the copy: a file that cannot be read is an empty catalog.
+    Catalog::open_with(&dir.join(file), true, valid_len).unwrap_or_else(|error| {
+        tracing::warn!(%error, file, "pipelines: a catalog could not be mapped or read");
+        Catalog::empty()
+    })
 }
 
 /// First 8 bytes of a BLAKE3 digest as big-endian `u64`, matching the 16
@@ -1778,6 +1818,42 @@ mod tests {
         for r in &recipes {
             assert_eq!(r.key_cached(&mut cache), r.key());
         }
+    }
+
+    /// A save appends to a clean catalog while the start still reads it
+    /// through a mapping (`XIAOHU_CATALOG_MMAP=1`), and still repairs a torn
+    /// one, whose catalog is a copy of the valid prefix.
+    #[test]
+    fn an_append_runs_beside_a_mapped_catalog_and_repairs_a_torn_one() {
+        use super::super::catalog::Catalog;
+        let scratch = DrawnTestDir::new();
+        let path = scratch.0.join(SHADERS_FILE);
+        let valid = |bytes: &[u8]| scan_shader_entries(bytes).1;
+        let whole = append(&path, 0, SHADERS_TAG, &[((), b"first container".to_vec())]).unwrap();
+        let mapped = Catalog::open_with(&path, true, valid).unwrap();
+        assert!(mapped.mapped());
+        assert_eq!(mapped.len() as u64, whole);
+        let end = append(&path, whole, SHADERS_TAG, &[((), b"second".to_vec())]).unwrap();
+        assert_eq!(mapped.len() as u64, whole, "the mapping keeps the snapshot it opened");
+        assert_eq!(scan_shader_entries(mapped.bytes()).0.len(), 1);
+        let reread = std::fs::read(&path).unwrap();
+        assert_eq!(reread.len() as u64, end);
+        assert_eq!(scan_shader_entries(&reread).0.len(), 2);
+        drop(mapped);
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(&[9, 0, 0, 0, 1]).unwrap();
+        }
+        let torn = Catalog::open_with(&path, true, valid).unwrap();
+        assert!(!torn.mapped(), "a torn catalog is a copy");
+        assert_eq!(torn.len() as u64, end);
+        let after = append(&path, end, SHADERS_TAG, &[((), b"third".to_vec())]).unwrap();
+        let reread = std::fs::read(&path).unwrap();
+        assert_eq!(reread.len() as u64, after);
+        assert_eq!(scan_shader_entries(&reread).1, after);
+        assert_eq!(scan_shader_entries(&reread).0.len(), 3);
+        assert_eq!(torn.len() as u64, end, "the copy keeps the prefix it read");
     }
 
     #[test]

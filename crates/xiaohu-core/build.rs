@@ -208,6 +208,23 @@ impl<'a> Parser<'a> {
 }
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rerun-if-changed=src/mod_guard.c");
+        println!("cargo:rerun-if-changed=../../include/xiaohu_mod_api.h");
+        println!("cargo:rerun-if-changed=src/mod_clock.c");
+        println!("cargo:rerun-if-changed=../../include/xiaohu_present_v2.h");
+        println!("cargo:rerun-if-changed=../../include/xiaohu_mod_api_v2.h");
+        println!("cargo:rerun-if-changed=../../include/xiaohu_mod_api_v3.h");
+        // The test callback lives in a separate archive member. Only tests reference it.
+        println!("cargo:rerun-if-changed=tests/native/mod_guard_fixture.c");
+        cc::Build::new()
+            .file("src/mod_guard.c")
+            .file("src/mod_clock.c")
+            .file("tests/native/mod_guard_fixture.c")
+            .compile("mod_guard");
+    }
     let dir = Path::new("../../locales");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<_> = std::fs::read_dir(dir)

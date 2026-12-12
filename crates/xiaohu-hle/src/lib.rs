@@ -28,17 +28,46 @@ macro_rules! assert_layout {
     }};
 }
 
+/// `println!` and `eprintln!` for this crate, over `xiaohu_core::out`: the
+/// standard ones panic when the write fails (a closed pipe, a full disk),
+/// which from a hook the title calls ends the game. Defined before the
+/// modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.)
+#[cfg(not(test))]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::xiaohu_core::out::stdout(format_args!($($line)*))
+    };
+}
+// (In some builds only the tests say a line to the standard error.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::xiaohu_core::out::stderr(format_args!($($line)*))
+    };
+}
+
+pub mod achievements;
 pub mod firstperson;
+pub mod fov;
+pub mod gameclock;
 mod host;
 pub mod mousehook;
+#[cfg(windows)]
+pub mod mod_audio;
+pub mod screenfx;
 pub mod modules;
 pub mod inputnames;
 mod registry;
+mod export_counts;
 pub mod playtime;
 pub mod rainrange;
 pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
+pub mod memcheck;
+pub mod scriptevents;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;

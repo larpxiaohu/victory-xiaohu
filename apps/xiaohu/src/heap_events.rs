@@ -280,6 +280,29 @@ impl Pool {
     }
 }
 
+#[cfg(test)]
+mod pool_tests {
+    use super::{AtomicUsize, Ordering, Pool};
+
+    #[test]
+    fn mark_selects_only_aligned_pages_inside_the_pool() {
+        let pool = Pool {
+            base: 0x1000,
+            page: 0x100,
+            marks: Box::new([AtomicUsize::new(0), AtomicUsize::new(0)]),
+        };
+
+        pool.mark(0x1000).unwrap().store(0x1010, Ordering::Relaxed);
+        pool.mark(0x1100).unwrap().store(0x1120, Ordering::Relaxed);
+        assert_eq!(pool.marks[0].load(Ordering::Relaxed), 0x1010);
+        assert_eq!(pool.marks[1].load(Ordering::Relaxed), 0x1120);
+
+        for address in [0x0f00, 0x1001, 0x11ff, 0x1200] {
+            assert!(pool.mark(address).is_none(), "{address:#x}");
+        }
+    }
+}
+
 /// The detours' own state: how far each frame heap's write-back job went
 /// (per heap of `FrameHeapGlobals::written_back`, the base it wrote back
 /// from and the end of its range; (0, 0) none since the last flip), and the
@@ -353,7 +376,7 @@ impl Marks {
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
 /// mark. Then the function.
-extern "system" fn written_back(address: usize, len: usize) -> u64 {
+extern "system" fn written_back<const FAST_UNBATCHED: bool>(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
@@ -361,11 +384,11 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
     }
     if let Some((t, image)) = TABLE.get() {
         if len > 0 {
-            if !(drawpacket_batch_on() && len <= DP_BATCH_MAX_LEN && dp_batch_push(address, len)) {
+            if FAST_UNBATCHED || !(drawpacket_batch_on() && len <= DP_BATCH_MAX_LEN && dp_batch_push(address, len)) {
                 heapfeed::written(address, len, Event::WriteBack);
             }
         }
-        if heap_events_fast() {
+        if FAST_UNBATCHED || heap_events_fast() {
             let n = WRITEBACK_BASE_COUNT.load(Ordering::Relaxed);
             for i in 0..n {
                 let addr = WRITEBACK_BASE_ADDRS[i].load(Ordering::Relaxed);
@@ -1894,6 +1917,14 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         WRITEBACK_BASE_ADDRS[i].store(base + fh.base + size_of::<u64>() * heap, Ordering::Relaxed);
     }
     WRITEBACK_BASE_COUNT.store(wb_count, Ordering::Release);
+    // Both options are fixed for the process. Select the common handler once
+    // so a writeback need not read either cached option on each call.
+    let writeback: extern "system" fn(usize, usize) -> u64 =
+        if heapfeed::specialize_writeback_hook() && heap_events_fast() && !drawpacket_batch_on() {
+            written_back::<true>
+        } else {
+            written_back::<false>
+        };
     let e = &events;
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until
@@ -1912,7 +1943,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         ("gctx_end_phase_submit", &e.end_phase_submit, phase_submitting as *const () as usize, END_PHASE_SUBMIT),
         ("cctx_kick_async_q", &e.kick_async, kicking_async as *const () as usize, KICK_ASYNC),
         ("frameheap_flip", &e.flip, flipping as *const () as usize, FLIP),
-        ("xmem_cache_writeback_range", &e.writeback, written_back as *const () as usize, WRITEBACK),
+        ("xmem_cache_writeback_range", &e.writeback, writeback as *const () as usize, WRITEBACK),
         ("gbuf_material_cb_instances_create_q", &e.material_create, material_created as *const () as usize, MATERIAL_CREATE),
         ("gbuf_material_set_cb_param_q", &e.material_set_param, material_param_set as *const () as usize, MATERIAL_SET_PARAM),
         (

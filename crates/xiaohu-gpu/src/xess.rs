@@ -306,6 +306,7 @@ struct Api {
     >,
     set_velocity_scale: Option<unsafe extern "C" fn(XessContextHandle, f32, f32) -> XessResult>,
     set_exposure_multiplier: Option<unsafe extern "C" fn(XessContextHandle, f32) -> XessResult>,
+    set_max_responsive_mask_value: Option<unsafe extern "C" fn(XessContextHandle, f32) -> XessResult>,
     set_logging_callback: Option<unsafe extern "C" fn(XessContextHandle, u32, XessLogCallback) -> XessResult>,
     d3d12_create_context: unsafe extern "C" fn(*mut c_void, *mut XessContextHandle) -> XessResult,
     d3d12_build_pipelines: Option<unsafe extern "C" fn(XessContextHandle, *mut c_void, bool, u32) -> XessResult>,
@@ -553,6 +554,7 @@ fn load_and_probe() -> &'static Result<Loaded, String> {
                 get_optimal_input_resolution: proc_addr(module, c"xessGetOptimalInputResolution"),
                 set_velocity_scale: proc_addr(module, c"xessSetVelocityScale"),
                 set_exposure_multiplier: proc_addr(module, c"xessSetExposureMultiplier"),
+                set_max_responsive_mask_value: proc_addr(module, c"xessSetMaxResponsiveMaskValue"),
                 set_logging_callback: proc_addr(module, c"xessSetLoggingCallback"),
                 d3d12_create_context,
                 d3d12_build_pipelines: proc_addr(module, c"xessD3D12BuildPipelines"),
@@ -853,7 +855,7 @@ struct CreateUpscale {
 struct DispatchUpscale {
     header: Header,
     command_list: *mut c_void,
-    resources: [ffx::Resource; 7],
+    resources: [ffx::Resource; RESOURCE_COUNT],
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     render: [u32; 2],
@@ -869,6 +871,7 @@ struct DispatchUpscale {
     flags: u32,
 }
 
+const RESOURCE_COUNT: usize = 7;
 const OUTPUT: usize = 6;
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
@@ -947,6 +950,23 @@ fn make_generation(
             // SAFETY: clean up failed context immediately on the SDK thread.
             let _ = unsafe { (api.destroy_context)(ctx) };
             return Err(format!("xessD3D12Init failed: {}", result_text(init_res)));
+        }
+
+        static FULL_MASK_RANGE: OnceLock<bool> = OnceLock::new();
+        if init_flags & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK != 0
+            && crate::perf_flags::env_bool_default_off(
+                &FULL_MASK_RANGE,
+                "XIAOHU_XESS_FULL_MASK_RANGE",
+                "allow full history rejection at fully responsive XeSS pixels",
+            )
+        {
+            if let Some(set_max) = api.set_max_responsive_mask_value {
+                // SAFETY: initialized context on the SDK thread, upper limit in [0, 1].
+                let status = unsafe { set_max(ctx, 1.0) };
+                tracing::info!(result = %result_text(status), "XeSS: requested responsive mask maximum 1.0");
+            } else {
+                tracing::warn!("XeSS: responsive mask setter unavailable; using SDK default");
+            }
         }
 
         Ok((ctx as usize, quality, opt, min, max, props))
@@ -1078,22 +1098,43 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         crate::cardzones::own(list, "layer: upscaler (XeSS)");
         let named = title.resources.map(|r| r.resource as This);
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
+        static STACK_SLOTS: OnceLock<bool> = OnceLock::new();
+        let stack = crate::perf_flags::env_bool_default_off(&STACK_SLOTS, "XIAOHU_XESS_STACK_SLOTS", "XeSS stack slots");
+        let candidates = (0..RESOURCE_COUNT)
             .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
             .filter(|&i| title.resources[i].state & needs(i) == 0)
             .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .filter(|&(_, from, to)| from != to)
-            .collect();
-        for &(i, from, to) in &moved {
+            .filter(|&(_, from, to)| from != to);
+        let mut transitions = [(0, 0, 0); RESOURCE_COUNT];
+        let heap_transitions;
+        let moved = if stack {
+            let mut count = 0;
+            for entry in candidates {
+                transitions[count] = entry;
+                count += 1;
+            }
+            &transitions[..count]
+        } else {
+            heap_transitions = candidates.collect::<Vec<_>>();
+            heap_transitions.as_slice()
+        };
+        for &(i, from, to) in moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
 
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
+        let resolve = |i: usize| match i {
+            OUTPUT => crate::dlss::output_resource(list, named[i]),
+            _ => crate::dlss::input_resource(list, named[i]),
+        };
+        let stack_host: [_; RESOURCE_COUNT];
+        let heap_host;
+        let host = if stack {
+            stack_host = std::array::from_fn(resolve);
+            stack_host.as_slice()
+        } else {
+            heap_host = (0..RESOURCE_COUNT).map(resolve).collect::<Vec<_>>();
+            heap_host.as_slice()
+        };
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result: Option<(XessResult, Arc<Generation>, bool)> = None;
 
@@ -1102,7 +1143,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let depth = host[1];
             let vectors = host[2].unwrap();
             let exposure = host[3];
-            let reactive = host[4];
+            // Compare XeSS reconstruction without the title's FidelityFX reactive mask.
+            static NO_RESPONSIVE_MASK: OnceLock<bool> = OnceLock::new();
+            let omit_mask = crate::perf_flags::env_bool_default_off(
+                &NO_RESPONSIVE_MASK, "XIAOHU_XESS_NO_RESPONSIVE_MASK", "omit XeSS responsive mask",
+            );
+            let reactive = host[4].filter(|_| !omit_mask);
             let out = host[OUTPUT].unwrap();
 
             let desired_flags = map_init_flags(ctx_flags, exposure.is_some(), reactive.is_some());
@@ -1206,6 +1252,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     pre_exposure = title.pre_exposure,
                     exp_mult,
                     has_exposure = exposure.is_some(),
+                    omit_mask,
                     has_reactive = reactive.is_some(),
                     result = %result_text(res),
                     "XeSS: first upscaler dispatch recorded"
@@ -1223,7 +1270,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
         }
 
-        for &(i, from, to) in &moved {
+        for &(i, from, to) in moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
 

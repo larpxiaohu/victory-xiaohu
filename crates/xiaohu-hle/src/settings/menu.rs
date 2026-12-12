@@ -38,12 +38,22 @@ const JUMP_RESTART_VK: u8 = b'R';
 /// selection to Save & Restart while a main settings page is open.
 const JUMP_RESTART_PAD_BUTTON: u32 = 0x20;
 
+static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Schedules an open on the input poll so the activating press is consumed
+/// (the pause menu's settings row, [`super::pause`]).
+pub(super) fn request_open() {
+    OPEN_REQUESTED.store(true, Ordering::Release);
+}
+
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// Most mouse-wheel notches applied in one poll ([`wheel`]): a fast spin moves
 /// the selection at most this many rows a poll.
 const WHEEL_MOST_A_POLL: u32 = 8;
+static KEEP_WHEEL_TRAVEL: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("XIAOHU_MENU_KEEP_WHEEL_TRAVEL").as_deref() == Ok("1"));
 /// Duration the non-interactive restart reminder notice remains on screen after closing the menu.
 const RESTART_NOTICE_DURATION: Duration = Duration::from_secs(6);
 
@@ -301,6 +311,7 @@ fn page_button_hints(style: MenuPromptStyle) -> (&'static str, &'static str, Opt
 
 #[derive(Default)]
 pub(super) struct Menu {
+    wheel_remaining: i32,
     open: bool,
     /// The session and total minutes shown last (the menu is shown again when
     /// they change while it is open).
@@ -488,15 +499,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
-        if s.menu.open {
-            close(s);
-        } else {
+    let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
+    if open_requested || pressed & TOGGLE != 0 {
+        if !s.menu.open {
             s.menu.open = true;
             OPEN.store(true, Ordering::Release);
             s.menu.swallow = None;
             overlay::hide_notice();
             show(s);
+        } else if !open_requested {
+            close(s);
         }
         return true;
     }
@@ -579,7 +591,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let minute_passed = s.menu.playtime != minutes;
     s.menu.playtime = minutes;
     if act != 0 {
+        let list = |s: &State| (s.menu.page, s.menu.controls_editor.is_some(), s.menu.import_picker.is_some());
+        let before = list(s);
         act_on(s, act);
+        if before != list(s) || s.menu.controls_editor.as_ref().is_some_and(|ed| ed.capturing.is_some()) {
+            s.menu.wheel_remaining = 0;
+        }
         if s.menu.open {
             show(s);
         }
@@ -597,18 +614,19 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 /// while the menu is closed or a key is being bound. Returns whether the
 /// menu changed.
 pub fn wheel(steps: i32) -> bool {
-    if steps == 0 {
+    if steps == 0 && (!is_open() || !*KEEP_WHEEL_TRAVEL) {
         return false;
     }
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
-    wheel_in(s, steps)
+    wheel_in(s, steps, *KEEP_WHEEL_TRAVEL)
 }
 
-fn wheel_in(s: &mut State, steps: i32) -> bool {
+fn wheel_in(s: &mut State, steps: i32, keep: bool) -> bool {
     let binding = s.menu.controls_editor.as_ref().is_some_and(|e| e.capturing.is_some());
+    let steps = steps.saturating_add(std::mem::take(&mut s.menu.wheel_remaining));
     if steps == 0 || !s.menu.open || binding {
         return false;
     }
@@ -620,6 +638,9 @@ fn wheel_in(s: &mut State, steps: i32) -> bool {
         }
         act_on(s, if up { UP } else { DOWN });
         moved = true;
+    }
+    if keep && steps.unsigned_abs() > WHEEL_MOST_A_POLL && !at_list_end(s, up) {
+        s.menu.wheel_remaining = steps - steps.signum() * WHEEL_MOST_A_POLL as i32;
     }
     if moved {
         s.menu.last_input = InputDevice::Keyboard;
@@ -662,6 +683,7 @@ fn playtime_line() -> Option<String> {
 }
 
 fn close(s: &mut State) {
+    s.menu.wheel_remaining = 0;
     crate::modules::gameinput::mouse::set_capturing_rebind(false);
     s.menu.open = false;
     OPEN.store(false, Ordering::Release);
@@ -745,7 +767,7 @@ fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]
                 s.menu.note = Some(format!(
                     "{} -> {} (saved to {})",
                     meta.label,
-                    name,
+                    mouse::shown_key(&name),
                     path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini")
                 ));
             }
@@ -773,7 +795,7 @@ fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]
                 s.menu.note = Some(format!(
                     "{} -> {} (saved to {})",
                     meta.label,
-                    name,
+                    mouse::shown_key(&name),
                     path.file_name().and_then(|n| n.to_str()).unwrap_or("controls.ini")
                 ));
             }
@@ -927,10 +949,8 @@ fn act_on_controls_editor(s: &mut State, act: u32) {
                 match mouse::set_keyboard_driving(next) {
                     Ok(_) => {
                         let _ = file::victory_txt::update("XIAOHU_MNK_PRESET", "");
-                        let live = crate::vehicle::keyboard_driving() == next;
-                        let suffix = if live { "(live)" } else { "(applies at next start)" };
                         s.menu.note = Some(format!(
-                            "Keyboard driving -> {} {suffix}",
+                            "Keyboard driving -> {} (live)",
                             if next { "ON" } else { "OFF" }
                         ));
                     }
@@ -2365,8 +2385,9 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
                     RowControl::Toggle {
                         on,
                         state_label: if on { "On" } else { "Off" }.to_owned(),
-                        live: crate::vehicle::keyboard_driving() == on,
-                        amber_dot: crate::vehicle::keyboard_driving() != on,
+                        // Never pending a restart: it applies at once, or this build does not have it.
+                        live: true,
+                        amber_dot: false,
                         pending_tag: None,
                     },
                 )
@@ -3927,55 +3948,76 @@ mod tests {
         s.menu.cursor[0] = 0;
 
         // Up on the first row: nothing (the keys wrap round to the last row; the wheel does not).
-        assert!(!wheel_in(&mut s, 1));
+        assert!(!wheel_in(&mut s, 1, false));
         assert_eq!(s.menu.cursor[0], 0);
         // Down three notches: three rows.
-        assert!(wheel_in(&mut s, -3));
+        assert!(wheel_in(&mut s, -3, false));
         assert_eq!(s.menu.cursor[0], 3);
         assert_eq!(s.menu.last_input, InputDevice::Keyboard);
         // A fast spin moves at most WHEEL_MOST_A_POLL rows a poll.
-        assert!(wheel_in(&mut s, -1000));
+        assert!(wheel_in(&mut s, -1000, false));
         assert_eq!(s.menu.cursor[0], 3 + WHEEL_MOST_A_POLL as usize);
         // Down to the last row, and no further (no wrap to the first).
-        while wheel_in(&mut s, -1) {}
+        while wheel_in(&mut s, -1, false) {}
         assert_eq!(s.menu.cursor[0], rows - 1);
-        assert!(!wheel_in(&mut s, -5));
+        assert!(!wheel_in(&mut s, -5, false));
         assert_eq!(s.menu.cursor[0], rows - 1);
-        assert!(wheel_in(&mut s, 2));
+        assert!(wheel_in(&mut s, 2, false));
         assert_eq!(s.menu.cursor[0], rows - 3);
         assert_eq!(values(&s), before, "the wheel changed a value");
 
         // Closed: nothing.
         s.menu.open = false;
-        assert!(!wheel_in(&mut s, -1));
+        assert!(!wheel_in(&mut s, -1, false));
         assert_eq!(s.menu.cursor[0], rows - 3);
         s.menu.open = true;
 
         // Controls editor: same rule; nothing while a key is being bound.
         s.menu.controls_editor = Some(ControlsEditor::default());
-        assert!(!wheel_in(&mut s, 1));
-        assert!(wheel_in(&mut s, -2));
+        assert!(!wheel_in(&mut s, 1, false));
+        assert!(wheel_in(&mut s, -2, false));
         assert_eq!(s.menu.controls_editor.as_ref().map(|e| e.cursor), Some(2));
         for _ in 0..controls_editor_rows() {
-            wheel_in(&mut s, -1);
+            wheel_in(&mut s, -1, false);
         }
         assert_eq!(s.menu.controls_editor.as_ref().map(|e| e.cursor), Some(controls_editor_rows() - 1));
         if let Some(ed) = s.menu.controls_editor.as_mut() {
             ed.cursor = 1;
             ed.capturing = Some(0);
         }
-        assert!(!wheel_in(&mut s, -1));
+        assert!(!wheel_in(&mut s, -1, false));
         assert_eq!(s.menu.controls_editor.as_ref().map(|e| e.cursor), Some(1));
         s.menu.controls_editor = None;
 
         // Save import picker: its items and the Back row.
         s.menu.import_picker =
             Some(ImportPicker { items: vec!["a".into(), "b".into()], cursor: 0, top: 0, confirm: None });
-        assert!(!wheel_in(&mut s, 1));
-        assert!(wheel_in(&mut s, -5));
+        assert!(!wheel_in(&mut s, 1, false));
+        assert!(wheel_in(&mut s, -5, false));
         assert_eq!(s.menu.import_picker.as_ref().map(|p| p.cursor), Some(2));
         s.menu.import_picker = None;
         assert_eq!(values(&s), before, "the wheel changed a value");
+    }
+
+    #[test]
+    fn input_exact_menu_wheel_preserves_travel_and_drops_at_boundary() {
+        let _guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("menu-wheel-travel");
+        let mut s = sample_state();
+        s.menu.cursor[0] = 0;
+        for (steps, expected) in [(-12, 8), (0, 12)] {
+            assert!(wheel_in(&mut s, steps, true));
+            assert_eq!(s.menu.cursor[0], expected);
+        }
+        s.menu.cursor[0] = 0;
+        for expected in [6, 12] {
+            assert!(wheel_in(&mut s, -6, true));
+            assert_eq!(s.menu.cursor[0], expected);
+        }
+        assert!(wheel_in(&mut s, i32::MAX, true));
+        assert!(wheel_in(&mut s, 0, true));
+        assert_eq!((s.menu.cursor[0], s.menu.wheel_remaining), (0, 0));
+        assert!(!wheel_in(&mut s, 0, true));
     }
 
     #[test]
@@ -3992,16 +4034,16 @@ mod tests {
         s.menu.cursor[0] = 1;
         s.menu.on_pending_restart[0] = false;
         // Two notches up: the first setting, then the "Save & Restart now" row; then no further.
-        assert!(wheel_in(&mut s, 2));
+        assert!(wheel_in(&mut s, 2, false));
         assert!(s.menu.on_pending_restart[0]);
-        assert!(!wheel_in(&mut s, 1));
+        assert!(!wheel_in(&mut s, 1, false));
         assert!(s.menu.on_pending_restart[0]);
         // Down from it: the first setting; at the last row it stops (the keys go round to the top row).
-        assert!(wheel_in(&mut s, -1));
+        assert!(wheel_in(&mut s, -1, false));
         assert!(!s.menu.on_pending_restart[0]);
         assert_eq!(s.menu.cursor[0], 0);
         s.menu.cursor[0] = rows - 1;
-        assert!(!wheel_in(&mut s, -1));
+        assert!(!wheel_in(&mut s, -1, false));
         assert!(!s.menu.on_pending_restart[0]);
         assert_eq!(s.menu.cursor[0], rows - 1);
     }

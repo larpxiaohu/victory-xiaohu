@@ -79,7 +79,7 @@ impl Session {
         }
         // Keep concurrent launches from replacing each other's increments. A separate
         // lock file keeps its identity when the total is atomically replaced.
-        let _lock = lock_total(&self.path)?;
+        let _lock = lock_total(&self.path, false)?;
         let total = read_total(&self.path)?.saturating_add(elapsed - *saved);
         let temp = self.path.with_extension("tmp");
         let mut file = File::create(&temp)?;
@@ -95,7 +95,7 @@ impl Session {
     }
 }
 
-fn lock_total(path: &Path) -> io::Result<File> {
+pub(crate) fn lock_total(path: &Path, wait: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -114,7 +114,7 @@ fn lock_total(path: &Path) -> io::Result<File> {
         let ok = unsafe {
             LockFileEx(
                 file.as_raw_handle(),
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                LOCKFILE_EXCLUSIVE_LOCK | if wait { 0 } else { LOCKFILE_FAIL_IMMEDIATELY },
                 0,
                 1,
                 0,
@@ -128,6 +128,31 @@ fn lock_total(path: &Path) -> io::Result<File> {
             } else {
                 e
             });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        loop {
+            // SAFETY: file owns the descriptor for the duration of the lock.
+            if unsafe {
+                flock(
+                    file.as_raw_fd(),
+                    if wait { LOCK_EX } else { LOCK_EX | LOCK_NB },
+                )
+            } == 0
+            {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
     }
     Ok(file)
@@ -213,7 +238,7 @@ mod tests {
         let path = dir.join("playtime.txt");
         let session = Session::open(path.clone());
         session.save(60).unwrap();
-        let peer = lock_total(&path).unwrap();
+        let peer = lock_total(&path, false).unwrap();
         std::thread::scope(|scope| {
             let (send, recv) = std::sync::mpsc::channel();
             let session = &session;

@@ -20,6 +20,14 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+// Only one title presenter is active. A winding-down or unconfigured chain
+// gets DXGI_COLOR_SPACE_CUSTOM instead of the next presenter's setting.
+static MOD_COLOR: std::sync::RwLock<(usize, u32)> = std::sync::RwLock::new((0, u32::MAX));
+pub(crate) fn mod_color_space(chain: usize) -> u32 {
+    let (active, color) = *MOD_COLOR.read().unwrap();
+    if active == chain { color } else { u32::MAX }
+}
+
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// The value of the first of `XIAOHU_<name>`, `VICTORY_<name>`,
@@ -207,6 +215,9 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
+    if *xiaohu_core::mod_api::ENABLED {
+        *MOD_COLOR.write().unwrap() = (swap_chain.as_raw() as usize, if ok { cs.0 as u32 } else { u32::MAX });
+    }
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {

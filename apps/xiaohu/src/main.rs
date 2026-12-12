@@ -3,21 +3,47 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache/data/logs directories (outside the repository).
 
+/// `println!` and `eprintln!` for this crate, over `xiaohu_core::out`: the
+/// standard ones panic when the write fails (a closed pipe, a full disk),
+/// which from a hook the title calls ends the game. Defined before the
+/// modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.)
+#[cfg(not(test))]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::xiaohu_core::out::stdout(format_args!($($line)*))
+    };
+}
+// (In some builds only the tests say a line to the standard error.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::xiaohu_core::out::stderr(format_args!($($line)*))
+    };
+}
+
 mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod fgtools;
 mod header;
 mod heap_events;
 mod hooks;
+mod lighting_after_prepass;
 mod host_name;
 mod in_effect;
 mod inspect;
 mod launch_gate;
 mod mips;
+#[cfg(windows)]
+mod mod_api;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+#[cfg(windows)]
+mod p1_ops;
 mod pieces;
 mod preload;
 mod run;
@@ -25,6 +51,8 @@ mod save_import;
 mod shader;
 mod subrender;
 mod subrender_async;
+#[cfg(windows)]
+mod tdr_cmd;
 mod translate;
 mod ziplogs;
 
@@ -36,12 +64,19 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::advisor::{HardwareInfo, VramTier};
 
-/// In diagnostics builds, wrap the binary's global allocator in
-/// `xiaohu_gpu::Counting` so the memory lines keep counting our own blocks.
-/// Release builds leave the allocator unchanged.
+// Diagnostics count allocations through the selected release allocator.
+#[cfg(feature = "mimalloc")]
+use mimalloc::MiMalloc as HeapBackend;
+#[cfg(all(feature = "diagnostics", not(feature = "mimalloc")))]
+use std::alloc::System as HeapBackend;
+
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: xiaohu_gpu::Counting<std::alloc::System> = xiaohu_gpu::Counting(std::alloc::System);
+static HEAP: xiaohu_gpu::Counting<HeapBackend> = xiaohu_gpu::Counting(HeapBackend);
+
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: HeapBackend = HeapBackend;
 
 /// Default Xbox Series title executable name searched by `xiaohu play`.
 const DEFAULT_GAME_EXE: &str = "game_scarlett_master.exe";
@@ -315,17 +350,43 @@ enum Command {
         #[arg(long = "title-id", value_name = "ID", default_value = save_import::DEFAULT_TITLE_ID)]
         title_id: String,
     },
-    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
+    /// frames are not reset as a hung GPU. Setting needs Administrator and a
+    /// restart of Windows.
+    #[cfg(windows)]
+    Tdr {
+        /// Seconds the GPU may take before Windows resets it (5 to 60). Only
+        /// raises: a value already at or above it is kept.
+        #[arg(long, value_name = "SECONDS")]
+        delay: Option<u32>,
+        /// Delete both values, back to Windows' defaults.
+        #[arg(long, conflicts_with = "delay")]
+        reset: bool,
+    },
+    /// Inspect or configure NVIDIA's driver profile for xiaohu: shader heap
+    /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
+    /// disk-cache size cap (`0x00AC8497`).
     #[cfg(windows)]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
+        /// Isolate NVIDIA's DXCache (`0x00199FFF`) into `<cache_dir>/nv-dxcache` (requires Administrator).
+        #[arg(long, conflicts_with = "dxcache_dir")]
+        isolate_dxcache: bool,
+        /// Isolate NVIDIA's DXCache (`0x00199FFF`) into a specific local directory (requires Administrator).
+        #[arg(long, value_name = "DIR", conflicts_with = "isolate_dxcache")]
+        dxcache_dir: Option<PathBuf>,
+        /// Set per-profile NVIDIA shader disk-cache cap (`0x00AC8497`): 4096..=1048576 MiB or `unlimited` (requires Administrator).
+        #[arg(long, value_name = "MB|unlimited", value_parser = nvprofile::parse_dxcache_mb)]
+        dxcache_mb: Option<u32>,
+        /// Also apply settings to an existing non-Xiaohu NVIDIA profile if an executable already belongs to one.
+        #[arg(long)]
+        allow_existing_profile: bool,
         /// Remove the shader-heap driver profile (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        #[arg(long, conflicts_with_all = ["mb", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile", "exes"])]
         remove: bool,
-        /// Extra executables to check by name or full path; --mb installs by basename.
+        /// Extra executables to check by name or full path; write options install by basename.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -861,6 +922,13 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    let _panic_drain = xiaohu_core::logging::DrainOnPanic;
+    let result = run_cli();
+    xiaohu_core::logging::flush();
+    result
+}
+
+fn run_cli() -> Result<()> {
     // 1. Load `victory-settings.txt` and map `VICTORY_*` -> `XIAOHU_*` toggles
     //    strictly while single-threaded, never overriding explicit process env.
     // SAFETY: first operation in `main()` before any threads exist.
@@ -962,6 +1030,13 @@ fn main() -> Result<()> {
 
     agility::choose();
     xiaohu_core::logging::init();
+    xiaohu_core::host_call::init_layout();
+    xiaohu_gpu::init_ambient_gather_tile128();
+    xiaohu_gpu::init_skip_unregistered_heap_snapshot();
+    xiaohu_gpu::init_fg_skip_unused_clock();
+    xiaohu_gpu::init_reuse_copy_bounce();
+    xiaohu_gpu::init_defer_sampler_padding();
+    xiaohu_gpu::init_block_layout_compare();
     if let Some(direct) = cli.command.launch_gate_request() {
         if !launch_gate::check(true, direct, &settings_report).is_allowed() {
             launch_gate::refuse_and_exit();
@@ -981,7 +1056,7 @@ fn main() -> Result<()> {
         );
     }
 
-    let result = match cli.command {
+    match cli.command {
         Command::Inspect {
             file,
             imports,
@@ -1023,6 +1098,7 @@ fn main() -> Result<()> {
             ..
         } => {
             if preload::run(jobs, again, used, all, cancel_file)? == preload::PreloadOutcome::Cancelled {
+                xiaohu_core::logging::flush_on_termination();
                 std::process::exit(130);
             }
             Ok(())
@@ -1035,7 +1111,7 @@ fn main() -> Result<()> {
         Command::ShaderKey {
             settings,
             probe_cache,
-        } => preload::shader_key(settings.as_deref(), probe_cache),
+        } => preload::shader_key(settings.as_deref(), probe_cache, &settings_report.explicit_env_keys),
         Command::Run {
             exe,
             unimplemented,
@@ -1057,13 +1133,21 @@ fn main() -> Result<()> {
             // then, or a patch gated on that name stays off.
             #[cfg(windows)]
             let own = nvprofile::own_path();
+            #[cfg(windows)]
+            let own_exe = own
+                .as_ref()
+                .ok()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_exe().ok());
+            #[cfg(not(windows))]
+            let own_exe: Option<std::path::PathBuf> = None;
             let host = execute.then(host_name::apply);
             let (effective_stream_budget, effective_card_budget) = if let Some(host) = host {
                 #[cfg(windows)]
                 let read = nvprofile::startup_heap(own);
                 #[cfg(not(windows))]
                 let read: Option<(Option<u32>, bool)> = None;
-                advisor::check(read);
+                advisor::check(read, own_exe.as_deref());
                 mods::load_all(host);
                 (resolve_stream_budget(stream_budget), resolve_card_budget(card_budget))
             } else {
@@ -1098,6 +1182,14 @@ fn main() -> Result<()> {
             // querying the driver (see `host_name::apply`).
             #[cfg(windows)]
             let own = nvprofile::own_path();
+            #[cfg(windows)]
+            let own_exe = own
+                .as_ref()
+                .ok()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_exe().ok());
+            #[cfg(not(windows))]
+            let own_exe: Option<std::path::PathBuf> = None;
             let host = host_name::apply();
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
@@ -1107,7 +1199,7 @@ fn main() -> Result<()> {
             let console = resolve_play_console(console, series_s);
             // The log's first lines: which xiaohu this is and what it runs on.
             header::print(&run_options(unimplemented, strict, true, Some(console), stream_budget, card_budget, title_args.len()));
-            advisor::check(read);
+            advisor::check(read, own_exe.as_deref());
             mods::load_all(host);
             let effective_stream_budget = resolve_stream_budget(stream_budget);
             let effective_card_budget = resolve_card_budget(card_budget);
@@ -1133,10 +1225,40 @@ fn main() -> Result<()> {
             title_id,
         } => save_import::run(&path, data_dir.as_deref(), &title_id),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
+        #[cfg(windows)]
+        Command::NvProfile {
+            mb,
+            isolate_dxcache,
+            dxcache_dir,
+            dxcache_mb,
+            allow_existing_profile,
+            remove,
+            exes,
+        } => {
             if remove {
                 nvprofile::remove()
-            } else if let Some(mb) = mb {
+            } else if mb.is_some()
+                || isolate_dxcache
+                || dxcache_dir.is_some()
+                || dxcache_mb.is_some()
+                || allow_existing_profile
+            {
+                let dxcache_dir = if isolate_dxcache {
+                    Some(nvprofile::prepare_dxcache_dir(
+                        &nvprofile::default_dxcache_dir()?,
+                    )?)
+                } else if let Some(dir) = dxcache_dir {
+                    Some(nvprofile::prepare_dxcache_dir(&dir)?)
+                } else {
+                    None
+                };
+                let opts = nvprofile::InstallOptions {
+                    heap_mb: mb,
+                    dxcache_dir,
+                    dxcache_mb,
+                    allow_existing_profile,
+                };
                 let own = nvprofile::own_name();
                 let mut extra = exes;
                 for alias in ["xiaohu.exe", "victory.exe"] {
@@ -1145,15 +1267,12 @@ fn main() -> Result<()> {
                     }
                 }
                 let names = nvprofile::exe_names(Some(&own), &extra);
-                nvprofile::install(mb, &names)
+                nvprofile::install(&opts, &names)
             } else {
                 nvprofile::status(&exes)
             }
         }
-    };
-
-    xiaohu_core::logging::flush();
-    result
+    }
 }
 
 /// `xiaohu run`'s options in words, for the log's `launch` line: the ones
@@ -1290,16 +1409,76 @@ fn show_config(settings_report: &xiaohu_core::config::SettingsLoadReport) -> Res
         };
         println!("gpu         : {name} ({vram_mb} MB VRAM){tier}");
     }
+    // The pipeline folder as `run` picks it (`run::pipelines_dir`), shown
+    // without making it. Its settings file is the title's (or
+    // `XIAOHU_SETTINGS_INI`), named by the game folder's manifest.
+    let settings = std::env::var_os("XIAOHU_SETTINGS_INI")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let game = cfg.game_dir.as_deref()?;
+            let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
+            let title = xiaohu_hle::runtime::Title::from_manifest(&manifest);
+            Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
+        });
+    let setting = settings
+        .as_deref()
+        .and_then(|s| xiaohu_hle::settings::layer_value(s, "pipeline_cache_dir"));
+    let env = std::env::var_os("XIAOHU_PIPELINE_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("VICTORY_PIPELINE_CACHE_DIR"));
+    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
+    println!("pipelines   : {}  ({from})", pipelines.display());
     for p in cfg
         .game_dir
         .iter()
-        .chain([&cfg.cache_dir, &cfg.data_dir, &cfg.logs_dir])
+        .chain([&cfg.cache_dir, &cfg.data_dir, &cfg.logs_dir, &pipelines])
     {
         if let Err(e) = xiaohu_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
     }
     Ok(())
+}
+
+/// The pipeline folder `run` uses and what chose it
+/// (`xiaohu_core::config::pipelines_override`: the environment's, then the
+/// title's settings file `settings`, else the cache's `pipelines`). A
+/// folder `run` cannot make or finds inside the source tree is said
+/// there, and the cache's is used.
+fn pipelines_shown(
+    cache_dir: &Path,
+    env: Option<&std::ffi::OsStr>,
+    setting: Option<&str>,
+    settings: Option<&Path>,
+) -> (PathBuf, String) {
+    use xiaohu_core::config::{PipelinesFrom, pipelines_override};
+    match pipelines_override(env, setting) {
+        Some((dir, PipelinesFrom::Env)) => (dir, "from XIAOHU_PIPELINE_CACHE_DIR".to_owned()),
+        Some((dir, PipelinesFrom::Settings)) => (
+            dir,
+            format!(
+                "from pipeline_cache_dir in {}",
+                settings.map_or("settings.ini".into(), |s| s.display().to_string())
+            ),
+        ),
+        None => (cache_dir.join("pipelines"), "the cache's pipelines folder, the default".to_owned()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn config_shows_the_pipeline_folder_run_uses() {
+    use std::ffi::OsStr;
+    let cache = Path::new(r"D:\cache");
+    let ini = Path::new(r"D:\data\7952987A\settings.ini");
+    let (dir, from) = pipelines_shown(cache, Some(OsStr::new(r"E:\pc")), Some(r"F:\pc"), Some(ini));
+    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"E:\pc"), "from XIAOHU_PIPELINE_CACHE_DIR"));
+    let (dir, from) = pipelines_shown(cache, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
+    assert_eq!(dir, Path::new(r"F:\pc"));
+    assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
+    let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
+    assert_eq!((dir, from.as_str()), (cache.join("pipelines"), "the cache's pipelines folder, the default"));
 }
 
 #[cfg(test)]
@@ -1815,9 +1994,17 @@ mod budget_tests {
     #[cfg(windows)]
     #[test]
     fn nv_profile_remove_rejects_install_and_executable_arguments() {
-        for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
-            let parsed =
-                Cli::try_parse_from(["xiaohu", "nv-profile", "--remove", args[0], args[1]]);
+        for extra in [
+            vec!["--mb", "1024"],
+            vec!["--isolate-dxcache"],
+            vec!["--dxcache-dir", r"C:\cache\nv"],
+            vec!["--dxcache-mb", "unlimited"],
+            vec!["--allow-existing-profile"],
+            vec!["--exe", "other.exe"],
+        ] {
+            let mut argv = vec!["xiaohu", "nv-profile", "--remove"];
+            argv.extend(extra);
+            let parsed = Cli::try_parse_from(argv);
             assert_eq!(
                 parsed.err().unwrap().kind(),
                 clap::error::ErrorKind::ArgumentConflict
@@ -1827,6 +2014,113 @@ mod budget_tests {
         assert!(
             Cli::try_parse_from(["xiaohu", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
                 .is_ok()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_dxcache_flags_validate_combinations_and_caps() {
+        let conflict = Cli::try_parse_from([
+            "xiaohu",
+            "nv-profile",
+            "--isolate-dxcache",
+            "--dxcache-dir",
+            r"C:\cache\nv",
+        ]);
+        assert_eq!(
+            conflict.err().unwrap().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+
+        for bad_cap in ["0", "1024", "4095", "1048577"] {
+            let parsed = Cli::try_parse_from(["xiaohu", "nv-profile", "--dxcache-mb", bad_cap]);
+            assert_eq!(
+                parsed.err().unwrap().kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "cap {bad_cap} should be rejected"
+            );
+        }
+
+        for ok_argv in [
+            vec!["xiaohu", "nv-profile", "--isolate-dxcache"],
+            vec!["xiaohu", "nv-profile", "--dxcache-dir", r"C:\cache\nv"],
+            vec!["xiaohu", "nv-profile", "--dxcache-mb", "unlimited"],
+            vec!["xiaohu", "nv-profile", "--dxcache-mb", "16384"],
+            vec![
+                "xiaohu",
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--isolate-dxcache",
+                "--dxcache-mb",
+                "unlimited",
+            ],
+            vec![
+                "xiaohu",
+                "nv-profile",
+                "--isolate-dxcache",
+                "--allow-existing-profile",
+            ],
+            vec![
+                "xiaohu",
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--allow-existing-profile",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(ok_argv.clone()).is_ok(), "{ok_argv:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_allow_existing_profile_flag_defaults_false_and_parses_opt_in() {
+        let default_cli = Cli::try_parse_from(["xiaohu", "nv-profile", "--isolate-dxcache"]).unwrap();
+        match default_cli.command {
+            super::Command::NvProfile {
+                isolate_dxcache,
+                allow_existing_profile,
+                ..
+            } => {
+                assert!(isolate_dxcache);
+                assert!(!allow_existing_profile);
+            }
+            _ => panic!("expected NvProfile command"),
+        }
+
+        let opted_in = Cli::try_parse_from([
+            "xiaohu",
+            "nv-profile",
+            "--mb",
+            "2048",
+            "--isolate-dxcache",
+            "--allow-existing-profile",
+        ])
+        .unwrap();
+        match opted_in.command {
+            super::Command::NvProfile {
+                mb,
+                isolate_dxcache,
+                allow_existing_profile,
+                ..
+            } => {
+                assert_eq!(mb, Some(2048));
+                assert!(isolate_dxcache);
+                assert!(allow_existing_profile);
+            }
+            _ => panic!("expected NvProfile command"),
+        }
+
+        let conflict = Cli::try_parse_from([
+            "xiaohu",
+            "nv-profile",
+            "--remove",
+            "--allow-existing-profile",
+        ]);
+        assert_eq!(
+            conflict.err().unwrap().kind(),
+            clap::error::ErrorKind::ArgumentConflict
         );
     }
 

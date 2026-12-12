@@ -349,7 +349,10 @@ fn tier(device: &ID3D12Device) -> i32 {
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
     // Graphics 2026.4 under Proton; whether the mappings are why is not shown).
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && xiaohu_core::switch::on("XIAOHU_RT_WHOLE") {
+    // Read `XIAOHU_RT_WHOLE` before the tier test: behind it it was never read
+    // (and never warned on an unknown word) when the tier was below 1.0.
+    let rt_whole = xiaohu_core::switch::on("XIAOHU_RT_WHOLE");
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && rt_whole {
         tracing::info!(
             tier,
             "XIAOHU_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \
@@ -752,6 +755,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
+            let _hitch = crate::hitch::Kind::Paging.enter();
             queue.UpdateTileMappings(
                 &group[0].resource,
                 n,

@@ -271,7 +271,11 @@ pub fn load_mfg() {
     }
     let explicit_dll = std::env::var_os("XIAOHU_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty())
         || std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
-    let searched = mfg_candidates();
+    let mut searched = mfg_candidates();
+    if !explicit_dll && let Some(found) = &crate::fgtools::found().unlocker {
+        searched.retain(|p| p != found);
+        searched.insert(0, found.clone());
+    }
     let dll = searched.iter().find(|p| p.is_file()).cloned();
     let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
     let arch = xiaohu_hle::mfg::arch();
@@ -367,6 +371,51 @@ pub fn load_mfg() {
     }
 }
 
+fn optiscaler_enabled() -> bool {
+    std::env::var("XIAOHU_OPTISCALER")
+        .or_else(|_| std::env::var("VICTORY_OPTISCALER"))
+        .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn note_fg_tools() {
+    let opted_in = optiscaler_enabled();
+    if !opted_in && !mfg_asked() {
+        return;
+    }
+    let found = crate::fgtools::found();
+    let optiscaler = found.optiscaler.as_ref().filter(|_| opted_in);
+    let unlocker = xiaohu_hle::mfg::external_loaded();
+    if optiscaler.is_none() && !unlocker {
+        return;
+    }
+    if let Some((_, ini)) = optiscaler {
+        tracing::info!(ini = ini.is_some(), "OptiScaler found beside victory.exe (not part of xiaohu; docs/frame-generation.md)");
+    }
+    let backend = std::env::var("XIAOHU_FG_BACKEND").or_else(|_| std::env::var("VICTORY_FG_BACKEND")).ok().filter(|v| !v.trim().is_empty());
+    let streamline = xiaohu_hle::slfg::find_runtime();
+    let plan = crate::fgtools::plan(
+        optiscaler.map(|(_, ini)| ini.as_ref()),
+        crate::fgtools::Run {
+            unlocker,
+            arch: xiaohu_hle::mfg::arch(),
+            backend: backend.as_deref(),
+            streamline: streamline.as_ref().map(|_| ()),
+        },
+    );
+    for (level, line) in &plan.lines {
+        match level {
+            crate::fgtools::Level::Info => tracing::info!("{line}"),
+            crate::fgtools::Level::Warn => tracing::warn!("{line}"),
+        }
+    }
+    if plan.streamline {
+        xiaohu_hle::slfg::prefer();
+    }
+    if let Some(note) = plan.note {
+        xiaohu_hle::mfg::set_optiscaler(note, plan.external_frames);
+    }
+}
+
 /// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks xiaohu's
 /// direct DLSS SuperSampling init (`0xBAD00004`) while Streamline FG still works
 /// (#818, #1080). Ada/Blackwell use the built-in unlocker path above and skip this.
@@ -406,6 +455,34 @@ fn has_ext(path: &Path, ext: &str) -> bool {
 
 fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn vendor_allowed(path: &Path, mfg: bool, optiscaler: bool) -> bool {
+    let name = path.file_name().unwrap_or_default();
+    if name.eq_ignore_ascii_case("MFGUnlocker.dll") && !mfg {
+        return false;
+    }
+    if (name.eq_ignore_ascii_case("OptiScaler.dll") || name.eq_ignore_ascii_case("OptiScaler.asi")) && !optiscaler {
+        return false;
+    }
+    match crate::fgtools::identify(path) {
+        Some(crate::fgtools::Tool::MfgUnlocker) => mfg,
+        Some(crate::fgtools::Tool::OptiScaler) => optiscaler,
+        None => true,
+    }
+}
+
+fn filter_vendor_mods(files: &mut Vec<PathBuf>, mfg: bool, optiscaler: bool) {
+    let mut blocked_asi = false;
+    files.retain(|p| {
+        let allowed = vendor_allowed(p, mfg, optiscaler);
+        blocked_asi |= !allowed && has_ext(p, "asi");
+        allowed
+    });
+    if blocked_asi {
+        // This host enumerates sibling ASIs itself, outside our candidate list.
+        files.retain(|p| !ASI_HOSTS.iter().any(|host| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host))));
+    }
 }
 
 /// Loads the mods of `folders` (each one's `.dll` and `.asi` files, the
@@ -498,15 +575,19 @@ pub fn load_mods() {
     }
 
     let looked_in = folders(&dirs);
+    let mfg = mfg_asked();
+    let optiscaler = optiscaler_enabled();
     let mod_folders: Vec<Vec<PathBuf>> = dirs
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .map(|entries| {
-            entries
+            let mut files = entries
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
-                .collect()
+                .collect();
+            filter_vendor_mods(&mut files, mfg, optiscaler);
+            files
         })
         .collect();
 
@@ -553,6 +634,7 @@ pub fn load_mods() {
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
     load_mfg();
+    note_fg_tools();
     load_winmm(host.shown_as());
     load_mods();
     drop(host);
@@ -571,7 +653,7 @@ fn is_system_path(path: &str, system: &str) -> bool {
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if xiaohu_hle::mfg::external_loaded() {
@@ -580,9 +662,7 @@ fn load_winmm(host_name: Option<&str>) {
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
         if !module.is_null() {
             let mut path = [0u16; 520];
-            // SAFETY: our own buffer and its length.
-            let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-            let path = String::from_utf16_lossy(&path[..n as usize]);
+            let path = module_file_name_string(module, &mut path);
             let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
             tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
             println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
@@ -604,6 +684,12 @@ fn load_winmm(host_name: Option<&str>) {
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
     let already = !module.is_null();
     if module.is_null() {
+        if beside.as_deref().is_some_and(|p| !vendor_allowed(p, mfg_asked(), optiscaler_enabled())) {
+            // Keep the normal Windows library available when the adjacent proxy is disabled.
+            use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+            unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            return;
+        }
         let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
         // SAFETY: NUL-terminated path or name.
         module = unsafe { LoadLibraryW(target.as_ptr()) };
@@ -614,9 +700,7 @@ fn load_winmm(host_name: Option<&str>) {
         return;
     }
     let mut path = [0u16; 520];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..n as usize]);
+    let path = module_file_name_string(module, &mut path);
     let mut system = [0u16; 260];
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
@@ -632,7 +716,7 @@ fn load_winmm(host_name: Option<&str>) {
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
     if !is_system && !mfg_asked() {
         tracing::info!(
-            "if this winmm.dll is MFG Unlocker, enable F10 -> Start -> MFG Unlocker (or XIAOHU_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
+            "if this winmm.dll is MFG Unlocker, enable MFG Unlocker under Frame Gen / Performance in the settings menu (or XIAOHU_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
         );
     }
     if is_system && beside.is_some() {
@@ -643,6 +727,53 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+/// The longest path Windows supports, in UTF-16 units: the cap for buffer growth.
+const MAX_PATH_UNITS: usize = 32_768;
+
+/// The full path of `module` as a `String`, starting with a buffer of `buf.len()` units.
+/// `GetModuleFileNameW` truncates a path that does not fit and returns the buffer size (with
+/// `ERROR_INSUFFICIENT_BUFFER`), so the result would silently be a cut-off path. On that, the
+/// buffer is grown until the whole path fits.
+#[cfg(windows)]
+fn module_file_name_string(module: windows_sys::Win32::Foundation::HMODULE, buf: &mut [u16]) -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    module_path_growing(buf, |b| {
+        // SAFETY: our own buffer and its length.
+        unsafe { GetModuleFileNameW(module, b.as_mut_ptr(), b.len() as u32) as usize }
+    })
+}
+
+/// The retry loop behind `module_file_name_string`, with the Win32 call injected as `get`.
+/// `get` fills the slice it is given and returns the units written: less than the slice length
+/// on success, exactly the slice length when the path was truncated, 0 on failure.
+///
+/// A truncated first result is returned only if growing fails (`get` returns 0) or the path is
+/// longer than `MAX_PATH_UNITS`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn module_path_growing(buf: &mut [u16], mut get: impl FnMut(&mut [u16]) -> usize) -> String {
+    let n = get(buf);
+    if n < buf.len() {
+        return String::from_utf16_lossy(&buf[..n]);
+    }
+    // n == buf.len(): the path was cut off at the buffer size, and Windows put a NUL in the
+    // buffer's last unit, which the fallback text must not keep.
+    let truncated = String::from_utf16_lossy(buf).trim_end_matches('\0').to_owned();
+    let mut cap = buf.len();
+    while cap < MAX_PATH_UNITS {
+        cap = (cap.max(1) * 2).min(MAX_PATH_UNITS);
+        let mut big = vec![0u16; cap];
+        let n = get(&mut big);
+        if n == 0 {
+            break;
+        }
+        if n < cap {
+            return String::from_utf16_lossy(&big[..n]);
+        }
+    }
+    truncated
+}
 
 #[cfg(test)]
 mod load_folders_tests {
@@ -668,6 +799,20 @@ mod load_folders_tests {
             |event| events.push(event),
         );
         (asked, events)
+    }
+
+    #[test]
+    fn port2512_scanned_vendor_requires_its_own_switch_even_with_a_host() {
+        let candidates = paths(&["mfgunlocker.DLL", "OptiScaler.asi", ASI_HOSTS[0], "ordinary.dll"]);
+        for (mfg, opti) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut files = candidates.clone();
+            filter_vendor_mods(&mut files, mfg, opti);
+            let (loaded, events) = run(vec![files], &[]);
+            assert_eq!(loaded.contains(&candidates[0]), mfg);
+            assert_eq!(loaded.contains(&candidates[2]), opti);
+            assert_eq!(events.iter().any(|e| matches!(e, ModEvent::LeftToHost { asi, .. } if asi == &candidates[1])), opti);
+            assert!(loaded.contains(&candidates[3]));
+        }
     }
 
     fn loaded(path: &str) -> ModEvent {
@@ -965,5 +1110,117 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod module_file_name_tests {
+    use super::module_file_name_string;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    /// The current module's handle (`GetModuleFileNameW(NULL)`).
+    fn current_module() -> windows_sys::Win32::Foundation::HMODULE {
+        std::ptr::null_mut()
+    }
+
+    /// With the normal 520-unit buffer the helper returns the same full path
+    /// the inline logic used to return: the whole path, no truncation.
+    #[test]
+    fn short_path_output_is_unchanged() {
+        let mut buf = [0u16; 520];
+        let via_helper = module_file_name_string(current_module(), &mut buf);
+        // The old inline logic, for comparison: slice the buffer to n.
+        // SAFETY: our own buffer and its length.
+        let n = unsafe { GetModuleFileNameW(current_module(), buf.as_mut_ptr(), buf.len() as u32) };
+        assert!(n > 0 && (n as usize) < buf.len(), "test exe path must fit in 520 units");
+        let inline = String::from_utf16_lossy(&buf[..n as usize]);
+        assert_eq!(via_helper, inline);
+        assert!(!via_helper.is_empty());
+    }
+
+    /// A buffer too small for the path makes `GetModuleFileNameW` truncate and
+    /// return the buffer size; the helper must still return the complete path.
+    #[test]
+    fn small_buffer_returns_the_full_path_without_truncation() {
+        let mut small = [0u16; 8];
+        let via_helper = module_file_name_string(current_module(), &mut small);
+        // The complete path, from a buffer big enough to hold it.
+        let mut big = [0u16; 1024];
+        // SAFETY: our own buffer and its length.
+        let required = unsafe { GetModuleFileNameW(current_module(), big.as_mut_ptr(), big.len() as u32) };
+        assert!(required > 8, "test exe path must exceed the 8-unit buffer");
+        let full = String::from_utf16_lossy(&big[..required as usize]);
+        assert_eq!(via_helper, full);
+        assert_eq!(via_helper.encode_utf16().count(), required as usize);
+    }
+}
+
+#[cfg(test)]
+mod module_path_growing_tests {
+    use super::{MAX_PATH_UNITS, module_path_growing};
+
+    /// A fake `GetModuleFileNameW` for a path of `len` units: it needs `len + 1` units (the
+    /// NUL). When the buffer is smaller it truncates, NUL-terminates in the last unit and
+    /// returns the buffer size, like the real call. Records every buffer size it is called with.
+    fn fake(len: usize, sizes: &mut Vec<usize>) -> impl FnMut(&mut [u16]) -> usize + '_ {
+        move |buf| {
+            sizes.push(buf.len());
+            let n = len.min(buf.len());
+            buf[..n].fill(u16::from(b'a'));
+            if len + 1 > buf.len() {
+                buf[buf.len() - 1] = 0;
+                buf.len()
+            } else {
+                len
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_that_fits_is_returned_after_one_call() {
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(519, &mut sizes));
+        assert_eq!(path.len(), 519);
+        assert_eq!(sizes, [520]);
+    }
+
+    #[test]
+    fn a_truncated_path_grows_the_buffer_and_returns_the_whole_path() {
+        // 520 units is the first call's buffer: it truncates and returns 520 (== nSize).
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(520, &mut sizes));
+        assert_eq!(path.len(), 520);
+        assert_eq!(sizes, [520, 1040]);
+
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(3000, &mut sizes));
+        assert_eq!(path.len(), 3000);
+        assert_eq!(sizes, [520, 1040, 2080, 4160]);
+    }
+
+    #[test]
+    fn growth_stops_at_the_longest_windows_path_and_keeps_the_truncated_text() {
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(40_000, &mut sizes));
+        assert_eq!(path.len(), 519, "falls back to the first, truncated result");
+        assert!(!path.contains('\0'), "without the NUL Windows wrote in the last unit");
+        assert_eq!(*sizes.last().unwrap(), MAX_PATH_UNITS);
+        assert!(sizes.iter().all(|&n| n <= MAX_PATH_UNITS));
+    }
+
+    #[test]
+    fn a_failed_retry_keeps_the_truncated_text() {
+        let mut calls = 0;
+        let mut buf = [b'x' as u16; 4];
+        let path = module_path_growing(&mut buf, |b| {
+            calls += 1;
+            if calls == 1 { b.len() } else { 0 }
+        });
+        assert_eq!(path, "xxxx");
+        assert_eq!(calls, 2);
     }
 }

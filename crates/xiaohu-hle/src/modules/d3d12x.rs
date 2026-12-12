@@ -46,7 +46,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
 
 pub use xiaohu_gpu::pipeline::{
     CacheProbe, PreloadOptions, PreloadReport, common_key_count,
-    configure_graphics_pipeline_residency, count_blobs_in_cache, export_common_pipelines,
+    configure_graphics_pipeline_residency, configure_preload_threads, count_blobs_in_cache, export_common_pipelines,
     holding_input, is_two_tier_enabled, preload as preload_pipelines, probe_cache, run_preload_child, intel_preload_enabled,
     render_phases_hooked, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
 };
@@ -71,27 +71,12 @@ pub(crate) fn module() -> HleModule {
         name: "d3d12x",
         dlls: &["d3d12_xs.dll"],
         exports: vec![
-            HleExport {
-                name: "D3D12ConfigureVirtualMemoryX",
-                address: device::configure_virtual_memory as *const () as usize,
-            },
-            HleExport {
-                name: "D3D12XboxCreateDevice",
-                address: create_device as *const () as usize,
-            },
-            HleExport {
-                name: "D3D12SerializeRootSignature",
-                address: xiaohu_gpu::root::serialize as *const () as usize,
-            },
-            HleExport {
-                name: "D3D12SerializeVersionedRootSignature",
-                address: xiaohu_gpu::root::serialize_versioned as *const () as usize,
-            },
+            crate::hle_export!("D3D12ConfigureVirtualMemoryX", device::configure_virtual_memory),
+            crate::hle_export!("D3D12XboxCreateDevice", create_device),
+            crate::hle_export!("D3D12SerializeRootSignature", xiaohu_gpu::root::serialize),
+            crate::hle_export!("D3D12SerializeVersionedRootSignature", xiaohu_gpu::root::serialize_versioned),
             // The AMD upscaler's (Series S).
-            HleExport {
-                name: "D3D12CreateRootSignatureDeserializer",
-                address: xiaohu_gpu::root::create_deserializer as *const () as usize,
-            },
+            crate::hle_export!("D3D12CreateRootSignatureDeserializer", xiaohu_gpu::root::create_deserializer),
             // A data import: the title reads the id at this address.
             HleExport {
                 name: "IID_ID3D12Device",

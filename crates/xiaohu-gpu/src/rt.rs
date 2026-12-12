@@ -192,6 +192,18 @@ unsafe impl Send for Ready {}
 // SAFETY: as above.
 unsafe impl Sync for Ready {}
 
+static INDEX_BATCH_SCRATCH: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn configure_batch_scratch() {
+    crate::perf_flags::env_bool_default_off(
+        &INDEX_BATCH_SCRATCH, "XIAOHU_RT_INDEX_BATCH_SCRATCH", "RT batch scratch index",
+    );
+}
+
+fn index_batch_scratches(count: usize) -> bool {
+    count >= 16 && INDEX_BATCH_SCRATCH.get() == Some(&true)
+}
+
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
@@ -223,7 +235,7 @@ fn made() -> Option<&'static Ready> {
 fn checked_meshlets() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let enabled = xiaohu_core::switch::on("XIAOHU_RT_MESHLET_BOUNDS") || xiaohu_core::switch::on("VICTORY_RT_MESHLET_BOUNDS");
+        let enabled = crate::perf_flags::opt_in_with_alias("XIAOHU_RT_MESHLET_BOUNDS", "VICTORY_RT_MESHLET_BOUNDS");
         tracing::info!(enabled, "XIAOHU_RT_MESHLET_BOUNDS");
         enabled
     })
@@ -251,11 +263,27 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = match counts_heap_for(true, rt_counts_vram()) {
+        CountsHeap::CpuShared => {
+            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+            (counts, data as usize)
+        }
+        CountsHeap::DeviceLocal => unreachable!(),
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = match counts_heap_for(false, rt_counts_vram()) {
+        CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?,
+        CountsHeap::CpuShared => {
+            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+            counts
+        }
+    };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -269,7 +297,7 @@ fn make_ready() -> Option<Ready> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -319,6 +347,49 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+/// Byte size of the counts buffer (`u252`).
+const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
+
+/// Heap selection for `Ready::counts` (`u252`).
+///
+/// Only `diagnostics` builds read `counts_data` on the CPU (every 5 s). Non-diagnostics
+/// builds bind `counts` exclusively as a GPU root UAV, so allocating it in device-local
+/// `DEFAULT` VRAM avoids PCIe L0 atomic serialization when full-screen RT replacement
+/// shaders (6 V-buffer passes) and `INSTANCES` execute `InterlockedAdd` on `u252`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsHeap {
+    DeviceLocal,
+    CpuShared,
+}
+
+/// Whether non-diagnostics builds allocate `Ready::counts` (`u252`) in
+/// device-local `DEFAULT` VRAM (`XIAOHU_RT_COUNTS_VRAM` /
+/// `VICTORY_RT_COUNTS_VRAM`, default ON). Set `0`/`off`/`false` to fall back
+/// to CPU-shared upload memory.
+fn rt_counts_vram() -> bool {
+    static VRAM: OnceLock<bool> = OnceLock::new();
+    *VRAM.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_RT_COUNTS_VRAM")
+            .or_else(|_| std::env::var("VICTORY_RT_COUNTS_VRAM"))
+            .ok();
+        parse_rt_counts_vram(raw.as_deref())
+    })
+}
+
+fn parse_rt_counts_vram(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+const fn counts_heap_for(diagnostics: bool, vram: bool) -> CountsHeap {
+    if diagnostics || !vram {
+        CountsHeap::CpuShared
+    } else {
+        CountsHeap::DeviceLocal
+    }
+}
 
 // ---- the pool ----
 
@@ -1033,6 +1104,7 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
 fn live_parts<'a, I, B, L, S, R>(
     items: I,
     count: usize,
+    same_buffer: impl Fn(&B, &B) -> bool,
 ) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
 where
     I: IntoIterator<
@@ -1064,7 +1136,9 @@ where
         }
         table.extend_from_slice(&[address, gpu]);
         offsets.push(offset);
-        buffers.push(buffer.clone());
+        if !buffers.last().is_some_and(|last| same_buffer(last, buffer)) {
+            buffers.push(buffer.clone());
+        }
         if let Some(lease) = lease {
             leases.push(lease.clone());
         }
@@ -1132,7 +1206,16 @@ fn live() -> Arc<Live> {
                     s.range.as_ref(),
                 )
             });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
+        static COALESCE: OnceLock<bool> = OnceLock::new();
+        let (table, offsets, buffers, leases, spans, ranges) = if crate::perf_flags::env_bool_default_off(
+            &COALESCE,
+            "XIAOHU_RT_COALESCE_SLAB_HOLDS",
+            "coalesce consecutive identical BLAS backing resources",
+        ) {
+            live_parts(items, count, |a, b| a.as_raw() == b.as_raw())
+        } else {
+            live_parts(items, count, |_, _| false)
+        };
         (at, table, offsets, buffers, leases, spans, ranges)
     };
     // (in the order of the title addresses: the map's)
@@ -2134,6 +2217,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let sorted = index_batch_scratches(scratches.len()).then(|| sorted_scratches(&scratches));
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -2156,7 +2240,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches, sorted.as_deref()) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2164,6 +2248,24 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         }
     }
     record(list, jobs, false);
+}
+
+/// Borrow ordered batches directly and preserve original descriptor order for unordered batches.
+fn sorted_scratches(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
+    if addresses.is_sorted() {
+        return std::borrow::Cow::Borrowed(addresses);
+    }
+    let mut sorted = addresses.to_vec();
+    sorted.sort_unstable();
+    std::borrow::Cow::Owned(sorted)
+}
+
+fn scratch_range(at: u64, left: u64, all: &[u64], sorted: Option<&[u64]>) -> u64 {
+    let next = match sorted {
+        Some(addresses) => addresses.get(addresses.partition_point(|&addr| addr <= at)),
+        None => all.iter().filter(|&&addr| addr > at).min(),
+    };
+    next.map_or(left, |&addr| (addr - at).min(left))
 }
 
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
@@ -2177,7 +2279,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, all: &[u64], sorted: Option<&[u64]>) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2197,7 +2299,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = scratch_range(at, left, all, sorted);
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -2548,10 +2650,69 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
+type PrebuildInfo = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO;
+type TopSizeEntry = std::cell::Cell<Option<((u32, u32), PrebuildInfo)>>;
+
+fn cached_top_size(cache: &TopSizeEntry, key: (u32, u32), query: impl FnOnce() -> PrebuildInfo) -> PrebuildInfo {
+    if let Some((previous, info)) = cache.get() && previous == key {
+        return info;
+    }
+    let info = query();
+    if info.ResultDataMaxSizeInBytes != 0 {
+        cache.set(Some((key, info)));
+    }
+    info
+}
+
+/// Both TLAS sizing paths use array layout on the one process-lifetime Ready device.
+/// The instance address is always empty_gpu for a nonempty array and zero otherwise.
+fn top_prebuild(ready: &Ready, flags: u32, count: u32) -> PrebuildInfo {
+    thread_local! {
+        static LAST: TopSizeEntry = const { std::cell::Cell::new(None) };
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    let query = || {
+        let instances = if count > 0 { ready.empty_gpu } else { 0 };
+        let inputs = host_inputs(true, flags, count, &[], instances);
+        let mut info = PrebuildInfo::default();
+        // SAFETY: TLAS prebuild only inspects the inputs, without reading the instance array.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        info
+    };
+    if *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_RT_CACHE_TOP_PREBUILD")) {
+        LAST.with(|cache| cached_top_size(cache, (flags, count), query))
+    } else {
+        query()
+    }
+}
+
+#[test]
+fn top_prebuild_cache_keys_both_inputs_and_retries_zero_sizes() {
+    let cache = TopSizeEntry::default();
+    let success = || PrebuildInfo {
+        ResultDataMaxSizeInBytes: 1024,
+        ScratchDataSizeInBytes: 512,
+        UpdateScratchDataSizeInBytes: 256,
+    };
+    cached_top_size(&cache, (1, 0), success);
+    let hit = cached_top_size(&cache, (1, 0), || panic!("identical inputs should hit"));
+    assert_eq!(hit.ResultDataMaxSizeInBytes, 1024);
+    assert_eq!(hit.ScratchDataSizeInBytes, 512);
+    assert_eq!(hit.UpdateScratchDataSizeInBytes, 256);
+    for key in [(0, 0), (1, 1)] {
+        assert_eq!(cached_top_size(&cache, key, PrebuildInfo::default).ResultDataMaxSizeInBytes, 0);
+    }
+    assert_eq!(cached_top_size(&cache, (1, 1), success).ResultDataMaxSizeInBytes, 1024);
+}
+
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    if job.top {
+        job.info = top_prebuild(ready, job.flags & !0x20, job.count);
+        return;
+    }
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
@@ -2563,8 +2724,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let inputs = host_inputs(false, job.flags & !0x20, job.count, &geometries, 0);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
@@ -2762,18 +2922,18 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     let stand_in = ready.empty_gpu;
     let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
-        if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
-                geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
-            }
+        if h.top {
+            return Ok((true, Some(h.count), top_prebuild(ready, h.flags, h.count)));
         }
-        let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let mut geometries = Vec::new();
+        for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+            geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
+        }
+        let inputs = host_inputs(false, h.flags, h.count, &geometries, 0);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        Ok((h.top, h.top.then_some(h.count), info))
+        Ok((false, None, info))
     });
     match sized {
         Ok((top, top_count, info)) => {
@@ -5852,13 +6012,28 @@ mod live_parts_tests {
                 Some(&ranges[1]),
             ),
         ];
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3);
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3, |_, _| false);
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
         assert_eq!(offsets, [1, 2, 3]);
         assert_eq!(buffers, [2, 3, 4]);
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn live_parts_coalesces_only_adjacent_buffer_holds() {
+        let items = [1u8, 1, 2, 1];
+        let entries = items.iter().enumerate().map(|(i, b)| {
+            (false, i as u64, 42, i as u32, b, Some(b), Some(b), Some(b))
+        });
+        let before = live_parts(entries.clone(), items.len(), |_, _| false);
+        let after = live_parts(entries, items.len(), |a, b| a == b);
+        assert_eq!(after.2, [1, 2, 1]);
+        assert_eq!(
+            (after.0, after.1, after.3, after.4, after.5),
+            (before.0, before.1, before.3, before.4, before.5)
+        );
     }
 
     #[test]
@@ -5928,7 +6103,6 @@ mod live_parts_tests {
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
     }
-
     #[test]
     fn position_counters_report_says_counters_off_when_disabled() {
         let delta = vec![0u32; (super::POSITION_COUNTS_AT + 16) as usize];
@@ -5944,6 +6118,49 @@ mod live_parts_tests {
         let on = super::format_position_counters(10.0, &active_delta, true);
         assert!(on.contains("site 1: lanes 100, with positions 80, normals of length 0 0"), "unexpected on report: {on}");
         assert!(on.contains("at the facing test 50, passing it 40"), "unexpected on report: {on}");
+    }
+
+    #[test]
+    fn batch_scratch_flag_is_set_before_recording() {
+        use super::{index_batch_scratches, INDEX_BATCH_SCRATCH};
+        const CHILD: &str = "XIAOHU_TEST_BATCH_SCRATCH_STARTUP";
+        if let Ok(mode) = std::env::var(CHILD) {
+            assert!(!index_batch_scratches(16));
+            assert!(INDEX_BATCH_SCRATCH.get().is_none());
+            crate::bvh::now_hooked(0);
+            assert_eq!(INDEX_BATCH_SCRATCH.get(), Some(&(mode == "on")));
+            assert!(!index_batch_scratches(15));
+            assert_eq!(index_batch_scratches(16), mode == "on");
+            return;
+        }
+        for mode in ["on", "off"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "rt::live_parts_tests::batch_scratch_flag_is_set_before_recording"])
+                .env(CHILD, mode).env_remove("XIAOHU_RT_INDEX_BATCH_SCRATCH");
+            if mode == "on" {
+                cmd.env("XIAOHU_RT_INDEX_BATCH_SCRATCH", "1");
+            }
+            assert!(cmd.status().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn indexed_scratch_ranges_match_batch_scan() {
+        for addresses in [
+            vec![0, 64, 64, 128, u64::MAX],
+            vec![128, 64, u64::MAX, 0, 64],
+            vec![256; 16],
+        ] {
+            let sorted = super::sorted_scratches(&addresses);
+            for &at in &addresses {
+                for left in [0, 32, 256, u64::MAX] {
+                    assert_eq!(
+                        super::scratch_range(at, left, &addresses, Some(&sorted)),
+                        super::scratch_range(at, left, &addresses, None),
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -6048,5 +6265,35 @@ mod live_parts_tests {
         // Same AS buffer and no positions copy: single barrier.
         let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
         assert_eq!(&targets[..len], &[1]);
+    }
+
+    #[test]
+    fn counts_buffer_uses_device_local_vram_without_diagnostics_and_covers_all_slots() {
+        use super::{
+            COUNT_DWORDS, COUNTS_BYTES, COUNTS_DWORDS, CountsHeap, POSITION_COUNTS, POSITION_COUNTS_AT,
+            counts_heap_for, parse_rt_counts_vram,
+        };
+
+        assert!(parse_rt_counts_vram(None));
+        assert!(parse_rt_counts_vram(Some("1")));
+        assert!(!parse_rt_counts_vram(Some("0")));
+        assert!(!parse_rt_counts_vram(Some("off")));
+        assert!(!parse_rt_counts_vram(Some("FALSE")));
+
+        assert_eq!(counts_heap_for(false, true), CountsHeap::DeviceLocal);
+        assert_eq!(counts_heap_for(false, false), CountsHeap::CpuShared);
+        assert_eq!(counts_heap_for(true, true), CountsHeap::CpuShared);
+        assert_eq!(counts_heap_for(true, false), CountsHeap::CpuShared);
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics"), true), CountsHeap::DeviceLocal);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics"), true), CountsHeap::CpuShared);
+
+        // Buffer must cover both translated-site + instance-miss counters and the 16 replacement
+        // position counters starting at byte 34000 (RT_COUNTS_AT).
+        assert_eq!(COUNTS_BYTES, u64::from(COUNTS_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
+        assert_eq!(POSITION_COUNTS_AT * 4, 34000);
     }
 }

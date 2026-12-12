@@ -1421,6 +1421,7 @@ impl PackStore {
     /// to legacy loose files if not in `pack_index`.
     fn read_disk_opt(&self, key: &[u8; 16], name: Option<&str>) -> Found {
         if let Some(loc) = self.get_pack_loc(key) {
+            let frame = super::pso_first::enabled().then(crate::frame::current);
             let _zone = xiaohu_tracy::zone!("pipeline blob: read");
             let began = Instant::now();
             let shard = usize::from(loc.shard);
@@ -1439,12 +1440,17 @@ impl PackStore {
             if matches!(found, Found::Damaged | Found::Absent) {
                 self.remove_pack_if_eq(key, loc);
             }
-            COUNTS.read.add(began.elapsed());
+            let elapsed = began.elapsed();
+            COUNTS.read.add(elapsed);
+            if let Some(frame) = frame {
+                super::pso_first::record(frame, super::pso_first::Event::Read, elapsed);
+            }
             return found;
         }
         if !self.has_loose_key(key) {
             return Found::Absent;
         }
+        let frame = super::pso_first::enabled().then(crate::frame::current);
         let _zone = xiaohu_tracy::zone!("pipeline blob: read");
         let began = Instant::now();
         let owned_name;
@@ -1469,7 +1475,11 @@ impl PackStore {
         if matches!(found, Found::Damaged | Found::Absent) {
             self.remove_loose(key);
         }
-        COUNTS.read.add(began.elapsed());
+        let elapsed = began.elapsed();
+        COUNTS.read.add(elapsed);
+        if let Some(frame) = frame {
+            super::pso_first::record(frame, super::pso_first::Event::Read, elapsed);
+        }
         found
     }
 
@@ -2013,6 +2023,21 @@ fn pipeline_inner(
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
 
+    let create = |blob: Option<&[u8]>| {
+        if !super::pso_first::enabled() {
+            return create(blob);
+        }
+        let frame = crate::frame::current();
+        let start = Instant::now();
+        let result = create(blob);
+        let event = if blob.is_some() {
+            super::pso_first::Event::WithBlob
+        } else {
+            super::pso_first::Event::Cold
+        };
+        super::pso_first::record(frame, event, start.elapsed());
+        result
+    };
     let call_key = key_opt.unwrap_or([0u8; 16]);
     let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();

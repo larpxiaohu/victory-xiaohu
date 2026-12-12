@@ -20,7 +20,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -54,14 +54,38 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
+/// Reference-counted ownership of a heap-allocated APU buffer so concurrent
+/// `ApuFree` calls cannot deallocate backing memory while a worker or submit
+/// handler is still accessing a slice inside it.
+struct Backing {
+    ptr: *mut u8,
+    layout: Layout,
+    /// Held in the process's working set (`XIAOHU_AUDIO_LOCK`).
+    locked: bool,
+}
+
+// SAFETY: `Backing` exclusively owns the `alloc_zeroed` allocation until the
+// last `Arc<Backing>` drops, and APU buffers are shared across audio threads.
+unsafe impl Send for Backing {}
+// SAFETY: as above.
+unsafe impl Sync for Backing {}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        if self.locked {
+            unlock_audio_pages(self.ptr, self.layout.size());
+        }
+        // SAFETY: allocated by `heap_alloc` with `self.layout`.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
 struct Block {
     size: usize,
     apu: u32,
-    layout: Layout,
+    backing: Arc<Backing>,
     /// From the non-cached heap (`APU_ALLOC_NONCACHED`).
     non_cached: bool,
-    /// Held in the process's working set (`XIAOHU_AUDIO_LOCK`).
-    locked: bool,
 }
 
 struct Heap {
@@ -92,8 +116,8 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
 struct FastHeapMap {
     /// `(host_start, size, apu_start)` sorted by `host_start`.
     by_host: Vec<(usize, usize, u32)>,
-    /// `(apu_start, size, host_start)` sorted by `apu_start`.
-    by_apu: Vec<(u32, usize, usize)>,
+    /// `(apu_start, size, backing)` sorted by `apu_start`.
+    by_apu: Vec<(u32, usize, Arc<Backing>)>,
 }
 
 impl FastHeapMap {
@@ -102,11 +126,11 @@ impl FastHeapMap {
         by_apu: Vec::new(),
     };
 
-    fn insert(&mut self, host: usize, size: usize, apu: u32) {
+    fn insert(&mut self, host: usize, size: usize, apu: u32, backing: Arc<Backing>) {
         let idx = self.by_host.partition_point(|&(h, _, _)| h < host);
         self.by_host.insert(idx, (host, size, apu));
         let idx = self.by_apu.partition_point(|&(a, _, _)| a < apu);
-        self.by_apu.insert(idx, (apu, size, host));
+        self.by_apu.insert(idx, (apu, size, backing));
     }
 
     fn remove(&mut self, host: usize, apu: u32) {
@@ -138,25 +162,25 @@ impl FastHeapMap {
         if idx == 0 {
             return None;
         }
-        let (start, size, host) = self.by_apu[idx - 1];
+        let (start, size, ref backing) = self.by_apu[idx - 1];
         (apu < start.saturating_add(size.max(1) as u32))
-            .then(|| (host + (apu - start) as usize) as *mut u8)
+            .then(|| backing.ptr.wrapping_add((apu - start) as usize))
     }
 
     #[inline]
-    fn bytes<'a>(&self, apu: u32, len: usize) -> Option<&'a mut [u8]> {
+    fn slice(&self, apu: u32, len: usize) -> Option<HeapSlice> {
         let idx = self.by_apu.partition_point(|&(a, _, _)| a <= apu);
         if idx == 0 {
             return None;
         }
-        let (start, size, host) = self.by_apu[idx - 1];
+        let (start, size, ref backing) = self.by_apu[idx - 1];
         let offset = (apu - start) as usize;
-        offset
-            .checked_add(len)
-            .is_some_and(|end| end <= size)
-            // SAFETY: inside a live heap block, which the title and the audio
-            // hardware share like on the console.
-            .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+        heap_range_fits(size, offset, len).then(|| HeapSlice {
+            _backing: Arc::clone(backing),
+            // SAFETY: `heap_range_fits` guarantees `offset <= size <= layout.size()`.
+            ptr: unsafe { backing.ptr.add(offset) },
+            len,
+        })
     }
 }
 
@@ -249,13 +273,21 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
         });
     }
     let locked = lock_audio_pages(ptr, layout.size());
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout, non_cached, locked });
+    let backing = Arc::new(Backing { ptr, layout, locked });
+    heap.blocks.insert(
+        ptr as usize,
+        Block {
+            size,
+            apu,
+            backing: Arc::clone(&backing),
+            non_cached,
+        },
+    );
     heap.by_apu.insert(apu, ptr as usize);
     FAST_HEAP
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(ptr as usize, size, apu);
+        .insert(ptr as usize, size, apu, backing);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -265,22 +297,22 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
-    let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
-        return;
+    let block = {
+        let mut heap = lock(&HEAP);
+        let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
+            return;
+        };
+        heap.by_apu.remove(&block.apu);
+        FAST_HEAP
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ptr as usize, block.apu);
+        heap.give_back(block.apu, block.apu + block.backing.layout.size() as u32);
+        block
     };
-    heap.by_apu.remove(&block.apu);
-    FAST_HEAP
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(ptr as usize, block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
-    drop(heap);
-    if block.locked {
-        unlock_audio_pages(ptr, block.layout.size());
-    }
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    // Dropped outside `HEAP`; deallocation runs only once all retained
+    // `HeapSlice` accesses finish.
+    drop(block);
 }
 
 
@@ -425,13 +457,49 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .unmap(apu)
 }
 
+/// Whether `[offset, offset + len)` lies inside a heap block of `size` bytes.
+fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= size)
+}
+
+/// A retained sub-slice of a live APU heap allocation. Holding this keeps the
+/// backing host memory allocated even if `ApuFree` runs concurrently.
+struct HeapSlice {
+    _backing: Arc<Backing>,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl HeapSlice {
+    /// Borrows the retained range for reading, tied to `&self` so callers can
+    /// never outlive `self._backing`.
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self._backing` keeps `[self.ptr, self.ptr + self.len)` live
+        // and within the allocation (`heap_range_fits`).
+        unsafe { std::slice::from_raw_parts(self.ptr.cast_const(), self.len) }
+    }
+
+    fn copy_into(&self, dst: &mut [u8]) {
+        assert_eq!(self.len, dst.len());
+        // SAFETY: `self._backing` keeps `self.ptr` live for `self.len` bytes and
+        // `dst` is a distinct caller buffer.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.cast_const(), dst.as_mut_ptr(), self.len) };
+    }
+
+    fn write_at(&self, offset: usize, src: &[u8]) {
+        assert!(heap_range_fits(self.len, offset, src.len()));
+        // SAFETY: `self._backing` keeps `self.ptr` live and `offset + src.len() <= self.len`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len()) };
+    }
+}
+
 /// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+/// them all, keeping the backing allocation alive until the returned handle drops.
+fn heap_slice(apu: u32, len: usize) -> Option<HeapSlice> {
     FAST_HEAP
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .bytes(apu, len)
+        .slice(apu, len)
 }
 
 pub extern "system" fn ApuAlloc(
@@ -498,8 +566,8 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     for block in heap.blocks.values().filter(|b| b.non_cached == non_cached) {
         s.allocations += 1;
         s.bytes_allocated = s.bytes_allocated.saturating_add(block.size as u32);
-        s.bytes_lost = s.bytes_lost.saturating_add((block.layout.size() - block.size) as u32);
-        used += block.layout.size() as u64;
+        s.bytes_lost = s.bytes_lost.saturating_add((block.backing.layout.size() - block.size) as u32);
+        used += block.backing.layout.size() as u64;
     }
     s.bytes_free = u64::from(heap.sizes[usize::from(non_cached)]).saturating_sub(used) as u32;
     s.largest_free_block = s.bytes_free;
@@ -641,6 +709,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // added to.
 
 use xiaohu_formats::xma;
+pub use xiaohu_formats::xma::prewarm_codebooks;
 
 const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
@@ -684,12 +753,14 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
     if address == 0 {
         return false;
     }
-    let Some(out) = heap_bytes(address, CARRY_MARK_BYTES) else {
+    let Some(out) = heap_slice(address, CARRY_MARK_BYTES) else {
         return false;
     };
+    let mut buf = [0u8; CARRY_MARK_BYTES];
+    out.copy_into(&mut buf);
     let mut carries = lock(&CARRIES);
     // A marker already there names a carry nobody went on from: replaced.
-    if let Some(old) = carry_mark(out, channels) {
+    if let Some(old) = carry_mark(&buf, channels) {
         carries.kept.remove(&old);
     }
     let key = carries.next;
@@ -698,10 +769,11 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
     while carries.kept.len() > CARRIES_KEPT {
         carries.kept.pop_first();
     }
-    out[..4].copy_from_slice(&CARRY_TAG);
-    out[4] = channels as u8;
-    out[5..8].fill(0);
-    out[8..16].copy_from_slice(&key.to_le_bytes());
+    buf[..4].copy_from_slice(&CARRY_TAG);
+    buf[4] = channels as u8;
+    buf[5..8].fill(0);
+    buf[8..16].copy_from_slice(&key.to_le_bytes());
+    out.write_at(0, &buf);
     true
 }
 
@@ -736,9 +808,11 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<Box
     if address == 0 {
         return None;
     }
-    let bytes = heap_bytes(address, CARRY_MARK_BYTES)?;
-    let key = carry_mark(bytes, channels)?;
-    bytes[..4].fill(0);
+    let bytes = heap_slice(address, CARRY_MARK_BYTES)?;
+    let mut buf = [0u8; CARRY_MARK_BYTES];
+    bytes.copy_into(&mut buf);
+    let key = carry_mark(&buf, channels)?;
+    bytes.write_at(0, &[0u8; 4]);
     let carry = lock(&CARRIES).kept.remove(&key)?;
     let mut decoder = Box::new(xma::Decoder::new(channels, rate));
     decoder.resume(&carry).then_some(decoder)
@@ -1232,6 +1306,13 @@ fn drain_pcm_block(pcm: &mut VecDeque<i16>, out: &mut [u8], peak: &mut i16) {
     drain_pcm_block_opt(pcm, out, Some(peak));
 }
 
+/// Computes the output block device address without `u32` truncation wraparound.
+fn step_output_address(base: u32, write: u32) -> Option<u32> {
+    write
+        .checked_mul(BLOCK_BYTES as u32)
+        .and_then(|offset| base.checked_add(offset))
+}
+
 /// Decode and publish at most one output block. The mixer can advance its
 /// read position throughout decoding; shared words are read from a snapshot.
 fn step(
@@ -1258,15 +1339,19 @@ fn step(
     // Keep our out-of-range ring-offset fix. Only the decoder moves this
     // write position; samples are ready before the ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
-    let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
-    let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+    let Some(address) = step_output_address(decoding.get(7), write) else {
         return false;
     };
+    let Some(out) = heap_slice(address, BLOCK_BYTES) else {
+        return false;
+    };
+    let mut pcm_bytes = [0u8; BLOCK_BYTES];
     drain_pcm_block_opt(
         &mut voice.pcm,
-        out,
+        &mut pcm_bytes,
         trace_debug_active().then_some(&mut voice.trace.peak),
     );
+    out.write_at(0, &pcm_bytes);
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);
     true
@@ -1329,10 +1414,11 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, pcm: &mut Vec<i16
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let Some(data_slice) = heap_slice(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let data = data_slice.as_bytes();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
@@ -1408,13 +1494,16 @@ fn dump_input(index: u32, context: ContextWords) {
     }
     let dir = std::path::PathBuf::from(dir);
     let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
-    let input = heap_bytes(
+    let input = heap_slice(
         context.get(5) & !0x7ff,
         context.field(0, 0, 12) as usize * xma::PACKET_BYTES,
     );
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.ctx")), words);
-    let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
+    let _ = std::fs::write(
+        dir.join(format!("{n:02}-{index}.xma")),
+        input.as_ref().map_or(&[][..], HeapSlice::as_bytes),
+    );
 }
 
 /// The ms of `XIAOHU_VOICE_LOG=<ms>`, shared with the Opus decoder's log.
@@ -1501,6 +1590,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("xiaohu-xma-decoder".into())
             .spawn(move || {
+                super::placement::place_background_worker();
                 // Fading voices decode to denormal floats without FTZ/DAZ.
                 super::placement::enable_ftz_daz();
                 #[cfg(windows)]
@@ -1734,6 +1824,24 @@ extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
     S_OK
 }
 
+/// Writes the 4-byte completion marker `1` when `notification` is non-zero,
+/// 4-byte aligned, and fits completely inside a single live APU heap block.
+fn write_notification(notification: u32) -> bool {
+    if notification == 0 || !notification.is_multiple_of(4) {
+        return false;
+    }
+    let Some(word) = heap_slice(notification, size_of::<u32>()) else {
+        return false;
+    };
+    debug_assert!(word.ptr.cast::<u32>().is_aligned());
+    // SAFETY: `heap_alloc` aligns block bases to >= 16 bytes,
+    // `notification.is_multiple_of(4)` guarantees 4-byte alignment, `word._backing`
+    // retains the allocation across this write, and `heap_slice(..., 4)` ensures
+    // all 4 bytes lie within the block.
+    unsafe { &*word.ptr.cast::<AtomicU32>() }.store(1, Ordering::Release);
+    true
+}
+
 /// Done at once: message registrations take effect, a flowgraph completes
 /// unprocessed, a command with an id is acknowledged, and its notification
 /// word is set.
@@ -1792,12 +1900,7 @@ extern "system" fn submit(
         unsafe { (*this).msg_count.store(len, Ordering::Release) };
         drop(state);
     }
-    if notification != 0
-        && let Some(word) = heap_unmap(notification)
-    {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
-    }
+    write_notification(notification);
     S_OK
 }
 
@@ -2929,7 +3032,6 @@ mod tests {
         assert_eq!(started.id(), id);
         assert_ne!(started.id(), std::thread::current().id());
     }
-
     #[test]
     fn hex_words_debug_matches_vec_format() {
         let sample = [0x05d0_000c_u32, 0x8840_0000, 0x0000_1b32, 0, 0, 0x011f_1000, 0x011f_1000, 0x001e_7200, 0x001e_8900, 0];
@@ -2992,6 +3094,107 @@ mod tests {
             "bench_cpug_drain_pcm: with_peak={with_peak_ns:.2} ns/call -> no_peak={no_peak_ns:.2} ns/call ({:.2}x)",
             with_peak_ns / no_peak_ns.max(0.01)
         );
+    }
+
+    #[test]
+    fn step_output_address_rejects_u32_overflow_wraparound() {
+        assert_eq!(step_output_address(0x1_0000, 0), Some(0x1_0000));
+        assert_eq!(
+            step_output_address(0x1_0000, 3),
+            Some(0x1_0000 + 3 * BLOCK_BYTES as u32)
+        );
+        // Previously `(base as usize + write * BLOCK_BYTES) as u32` wrapped around u32::MAX.
+        assert_eq!(step_output_address(0xFFFF_FE00, 2), None);
+        assert_eq!(step_output_address(0xFFFF_FF00, 1), None);
+
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut base_ptr, mut base_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut base_ptr, &mut base_apu, 0x200, 256, 1), S_OK);
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Output size = 2 blocks, write block = 1, valid output buffer = 1.
+        context.set(0, (2 << 22) | (1 << 27));
+        context.set(1, 1 << 31);
+        context.set(7, 0xFFFF_FF00);
+        context.set(9, 0);
+
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::from(vec![123i16; SAMPLES_PER_BLOCK]),
+            frame_buf: Vec::new(),
+            skip: 0,
+            ended: true,
+            trace: Trace {
+                since: Some(Instant::now()),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        let ring = Mutex::new(Taken::default());
+        let mut decode_buf = Vec::new();
+        assert!(!step(context, &mut voice, &ring, &mut decode_buf));
+        assert_eq!(voice.pcm.len(), SAMPLES_PER_BLOCK);
+        // SAFETY: `base_ptr` still holds 0x200 zeroed bytes.
+        assert!(unsafe { std::slice::from_raw_parts(base_ptr.cast::<u8>(), 0x200) }.iter().all(|&b| b == 0));
+        ApuFree(base_ptr);
+    }
+
+    #[test]
+    fn write_notification_rejects_unaligned_and_tail_out_of_bounds() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 10, 16, 1), S_OK);
+        let read = |ptr: *mut c_void| -> [u8; 10] {
+            let mut buf = [0u8; 10];
+            // SAFETY: 10 bytes owned by this allocation until `ApuFree`.
+            unsafe { std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), buf.as_mut_ptr(), 10) };
+            buf
+        };
+
+        assert!(!write_notification(0));
+        // Unaligned offset inside the block is rejected without writing.
+        assert!(!write_notification(apu + 1));
+        assert_eq!(read(ptr), [0; 10]);
+        // Tail write `apu + 8..apu + 12` overflows `size == 10` by 2 bytes: rejected.
+        assert!(!write_notification(apu + 8));
+        assert_eq!(read(ptr), [0; 10]);
+
+        // Aligned 4-byte write completely inside the block succeeds.
+        assert!(write_notification(apu + 4));
+        let bytes = read(ptr);
+        assert_eq!(&bytes[..4], &[0, 0, 0, 0]);
+        assert_eq!(&bytes[4..8], &1u32.to_le_bytes());
+        assert_eq!(&bytes[8..10], &[0, 0]);
+
+        ApuFree(ptr);
+        assert!(!write_notification(apu + 4));
+    }
+
+    #[test]
+    fn retained_heap_slice_survives_concurrent_apu_free() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 512, 16, 1), S_OK);
+
+        let slice = heap_slice(apu, BLOCK_BYTES).expect("live slice inside block");
+        let weak = Arc::downgrade(&slice._backing);
+
+        // Concurrent `ApuFree` unregisters the APU mapping and returns the address
+        // range immediately, while the backing host buffer stays alive until `slice` drops.
+        ApuFree(ptr);
+        assert_eq!(ApuMapVirtualAddress(ptr), 0);
+        assert!(ApuMapApuAddress(apu).is_null());
+        assert!(weak.upgrade().is_some());
+
+        let payload = [0x5Au8; BLOCK_BYTES];
+        slice.write_at(0, &payload);
+        assert_eq!(slice.as_bytes(), &payload);
+
+        drop(slice);
+        assert!(weak.upgrade().is_none());
     }
 }
 

@@ -51,6 +51,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rerun-if-changed=src/mod_clock.c");
+        cc::Build::new().file("src/mod_clock.c").compile("mod_clock");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_on_present_v2");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_local_recording_epoch_v1");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_get_mod_api");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_set_worker_clock");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_report_mod_callback_panic");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
@@ -313,27 +320,33 @@ fn replacements() {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let nvidia_small_sources = sources.join("nvidia-small");
+    let nvidia_structured_sources = sources.join("nvidia-structured");
     let out = repo.join("target").join("shader-replace");
     let nvidia_od_out = out.join("nvidia-od");
     let nvidia_small_out = out.join("nvidia-small");
+    let nvidia_structured_out = out.join("nvidia-structured");
     let rt_counters_out = out.join("rt-counters");
     let intel_out = out.join("intel");
     let wide_intel_out = intel_out.join("heap-2097152");
     let wide_out = out.join("heap-2097152");
     let wide_nvidia_od_out = wide_out.join("nvidia-od");
     let wide_nvidia_small_out = wide_out.join("nvidia-small");
+    let wide_nvidia_structured_out = wide_out.join("nvidia-structured");
     let wide_rt_counters_out = wide_out.join("rt-counters");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_sources.display());
+    println!("cargo:rerun-if-changed={}", nvidia_structured_sources.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-changed={}", nvidia_od_out.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_out.display());
+    println!("cargo:rerun-if-changed={}", nvidia_structured_out.display());
     println!("cargo:rerun-if-changed={}", rt_counters_out.display());
     println!("cargo:rerun-if-changed={}", intel_out.display());
     println!("cargo:rerun-if-changed={}", wide_intel_out.display());
     println!("cargo:rerun-if-changed={}", wide_out.display());
     println!("cargo:rerun-if-changed={}", wide_nvidia_od_out.display());
     println!("cargo:rerun-if-changed={}", wide_nvidia_small_out.display());
+    println!("cargo:rerun-if-changed={}", wide_nvidia_structured_out.display());
     println!("cargo:rerun-if-changed={}", wide_rt_counters_out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=XIAOHU_DXC_JOBS");
@@ -360,9 +373,10 @@ fn replacements() {
         )
     });
     // `source_files` lists one directory: an unexpected subdirectory under it
-    // would be skipped without a word, so refuse any other than `nvidia-small`.
+    // would be skipped without a word, so refuse any other than `nvidia-small`
+    // and `nvidia-structured`.
     for path in &files {
-        if path.is_dir() && path != &nvidia_small_sources {
+        if path.is_dir() && path != &nvidia_small_sources && path != &nvidia_structured_sources {
             panic!(
                 "{}: unexpected subdirectories under shaders/replace are not compiled; move its files up",
                 path.display()
@@ -468,11 +482,19 @@ fn replacements() {
         }
     }
     // Optional reduced-size `-O3` sidecars in `shaders/replace/nvidia-small/`
-    // -> `target/shader-replace/nvidia-small/<name>.dxil` (and wide heap variant).
-    if let Ok(small_entries) = std::fs::read_dir(&nvidia_small_sources) {
-        let mut small_files: Vec<PathBuf> = small_entries.flatten().map(|e| e.path()).collect();
-        small_files.sort();
-        for path in small_files {
+    // -> `target/shader-replace/nvidia-small/<name>.dxil` (and wide heap variant),
+    // and the structured `-O3` sidecars in `shaders/replace/nvidia-structured/`
+    // -> `target/shader-replace/nvidia-structured/<name>.dxil` the same way.
+    for (sidecar_sources, sidecar_out, wide_sidecar_out) in [
+        (&nvidia_small_sources, &nvidia_small_out, &wide_nvidia_small_out),
+        (&nvidia_structured_sources, &nvidia_structured_out, &wide_nvidia_structured_out),
+    ] {
+        let Ok(entries) = std::fs::read_dir(sidecar_sources) else {
+            continue;
+        };
+        let mut sidecar_files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        sidecar_files.sort();
+        for path in sidecar_files {
             let (Some(name), Some(kind)) = (
                 path.file_stem().and_then(|s| s.to_str()),
                 path.extension().and_then(|e| e.to_str()),
@@ -495,9 +517,9 @@ fn replacements() {
                 .lines()
                 .any(|line| matches!(line.trim(), "#include \"../view_heap_layout.hlsli\"" | "#include \"view_heap_layout.hlsli\""));
             let mut variants: Vec<(PathBuf, &'static str, Option<u32>, bool)> =
-                vec![(nvidia_small_out.clone(), "-O3", uses_layout.then_some(1_000_000), false)];
+                vec![(sidecar_out.clone(), "-O3", uses_layout.then_some(1_000_000), false)];
             if uses_layout {
-                variants.push((wide_nvidia_small_out.clone(), "-O3", Some(2_097_152), false));
+                variants.push((wide_sidecar_out.clone(), "-O3", Some(2_097_152), false));
             }
             for (dir, opt_flag, heap_size, rt_counters) in variants {
                 std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));

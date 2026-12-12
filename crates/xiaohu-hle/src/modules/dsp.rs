@@ -54,7 +54,7 @@ fn convolve_enabled() -> bool {
 /// Pure waste removal switch (`XIAOHU_DSP_CONV_FAST` / `VICTORY_DSP_CONV_FAST`,
 /// default ON): batches 4 active convolution partitions per AVX2+FMA pass with
 /// 2x bin unrolling and zero-initialized first batch, producing bit-identical
-/// IEEE-754 `f32` output in the exact same ascending-partition FMA order.
+/// IEEE-754 `f32` output in the same ascending-partition order and rounding points.
 fn dsp_conv_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -85,6 +85,7 @@ fn extra_gain() -> f32 {
 
 /// Fast 1024-point complex FFT + real-2048 pack/unpack tables with contiguous per-stage
 /// twiddles and runtime-dispatched AVX2+FMA butterflies & complex MAC.
+#[cfg_attr(test, derive(Clone))]
 struct FastFft {
     rev: [u16; REAL_FFT_M],
     stage_cos: Vec<f32>,
@@ -171,8 +172,8 @@ unsafe fn fft_stage_avx2(
                 let ai = _mm256_loadu_ps(im.as_ptr().add(a));
                 let br = _mm256_loadu_ps(re.as_ptr().add(b));
                 let bi = _mm256_loadu_ps(im.as_ptr().add(b));
-                let tr = _mm256_fmsub_ps(br, wr, _mm256_mul_ps(bi, wi));
-                let ti = _mm256_fmadd_ps(br, wi, _mm256_mul_ps(bi, wr));
+                let tr = _mm256_sub_ps(_mm256_mul_ps(br, wr), _mm256_mul_ps(bi, wi));
+                let ti = _mm256_add_ps(_mm256_mul_ps(br, wi), _mm256_mul_ps(bi, wr));
                 _mm256_storeu_ps(re.as_mut_ptr().add(a), _mm256_add_ps(ar, tr));
                 _mm256_storeu_ps(im.as_mut_ptr().add(a), _mm256_add_ps(ai, ti));
                 _mm256_storeu_ps(re.as_mut_ptr().add(b), _mm256_sub_ps(ar, tr));
@@ -251,37 +252,33 @@ unsafe fn mac_all_bins_avx2_tiled(
                 let xi0 = _mm256_loadu_ps(xi_base.add(x0 + bin));
                 let hr0 = _mm256_loadu_ps(hr_base.add(h0 + bin));
                 let hi0 = _mm256_loadu_ps(hi_base.add(h0 + bin));
-                yrv = _mm256_fmadd_ps(xr0, hr0, yrv);
-                yrv = _mm256_fnmadd_ps(xi0, hi0, yrv);
-                yiv = _mm256_fmadd_ps(xr0, hi0, yiv);
-                yiv = _mm256_fmadd_ps(xi0, hr0, yiv);
+                // The scalar rounding points (no fused multiply-add), as in `mac_bins_avx2`.
+                yrv = _mm256_add_ps(yrv, _mm256_sub_ps(_mm256_mul_ps(xr0, hr0), _mm256_mul_ps(xi0, hi0)));
+                yiv = _mm256_add_ps(yiv, _mm256_add_ps(_mm256_mul_ps(xr0, hi0), _mm256_mul_ps(xi0, hr0)));
 
                 let xr1 = _mm256_loadu_ps(xr_base.add(x1 + bin));
                 let xi1 = _mm256_loadu_ps(xi_base.add(x1 + bin));
                 let hr1 = _mm256_loadu_ps(hr_base.add(h1 + bin));
                 let hi1 = _mm256_loadu_ps(hi_base.add(h1 + bin));
-                yrv = _mm256_fmadd_ps(xr1, hr1, yrv);
-                yrv = _mm256_fnmadd_ps(xi1, hi1, yrv);
-                yiv = _mm256_fmadd_ps(xr1, hi1, yiv);
-                yiv = _mm256_fmadd_ps(xi1, hr1, yiv);
+                // The scalar rounding points (no fused multiply-add), as in `mac_bins_avx2`.
+                yrv = _mm256_add_ps(yrv, _mm256_sub_ps(_mm256_mul_ps(xr1, hr1), _mm256_mul_ps(xi1, hi1)));
+                yiv = _mm256_add_ps(yiv, _mm256_add_ps(_mm256_mul_ps(xr1, hi1), _mm256_mul_ps(xi1, hr1)));
 
                 let xr2 = _mm256_loadu_ps(xr_base.add(x2 + bin));
                 let xi2 = _mm256_loadu_ps(xi_base.add(x2 + bin));
                 let hr2 = _mm256_loadu_ps(hr_base.add(h2 + bin));
                 let hi2 = _mm256_loadu_ps(hi_base.add(h2 + bin));
-                yrv = _mm256_fmadd_ps(xr2, hr2, yrv);
-                yrv = _mm256_fnmadd_ps(xi2, hi2, yrv);
-                yiv = _mm256_fmadd_ps(xr2, hi2, yiv);
-                yiv = _mm256_fmadd_ps(xi2, hr2, yiv);
+                // The scalar rounding points (no fused multiply-add), as in `mac_bins_avx2`.
+                yrv = _mm256_add_ps(yrv, _mm256_sub_ps(_mm256_mul_ps(xr2, hr2), _mm256_mul_ps(xi2, hi2)));
+                yiv = _mm256_add_ps(yiv, _mm256_add_ps(_mm256_mul_ps(xr2, hi2), _mm256_mul_ps(xi2, hr2)));
 
                 let xr3 = _mm256_loadu_ps(xr_base.add(x3 + bin));
                 let xi3 = _mm256_loadu_ps(xi_base.add(x3 + bin));
                 let hr3 = _mm256_loadu_ps(hr_base.add(h3 + bin));
                 let hi3 = _mm256_loadu_ps(hi_base.add(h3 + bin));
-                yrv = _mm256_fmadd_ps(xr3, hr3, yrv);
-                yrv = _mm256_fnmadd_ps(xi3, hi3, yrv);
-                yiv = _mm256_fmadd_ps(xr3, hi3, yiv);
-                yiv = _mm256_fmadd_ps(xi3, hr3, yiv);
+                // The scalar rounding points (no fused multiply-add), as in `mac_bins_avx2`.
+                yrv = _mm256_add_ps(yrv, _mm256_sub_ps(_mm256_mul_ps(xr3, hr3), _mm256_mul_ps(xi3, hi3)));
+                yiv = _mm256_add_ps(yiv, _mm256_add_ps(_mm256_mul_ps(xr3, hi3), _mm256_mul_ps(xi3, hr3)));
 
                 _mm256_storeu_ps(yr_ptr.add(bin), yrv);
                 _mm256_storeu_ps(yi_ptr.add(bin), yiv);
@@ -311,10 +308,9 @@ unsafe fn mac_all_bins_avx2_tiled(
                 let xi0 = _mm256_loadu_ps(xi_base.add(x0 + bin));
                 let hr0 = _mm256_loadu_ps(hr_base.add(h0 + bin));
                 let hi0 = _mm256_loadu_ps(hi_base.add(h0 + bin));
-                yrv = _mm256_fmadd_ps(xr0, hr0, yrv);
-                yrv = _mm256_fnmadd_ps(xi0, hi0, yrv);
-                yiv = _mm256_fmadd_ps(xr0, hi0, yiv);
-                yiv = _mm256_fmadd_ps(xi0, hr0, yiv);
+                // The scalar rounding points (no fused multiply-add), as in `mac_bins_avx2`.
+                yrv = _mm256_add_ps(yrv, _mm256_sub_ps(_mm256_mul_ps(xr0, hr0), _mm256_mul_ps(xi0, hi0)));
+                yiv = _mm256_add_ps(yiv, _mm256_add_ps(_mm256_mul_ps(xr0, hi0), _mm256_mul_ps(xi0, hr0)));
                 _mm256_storeu_ps(yr_ptr.add(bin), yrv);
                 _mm256_storeu_ps(yi_ptr.add(bin), yiv);
             }
@@ -350,12 +346,11 @@ unsafe fn mac_bins_avx2(
             let xiv = _mm256_loadu_ps(xi.as_ptr().add(bin));
             let hrv = _mm256_loadu_ps(hr.as_ptr().add(bin));
             let hiv = _mm256_loadu_ps(hi.as_ptr().add(bin));
-            let mut yrv = _mm256_loadu_ps(yr.as_ptr().add(bin));
-            let mut yiv = _mm256_loadu_ps(yi.as_ptr().add(bin));
-            yrv = _mm256_fmadd_ps(xrv, hrv, yrv);
-            yrv = _mm256_fnmadd_ps(xiv, hiv, yrv);
-            yiv = _mm256_fmadd_ps(xrv, hiv, yiv);
-            yiv = _mm256_fmadd_ps(xiv, hrv, yiv);
+            // Keep the scalar rounding points, including the sum within each partition.
+            let real = _mm256_sub_ps(_mm256_mul_ps(xrv, hrv), _mm256_mul_ps(xiv, hiv));
+            let imag = _mm256_add_ps(_mm256_mul_ps(xrv, hiv), _mm256_mul_ps(xiv, hrv));
+            let yrv = _mm256_add_ps(_mm256_loadu_ps(yr.as_ptr().add(bin)), real);
+            let yiv = _mm256_add_ps(_mm256_loadu_ps(yi.as_ptr().add(bin)), imag);
             _mm256_storeu_ps(yr.as_mut_ptr().add(bin), yrv);
             _mm256_storeu_ps(yi.as_mut_ptr().add(bin), yiv);
         }
@@ -368,7 +363,7 @@ unsafe fn mac_bins_avx2(
 /// `[re0..re7, im0..im7]` (`2 * HALF_BINS` floats). Pairing `re` and `im` in
 /// the same 64-byte cache line cuts input memory streams from 4 to 2, eliminates
 /// 4 KB L1d set-aliasing between real and imaginary arrays, and keeps the exact
-/// per-bin FMA order of [`mac_bins_avx2`] (bit-identical `f32::to_bits()`).
+/// per-bin order and rounding of [`mac_bins_avx2`] (bit-identical `f32::to_bits()`).
 /// When `FIRST` is true, starts from `0.0` in registers without zeroing or
 /// loading `yr`/`yi`.
 #[cfg(target_arch = "x86_64")]
@@ -406,10 +401,9 @@ unsafe fn mac_bins_avx2_ri<const FIRST: bool>(
                     _mm256_loadu_ps(yi_ptr.add(bin)),
                 )
             };
-            yrv = _mm256_fmadd_ps(xrv, hrv, yrv);
-            yrv = _mm256_fnmadd_ps(xiv, hiv, yrv);
-            yiv = _mm256_fmadd_ps(xrv, hiv, yiv);
-            yiv = _mm256_fmadd_ps(xiv, hrv, yiv);
+            // The scalar rounding points (no fused multiply-add), as in `mac_bins_avx2`.
+            yrv = _mm256_add_ps(yrv, _mm256_sub_ps(_mm256_mul_ps(xrv, hrv), _mm256_mul_ps(xiv, hiv)));
+            yiv = _mm256_add_ps(yiv, _mm256_add_ps(_mm256_mul_ps(xrv, hiv), _mm256_mul_ps(xiv, hrv)));
             _mm256_storeu_ps(yr_ptr.add(bin), yrv);
             _mm256_storeu_ps(yi_ptr.add(bin), yiv);
         }
@@ -704,10 +698,23 @@ impl ConvolutionState {
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        self.process_with(input, output, gains, conv_tiled_enabled(), dsp_conv_fast());
+        self.process_with(input, output, gains, conv_tiled_enabled(), dsp_conv_fast(), fast_fft());
     }
 
-    fn process_with(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2], tiled: bool, fast: bool) {
+    #[cfg(test)]
+    fn process_with_fft(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2], fft: &FastFft) {
+        self.process_with(input, output, gains, conv_tiled_enabled(), dsp_conv_fast(), fft);
+    }
+
+    fn process_with(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+        gains: [f32; 2],
+        tiled: bool,
+        fast: bool,
+        fft: &FastFft,
+    ) {
         // Treat subnormals and decaying tails below -300 dBFS as silent so
         // quiet reverb tails hit the fast silent-bypass instead of running
         // 2048-point CPU FFT convolution on denormal noise.
@@ -716,7 +723,6 @@ impl ConvolutionState {
         let head = self.ring_head;
         let head_offset = head * HALF_BINS;
         let head_ri_offset = head * 2 * HALF_BINS;
-        let fft = fast_fft();
         #[cfg(target_arch = "x86_64")]
         let use_fast = fft.has_avx2_fma && fast;
         #[cfg(not(target_arch = "x86_64"))]
@@ -1282,6 +1288,36 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn convolution_simd_matches_scalar_bits_across_partitions() {
+        let simd = fast_fft();
+        if !simd.has_avx2_fma {
+            return;
+        }
+        let mut scalar = simd.clone();
+        scalar.has_avx2_fma = false;
+        let mut seed = 123456789u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32 as f32) / (i32::MAX as f32)
+        };
+        let ir: Vec<_> = (0..3 * FFT_SIZE).map(|_| sample()).collect();
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut vector_state = ConvolutionState::from_desc(&desc).unwrap();
+        let mut scalar_state = ConvolutionState::from_desc(&desc).unwrap();
+        for block in 0..8 {
+            let input = std::array::from_fn::<_, BLOCK_SIZE, _>(|_| if block < 5 { sample() } else { 0.0 });
+            let mut actual = [0.0; BLOCK_SIZE];
+            let mut expected = [0.0; BLOCK_SIZE];
+            vector_state.process_with_fft(&input, &mut actual, [0.25, 0.75], simd);
+            scalar_state.process_with_fft(&input, &mut expected, [0.25, 0.75], &scalar);
+            for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "block {block}, sample {i}");
+            }
+        }
+    }
+
     #[test]
     fn convolution_bin_scale_and_gain_ramp() {
         let mut ir = vec![0.0f32; FFT_SIZE];
@@ -1615,7 +1651,7 @@ mod tests {
         let mut out_ah = vec![0.0f32; BLOCK_SIZE];
         let cmd_in = Command { gains: [0.2, 0.8], input: input.as_ptr(), output: out_in.as_mut_ptr(), reserved: 0 };
         let cmd_ah = Command { gains: [0.2, 0.8], input: input.as_ptr(), output: out_ah.as_mut_ptr(), reserved: 0 };
-        // ~4 blocks/frame across active reverb buses at 30 fps (48 kHz / 1024 / 30 ≈ 1.56 blocks/bus/frame).
+        // ~4 blocks/frame across active reverb buses at 30 fps (48 kHz / 1024 / 30 â‰ˆ 1.56 blocks/bus/frame).
         const BLOCKS_PER_FRAME: usize = 4;
         const FRAMES: usize = 200;
         let t0 = std::time::Instant::now();
@@ -1712,13 +1748,13 @@ mod tests {
                 let input: Vec<f32> = (0..BLOCK_SIZE)
                     .map(|i| ((blk * 131 + i) as f32 * 0.031).sin() * 0.4)
                     .collect();
-                c_old.process_with(&input, &mut out_old, [0.3, 0.7], false, false);
-                c_new.process_with(&input, &mut out_new, [0.3, 0.7], true, false);
+                c_old.process_with(&input, &mut out_old, [0.3, 0.7], false, false, fast_fft());
+                c_new.process_with(&input, &mut out_new, [0.3, 0.7], true, false, fast_fft());
                 let bits_old: Vec<u32> = out_old.iter().map(|v| v.to_bits()).collect();
                 let bits_new: Vec<u32> = out_new.iter().map(|v| v.to_bits()).collect();
                 assert_eq!(bits_old, bits_new, "bit mismatch parts={num_parts} blk={blk}");
                 // XIAOHU_DSP_CONV_FAST path (AoSoA-8) against the same legacy output.
-                c_fast.process_with(&input, &mut out_fast, [0.3, 0.7], false, true);
+                c_fast.process_with(&input, &mut out_fast, [0.3, 0.7], false, true, fast_fft());
                 let bits_fast: Vec<u32> = out_fast.iter().map(|v| v.to_bits()).collect();
                 assert_eq!(bits_old, bits_fast, "fast-path bit mismatch parts={num_parts} blk={blk}");
             }
@@ -1741,15 +1777,15 @@ mod tests {
         let mut out = vec![0.0f32; BLOCK_SIZE];
         // Prime all 64 ring partitions.
         for _ in 0..num_parts {
-            c_old.process_with(&input, &mut out, [0.5, 0.5], false, false);
-            c_new.process_with(&input, &mut out, [0.5, 0.5], true, false);
+            c_old.process_with(&input, &mut out, [0.5, 0.5], false, false, fast_fft());
+            c_new.process_with(&input, &mut out, [0.5, 0.5], true, false, fast_fft());
         }
 
         let iters = 2_000usize;
         let t0 = Instant::now();
         let mut acc_old = 0u64;
         for _ in 0..iters {
-            c_old.process_with(black_box(&input), &mut out, [0.4, 0.6], false, false);
+            c_old.process_with(black_box(&input), &mut out, [0.4, 0.6], false, false, fast_fft());
             acc_old = acc_old.wrapping_add(black_box(out[512].to_bits() as u64));
         }
         let old_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
@@ -1757,7 +1793,7 @@ mod tests {
         let t1 = Instant::now();
         let mut acc_new = 0u64;
         for _ in 0..iters {
-            c_new.process_with(black_box(&input), &mut out, [0.4, 0.6], true, false);
+            c_new.process_with(black_box(&input), &mut out, [0.4, 0.6], true, false, fast_fft());
             acc_new = acc_new.wrapping_add(black_box(out[512].to_bits() as u64));
         }
         let new_ns = t1.elapsed().as_nanos() as f64 / iters as f64;

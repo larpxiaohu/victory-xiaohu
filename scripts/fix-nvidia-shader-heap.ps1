@@ -55,6 +55,13 @@ if (-not $victory) {
     }
 }
 
+# NVIDIA's own shader cache (DXCache) folder and size cap from victory-settings.txt
+# (XIAOHU_NV_DXCACHE_DIR / XIAOHU_NV_DXCACHE_MB), applied in the same Administrator step.
+$dxArgs = @()
+if ((Get-Command Read-VictorySettingsMap -ErrorAction SilentlyContinue) -and (Get-Command Get-NvDxcacheProfileArgs -ErrorAction SilentlyContinue)) {
+    try { $dxArgs = @(Get-NvDxcacheProfileArgs (Read-VictorySettingsMap (Join-Path $repo 'victory-settings.txt'))) } catch { $dxArgs = @() }
+}
+
 $xiaohuBrand = if (Get-Command Get-XiaohuBrand -ErrorAction SilentlyContinue) { Get-XiaohuBrand $repo } else { 'Xiaohu' }
 
 if (-not $victory -or -not (Test-Path -LiteralPath $victory -PathType Leaf)) {
@@ -86,7 +93,7 @@ if (-not (Test-IsAdministrator)) {
     } catch {
         Write-Host "ERROR: Administrator elevation was canceled or failed: $($_.Exception.Message)" -ForegroundColor Red
         Write-Host 'To apply manually, open an Administrator PowerShell and run:'
-        Write-Host "  & `"$victory`" nv-profile --mb $MB"
+        Write-Host "  & `"$victory`" nv-profile --mb $MB $($dxArgs -join ' ')"
         Wait-ExitPause
         exit 1
     }
@@ -98,7 +105,8 @@ Write-Host '============================================================'
 Write-Host "Engine: $victory"
 Write-Host ''
 Write-Host "Applying NVIDIA driver profile (0x001ABC0F = $MB MiB)..."
-& $victory nv-profile --mb $MB
+if ($dxArgs.Count) { Write-Host "NVIDIA shader cache (DXCache) from victory-settings.txt: $($dxArgs -join ' ')" }
+& $victory nv-profile --mb $MB @dxArgs
 $applyRc = $LASTEXITCODE
 Write-Host ''
 
@@ -121,10 +129,12 @@ $victoryMb = $null
 $xiaohuMb = $null
 foreach ($line in $verifyOut) {
     $s = "$line".Trim()
-    if ($s -match '(?i)^victory\.exe:' -and $s -notmatch '(?i)not\s+set' -and $s -match '(?i)(\d+)\s*MiB') {
+    # Only the shader-heap part: the line may go on with ", dxcache dir not set (driver default)".
+    $h = if ($s -match '(?i)shader heap\s+([^,]*)') { $Matches[1] } else { $s }
+    if ($s -match '(?i)^victory\.exe:' -and $h -notmatch '(?i)not\s+set' -and $h -match '(?i)(\d+)\s*MiB') {
         $v = [int]$Matches[1]
         if ($null -eq $victoryMb -or $v -lt $victoryMb) { $victoryMb = $v }
-    } elseif ($s -match '(?i)^xiaohu\.exe:' -and $s -notmatch '(?i)not\s+set' -and $s -match '(?i)(\d+)\s*MiB') {
+    } elseif ($s -match '(?i)^xiaohu\.exe:' -and $h -notmatch '(?i)not\s+set' -and $h -match '(?i)(\d+)\s*MiB') {
         $v = [int]$Matches[1]
         if ($null -eq $xiaohuMb -or $v -lt $xiaohuMb) { $xiaohuMb = $v }
     }

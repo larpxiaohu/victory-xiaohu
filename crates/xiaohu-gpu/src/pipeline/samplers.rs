@@ -63,8 +63,7 @@ const TITLE: [Words; 27] = [
 fn title() -> &'static [Words] {
     static COUNT: OnceLock<usize> = OnceLock::new();
     let count = COUNT.get_or_init(|| {
-        let extended = xiaohu_core::switch::on("XIAOHU_STATIC_SAMPLERS_27")
-            || xiaohu_core::switch::on("VICTORY_STATIC_SAMPLERS_27");
+        let extended = crate::perf_flags::opt_in_with_alias("XIAOHU_STATIC_SAMPLERS_27", "VICTORY_STATIC_SAMPLERS_27");
         tracing::info!(extended, "static sampler table selection");
         if extended { TITLE.len() } else { 25 }
     });

@@ -242,6 +242,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     let _ = IN_FLIGHT.set(in_flight);
     ASKED.store(budget.unwrap_or(0), Relaxed);
     let _ = stream_budget_floor_bytes();
+    static RUN_LOOKUP: OnceLock<bool> = OnceLock::new();
+    if crate::perf_flags::env_bool_default_off(&RUN_LOOKUP, "XIAOHU_PAGER_RUN_LOOKUP", "precompute pager slot runs") {
+        RUN_LENGTHS.get_or_init(build_run_lengths);
+    }
 }
 
 /// The pool budget to lower the title's to: the launch's own where it asked
@@ -255,7 +259,16 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
-/// [`lower_budget`] still only ever lowers.
+///
+/// The third is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
+/// budget of about 5.1 GB) it is about 1.7 GB, and the title cannot fit
+/// what it must show in that. It retries the refused loads without end
+/// (50 to 125 million refusals a minute on an RTX 3060 Laptop 6 GB, #3080),
+/// which burns the CPU and leaves roads, faces and lights unloaded, and
+/// the run then ends at `xiaohu-image+0x2279daa`. The same card at 2200 and
+/// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
+/// past its budget by some hundreds of MB, which the system places in the
+/// PC's memory. [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -263,8 +276,51 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    if third == 0 {
+        return 0;
+    }
+    third.max(AUTO_FLOOR)
 }
+
+/// Size the launcher's 8 GB profile on the active adapter. Round down after
+/// applying hard caps, even when one of them is below the configured floor.
+fn stream_budget_8gb(physical: u64, local: Option<u64>, cap_mb: Option<u64>, floor: Option<u64>) -> Option<u64> {
+    const MIB: u64 = 1 << 20;
+    if !(6501..8704).contains(&(physical / MIB)) {
+        return None;
+    }
+    // A zero or implausibly small DXGI reading (seen at startup before the
+    // adapter reports) counts as missing: sizing on it would set every pool
+    // budget to ~0 and block streaming for the whole session (review cx-rev-c).
+    let local = local.filter(|&v| v >= 1024 * MIB);
+    let cap = cap_mb.map_or(physical, |mb| physical.min(mb.saturating_mul(MIB)));
+    let limit = local.unwrap_or(cap).min(cap);
+    // A missing DXGI reading leaves the fixed profile budget subject to known caps.
+    let after_reserve = local.map_or(0, |_| limit.saturating_sub(2560 * MIB));
+    Some(after_reserve.max(2500 * MIB).max(floor.unwrap_or(0)).min(limit) & !0xFFFF)
+}
+
+fn profile_stream_budget_8gb(asked: u64, floor: Option<u64>) -> Option<u64> {
+    static ADAPTIVE: OnceLock<bool> = OnceLock::new();
+    if asked != 2500 << 20
+        || !crate::perf_flags::env_bool_default_off(
+            &ADAPTIVE, "XIAOHU_STREAM_BUDGET_8GB", "adaptive 8 GB stream budget",
+        )
+        || xiaohu_core::config::env_source("XIAOHU_STREAM_BUDGET") != xiaohu_core::config::EnvSource::Profile
+    {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let physical = host.adapter_memory();
+    let cap_mb = crate::cardmem::asked_budget_mb()
+        .into_iter()
+        .chain(crate::dxgi::vram_budget_override_mb())
+        .min();
+    stream_budget_8gb(physical, host.video_memory().map(|v| v[0]), cap_mb, floor)
+}
+
+const AUTO_FLOOR: u64 = 2400 << 20;
 
 /// Whether the GPU-side automatic stream-budget fallback for cards under
 /// 10 GiB is enabled (`XIAOHU_AUTO_STREAM_BUDGET=1` /
@@ -354,7 +410,11 @@ fn lower_budget() {
         enabled
     });
     let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let (asked, source, from) = if asked != 0 {
+    let floor = stream_budget_floor_bytes();
+    let adaptive = profile_stream_budget_8gb(asked, floor);
+    let (asked, source, from) = if let Some(bytes) = adaptive {
+        (bytes, "8 GB card budget less 2.5 GiB", BUDGET_AUTO)
+    } else if asked != 0 {
         (asked, "--stream-budget", BUDGET_ASKED)
     } else if auto_stream_budget_enabled() {
         let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
@@ -367,10 +427,11 @@ fn lower_budget() {
     } else {
         (0, "--stream-budget", BUDGET_TITLES)
     };
-    if asked == 0 {
+    if asked == 0 && adaptive.is_none() {
         return;
     }
-    let (asked, raised) = apply_stream_budget_floor(asked, stream_budget_floor_bytes());
+    // The adaptive policy already applied the floor before the hard cap.
+    let (asked, raised) = apply_stream_budget_floor(asked, floor.filter(|_| adaptive.is_none()));
     if raised {
         tracing::info!(
             "streamed memory: asked budget raised to floor {} MB ({}; XIAOHU_STREAM_BUDGET_FLOOR)",
@@ -381,6 +442,16 @@ fn lower_budget() {
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
+    if adaptive.is_some() {
+        tracing::info!(
+            requested_mib = asked >> 20,
+            effective_mib = own.min(asked) >> 20,
+            "streamed memory: XIAOHU_STREAM_BUDGET_8GB"
+        );
+        if asked >= own {
+            return;
+        }
+    }
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
@@ -544,6 +615,21 @@ fn longest_free(used: u16) -> (u32, u32) {
     best
 }
 
+// Prepared before the title runs. One byte per possible small-page bitmap.
+static RUN_LENGTHS: OnceLock<Box<[u8]>> = OnceLock::new();
+
+fn build_run_lengths() -> Box<[u8]> {
+    let mut lengths = vec![0u8; 1 << 16];
+    for used in (0..u16::MAX).rev() {
+        // A run starts at slot zero or fits within slots 1..15. Sliding
+        // those slots down and marking the last one occupied gives a larger
+        // bitmap whose longest run is already in the table.
+        let tail = (used >> 1) | 0x8000;
+        lengths[usize::from(used)] = lengths[usize::from(tail)].max(used.trailing_zeros() as u8);
+    }
+    lengths.into_boxed_slice()
+}
+
 /// The first run of `n` free slots in a small page's bitmap.
 fn first_fit(used: u16, n: u32) -> Option<u32> {
     let mask = ((1u32 << n) - 1) as u16;
@@ -611,6 +697,7 @@ struct State {
     base: usize,
     pages: u32,
     buddy: Buddy,
+    run_lengths: Option<&'static [u8]>,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
@@ -657,6 +744,7 @@ impl State {
             base,
             pages,
             buddy: Buddy::new(pages),
+            run_lengths: RUN_LENGTHS.get().map(Box::as_ref),
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
@@ -727,6 +815,7 @@ impl State {
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
+        let _hitch = crate::hitch::Kind::Paging.enter();
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if done.is_null() {
@@ -758,6 +847,7 @@ impl State {
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
+        let _hitch = crate::hitch::Kind::Paging.enter();
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
@@ -821,7 +911,11 @@ impl State {
     }
 
     fn index(&mut self, page: u32, s: Small, on: bool) {
-        let run = if s.used == u16::MAX { 0 } else { longest_free(s.used).1 } as usize;
+        let run = match self.run_lengths {
+            Some(lengths) => usize::from(lengths[usize::from(s.used)]),
+            None if s.used == u16::MAX => 0,
+            None => longest_free(s.used).1 as usize,
+        };
         if run == 0 {
             return;
         }
@@ -1210,7 +1304,23 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    REFUSED_TOTAL.fetch_add(1, Relaxed);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+}
+
+/// Hand-outs refused since the start, for any reason: never reset, so a
+/// reader takes differences (`crate::cardmem`'s streaming pressure).
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The streamed pool as the streaming pressure reads it: hand-outs refused
+/// since the start, and the title's pool use and budget in bytes. `None`
+/// before the arena is open (the title's counters are not known yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1584,6 +1694,14 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pager_run_lookup_matches_every_small_page_bitmap() {
+        let lengths = super::build_run_lengths();
+        for used in 0..=u16::MAX {
+            assert_eq!(u32::from(lengths[usize::from(used)]), super::longest_free(used).1, "bitmap {used:#06x}");
+        }
+    }
+
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -1607,7 +1725,13 @@ mod tests {
         // No ask: a third of the smaller of process budget and the adapter's
         // physical memory, gated on the physical size being under 10 GiB.
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        // A third under the floor is raised to it: a 6 GB card's process
+        // budget (5226 MB) would give 1742 MB, which the title cannot fit
+        // in (#3080); an asked-for budget under it still stands.
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 5226 * MIB, 6 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(1500 * MIB, 5226 * MIB, 6 << 30), 1500 * MIB);
+        assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
@@ -1619,6 +1743,28 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
     }
+    #[test]
+    fn stream_budget_8gb_respects_local_and_explicit_caps() {
+        const MIB: u64 = 1 << 20;
+        let budget = |local: Option<u64>, cap, floor| {
+            stream_budget_8gb(8192 * MIB, local.map(|v| v * MIB), cap, floor)
+        };
+        assert_eq!(budget(Some(7600), None, None), Some(5040 * MIB));
+        assert_eq!(budget(Some(10000), None, None), Some(5632 * MIB));
+        assert_eq!(budget(Some(7600), Some(5500), None), Some(2940 * MIB));
+        assert_eq!(budget(Some(4800), None, None), Some(2500 * MIB));
+        assert_eq!(budget(Some(2000), None, Some(3000 * MIB)), Some(2000 * MIB));
+        assert_eq!(budget(None, Some(1900), None), Some(1900 * MIB));
+        assert_eq!(budget(None, None, None), Some(2500 * MIB));
+        // A zero or tiny reading counts as missing: the fixed profile budget.
+        assert_eq!(budget(Some(0), None, None), Some(2500 * MIB));
+        assert_eq!(stream_budget_8gb(8 << 30, Some(65537), None, None), Some(2500 * MIB));
+        assert_eq!(budget(Some(1023), Some(1900), None), Some(1900 * MIB));
+        for mb in [0, 6144, 6500, 8704, 12288] {
+            assert_eq!(stream_budget_8gb(mb * MIB, Some(7600 * MIB), None, None), None);
+        }
+    }
+
     #[test]
     fn auto_stream_budget_switch_defaults_off() {
         assert!(!auto_stream_budget_enabled_from(None));

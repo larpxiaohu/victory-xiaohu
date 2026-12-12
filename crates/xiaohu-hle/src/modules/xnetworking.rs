@@ -50,9 +50,11 @@ pub struct ConnectivityHint {
     pub roaming: bool,
 }
 
+const LEVEL_NONE: u32 = 1;
+
 /// Initialized, no connectivity (level 1), cost unknown (0).
 const OFFLINE: ConnectivityHint = ConnectivityHint {
-    level: 1,
+    level: LEVEL_NONE,
     cost: 0,
     interface_type: 0,
     initialized: true,
@@ -60,6 +62,80 @@ const OFFLINE: ConnectivityHint = ConnectivityHint {
     over_data_limit: false,
     roaming: false,
 };
+
+/// One attached title's continuous offline recording interval. The title's
+/// online services require connectivity; co-op can also be enabled separately.
+/// Read the title provider on every query so grants cannot survive a refusal.
+#[derive(Default)]
+pub struct RecordingEpoch(u64);
+
+impl RecordingEpoch {
+    pub fn query(&mut self) -> u64 {
+        let mut hint = std::mem::MaybeUninit::uninit();
+        let status = connectivity_hint(&OBJECT, hint.as_mut_ptr());
+        // Success from the provider initializes its output.
+        let hint = (status == 0).then(|| unsafe { hint.assume_init() });
+        self.observe(std::env::var_os("XIAOHU_COOP").is_some(), hint)
+    }
+
+    fn observe(&mut self, coop: bool, hint: Option<ConnectivityHint>) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        if coop || !hint.is_some_and(|h| h.initialized && h.level == LEVEL_NONE) {
+            self.0 = 0;
+        } else if self.0 == 0 {
+            self.0 = LAST
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                    last.checked_add(1)
+                })
+                .map_or(0, |last| last + 1);
+        }
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    #[test]
+    fn revokes_epoch_and_never_resumes_an_old_interval() {
+        let mut gate = RecordingEpoch::default();
+        let mut epoch = gate.observe(false, Some(OFFLINE));
+        assert_ne!(epoch, 0);
+        for (coop, hint) in [
+            (true, Some(OFFLINE)),
+            (
+                false,
+                Some(ConnectivityHint {
+                    level: 3,
+                    ..OFFLINE
+                }),
+            ),
+            (
+                false,
+                Some(ConnectivityHint {
+                    level: 0,
+                    ..OFFLINE
+                }),
+            ),
+            (
+                false,
+                Some(ConnectivityHint {
+                    initialized: false,
+                    ..OFFLINE
+                }),
+            ),
+            (false, None),
+        ] {
+            assert_eq!(gate.observe(false, Some(OFFLINE)), epoch);
+            assert_eq!(gate.observe(coop, hint), 0);
+            let next = gate.observe(false, Some(OFFLINE));
+            assert!(next > epoch);
+            epoch = next;
+        }
+    }
+}
 
 type This = *const Object;
 

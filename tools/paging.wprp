@@ -1,0 +1,25 @@
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <EventCollector Id="Collector" Name="XiaohuPaging">
+      <BufferSize Value="128"/>
+      <Buffers Value="64"/>
+    </EventCollector>
+    <EventProvider Id="Video" Name="Microsoft-Windows-DxgKrnl">
+      <Keywords><Keyword Value="0x44"/></Keywords>
+      <EventFilters FilterIn="true">
+        <EventId Value="33"/><EventId Value="34"/><EventId Value="35"/>
+        <EventId Value="53"/><EventId Value="306"/>
+        <EventId Value="320"/><EventId Value="321"/>
+      </EventFilters>
+    </EventProvider>
+    <EventProvider Id="Present" Name="Microsoft-Windows-DXGI">
+      <Keywords><Keyword Value="0x2"/></Keywords>
+      <EventFilters FilterIn="true"><EventId Value="42"/></EventFilters>
+    </EventProvider>
+    <Profile Id="Paging.Verbose.File" Name="Paging" Description="Frame-aligned VidMm events" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors><EventCollectorId Value="Collector"><EventProviders>
+        <EventProviderId Value="Video"/><EventProviderId Value="Present"/>
+      </EventProviders></EventCollectorId></Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

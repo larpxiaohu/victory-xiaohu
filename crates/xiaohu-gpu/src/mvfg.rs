@@ -17,7 +17,7 @@
 //! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -183,6 +183,7 @@ struct Shared {
     gpu: u64,
     step: u32,
     next: AtomicU32,
+    owners: [AtomicU64; TABLES as usize],
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -190,8 +191,13 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
+static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
+
+pub(crate) fn prewarm(device: &ID3D12Device) -> Result<(), String> {
+    crate::upscaler_prewarm::publish(&SHARED, || Shared::new(device).map(Ok))
+}
+
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
@@ -293,6 +299,7 @@ impl Shared {
                 root,
                 pipelines,
                 next: AtomicU32::new(0),
+                owners: std::array::from_fn(|_| AtomicU64::new(0)),
             })
         }
     }
@@ -309,8 +316,30 @@ struct History {
     valid: bool,
 }
 
+// Each context has immutable scratch resources and picture format. Resource
+// addresses alone could be recycled after the previous context is dropped.
+fn view_owner() -> Option<u64> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    ENABLED.get_or_init(|| std::env::var("XIAOHU_MVFG_VIEW_CACHE").as_deref() == Ok("1"))
+        .then(|| NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).unwrap_or(0))
+}
+
+fn fill_context_views(slot: &AtomicU64, owner: Option<u64>, fill: impl FnOnce()) {
+    let Some(owner) = owner else {
+        fill();
+        return;
+    };
+    // Zero marks an exhausted ID space and always forces a rewrite.
+    if owner == 0 || slot.load(Relaxed) != owner {
+        fill();
+        slot.store(owner, Relaxed);
+    }
+}
+
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
 pub(crate) struct Context {
+    view_owner: Option<u64>,
     size: [u32; 2],
     format: DXGI_FORMAT,
     render: [u32; 2],
@@ -388,6 +417,27 @@ fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
+pub(crate) fn vector_history_rect_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(&ON, "XIAOHU_MVFG_VECTOR_HISTORY_RECT", "MVFG vector history rectangle")
+}
+
+// mA in mvfg.hlsl clamps every history load to the previous render size.
+fn vector_history_box(desc: &D3D12_RESOURCE_DESC, render: [u32; 2]) -> Option<D3D12_BOX> {
+    let [w, h] = render;
+    let width = u64::from(w);
+    (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1
+        && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 == 0
+        && matches!(desc.Format, DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_TYPELESS
+            | DXGI_FORMAT_R32G32_FLOAT | DXGI_FORMAT_R32G32_TYPELESS)
+        && w > 0 && h > 0 && width <= desc.Width && h <= desc.Height
+        && (width < desc.Width || h < desc.Height))
+        .then_some(D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 })
+}
+
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
@@ -423,6 +473,7 @@ impl Context {
         let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
         let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
+            view_owner: view_owner(),
             size,
             format,
             render,
@@ -540,31 +591,34 @@ impl Context {
         };
         let mut tables = Vec::with_capacity(count);
         for k in 0..count {
-            let slot = (first + k as u32) % TABLES * TABLE;
+            let table = (first + k as u32) % TABLES;
+            let slot = table * TABLE;
             let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
-            srv(&history.picture, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
             srv(f.depth, format_of(f.depth), cpu(2));
             srv(f.vectors, format_of(f.vectors), cpu(3));
             srv(&depth_a, format_of(&depth_a), cpu(4));
             srv(&vectors_a, format_of(&vectors_a), cpu(5));
-            uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
-            let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_UINT,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: self.render[0].max(1) * self.render[1].max(1),
-                        ..Default::default()
+            fill_context_views(&shared.owners[table as usize], self.view_owner, || {
+                srv(&history.picture, f.format, cpu(0));
+                uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
+                let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: self.render[0].max(1) * self.render[1].max(1),
+                            ..Default::default()
+                        },
                     },
-                },
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
-            for (l, level) in self.levels.iter().enumerate() {
-                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
-            }
+                };
+                // SAFETY: a live buffer and a slot of our heap.
+                unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
+                for (l, level) in self.levels.iter().enumerate() {
+                    uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
+                }
+            });
             uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         }
@@ -581,10 +635,19 @@ impl Context {
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                list.SetPipelineState(&shared.pipelines[pass]);
+            let reuse_bindings = crate::perf_flags::mvfg_bind_reuse();
+            let mut last_pass = None;
+            let mut last_table = None;
+            let mut dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+                if !reuse_bindings || last_pass != Some(pass) {
+                    list.SetPipelineState(&shared.pipelines[pass]);
+                    last_pass = Some(pass);
+                }
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
-                list.SetComputeRootDescriptorTable(1, table);
+                if !reuse_bindings || last_table != Some(table.ptr) {
+                    list.SetComputeRootDescriptorTable(1, table);
+                    last_table = Some(table.ptr);
+                }
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
@@ -614,20 +677,36 @@ impl Context {
                 dispatch(RESOLVE, table, &c, f.size);
             }
             // This frame becomes the frame before.
-            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
+            let copy = |from: &ID3D12Resource, to: &ID3D12Resource, region: Option<D3D12_BOX>| {
                 list.ResourceBarrier(&[
                     transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
                     transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
                 ]);
-                list.CopyResource(to, from);
+                if let Some(region) = region {
+                    let location = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                        // Borrow the live resource through this command.
+                        pResource: std::mem::transmute_copy(r),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    list.CopyTextureRegion(&location(to), 0, 0, 0, &location(from), Some(&region));
+                } else {
+                    list.CopyResource(to, from);
+                }
                 list.ResourceBarrier(&[
                     transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
                 ]);
             };
-            copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+            copy(f.picture, &history.picture, None);
+            copy(f.depth, &depth_a, None);
+            let region = if vector_history_rect_enabled() {
+                vector_history_box(&f.vectors.GetDesc(), f.render)
+                    .and_then(|_| vector_history_box(&vectors_a.GetDesc(), f.render))
+            } else {
+                None
+            };
+            copy(f.vectors, &vectors_a, region);
         }
         history.render = f.render;
         history.vectors_scale = vscale;
@@ -639,6 +718,34 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_cache_refreshes_on_context_changes() {
+        let slot = AtomicU64::new(0);
+        let mut writes = 0;
+        for (owner, expected) in [(1, 1), (1, 1), (2, 2), (1, 3), (0, 4), (0, 5), (1, 6)] {
+            fill_context_views(&slot, Some(owner), || writes += 1);
+            assert_eq!(writes, expected);
+        }
+    }
+
+    #[test]
+    fn vector_history_rect_keeps_render_edges_and_rejects_unsupported_shapes() {
+        let mut d = texture_desc([17, 11], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        for size in [[1, 1], [13, 9], [17, 9], [13, 11]] {
+            let b = vector_history_box(&d, size).unwrap();
+            assert_eq!([b.left, b.top, b.front, b.back], [0, 0, 0, 1]);
+            assert_eq!([b.right, b.bottom], size);
+        }
+        for size in [[17, 11], [0, 1], [1, 0], [18, 9], [13, 12]] {
+            assert!(vector_history_box(&d, size).is_none());
+        }
+        d.MipLevels = 2;
+        assert!(vector_history_box(&d, [13, 9]).is_none());
+        d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_D32_FLOAT;
+        assert!(vector_history_box(&d, [13, 9]).is_none());
+    }
 
     #[test]
     fn parse_victory_mvfg_and_vfg_x_aliases() {

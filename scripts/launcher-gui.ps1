@@ -716,7 +716,10 @@ $Modes = @(
 )
 $ModeIds = @($Modes | ForEach-Object { $_.Id })
 
-function Get-RecommendedMode([int64]$RamMB) {
+function Get-RecommendedMode([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [int]$PhysicalCores) {
+    if ($env:XIAOHU_AUTO_PROFILE -eq '1' -and (Get-Command Get-AutoProfileMode -ErrorAction SilentlyContinue)) {
+        return Get-AutoProfileMode $RamMB $GpuName $CardMB $PhysicalCores
+    }
     $limit = if ($ram16BelowMB -gt 0) { $ram16BelowMB } else { 20480 }
     if ($RamMB -gt 0 -and $RamMB -lt $limit) { return '16' }
     return '3'
@@ -725,6 +728,16 @@ function Get-RecommendedMode([int64]$RamMB) {
 function Test-SavedModeChoice([hashtable]$Ini) {
     # Some distributions shipped a launcher.ini with the default mode already filled in.
     ($ModeIds -contains $Ini['mode']) -and ($Ini['mode'] -ne '3' -or $Ini['mode_chosen'] -eq '1')
+}
+
+function Save-Mode([string]$Dir = $script:SettingsDir, [string]$Mode = $script:Mode, [bool]$FromUser = $script:ModeFromUser) {
+    if (-not $FromUser) { return }
+    try {
+        $h = Read-LauncherIni $Dir
+        $h['mode'] = $Mode
+        $h['mode_chosen'] = '1'
+        Write-LauncherIni $Dir $h
+    } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
 }
 
 # What PLAY (or Check setup / Preload Shaders) runs: the .cmd, its cmd.exe arguments, and the render scale / flip cover / pipeline cap env values.
@@ -3136,7 +3149,22 @@ function Invoke-SelfTestHeadless {
         # 8. Play commands, render scale persistence, paste validation, stray merge, reset backup, game_dir.txt.
         $c3 = Get-PlayCommand '3'; $c16 = Get-PlayCommand '16'
         & $check ((Get-RecommendedMode 16282) -eq '16' -and (Get-RecommendedMode 20479) -eq '16' -and (Get-RecommendedMode 20480) -eq '3' -and (Get-RecommendedMode 0) -eq '3') 'physical RAM below 20 GiB recommends the 16 GB mode independently of commit'
+        & $check ((Get-AutoProfileMode 32768 'GeForce GTX 1660 Ti' 0 8) -eq '7' -and (Get-AutoProfileMode 32768 'Radeon' 8192 8) -eq '7') 'GTX 16 and small dedicated memory recommend the low-spec profile'
+        & $check ((Get-AutoProfileMode 32768 'GeForce RTX 4090' 24576 6) -eq '3' -and (Get-AutoProfileMode 32768 'GeForce RTX 4090' 24576 8) -eq '9' -and (Get-AutoProfileMode 16384 'GeForce RTX 4090' 24576 8) -eq '16') 'Series X 1080p recommendation respects physical core count and the RAM profile'
         & $check ((-not (Test-SavedModeChoice @{mode='3'})) -and (Test-SavedModeChoice @{mode='3'; mode_chosen='1'}) -and (Test-SavedModeChoice @{mode='2'})) 'a shipped mode=3 permits hardware selection and explicit choices persist'
+        $modeDir = Join-Path $tmp 'mode-choice'
+        New-Item -ItemType Directory $modeDir | Out-Null
+        foreach ($autoMode in @('7', '9')) {
+            Save-Mode $modeDir $autoMode $false
+            & $check (-not (Test-Path (Join-Path $modeDir $IniName))) "playing automatic mode $autoMode leaves fresh preferences empty"
+        }
+        Write-LauncherIni $modeDir @{ mode = '2'; language = 'en' }
+        Save-Mode $modeDir '9' $false
+        $saved = Read-LauncherIni $modeDir
+        & $check ($saved.mode -eq '2' -and (Test-SavedModeChoice $saved)) 'automatic mode preserves a legacy choice'
+        Save-Mode $modeDir '9' $true
+        $saved = Read-LauncherIni $modeDir
+        & $check ($saved.mode -eq '9' -and $saved.mode_chosen -eq '1' -and $saved.language -eq 'en' -and (Test-SavedModeChoice $saved)) 'explicitly picking the recommendation persists it and preserves unrelated settings'
         $c3Med = Get-PlayCommand '3' -RenderScale 'medium'
         $c3High = Get-PlayCommand '3' -RenderScale 'high'
         $c16High = Get-PlayCommand '16' -RenderScale 'high'
@@ -4226,6 +4254,8 @@ $ReadPc = {
         Built = ''; BuiltPath = ''; BuiltFullPath = ''; Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
     catch { $o.Errors += "launch-checks.ps1: $($_.Exception.Message)" }
+    $o.PhysicalCores = 0
+    if ($o.Checks -and $env:XIAOHU_AUTO_PROFILE -eq '1') { $o.PhysicalCores = Get-AutoProfileCores }
     if ($o.Checks) { $o.Card8BelowMB = $card8BelowMB }
     # The card the game takes: VICTORY_ADAPTER in victory-settings.txt, else this window's (play-gta6-framegen.ps1).
     $adapter = $env:VICTORY_ADAPTER; $cacheNamed = $env:VICTORY_CACHE_DIR; $slNamed = $env:VICTORY_STREAMLINE_DIR
@@ -4263,6 +4293,9 @@ $ReadPc = {
     if ($OverrideCard) { $o.GpuName = $OverrideCard }
     if ($OverrideDriver) { $o.DriverVersion = $OverrideDriver }
     if ($o.Checks -and $o.GpuName) {
+        if ($OverrideCard -or ($sel -and $sel.Name)) {
+            $o.NoRtAdvice = Get-NoRtCardAdvice $o.GpuName
+        }
         $o.NoDlss = [bool](Test-CardWithoutDlss $o.GpuName)
         $o.IsIntel = [bool]((Get-Command Test-IntelCard -ErrorAction SilentlyContinue) -and (Test-IntelCard $o.GpuName))
         $o.VfgAuto = [bool](Test-VfgAutoCard $o.GpuName)
@@ -6818,7 +6851,7 @@ function Update-ModeVisuals {
 function Select-Mode([string]$Id, [switch]$FromUser) {
     if ($ModeIds -notcontains $Id) { return }
     $script:Mode = $Id
-    if ($FromUser) { $script:ModeFromUser = $true }
+    $script:ModeFromUser = [bool]$FromUser
     $rb = $ui["Mode$Id"]
     if (-not $rb.IsChecked) { $script:Selecting = $true; $rb.IsChecked = $true; $script:Selecting = $false }
     Update-ModeVisuals
@@ -6830,10 +6863,6 @@ function Select-RenderScale([string]$Choice) {
     $rb = if ($id -eq 'high') { $ui.ScaleHigh } else { $ui.ScaleMedium }
     if ($rb -and -not $rb.IsChecked) { $script:Selecting = $true; $rb.IsChecked = $true; $script:Selecting = $false }
     Update-ModeVisuals
-}
-
-function Save-Mode {
-    try { $h = Read-LauncherIni $script:SettingsDir; $h['mode'] = $script:Mode; if ($script:ModeFromUser) { $h['mode_chosen'] = '1' }; Write-LauncherIni $script:SettingsDir $h } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
 }
 
 function Save-RenderScale {
@@ -7087,6 +7116,7 @@ function Show-Readings($r, $err) {
         $gpuSub += if ($r.HasXess) { "Intel card: runs as Series S with Intel XeSS (DLSS and Reflex off)" } else { "Intel card: runs as Series S with AMD FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS and Reflex off)" }
     }
     elseif ($r.NoDlss) { $gpuSub += "no DLSS on this card: every mode runs as Series S with the game's upscaling"; $gpuState = 'warn' }
+    if ($r.NoRtAdvice) { $gpuSub += $r.NoRtAdvice; $gpuState = 'warn' }
     if ($r.GpuName) { Set-Row 'Gpu' $gpuState $r.GpuName ($gpuSub -join '; ') } else { Set-Row 'Gpu' 'none' 'not read' ($gpuSub -join '; ') }
     # NVIDIA Shader Heap
     Show-NvidiaHeapStatus $r.NvHeap ([bool]$r.Built)
@@ -7100,7 +7130,7 @@ function Show-Readings($r, $err) {
     # RAM
     if ($r.RamMB -gt 0) {
         $sub = @()
-        if ((Get-RecommendedMode $r.RamMB) -eq '16') { $sub += '16 GB RAM profile recommended (PLAY_16GB.cmd)' }
+        if ((Get-RecommendedMode $r.RamMB $r.GpuName $r.CardMB $r.PhysicalCores) -eq '16') { $sub += '16 GB RAM profile recommended (PLAY_16GB.cmd)' }
         elseif ($r.RamMB -lt 30720) { $sub += 'under 32 GB: expect more stutter than with 32 GB' }
         if ($r.CommitMB -gt 0) { $sub += "RAM and page file reach about $(Format-GB $r.CommitMB)$(if ($r.CommitMB -lt 61440) { ' (about 60 GB wanted)' })" }
         Set-Row 'Ram' $(if ($r.RamMB -ge 30720 -and ($r.CommitMB -eq 0 -or $r.CommitMB -ge 61440)) { 'ok' } else { 'warn' }) "$(Format-GB $r.RamMB)" ($sub -join '; ')
@@ -7170,15 +7200,22 @@ function Show-Readings($r, $err) {
     $skip = '^(Memory: |16 GB RAM profile: |The card has |Hardware-accelerated GPU scheduling)'
     $ui.CheckList.ItemsSource = @($r.CheckLines | Where-Object { $_ -and $_ -notmatch $skip })
     Show-DriverAdvice $r.DriverAdvice
-    $script:Recommended = Get-RecommendedMode $r.RamMB
+    $script:Recommended = Get-RecommendedMode $r.RamMB $r.GpuName $r.CardMB $r.PhysicalCores
     $title = if ($script:Recommended -eq '16') { '16 GB RAM profile (Recommended)' }
+    elseif ($script:Recommended -eq '7') { 'Mode 7: LOW SPEC, Series S 1080p (Recommended)' }
+    elseif ($script:Recommended -eq '9') { 'Mode 9: Series X 1080p + frame gen (Recommended)' }
     elseif ($r.IsIntel) {
         if ($r.HasXess) { 'Mode 3: Series S 1080p + Intel XeSS + frame gen (Recommended)' } else { 'Mode 3: Series S 1080p + AMD FSR 3.1 + frame gen (Recommended)' }
     } else { 'Mode 3: Series S 1080p + frame gen (Recommended)' }
     $why = @(if ($script:Recommended -eq '16') {
         "Windows sees $(Format-GB $r.RamMB) of RAM. The 16 GB profile uses Series S, turns off frame generation and lowers memory caps."
+    } elseif ($script:Recommended -eq '7') {
+        if ($r.GpuName -match '\bGTX\s*16\d\d') { 'GTX 16 defaults to FSR upscaling and hardware ray tracing off.' }
+        else { 'The low-spec profile reduces texture memory use.' }
+    } elseif ($script:Recommended -eq '9') {
+        'This RTX card has 16 GB class VRAM and the CPU has more than six physical cores.'
     } else { 'Mode 3 uses Series S 1080p with frame generation. Mode 1 offers Series X 1440p.' })
-    if ($r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
+    if ($script:Recommended -ne '7' -and $r.CardMB -gt 0 -and $r.CardMB -lt $limit) {
         $why += "This card has $(Format-GB $r.CardMB) of VRAM (under 10 GB): the 8 GB profile turns on automatically, and Mode 7 (LOW SPEC) is also available."
     }
     if ($r.IsIntel) {
@@ -8334,7 +8371,7 @@ $script:FlipCoverChangedInSession = $false
 $script:PipelineLruCapChangedInSession = $false
 
 foreach ($m in $Modes) {
-    $ui["Mode$($m.Id)"].Add_Checked({
+    $ui["Mode$($m.Id)"].Add_Click({
             param($s, $e)
             if ($script:Selecting) { return }
             $script:ModeChangedInSession = $true
@@ -8874,6 +8911,18 @@ function Invoke-SelfTest {
         & $check ($nv1024.Checked -and -not $nv1024.NeedsFix -and $nv1024.HeapMB -eq 1024) 'NVIDIA shader heap parser accepts 1024 MiB as fixed'
         $nvMixed = ConvertFrom-NvidiaShaderHeapOutput "xiaohu.exe: profile `"Xiaohu (shader heap)`", shader heap 2048 MiB (0x80000000)`nvictory.exe: in no profile, shader heap not set (the driver's 512 MiB)"
         & $check ($nvMixed.Checked -and $nvMixed.NeedsFix -and $nvMixed.HeapMB -eq 512) 'NVIDIA shader heap parser flags NeedsFix when victory.exe is still at 512 MiB'
+        $nvDx = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: profile `"Xiaohu (shader heap)`", matched application `"victory.exe`" (lookup `"victory.exe`"), shader heap 2048 MiB (0x80000000), dxcache dir not set (driver default), dxcache cap not set (inherits global/driver default)"
+        & $check ($nvDx.Checked -and -not $nvDx.NeedsFix -and $nvDx.HeapMB -eq 2048) 'NVIDIA shader heap parser reads only the heap part when the line goes on with the DXCache folder and cap'
+        $nvDx512 = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup `"victory.exe`""
+        & $check ($nvDx512.Checked -and $nvDx512.NeedsFix -and $nvDx512.HeapMB -eq 512) 'NVIDIA shader heap parser still flags 512 MiB on the longer no-profile line'
+        $dxNone = @(Get-NvDxcacheProfileArgs (New-Object 'System.Collections.Specialized.OrderedDictionary' ([StringComparer]::OrdinalIgnoreCase)))
+        $dxMap = New-Object 'System.Collections.Specialized.OrderedDictionary' ([StringComparer]::OrdinalIgnoreCase)
+        $dxMap['XIAOHU_NV_DXCACHE_DIR'] = 'D:\NvCache'
+        $dxMap['VICTORY_NV_DXCACHE_MB'] = 'unlimited'
+        $dxPath = @(Get-NvDxcacheProfileArgs $dxMap)
+        $dxMap['XIAOHU_NV_DXCACHE_DIR'] = 'Auto'
+        $dxAuto = @(Get-NvDxcacheProfileArgs $dxMap)
+        & $check ($dxNone.Count -eq 0 -and ($dxPath -join '|') -eq '--dxcache-dir|D:\NvCache|--dxcache-mb|unlimited' -and ($dxAuto -join '|') -eq '--isolate-dxcache|--dxcache-mb|unlimited') 'XIAOHU_NV_DXCACHE_DIR / _MB settings map to nv-profile arguments (unset adds nothing)'
 
         # 12 GB Series X profile decision in play-foxhound.ps1 (budget/VRAM range, Series X only, off switches, 8/10/16 GB unchanged).
         $pfSrc = [IO.File]::ReadAllText((Join-Path $scripts 'play-foxhound.ps1'))
@@ -9055,7 +9104,7 @@ function Invoke-SelfTest {
         & $check ($v -and $v -ne 'reading...') ("{0,-24} {1}{2}" -f $r.Label, $v, $(if ($s) { "  ($s)" }))
     }
     & $check ($ui.VersionText.Text -and $ui.VersionText.Text -ne 'reading version...') "version: $($ui.VersionText.Text)"
-    & $check ($script:Recommended -eq (Get-RecommendedMode $script:Readings.RamMB) -and $ui.RecTitle.Text -ne 'Reading this PC...') "recommended: $($ui.RecTitle.Text) -- $($ui.RecWhy.Text)"
+    & $check ($script:Recommended -eq (Get-RecommendedMode $script:Readings.RamMB $script:Readings.GpuName $script:Readings.CardMB $script:Readings.PhysicalCores) -and $ui.RecTitle.Text -ne 'Reading this PC...') "recommended: $($ui.RecTitle.Text) -- $($ui.RecWhy.Text)"
     & $check ($ModeIds -contains $script:Mode -and $ui["Mode$($script:Mode)"].IsChecked) "mode card selected: $($script:Mode)"
     & $check ($null -ne $script:ShaderStatus -and $ui.ShaderTitle.Text -ne 'Checking shader cache...') "shader cache status: $($ui.ShaderPillText.Text) -- $($ui.ShaderTitle.Text)"
     foreach ($l in @($ui.CheckList.ItemsSource | Where-Object { $_ })) { Write-Host "     check: $l" }

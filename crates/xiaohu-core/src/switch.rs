@@ -3,11 +3,32 @@
 //!
 //! The switch words: `1`, `on`, `true` and `yes` turn a switch on; `0`,
 //! `off`, `false`, `no` and an empty value turn it off. Any other value turns
-//! the switch on, with a warning. A word variable ([`word`]) takes one of the
-//! words its reader lists. Both ignore case, and surrounding whitespace,
-//! which cmd keeps: `set XIAOHU_X=0 && ...` stores `"0 "`.
+//! the switch on, with a warning -- except a value that is not text at all,
+//! which reads as off with a warning rather than being lossily decoded into
+//! an unknown word (a lossy decode can only substitute U+FFFD, so it could
+//! never decode into an on word; it only flipped non-text off values on).
+//! A word variable ([`word`]) takes one of the words its reader lists. Both
+//! ignore case, and surrounding whitespace, which cmd keeps:
+//! `set XIAOHU_X=0 && ...` stores `"0 "`. A switch also ignores one pair of
+//! surrounding double quotes (`set XIAOHU_X="0"` stores `"0"`), as the config
+//! paths in [`crate::config`] do.
 
 use std::ffi::OsStr;
+
+/// Enable an opt-in switch only for a recognized affirmative word.
+pub fn opt_in(name: &str) -> bool {
+    matches!(said(std::env::var_os(name).as_deref()), Said::On)
+}
+
+/// An explicit feature setting takes precedence, including an off or invalid word.
+pub fn prewarm_opt_in(name: &str) -> bool {
+    prewarm_opt_in_with(name, |key| std::env::var_os(key))
+}
+
+fn prewarm_opt_in_with(name: &str, lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let value = lookup(name).or_else(|| lookup("XIAOHU_PREWARM_ALL"));
+    matches!(said(value.as_deref()), Said::On)
+}
 
 /// Read the switch `name` from the environment: off when unset or an off
 /// word, on for an on word, and on with a warning for any other value. Each
@@ -27,7 +48,19 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
             tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
             true
         }
+        Said::NonUtf8(value) => {
+            tracing::warn!("{name}: {value:?} is not Unicode text, read as off; use 1 or 0");
+            false
+        }
     }
+}
+
+/// True only for an explicit affirmative switch word. Invalid input is never logged.
+pub fn explicit_on(value: Option<&OsStr>) -> bool {
+    value.and_then(OsStr::to_str).is_some_and(|raw| {
+        let word = raw.trim();
+        ["1", "on", "true", "yes"].iter().any(|v| word.eq_ignore_ascii_case(v))
+    })
 }
 
 /// Read the word variable `name` from the environment: the one of `words`
@@ -74,6 +107,23 @@ enum Said<'a> {
     Off,
     On,
     Unknown(&'a OsStr),
+    /// The value is not text (`to_str` failed: invalid UTF-8, or on
+    /// Windows unpaired surrogates). Kept apart from [`Said::Unknown`] so
+    /// [`value_on`] can read it as off: a lossy decode of e.g. `0\xFF`
+    /// (`"0\u{FFFD}"`) is no switch word either, and reading that as on
+    /// flipped an off value on.
+    NonUtf8(&'a OsStr),
+}
+
+/// One pair of surrounding double quotes gone, and the spaces inside them:
+/// `set XIAOHU_X="0"` stores `"0"` (as the config paths do, in
+/// [`crate::config`]). An unpaired quote is left alone.
+fn unquoted_once(value: &str) -> &str {
+    let value = value.trim();
+    value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map_or(value, str::trim)
 }
 
 /// Classify a switch's raw value (see the module docs).
@@ -81,7 +131,10 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
     let Some(value) = value else {
         return Said::Unset;
     };
-    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+    let Some(text) = value.to_str() else {
+        return Said::NonUtf8(value);
+    };
+    match unquoted_once(text).to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Said::On,
         "" | "0" | "off" | "false" | "no" => Said::Off,
         _ => Said::Unknown(value),
@@ -92,6 +145,27 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 mod tests {
     use super::{Said, exact_on_in, said, value_on, word_in};
     use std::ffi::OsStr;
+
+    #[test]
+    fn prewarm_bundle_respects_explicit_settings() {
+        for (feature, bundle, enabled) in [
+            (None, None, false),
+            (None, Some("0"), false),
+            (None, Some(" yes "), true),
+            (None, Some("typo"), false),
+            (Some("1"), Some("0"), true),
+            (Some("0"), Some("1"), false),
+            (Some(""), Some("1"), false),
+            (Some("typo"), Some("1"), false),
+        ] {
+            let actual = super::prewarm_opt_in_with("feature", |name| match name {
+                "feature" => feature.map(Into::into),
+                "XIAOHU_PREWARM_ALL" => bundle.map(Into::into),
+                _ => panic!("unexpected switch {name}"),
+            });
+            assert_eq!(actual, enabled, "feature={feature:?} bundle={bundle:?}");
+        }
+    }
 
     fn said_str(value: &str) -> Said<'_> {
         said(Some(OsStr::new(value)))
@@ -124,11 +198,75 @@ mod tests {
 
     #[test]
     fn other_values_are_unknown() {
-        for value in ["2", "00", "offline", "disabled", "\"0\""] {
+        for value in ["2", "00", "offline", "disabled", "\"0", "0\"", "\""] {
             assert_eq!(
                 said_str(value),
                 Said::Unknown(OsStr::new(value)),
                 "{value:?} should not be a switch word"
+            );
+        }
+    }
+
+    #[test]
+    fn one_pair_of_surrounding_double_quotes_is_ignored() {
+        // `set XIAOHU_X="0"` stores `"0"`; the quotes are not part of the word.
+        for value in ["\"0\"", "\"off\"", " \"0\" ", "\" 0 \"", "\"\"", "\"NO\""] {
+            assert_eq!(
+                said_str(value),
+                Said::Off,
+                "{value:?} should be an off word once its quotes are gone"
+            );
+        }
+        for value in ["\"1\"", "\"yes\"", " \"1\" "] {
+            assert_eq!(
+                said_str(value),
+                Said::On,
+                "{value:?} should be an on word once its quotes are gone"
+            );
+        }
+        // Only one pair goes: a second pair is part of the value.
+        assert_eq!(said_str("\"\"0\"\""), Said::Unknown(OsStr::new("\"\"0\"\"")));
+        assert_eq!(said_str("\"garbage\""), Said::Unknown(OsStr::new("\"garbage\"")));
+        assert!(
+            !value_on("XIAOHU_TEST", Some(OsStr::new("\"0\""))),
+            "\"0\" (quoted) reads as off, not as an unknown word read as on"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_reads_a_value_that_is_not_utf8_as_off() {
+        use std::os::unix::ffi::OsStrExt;
+        for bytes in [&b"0\xFF"[..], b"\xFF", b"0\xFF1"] {
+            let value = OsStr::from_bytes(bytes);
+            assert_eq!(
+                said(Some(value)),
+                Said::NonUtf8(value),
+                "{bytes:?} is not text, so it is no switch word"
+            );
+            assert!(
+                !value_on("XIAOHU_TEST", Some(value)),
+                "{bytes:?} reads as off, not as an unknown word read as on"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_reads_a_value_that_is_not_utf16_text_as_off() {
+        use std::os::windows::ffi::OsStringExt;
+        // `0` with a lone surrogate in it, a lone surrogate alone, and
+        // `0`, a lone surrogate, `1`.
+        for wide in [&[0x30, 0xD800][..], &[0xD800][..], &[0x30, 0xD800, 0x31][..]] {
+            let value = std::ffi::OsString::from_wide(wide);
+            assert_eq!(
+                said(Some(&value)),
+                Said::NonUtf8(&value),
+                "{wide:?} is not text, so it is no switch word"
+            );
+            assert!(
+                !value_on("XIAOHU_TEST", Some(&value)),
+                "{wide:?} reads as off, not as an unknown word read as on"
             );
         }
     }

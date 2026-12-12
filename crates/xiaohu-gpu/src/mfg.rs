@@ -160,6 +160,35 @@ pub fn pending_ada_unlock() -> bool {
     )
 }
 
+/// What `xiaohu run` found of OptiScaler beside `xiaohu.exe`, in a sentence for the menu's status.
+static OPTISCALER: std::sync::OnceLock<(String, bool)> = std::sync::OnceLock::new();
+
+/// Records that OptiScaler is beside `xiaohu.exe`, with a sentence on what it does with frame
+/// generation (the first call stands). DLSS-G's own account of the frames it shows is not
+/// OptiScaler's, so `crate::slfg` no longer reads "no generated frame shown" as a refusal.
+pub fn set_optiscaler(note: String, external_frames: bool) {
+    let _ = OPTISCALER.set((note, external_frames));
+}
+
+/// The sentence given to [`set_optiscaler`], if OptiScaler was found.
+pub fn optiscaler() -> Option<&'static str> {
+    OPTISCALER.get().map(|(note, _)| note.as_str())
+}
+
+pub(crate) fn optiscaler_generates() -> bool {
+    OPTISCALER.get().is_some_and(|(_, generates)| *generates)
+}
+
+/// The unlocker's note and OptiScaler's, as one.
+pub(crate) fn join_notes(unlocker: Option<String>, optiscaler: Option<&str>) -> Option<String> {
+    match (unlocker, optiscaler) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.to_owned()),
+        (None, None) => None,
+    }
+}
+
 /// Records whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` was loaded.
 pub fn set_external_loaded(loaded: bool) {
     EXTERNAL_LOADED.store(loaded, Ordering::Release);
@@ -930,11 +959,13 @@ pub(crate) fn status_note_with(
 
 /// Optional status note for the overlay menu explaining Ada hold, rejection, or active unlocker state.
 pub fn status_note() -> Option<String> {
+    join_notes(unlocker_note(), optiscaler())
+}
+
+fn unlocker_note() -> Option<String> {
     let is_enabled = enabled();
     let is_external = external_loaded();
-    if !is_enabled && !is_external {
-        return None;
-    }
+    if !is_enabled && !is_external { return None; }
     status_note_with(
         arch(),
         is_enabled,
@@ -1221,6 +1252,14 @@ mod tests {
         assert_eq!(effective_max_generated_with(1, Arch::Ada, true, true, false, false, true, 5), 5);
         assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, true, false, false, false, false, 5), 1);
         assert_eq!(effective_max_generated_with(5, Arch::AmpereTuring, true, false, false, false, false, 5), 5);
+    }
+
+    #[test]
+    fn optiscaler_note_joins_the_unlocker_note() {
+        assert_eq!(join_notes(None, None), None);
+        assert_eq!(join_notes(Some("A.".into()), None).as_deref(), Some("A."));
+        assert_eq!(join_notes(None, Some("B.")).as_deref(), Some("B."));
+        assert_eq!(join_notes(Some("A.".into()), Some("B.")).as_deref(), Some("A. B."));
     }
 
     #[test]

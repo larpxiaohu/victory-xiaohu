@@ -54,7 +54,8 @@ echo   (GUI: double-click Xiaohu-Launcher.cmd)
 echo ================================================
 echo   1. Series X 1440p + frame gen
 echo   2. Series X 1440p, no frame gen
-echo   3. Series S 1080p + frame gen                  (Recommended, default)
+if "%XIAOHU_AUTO_PROFILE%"=="1" echo   3. Series S 1080p + frame gen
+if not "%XIAOHU_AUTO_PROFILE%"=="1" echo   3. Series S 1080p + frame gen                  (Recommended, default)
 echo   4. Series X 1440p + frame gen                  (same as mode 1)
 echo   5. EXTREME Series S 1080p: frame gen + uncapped FPS + big pools + High priority
 echo   6. EXTREME Series X 1440p: frame gen + uncapped FPS + big pools + High priority
@@ -65,8 +66,16 @@ echo   R. Report of the last run, to paste for whoever helps you
 echo   Q. Quit
 echo.
 set "PICK="
-set /p "PICK=Choose 1-9, R or Q [Enter = 3, Recommended]: "
-if "%PICK%"=="" set "PICK=3"
+set "DEFAULT_PICK=3"
+if "%XIAOHU_AUTO_PROFILE%"=="1" (
+  for /f "delims=" %%M in ('%PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -RecommendedMenuMode') do (
+    for %%N in (1 2 3 4 5 6 7 8 9) do if "%%M"=="%%N" set "DEFAULT_PICK=%%N"
+  )
+)
+if "%XIAOHU_AUTO_PROFILE%"=="1" (
+  set /p "PICK=Choose 1-9, R or Q [Enter = %DEFAULT_PICK%, saved or recommended]: "
+) else set /p "PICK=Choose 1-9, R or Q [Enter = 3, Recommended]: "
+if "%PICK%"=="" set "PICK=%DEFAULT_PICK%"
 if /i "%PICK%"=="Q" goto :end
 if /i "%PICK%"=="R" goto :report
 if "%PICK%"=="1" goto :run

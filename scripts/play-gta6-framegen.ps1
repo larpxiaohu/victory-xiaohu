@@ -28,7 +28,9 @@ param(
     # 16 GB RAM profile: Series S, no frame generation, lower texture/worker/staging memory caps.
     [switch]$Ram16,
     # Console menu pre-check: print the Windows 10 NVIDIA driver update advice once before the mode menu, then exit.
-    [switch]$DriverAdvicePrompt
+    [switch]$DriverAdvicePrompt,
+    # Print the console menu number without opening the game or asking for its folder.
+    [switch]$RecommendedMenuMode
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -88,8 +90,8 @@ function Find-GameDir {
     return $null
 }
 
-if (-not $GameDir) { $GameDir = Find-GameDir }
-if (-not (Test-GameDir $GameDir)) {
+if (-not $RecommendedMenuMode -and -not $GameDir) { $GameDir = Find-GameDir }
+if (-not $RecommendedMenuMode -and -not (Test-GameDir $GameDir)) {
     Write-Host 'Game folder not found. It is the folder that holds game_scarlett_master.exe with its data beside it.'
     # Asked for here and kept in game_dir.txt, so it is asked once (not when only checking).
     while (-not $Check -and [Environment]::UserInteractive) {
@@ -112,7 +114,7 @@ if (-not (Test-GameDir $GameDir)) {
         exit 1
     }
 }
-$gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
+if (-not $RecommendedMenuMode) { $gameExe = Join-Path $GameDir 'game_scarlett_master.exe' }
 
 function Resolve-StartRenderScale([string]$ParamVal, [string]$EnvVal) {
     $raw = if ($ParamVal -and $ParamVal.Trim()) { $ParamVal.Trim() } elseif ($EnvVal -and $EnvVal.Trim()) { $EnvVal.Trim() } else { '' }
@@ -139,21 +141,6 @@ function Resolve-StartRenderScale([string]$ParamVal, [string]$EnvVal) {
 $scaleInfo = Resolve-StartRenderScale $RenderScale $env:GTA6_RENDER_SCALE
 $dlssPreset = if ($scaleInfo.Choice -eq 'high') { 'quality' } else { 'performance' }
 
-if ($Ram16) {
-    $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; Ram16 = $true }
-    $what = '16 GB RAM profile: Series S 1080p, no frame generation, lower texture/worker/staging memory'
-} else {
-    switch ($Mode) {
-        '1' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 2560x1440, frame generation 2x' }
-        '2' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value }; $what = 'Series X 2560x1440, no frame generation' }
-        '3' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series S 1080p, frame generation 2x (Recommended, default)' }
-        '4' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 2560x1440, frame generation 2x (same as mode 1)' }
-        '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, frame generation 2x, no cap, big pools, High priority' }
-        '6' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, frame generation 2x, no cap, big pools, High priority' }
-        '7' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S 1080p, frame generation 2x, the 8 GB profile (less texture memory)' }
-        '9' { $opts = @{ Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 1920x1080, frame generation 2x (Series X detail at 1080p)' }
-    }
-}
 $slDefault = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
 $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } elseif ($env:XIAOHU_DLSS_PATH) { $env:XIAOHU_DLSS_PATH } else { $slDefault }
 $slCustom = [bool]($env:VICTORY_STREAMLINE_DIR -or $env:XIAOHU_DLSS_PATH)
@@ -193,6 +180,10 @@ foreach ($line in $menuLines) {
 }
 $selectedCard = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapter } else { $null }
 $gpuName = if ($selectedCard) { [string]$selectedCard.Name } elseif ($checks) { Get-CardOwnMB $adapter -NameOnly } else { '' }
+if ($selectedCard -and $selectedCard.Name) {
+    $noRtAdvice = Get-NoRtCardAdvice $selectedCard.Name
+    if ($noRtAdvice) { Write-Warning "$($selectedCard.Name): $noRtAdvice" }
+}
 $gpuDriver = if ($selectedCard) { [string]$selectedCard.DriverVersion } else { '' }
 if (-not $gpuName) {
     $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
@@ -209,6 +200,40 @@ if (-not $gpuName) {
     if ($pickedGpu) {
         $gpuName = [string]$pickedGpu.Name
         if (-not $gpuDriver) { $gpuDriver = [string]$pickedGpu.DriverVersion }
+    }
+}
+if ($env:XIAOHU_AUTO_PROFILE -eq '1' -and $checks -and -not $Ram16 -and -not $PSBoundParameters.ContainsKey('Mode')) {
+    $ini = @{}
+    foreach ($line in (Get-Content -LiteralPath (Join-Path $repo 'launcher.ini') -ErrorAction SilentlyContinue)) {
+        if ($line -match '^\s*(mode|mode_chosen)\s*=(.*)$') { $ini[$Matches[1]] = $Matches[2].Trim() }
+    }
+    $saved = $ini['mode']
+    if ($saved -in @('1','2','4','5','6','7','9','16') -or ($saved -eq '3' -and $ini['mode_chosen'] -eq '1')) {
+        $choice = $saved
+    } else {
+        $ramMB = 0
+        try { $ramMB = [int64]((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 -ErrorAction Stop).TotalPhysicalMemory / 1MB) } catch { }
+        $choice = Get-AutoProfileMode $ramMB $gpuName $selectedCard.DedicatedMB (Get-AutoProfileCores)
+    }
+    if ($choice -eq '16') { $Ram16 = $true } else { $Mode = $choice }
+}
+if ($RecommendedMenuMode) {
+    if ($Ram16) { '8' } else { $Mode }
+    exit 0
+}
+if ($Ram16) {
+    $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; Ram16 = $true }
+    $what = '16 GB RAM profile: Series S 1080p, no frame generation, lower texture/worker/staging memory'
+} else {
+    switch ($Mode) {
+        '1' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 2560x1440, frame generation 2x' }
+        '2' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value }; $what = 'Series X 2560x1440, no frame generation' }
+        '3' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series S 1080p, frame generation 2x (Recommended, default)' }
+        '4' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 2560x1440, frame generation 2x (same as mode 1)' }
+        '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, frame generation 2x, no cap, big pools, High priority' }
+        '6' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, frame generation 2x, no cap, big pools, High priority' }
+        '7' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S 1080p, frame generation 2x, the 8 GB profile (less texture memory)' }
+        '9' { $opts = @{ Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 1920x1080, frame generation 2x (Series X detail at 1080p)' }
     }
 }
 $driverAdvice = if ($checks -and (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue)) {

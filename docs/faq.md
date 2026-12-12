@@ -16,8 +16,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 2. Is Ray Tracing on by default? What resolution does `series-s` vs `series-x` run at?
 - **Ray Tracing:** **Yes!** Hardware Ray Tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both `series-s` and `series-x` whenever your GPU supports hardware ray tracing.
 - **Resolution:**
-  - **`series-s.cmd`** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
-  - **`series-x.cmd`** defaults to `3840x2160` (4K) output (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
+  - Mode 3 uses Series S at 1080p. Mode 1 uses Series X at 1440p.
   - **Playing Series X below 4K (to reduce VRAM usage):** You can set output resolution to `2560x1440` (`1440p`), `1920x1080` (`1080p`), `1664x936` (`936p`), or `1280x720` (`720p`) via **`F10` → Picture → `Resolution`** (requires restart), `settings.ini` (`resolution = 1440p`), or `$env:XIAOHU_RESOLUTION = '1440p'`. The retail UI pool (`+0x247AD4A`) is patched automatically so HUD/menus stay scaled properly while render-target/G-buffer VRAM drops substantially. Combine with **`--card-budget <MB>`** / **`--stream-budget <MB>`** or **`Texture Detail`** in `F10` if needed.
   - When you press **`Alt + Enter`** for Borderless Fullscreen, the window stretches cleanly to fill your monitor.
 
@@ -25,46 +24,39 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 
 ### 3. How do I go Fullscreen?
 - Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen.
-- Or, in Enhanced `victory.exe`, add `$env:XIAOHU_DISPLAY_MODE = 'borderless'` inside `Xiaohu\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
+- For borderless startup, add `XIAOHU_DISPLAY_MODE=borderless` to `victory-settings.txt`.
 
 ---
 
-### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
-Two possibilities:
-1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Xiaohu\` folder.
-2. **You downloaded only the GitHub source ZIP or standalone `victory.exe`:** GitHub only hosts the open-source `xiaohu` code and `victory.exe` binary. You must extract the base Xiaohu runtime folder first (which contains `configure`, `series-s`, `series-x`, `bin\dlss`, `bin\fsr`, and `bin\shader-replace`), then place the Enhanced `victory.exe` inside **`Xiaohu\bin\`**.
+### 4. Where do I get `victory.exe`?
+
+Download the Xiaohu release ZIP from GitHub Releases and extract it in full. It includes `target\release\victory.exe`. Double-click `Xiaohu-Launcher.cmd` in the extracted folder. If Windows hides extensions, look for **Xiaohu-Launcher**.
 
 ---
 
-### 5. Do I still need NVIDIA Profile Inspector? Why did Profile Inspector not stop my crashes?
-- **With Enhanced `victory.exe`:** **No** — just run `& "C:\path\to\Xiaohu\bin\victory.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
-- **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add `victory.exe` in step 10 instead of **`victory.exe`**! Because the executable is named **`victory.exe`**, adding `victory.exe` leaves `victory.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `victory.exe` is still at 512 MiB).
-- **Manual NVIDIA Profile Inspector steps (if using stock `victory.exe`):**
-  1. Open `nvidiaProfileInspector.exe`, click **Create new profile** (sun/star icon), name it `xiaohu`.
-  2. Enable the **Show unknown settings** filter icon (top bar) so hidden driver hex keys appear.
-  3. Find **`0x001ABC0F`** and set it to **`0x80000000`** (2 GB, for 12 GB+ GPUs) or **`0x40000000`** (1 GB, for 8–10 GB GPUs).
-  4. Click **Add application to current profile** and select **`Xiaohu\bin\victory.exe`** *(NOT `victory.exe`!)*.
-  5. Click **Apply changes** (top right).
+### 5. Do I need NVIDIA Profile Inspector?
+
+No. Double-click `Fix-NVIDIA-ShaderHeap.cmd` and accept the administrator prompt. To read the setting, open PowerShell in the release folder and run `.\target\release\victory.exe nv-profile`.
 
 ---
 
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
-  1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`victory.exe`** (`& "C:\path\to\Xiaohu\bin\victory.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Open `Xiaohu\options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
+  1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`victory.exe`** (`.\target\release\victory.exe nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
+  2. Select Mode 7 (LOW SPEC) in the launcher to reduce texture memory use.
   3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
-  - Ensure the game and `Xiaohu\cache` are on an **NVMe SSD** (not an HDD).
-  - After updating GPU drivers, delete `Xiaohu\cache` once so pipelines rebuild cleanly for the new driver.
+  - Ensure the game and `%LOCALAPPDATA%\victory\cache` are on an **NVMe SSD** (not an HDD).
+  - After updating GPU drivers, delete `%LOCALAPPDATA%\victory\cache` once so pipelines rebuild cleanly for the new driver.
   - Opt-in worker wait polling: `XIAOHU_WAIT_SPIN_US=50` (alias `VICTORY_WAIT_SPIN_US`; off by default, capped at 200 µs) polls title-imported non-alertable single-object waits briefly before blocking (no caller-RVA filter; finite timeouts can be extended by the spin window plus one in-flight poll). Start at 50 µs and benchmark the same route because longer spins can hurt frame time.
 
 ---
 
 ### 7. Copying saves crashed Xiaohu or started a new game from scratch!
-- **Started from scratch:** The active profile directory is normally `Xiaohu\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `XIAOHU_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `XIAOHU_DATA_DIR` (or `VICTORY_DATA_DIR`); `victory.exe config` prints the effective `data_dir` when run in the same environment. If unset, the Windows default is `%LOCALAPPDATA%\victory\data`. Copy **both** `saves\` **and** `storage\` into that profile directory, with no extra nested folder.
-- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Xiaohu\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
-- **F10 playtime:** the menu header shows this session's and the total time with the title running (loading, pause and minimised time included). The total is kept in `playtime.txt` beside the profile's `settings.ini` (normally `Xiaohu\data\7952987A\playtime.txt`), saved once a minute and at exit. With Xiaohu closed, copy that file to back the total up, or delete it to start from zero.
+- **Started from scratch:** The active profile directory is normally `%LOCALAPPDATA%\victory\data\7952987A\` on Windows. For a custom launcher, check its `XIAOHU_DATA_DIR` (or `VICTORY_DATA_DIR`); `victory.exe config` prints the effective `data_dir` when run in the same environment. If unset, the Windows default is `%LOCALAPPDATA%\victory\data`. Copy **both** `saves\` **and** `storage\` into that profile directory, with no extra nested folder.
+- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `%LOCALAPPDATA%\victory\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+- **F10 playtime:** the menu header shows this session's and the total time with the title running (loading, pause and minimised time included). The total is kept in `playtime.txt` beside the profile's `settings.ini` (normally `%LOCALAPPDATA%\victory\data\7952987A\playtime.txt`), saved once a minute and at exit. With Xiaohu closed, copy that file to back the total up, or delete it to start from zero.
 
 ---
 
@@ -86,3 +78,14 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 
 ### 11. Why does Xiaohu refuse to start when started from another launcher?
 `victory.exe` checks for the launcher token set by `Xiaohu-Launcher.cmd`, `PLAY_FRAMEGEN.cmd`, and `PLAY_16GB.cmd` because starting `victory.exe` directly from another launcher skips card/RAM profiles, upscaler and frame-generation routing, and shader preparation. Start the game with `Xiaohu-Launcher.cmd` (or `PLAY_FRAMEGEN.cmd` / `PLAY_16GB.cmd`) inside its folder. Advanced users and scripts that intentionally start `victory.exe` directly can pass `--direct` or set `XIAOHU_ALLOW_DIRECT_START=1`.
+
+### How do I change screen effects?
+
+On game build 1.0.2.1, the Picture page and settings.ini offer `vignette`, `film_grain`, and `lens_flares`. Each defaults to on. Set an effect to off to remove it. Film grain and lens flares are experimental. The existing `motion_blur` setting uses the title’s own value by default.
+
+### Why do textures stay low-detail/blurry for a while after loading?
+The title's streamer upgrades only a limited number of texture detail levels per frame; the title's own default is **5**. The setting is **F10 → Picture → Texture upgrades a frame** (`texture_upgrades_a_frame` in `settings.ini`).
+
+In one matched live test (RTX 3090, 3440×1440, Series X, same street view and camera), the foliage and facades at the default stayed coarse until about **35–45 s** after gameplay began; with **40** the same view was sharp by about **20 s**. So a higher value can shorten the low-detail phase, but how much depends on the scene and how many textures are pending, and moving into a new area starts the newly seen assets coarse again.
+
+Cautions: higher values use more card memory and GPU time. The frame-rate cost was not cleanly measured here (run-to-run scene and order differences), so treat it as "small but real", not free. On a smaller card, try **10** and watch the VRAM row in F9 rather than raising it blind; if the pager is already near its budget, a higher value can push streaming into eviction. This is the title's per-frame cap, not `stream_budget`; if VRAM is full, lower `stream_budget` or **Texture Detail** instead. If detail is low only while pipelines are still compiling at launch, that is the one-time pipeline warm-up, not this setting. If it returns after leaving and re-entering an area, that is a retention issue, not the per-frame cap.

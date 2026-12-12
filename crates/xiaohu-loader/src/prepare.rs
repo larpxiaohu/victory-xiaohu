@@ -42,8 +42,18 @@ impl PreparedImage {
 ///   its base relocation is made a no-op so the 0 survives a rebase;
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
-    let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    prepare_buffer(std::borrow::Cow::Borrowed(original))
+}
+
+/// Reuse the caller's file buffer when the original bytes are disposable.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    prepare_buffer(std::borrow::Cow::Owned(original))
+}
+
+fn prepare_buffer(original: std::borrow::Cow<'_, [u8]>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    let mut bytes = original.into_owned();
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -98,7 +108,8 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         // the loader maps the copy away from its preferred base (Wine always
         // does for DYNAMIC_BASE images), and the loader then reads callbacks
         // from there. Make that entry a no-op.
-        let field_rva = tls.directory_rva + layout::TLS64_ADDRESS_OF_CALLBACKS as u32;
+        let field_rva = tls_callbacks_rva(tls.directory_rva)
+            .ok_or(PrepareError::Patch("TLS callback RVA overflow"))?;
         for (entry, target) in dir64_relocations(&bytes, &info) {
             if target == field_rva {
                 write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
@@ -109,17 +120,27 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
+const DIR64: u16 = 10;
+
+fn dir64_target(page: u32, entry: u16) -> Option<u32> {
+    (entry >> 12 == DIR64)
+        .then(|| page.checked_add(u32::from(entry & 0xFFF)))
+        .flatten()
+}
+
+fn tls_callbacks_rva(directory_rva: u32) -> Option<u32> {
+    directory_rva.checked_add(layout::TLS64_ADDRESS_OF_CALLBACKS as u32)
+}
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
 fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
-    const DIR64: u16 = 10;
     let mut out = Vec::new();
     let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
         return out;
@@ -147,8 +168,8 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
                 break;
             };
             let e = u16::from_le_bytes([e[0], e[1]]);
-            if e >> 12 == DIR64 {
-                out.push((entry, page + u32::from(e & 0xFFF)));
+            if let Some(target) = dir64_target(page, e) {
+                out.push((entry, target));
             }
         }
         at += block;
@@ -171,4 +192,35 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_preparation_reuses_buffer_and_preserves_original_identity() {
+        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let hash = blake3::hash(&original);
+        let borrowed = prepare(&original).unwrap();
+        let allocation = original.as_ptr();
+        let owned = prepare_owned(original).unwrap();
+        assert_eq!(owned.bytes.as_ptr(), allocation);
+        assert_eq!(owned.original_hash, hash);
+        assert_eq!(owned.bytes, borrowed.bytes);
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::{dir64_target, tls_callbacks_rva};
+
+    #[test]
+    fn dir64_target_rejects_page_offset_overflow() {
+        assert_eq!(dir64_target(u32::MAX - 0x7FF, 0xA800), None);
+        assert_eq!(dir64_target(0x2000, 0xA123), Some(0x2123));
+        assert_eq!(dir64_target(u32::MAX, 0x9800), None);
+        assert_eq!(tls_callbacks_rva(u32::MAX - 23), None);
+        assert_eq!(tls_callbacks_rva(0x2000), Some(0x2018));
+    }
 }

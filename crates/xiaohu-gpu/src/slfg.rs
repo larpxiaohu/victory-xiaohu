@@ -268,7 +268,7 @@ pub(crate) fn init() {
             return;
         }
         match load_and_init() {
-            Ok(()) => {}
+            Ok(()) => start_warning_worker(),
             Err(why) => {
                 tracing::warn!("Streamline frame generation (XIAOHU_FG_BACKEND=streamline): {why}; xiaohu's own present stays");
                 let _ = WHY_NOT.set(why);
@@ -966,6 +966,60 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Presents in a row with frame generation on at which DLSS-G said it showed
+/// no generated frame ([`quiet_step`]).
+static QUIET: AtomicU32 = AtomicU32::new(0);
+
+/// So many presents in a row with frame generation on and no generated frame
+/// shown: the generator did not start (about ten seconds of play; DLSS-G
+/// shows generated frames from its first presents on).
+const QUIET_PRESENTS: u32 = 600;
+
+/// The count of presents in a row without a generated frame after one more
+/// at which `shown` frames were shown for the title's one, and whether this
+/// present is the one at which it is said ([`QUIET_PRESENTS`], once until a
+/// generated frame is shown again).
+fn quiet_step(quiet: u32, shown: u32) -> (u32, bool) {
+    if shown > 1 {
+        return (0, false);
+    }
+    let quiet = quiet.saturating_add(1);
+    (quiet, quiet == QUIET_PRESENTS)
+}
+
+/// Frame generation is on through Streamline, yet no generated frame has
+/// been shown for [`QUIET_PRESENTS`] presents: whatever answers for DLSS-G
+/// accepted the options and generates nothing. That is what MFG Unlocker
+/// does on RTX 20/30 when its own start fails ("DLSS frame generation could
+/// not start on this GPU", #4478): Streamline says supported, the options
+/// are taken, and every present shows the title's frame alone. Never said
+/// with OptiScaler beside `xiaohu.exe`: the frames are then its generator's,
+/// and DLSS-G's count of them is not its account.
+fn refused(quiet: u32, optiscaler: bool) -> bool {
+    quiet >= QUIET_PRESENTS && !optiscaler
+}
+
+/// What to do about [`refused`], for the log and the menu's status.
+const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiScaler (FGInput=dlssg, FGOutput=xefg), or set the frame generator to FSR and remove the unlocker: docs/frame-generation.md";
+
+/// Where the picture is in a back buffer of `size`: the part `bars` (the
+/// window's aspect viewport) covers, or all of it where there are no bars.
+fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
+    bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
+}
+
+/// The back buffer's pixels a viewport covers (the pixels whose centres
+/// are inside it), as Streamline's extent.
+fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
+    let edge = |x: f32| (x - 0.5).ceil().max(0.0) as u32;
+    let (left, top) = (edge(v.TopLeftX), edge(v.TopLeftY));
+    abi::Extent {
+        top,
+        left,
+        width: edge(v.TopLeftX + v.Width).saturating_sub(left),
+        height: edge(v.TopLeftY + v.Height).saturating_sub(top),
+    }
+}
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
@@ -1009,10 +1063,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        // Where the picture is in the back buffer: all of it, or the middle
+        // with bars where the window's aspect differs (`planes::aspect_viewport`).
+        // Untold, DLSS-G lays the depth and vectors over the whole buffer, the
+        // bars included, so they miss the picture and every edge that moves
+        // gets a halo in the generated frames (a 2560x1440 swap chain on a
+        // 3440x1440 monitor: each vector 1.34x too wide).
+        let picture = picture_in(crate::planes::aspect_viewport(size), size);
         let mut hudless_resource = hudless.map(|t| abi::Resource::texture(t.as_raw(), INPUT_STATE));
         let mut tags = vec![
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
         ];
         // The colour without the layer's panels, or (once, after one) none.
         match hudless_resource.as_mut() {
@@ -1044,15 +1106,16 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
             depth_inverted = constants.depth_inverted,
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
+            picture = ?picture,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
         true
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        let count = if state.hudless_tagged { 3 } else { 2 };
+        let count = if state.hudless_tagged { 4 } else { 3 };
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) };
     }
@@ -1076,7 +1139,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12
 fn retire_inputs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let enabled = xiaohu_core::switch::on("XIAOHU_SLFG_RETIRE_INPUTS") || xiaohu_core::switch::on("VICTORY_SLFG_RETIRE_INPUTS");
+        let enabled = crate::perf_flags::opt_in_with_alias("XIAOHU_SLFG_RETIRE_INPUTS", "VICTORY_SLFG_RETIRE_INPUTS");
         tracing::info!(enabled, "XIAOHU_SLFG_RETIRE_INPUTS");
         enabled
     })
@@ -1149,6 +1212,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         if !on {
             FG_PER.store(1, Relaxed);
+            QUIET.store(0, Relaxed);
         }
         return;
     }
@@ -1188,14 +1252,73 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
+const WARN_REFUSAL: u32 = 1;
+const WARN_STATUS: u32 = 2;
+static PENDING_WARNINGS: AtomicU32 = AtomicU32::new(0);
+static WARNING_WORKER: OnceLock<std::thread::Thread> = OnceLock::new();
+
+fn queue_warning(flag: u32) {
+    PENDING_WARNINGS.fetch_or(flag, Release);
+    if let Some(worker) = WARNING_WORKER.get() {
+        worker.unpark();
+    }
+}
+
+fn start_warning_worker() {
+    let worker = std::thread::Builder::new().name("streamline-warnings".into()).spawn(|| loop {
+        let pending = PENDING_WARNINGS.swap(0, Acquire);
+        if pending & WARN_REFUSAL != 0 {
+            tracing::warn!(
+                presents = QUIET_PRESENTS,
+                external_unlocker = crate::mfg::external_loaded(),
+                "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
+            );
+        }
+        if pending & WARN_STATUS != 0 {
+            tracing::warn!(
+                status = format_args!("{:#x}", FG_STATUS.load(Relaxed)),
+                "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+            );
+        }
+        std::thread::park();
+    });
+    match worker {
+        Ok(handle) => {
+            let worker = handle.thread().clone();
+            let _ = WARNING_WORKER.set(worker.clone());
+            worker.unpark();
+        }
+        Err(error) => tracing::warn!(%error, "Streamline warning logger unavailable"),
+    }
+}
+
+fn extra_generated(num_frames_actually_presented: u32) -> u32 {
+    num_frames_actually_presented.saturating_sub(1)
+}
+
+fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) -> u32 {
+    let value = presented.map_or(1, |n| n.max(1));
+    fg_per.store(value, Relaxed);
+    extra_generated(value)
+}
+
+fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
+    if is_live { fg_per.load(Relaxed).max(1) } else { 1 }
+}
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
+        apply_after_present_state(&FG_PER, None);
+        return;
+    };
     let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     if !on {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
     let mut state = abi::DlssgState::default();
@@ -1203,16 +1326,20 @@ pub(crate) fn after_present() {
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code != 0 {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
+    let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
+    QUIET.store(quiet, Relaxed);
+    if say && refused(quiet, crate::mfg::optiscaler_generates()) {
+        queue_warning(WARN_REFUSAL);
+    }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    crate::overlay::perf::presented_more(u64::from(extra));
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
-        tracing::warn!(
-            status = format_args!("{:#x}", state.status),
-            "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
-        );
+        queue_warning(WARN_STATUS);
     }
 }
 
@@ -1233,13 +1360,14 @@ pub(crate) fn resizing() {
         s.generated = 0;
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
+        QUIET.store(0, Relaxed);
     }
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
 /// generated).
 pub fn shown_per_frame() -> u32 {
-    if live() { FG_PER.load(Relaxed) } else { 1 }
+    shown_per_frame_from(live(), &FG_PER)
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.
@@ -1255,6 +1383,10 @@ pub(crate) fn status() -> Option<String> {
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
+        Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler_generates()) => format!(
+            "DLSS-G through Streamline: {}x asked, but no generated frame is shown (the generator did not start: {REFUSED_ADVICE}).",
+            s.generated + 1
+        ),
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
@@ -1291,6 +1423,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn port2512_present_queues_refusal_and_status_for_the_logger() {
+        queue_warning(WARN_REFUSAL);
+        queue_warning(WARN_STATUS);
+        assert_eq!(PENDING_WARNINGS.swap(0, Acquire), WARN_REFUSAL | WARN_STATUS);
+        assert_eq!(PENDING_WARNINGS.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_barred_picture_is_its_part_of_the_back_buffer() {
+        // 2560x1440 shown on 3440x1440: 1905.1 wide, centred.
+        let w = 2560.0 * (2560.0 / 1440.0) / (3440.0 / 1440.0);
+        let v = D3D12_VIEWPORT { TopLeftX: (2560.0 - w) / 2.0, TopLeftY: 0.0, Width: w, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let e = picture_extent(&v);
+        assert_eq!((e.top, e.height), (0, 1440));
+        assert!(e.width == 1905 || e.width == 1906, "{e:?}");
+        assert!(e.left.abs_diff(2560 - e.left - e.width) <= 1, "{e:?}");
+        // 2560x1440 shown on 1920x1200: 1296 high, 72 rows of bar above and below.
+        let v = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 72.0, Width: 2560.0, Height: 1296.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        assert_eq!(picture_extent(&v), abi::Extent { top: 72, left: 0, width: 2560, height: 1296 });
+        // No bars (a matching aspect, or XIAOHU_STRETCH=1): the whole buffer, not an empty extent.
+        assert_eq!(picture_in(None, [2560, 1440]), abi::Extent::sized([2560, 1440]));
+        assert_eq!(picture_in(Some(v), [2560, 1440]), picture_extent(&v));
+        // A viewport over all of it: the whole buffer too.
+        let whole = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 2560.0, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        assert_eq!(picture_extent(&whole), abi::Extent::sized([2560, 1440]));
+    }
+
+    #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {
         let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
         assert!(asks("streamline"));
@@ -1301,6 +1461,29 @@ mod tests {
         for v in ["ngx", "NGX", "", "streamlin", "1"] {
             assert!(!asks(v), "{v:?}");
         }
+    }
+
+    /// #4478: MFG Unlocker's own start failed on an RTX 3070; Streamline
+    /// took the options and every present showed the title's frame alone.
+    #[test]
+    fn a_generator_that_never_shows_a_frame_is_said_once_and_not_with_optiscaler() {
+        let mut quiet = 0;
+        let mut said = 0;
+        for _ in 0..QUIET_PRESENTS * 3 {
+            let (next, say) = quiet_step(quiet, 1);
+            quiet = next;
+            said += u32::from(say);
+        }
+        assert_eq!(said, 1, "said once");
+        assert!(refused(quiet, false));
+        assert!(!refused(quiet, true), "OptiScaler's frames are not in DLSS-G's count");
+        assert!(!refused(QUIET_PRESENTS - 1, false));
+        // DLSS-G says 0 before its first present: counted like 1.
+        assert_eq!(quiet_step(5, 0), (6, false));
+        // A generated frame shown starts the count anew, and it is said again later.
+        assert_eq!(quiet_step(quiet, 3), (0, false));
+        assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
+        assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
     }
 
     #[test]
@@ -1334,6 +1517,31 @@ mod tests {
     #[test]
     fn hudless_copies_rest_in_the_state_they_are_tagged_with() {
         assert_eq!(INPUT_STATE as i32, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+    }
+
+    #[test]
+    fn extra_generated_counts_only_frames_beyond_title_present() {
+        assert_eq!(extra_generated(0), 0);
+        assert_eq!(extra_generated(1), 0);
+        assert_eq!(extra_generated(2), 1);
+        assert_eq!(extra_generated(3), 2);
+        assert_eq!(extra_generated(4), 3);
+        assert_eq!(shown_per_frame(), 1);
+    }
+
+    #[test]
+    fn shown_per_frame_resets_after_failed_after_present_query() {
+        let fg_per = AtomicU32::new(1);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
+
+        assert_eq!(apply_after_present_state(&fg_per, Some(3)), 2);
+        assert_eq!(fg_per.load(Relaxed), 3);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 3);
+        assert_eq!(shown_per_frame_from(false, &fg_per), 1);
+
+        assert_eq!(apply_after_present_state(&fg_per, None), 0);
+        assert_eq!(fg_per.load(Relaxed), 1);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
     }
 
     #[test]

@@ -541,6 +541,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// Whether this stage uses the shader's cached unreplaced translation after
+    /// its replacement was refused by host PSO creation.
+    pub(crate) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]), shared via `Arc`
     /// across every pipeline using this shader.
     pub(crate) plan: Arc<Plan>,
@@ -857,6 +860,12 @@ pub(crate) fn coalesce_user_data_ops(ops: &[UserDataOp]) -> Vec<UserDataOp> {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
+        if self.fallback {
+            return self
+                .shader
+                .translate_unreplaced(self.quad)
+                .expect("fallback translation was cached before pipeline construction");
+        }
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
     }
@@ -864,6 +873,16 @@ impl Stage {
     pub(crate) fn meta(&self) -> &super::NativeMeta {
         self.shader.native_meta()
     }
+}
+
+/// A pipeline the host refused is made again without its shader
+/// replacements only on a device that is still there and when a stage ran one.
+fn should_retry_without_replacement(device_healthy: bool, any_replaced: bool) -> bool {
+    device_healthy && any_replaced
+}
+
+fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
+    if quad { s.quad_translated() } else { s.translated() }
 }
 
 /// Raw graphics fields kept to format [`HostPipeline::state_str`] lazily on
@@ -1024,6 +1043,7 @@ impl StaticDispatchMeta {
 }
 
 pub(crate) struct HostPipeline {
+    pub(crate) pair_shader_ok: bool,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -1401,14 +1421,19 @@ fn cached_rect_list_gs(
     map.entry(key).or_insert_with(|| made.clone()).clone()
 }
 
+/// `fallbacks[k]`: stage `k` runs its shader's unreplaced translation
+/// ([`Stage::fallback`]); empty when no stage does.
 fn build_stages(
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
     bindings: &[StageBindings],
+    fallbacks: &[bool],
 ) -> Vec<Stage> {
     stages
         .iter()
         .zip(bindings)
-        .map(|(&(shader, _, quad, translated), b)| {
+        .enumerate()
+        .map(|(k, (&(shader, _, quad, translated), b))| {
+            let fallback = fallbacks.get(k).copied().unwrap_or(false);
             let t = &translated.host;
             Stage {
                 shader: shader.clone(),
@@ -1422,7 +1447,9 @@ fn build_stages(
                     .any(|&s| xiaohu_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16)
                         .is_ok_and(xiaohu_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash)
+                // A fallback stage runs the translation, not the replacement
+                // that picks structures from the heap.
+                heap_structures: (!fallback && crate::shader_replace::heap_structures(&shader.hash))
                     || t.user_data.iter().any(|u| {
                         u.root
                             == xiaohu_shader::RootType::Other(
@@ -1430,6 +1457,7 @@ fn build_stages(
                             )
                     }),
                 quad,
+                fallback,
                 plan: translated.plan(shader),
             }
         })
@@ -1544,7 +1572,7 @@ impl HostPipeline {
         };
         let mesh = find("mesh");
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => Some(super::quad_mask_stage(first, false)?),
             _ => None,
         };
         let stage_refs: Vec<(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)> =
@@ -1644,6 +1672,11 @@ impl HostPipeline {
         })
     }
 
+    /// [`Self::build_once`]; when the host refuses the pipeline (root
+    /// signature or pipeline creation) on a healthy device and a stage runs a
+    /// shader replacement, once more with those stages on their programs' own
+    /// translations (made once per shader and kept, shared by every pipeline
+    /// that falls back).
     fn build(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
@@ -1651,6 +1684,35 @@ impl HostPipeline {
         pending_key: Option<&str>,
         preload_drop: bool,
         keep_pso: bool,
+    ) -> (Option<HostPipeline>, bool, Option<ID3D12PipelineState>) {
+        let mut refused = false;
+        let made = Self::build_once(shaders, g, quad, pending_key, preload_drop, keep_pso, false, &mut refused);
+        if !refused {
+            return made;
+        }
+        let any_replaced = shaders.iter().any(|s| s.translated().is_some_and(|t| t.replaced));
+        // SAFETY: plain COM query on a live device.
+        let healthy = any_replaced && host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+        if !should_retry_without_replacement(healthy, any_replaced) {
+            return made;
+        }
+        Self::build_once(shaders, g, quad, pending_key, preload_drop, keep_pso, true, &mut refused)
+    }
+
+    /// One attempt of [`Self::build`]. `refused` is set when the host refused
+    /// the root signature or the pipeline; with `retry`, stages that run a
+    /// replacement run their program's own translation ([`Stage::fallback`])
+    /// and nothing is made when no stage does.
+    #[allow(clippy::too_many_arguments)]
+    fn build_once(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        pending_key: Option<&str>,
+        preload_drop: bool,
+        keep_pso: bool,
+        retry: bool,
+        refused: &mut bool,
     ) -> (Option<HostPipeline>, bool, Option<ID3D12PipelineState>) {
         let _zone = xiaohu_tracy::zone!("host pipeline", "{shaders:?}");
         // Avoid formatting `shaders` on every warm-skipped / preload pipeline.
@@ -1677,9 +1739,15 @@ impl HostPipeline {
         if quad && compute.is_some() {
             return (refuse("a quad mask variant of a compute pipeline", shaders), false, None);
         }
-        // The variant's pixel stage where the pipeline has none.
+        // On `retry`, a stage whose replacement made the host refuse the
+        // pipeline runs its program's own translation instead.
+        let fallback_of = |s: &Shader, q: bool| {
+            retry && translation(s, q).is_some_and(|t| t.replaced) && s.translate_unreplaced(q).is_some()
+        };
+        // The variant's pixel stage where the pipeline has none (its input
+        // signature from the translation its first stage runs).
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => match super::quad_mask_stage(first) {
+            (true, None, Some(first)) => match super::quad_mask_stage(first, fallback_of(first, false)) {
                 Some(s) => Some(s),
                 None => return (None, false, None),
             },
@@ -1714,16 +1782,29 @@ impl HostPipeline {
                 None,
             );
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
-        }
         let mut stages: Vec<(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)> =
             Vec::with_capacity(stage_refs.len());
+        // Per stage, whether it runs its fallback (only filled on `retry`).
+        let mut fallbacks: Vec<bool> = Vec::new();
         for (s, vis, q) in stage_refs {
-            let Some(t) = translation(s, q) else {
+            let fallback = fallback_of(s, q);
+            let t = if fallback { s.translate_unreplaced(q) } else { translation(s, q) };
+            let Some(t) = t else {
                 return (None, false, None);
             };
+            if retry {
+                fallbacks.push(fallback);
+            }
             stages.push((s, vis, q, t));
+        }
+        if retry {
+            if !fallbacks.contains(&true) {
+                return (None, false, None);
+            }
+            tracing::warn!(
+                ?shaders,
+                "host pipeline: refused with shader replacement on healthy device, retrying with translated stages"
+            );
         }
 
         let mut slot_shaders = [ShaderRef::EMPTY; IN_FLIGHT_MAX_SHADERS];
@@ -1757,6 +1838,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                *refused = true;
                 return (None, false, None);
             }
         };
@@ -1842,6 +1924,7 @@ impl HostPipeline {
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                        *refused = true;
                         note_pipeline_refused(&e);
                         host.log_messages();
                         return (None, false, None);
@@ -1863,7 +1946,7 @@ impl HostPipeline {
             }
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let bound = build_stages(&stages, &bindings);
+            let bound = build_stages(&stages, &bindings, &fallbacks);
             let static_meta = StaticDispatchMeta::of(true, false, &bound);
             return (
                 Some(HostPipeline {
@@ -1877,6 +1960,7 @@ impl HostPipeline {
                     name: std::sync::Arc::from(format!("{shaders:?}")),
                     slots: 0,
                     inputs: Vec::new(),
+                    pair_shader_ok: false,
                     rects: false,
                     state_info: None,
                     state_cache: std::sync::OnceLock::new(),
@@ -1939,6 +2023,7 @@ impl HostPipeline {
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
+                        *refused = true;
                         note_pipeline_refused(&e);
                         host.log_messages();
                         return (None, false, None);
@@ -1960,7 +2045,7 @@ impl HostPipeline {
             }
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let bound = build_stages(&stages, &bindings);
+            let bound = build_stages(&stages, &bindings, &fallbacks);
             let static_meta = StaticDispatchMeta::of(false, true, &bound);
             return (
                 Some(HostPipeline {
@@ -1974,6 +2059,7 @@ impl HostPipeline {
                     name: std::sync::Arc::from(format!("{shaders:?}")),
                     slots: 0,
                     inputs: Vec::new(),
+                    pair_shader_ok: false,
                     rects: false,
                     state_info: None,
                     state_cache: std::sync::OnceLock::new(),
@@ -2106,6 +2192,7 @@ impl HostPipeline {
                 }
                 Fallback::Refused(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                    *refused = true;
                     note_pipeline_refused(&e);
                     host.log_messages();
                     return (None, false, None);
@@ -2137,7 +2224,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        let bound = build_stages(&stages, &bindings);
+        let bound = build_stages(&stages, &bindings, &fallbacks);
         let static_meta = StaticDispatchMeta::of(false, false, &bound);
         (
             Some(HostPipeline {
@@ -2151,6 +2238,8 @@ impl HostPipeline {
                 name: std::sync::Arc::from(format!("{shaders:?}")),
                 slots: g.slots(),
                 inputs: g.elements(),
+                pair_shader_ok: crate::drawpairs::enabled() && rect_gs.is_none()
+                    && stages.iter().all(|s| crate::drawpairs::shader_ok(&s.3.host.dxil)),
                 rects: rect_gs.is_some(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -2535,7 +2624,7 @@ pub(crate) fn log_pipeline_trace_startup(host: &crate::host::Host, view_heap: u3
         &intel_switches,
     );
     tracing::info!("{line}");
-    xiaohu_core::logging::flush();
+    xiaohu_core::logging::flush_pipeline_breadcrumb();
 }
 
 /// Records the active shaders in [`IN_FLIGHT`] right before a D3D12
@@ -2554,6 +2643,7 @@ fn track_pipeline_call<T>(
 ) -> windows::core::Result<T> {
     let tid = crate::host::thread_id();
     let started = crate::host::now_us();
+    let _hitch = crate::hitch::Kind::Pipeline.enter();
     let _trace = crate::slowtrace::Kind::Pipeline.enter();
     if !FIRST_PIPELINE_LOGGED.load(std::sync::atomic::Ordering::Relaxed)
         && !FIRST_PIPELINE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -2572,7 +2662,7 @@ fn track_pipeline_call<T>(
             shaders,
         );
         tracing::info!("{line}");
-        xiaohu_core::logging::flush();
+        xiaohu_core::logging::flush_pipeline_breadcrumb();
     }
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreatePipelineState);
     let _igc = (!cached_blob).then(crate::intelgen::igc_lock).flatten();
@@ -2622,7 +2712,7 @@ fn track_root_call<T>(shaders: &[ShaderRef], f: impl FnOnce() -> T) -> T {
             shaders,
         );
         tracing::info!("{line}");
-        xiaohu_core::logging::flush();
+        xiaohu_core::logging::flush_pipeline_breadcrumb();
     }
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateRootSignature);
     let _guard = IN_FLIGHT.enter(tid, InFlightKind::RootSignature, shaders, started);
@@ -3291,5 +3381,90 @@ mod host_blend_tests {
         let host = host_blend_for(&both, &t, false);
         assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
         assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+    }
+}
+
+#[cfg(test)]
+mod replacement_fallback_tests {
+    use super::*;
+    use std::sync::OnceLock;
+    use xiaohu_shader::HwStage;
+    use xiaohu_shader::emit::HostShader;
+
+    fn translated(stage: HwStage, dxil: Vec<u8>, replaced: bool) -> Translated {
+        Translated {
+            host: HostShader {
+                stage,
+                dxil,
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            },
+            replaced,
+            plan: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn quad_mask_without_pixel_uses_fallback_vertex_translation() {
+        let replaced_dxil = vec![1, 2, 3];
+        let fallback_dxil = vec![4, 5, 6];
+        // With no title pixel shader, the quad mask variant makes one from the
+        // first (vertex/mesh) stage. Its source must follow that stage on retry.
+        let vertex = Shader::for_test(
+            "vertex",
+            "0000000000000001",
+            translated(HwStage::Vs, replaced_dxil.clone(), true),
+            Some(translated(HwStage::Vs, fallback_dxil.clone(), false)),
+        );
+        assert_eq!(super::super::quad_mask_source(&vertex, false).unwrap().host.dxil, replaced_dxil);
+        assert_eq!(super::super::quad_mask_source(&vertex, true).unwrap().host.dxil, fallback_dxil);
+    }
+
+    #[test]
+    fn fallback_stage_runs_the_cached_unreplaced_translation() {
+        let ps = Shader::for_test(
+            "pixel",
+            "0000000000000002",
+            translated(HwStage::Ps, vec![1], true),
+            Some(translated(HwStage::Ps, vec![2], false)),
+        );
+        let replaced = ps.translated().unwrap();
+        let fallback = ps.translate_unreplaced(false).unwrap();
+        let bindings = || StageBindings {
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+        };
+        // First attempt: no fallbacks, the stage runs the replacement.
+        let stages = [(&ps, D3D12_SHADER_VISIBILITY_PIXEL, false, replaced)];
+        let bound = build_stages(&stages, &[bindings()], &[]);
+        assert!(!bound[0].fallback);
+        assert!(bound[0].translated().replaced);
+        // Retry: the stage runs the translation kept on the shader, shared by
+        // every pipeline that falls back.
+        let stages = [(&ps, D3D12_SHADER_VISIBILITY_PIXEL, false, fallback)];
+        let bound = build_stages(&stages, &[bindings()], &[true]);
+        assert!(bound[0].fallback);
+        assert!(!bound[0].translated().replaced);
+        assert_eq!(bound[0].translated().host.dxil, vec![2]);
+        assert!(std::ptr::eq(bound[0].translated(), ps.translate_unreplaced(false).unwrap()));
+    }
+
+    #[test]
+    fn retry_only_on_a_healthy_device_with_a_replacement() {
+        assert!(!should_retry_without_replacement(false, true));
+        assert!(!should_retry_without_replacement(true, false));
+        assert!(should_retry_without_replacement(true, true));
     }
 }

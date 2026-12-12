@@ -47,7 +47,7 @@ impl LaunchGateDecision {
     }
 }
 
-fn is_truthy(raw: &str) -> bool {
+pub(crate) fn is_truthy(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
         "1" | "on" | "true" | "yes"

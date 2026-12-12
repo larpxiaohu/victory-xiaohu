@@ -28,15 +28,15 @@ pub(crate) fn init() {
 
 // Integrate the number of active calls. Each lock covers only bookkeeping,
 // never the operation being measured. A present can sample an unfinished call.
-struct Total {
+pub(super) struct Total {
     updated: Option<Instant>,
-    active: u32,
-    ns: u64,
+    pub(super) active: u32,
+    pub(super) ns: u64,
     starts: u64,
 }
 
 impl Total {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             updated: None,
             active: 0,
@@ -45,7 +45,7 @@ impl Total {
         }
     }
 
-    fn advance(&mut self, now: Instant) {
+    pub(super) fn advance(&mut self, now: Instant) {
         if let Some(last) = self.updated.replace(now) {
             self.ns += (now - last).as_nanos() as u64 * u64::from(self.active);
         }

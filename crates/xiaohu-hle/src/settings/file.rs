@@ -188,15 +188,30 @@ pub(super) fn when_localized(when: When) -> String {
     }
 }
 
-fn localize_start_reason(why: &str) -> &str {
+fn start_reason_key(why: &str) -> Option<&'static str> {
     let key = match why {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
+        "the swap chain's tearing flag is set once when the swap chain is made" => "setting.start_reason.vsync",
+        "NVIDIA's frame-generation library is checked and patched once at start" => {
+            "setting.start_reason.mfg_unlocker"
+        }
+        "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
+        "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" => {
+            "setting.start_reason.rt_local_shadows"
+        }
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "the weather cycle is patched once before the title runs" => "setting.start_reason.weather",
-        _ => return why,
+        _ => return None,
     };
-    xiaohu_core::i18n::text(key)
+    Some(key)
+}
+
+fn localize_start_reason(why: &str) -> &str {
+    match start_reason_key(why) {
+        Some(key) => xiaohu_core::i18n::text(key),
+        None => why,
+    }
 }
 
 pub(super) fn default_text() -> String {
@@ -246,7 +261,15 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. XIAOHU_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Worker threads for background shader/pipeline compilation (the build at the menu,\n\
+         ; above all after an update). `low` compiles more slowly on fewer threads, for a cooler,\n\
+         ; quieter machine; a number sets the count.\n\
+         ; Values: default (by processors and memory), low, medium, high, max, or a number\n\
+         ; (1 to 32). Takes effect at the next start. XIAOHU_PRELOAD_THREADS wins over it\n\
+         ; (XIAOHU_PRELOAD_CPU when that is unset).\n\
+         preload_threads = default\n",
     );
     out
 }
@@ -639,6 +662,27 @@ mod tests {
     }
 
     #[test]
+    fn a_value_moved_from_untested_keeps_loading_and_is_not_duplicated() {
+        let setting = SETTINGS
+            .iter()
+            .find(|s| s.key == "texture_upgrades_a_frame")
+            .expect("the texture-upgrade setting");
+        assert_eq!(setting.page, Page::Picture);
+        let mut file = File::parse("[untested]\ntexture_upgrades_a_frame = 40 ; mine\n");
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("texture_upgrades_a_frame", "40")]);
+        file.set(setting.key, "20", setting.page);
+        assert_eq!(
+            file.text(),
+            "[untested]\ntexture_upgrades_a_frame = 20 ; mine\n"
+        );
+        assert_eq!(
+            file.entries().filter(|e| e.key == "texture_upgrades_a_frame").count(),
+            1
+        );
+    }
+
+    #[test]
     fn victory_txt_update_preserves_utf16_and_ansi_hand_added_settings_in_order() {
         let home = xiaohu_core::test_home::TestHome::new("victory-txt-utf16");
         let path = home.victory_settings();
@@ -724,5 +768,24 @@ mod tests {
         let saved2 = std::fs::read_to_string(&path).unwrap();
         assert!(saved2.contains("VICTORY_HW_RT=1\r\n"), "{saved2:?}");
         assert!(!saved2.contains("XIAOHU_HW_RT="), "{saved2:?}");
+    }
+
+    /// Every start reason in the settings table must map to a catalogue key
+    /// that exists, and the overlay must use that translated sentence. Unlike
+    /// a list of pairs, this catches a new When::Start row automatically.
+    #[test]
+    fn every_start_reason_in_the_table_has_a_localised_sentence() {
+        for setting in SETTINGS {
+            let When::Start(why) = setting.when else {
+                continue;
+            };
+            let key = start_reason_key(why).unwrap_or_else(|| panic!("no locale key for start reason: {why}"));
+            assert!(
+                xiaohu_core::i18n::lookup(key).is_some(),
+                "locale key {key} for start reason {why} is missing from the catalogues"
+            );
+            let expected = xiaohu_core::i18n::format("menu.effect.start", &[&xiaohu_core::i18n::text(key)]);
+            assert_eq!(when_localized(When::Start(why)), expected, "{why}");
+        }
     }
 }

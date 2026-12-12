@@ -154,6 +154,8 @@ struct File {
     od: Option<Box<File>>,
     /// Optional reduced-size `-O3` sidecar in `nvidia-small/<file>`.
     small: Option<Box<File>>,
+    /// Optional structured `-O3` sidecar in `nvidia-structured/<file>`.
+    structured: Option<Box<File>>,
     /// Optional diagnostic sidecar with `rt_count` atomics enabled in `rt-counters/<file>`.
     rt_counters: Option<Box<File>>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
@@ -327,6 +329,9 @@ const NVIDIA_OD_SUBDIR: &str = "nvidia-od";
 /// Subfolder under `shader-replace/` holding the reduced-size `-O3` sidecar DXIL.
 const NVIDIA_SMALL_SUBDIR: &str = "nvidia-small";
 
+/// Subfolder under `shader-replace/` holding the structured `-O3` sidecar DXIL.
+const NVIDIA_STRUCTURED_SUBDIR: &str = "nvidia-structured";
+
 /// Subfolder under `shader-replace/` holding the diagnostic RT-counters sidecar DXIL.
 const RT_COUNTERS_SUBDIR: &str = "rt-counters";
 
@@ -381,6 +386,8 @@ enum ShadowReplaceBuild {
     O3,
     /// Reduced-size `-O3` sidecar DXIL (`nvidia-small/191ecaed66eea3b1.compute.dxil`).
     Small,
+    /// Structured `-O3` sidecar DXIL (`nvidia-structured/191ecaed66eea3b1.compute.dxil`).
+    Structured,
     /// Unoptimized (`-Od`) sidecar DXIL (`nvidia-od/191ecaed66eea3b1.compute.dxil`).
     Od,
     /// No replacement: fall back to generic shader translation.
@@ -392,6 +399,7 @@ impl ShadowReplaceBuild {
         match self {
             Self::O3 => "o3",
             Self::Small => "small",
+            Self::Structured => "structured",
             Self::Od => "od",
             Self::None => "none",
         }
@@ -555,6 +563,37 @@ fn decide_nvidia_shadow_replace(
     }
 }
 
+/// The reason a `structured` request without its sidecar gives (generic translation).
+const STRUCTURED_MISSING: &str =
+    "switch override (structured) requested but nvidia-structured sidecar missing; falling back to generic translation";
+
+/// `XIAOHU_NVIDIA_SHADOW_REPLACE=structured`: the structured `-O3` sidecar
+/// (`nvidia-structured/`), a rewrite of the main replacement with structured
+/// control flow whose `-O3` DXIL is about a quarter of the main build's (for the
+/// RTX 50 driver compiler that runs out of memory on the main one). Only this
+/// value selects it: every other value, and `auto`, goes to
+/// [`decide_nvidia_shadow_replace`] unchanged. Without the sidecar the
+/// replacement is left out (generic translation), as `small` and `od` do.
+fn structured_shadow_choice(switch: Option<&str>, has_structured_sidecar: bool) -> Option<ShadowReplaceDecision> {
+    if !switch.map(str::trim).is_some_and(|s| s.eq_ignore_ascii_case("structured")) {
+        return None;
+    }
+    Some(ShadowReplaceDecision {
+        build: if has_structured_sidecar {
+            ShadowReplaceBuild::Structured
+        } else {
+            ShadowReplaceBuild::None
+        },
+        reason: if has_structured_sidecar {
+            "switch override (structured)"
+        } else {
+            STRUCTURED_MISSING
+        },
+        missing_od_sidecar: false,
+        missing_small_sidecar: false,
+    })
+}
+
 /// Queries the active hardware adapter's PCI IDs, description, and native
 /// Windows NVIDIA driver version (5-digit integer, e.g. `61742` for `617.42`;
 /// `None` on Wine/Proton or non-NVIDIA GPUs).
@@ -666,6 +705,13 @@ fn small_sidecar_path(base_path: &Path) -> PathBuf {
     dir.join(NVIDIA_SMALL_SUBDIR).join(fname)
 }
 
+/// Expected path of the structured `-O3` sidecar for a loaded replacement file.
+fn structured_sidecar_path(base_path: &Path) -> PathBuf {
+    let dir = base_path.parent().unwrap_or(Path::new("."));
+    let fname = base_path.file_name().unwrap_or_default();
+    dir.join(NVIDIA_STRUCTURED_SUBDIR).join(fname)
+}
+
 /// Resolves the active `File` variant for `(hash, stage)`, applying the
 /// `XIAOHU_RT_COUNTERS` diagnostic variant and the `191ecaed66eea3b1.compute`
 /// policy, logging the decision once when `log_decision` is `true`.
@@ -685,16 +731,18 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
     let driver_version = info.and_then(|a| a.nvidia_driver);
     let switch = nvidia_shadow_switch();
     let force = force_191ecaed();
-    let decision = decide_nvidia_shadow_replace(
-        vendor_id,
-        device_id,
-        adapter_name,
-        driver_version,
-        switch,
-        force,
-        base.od.is_some(),
-        base.small.is_some(),
-    );
+    let decision = structured_shadow_choice(switch, base.structured.is_some()).unwrap_or_else(|| {
+        decide_nvidia_shadow_replace(
+            vendor_id,
+            device_id,
+            adapter_name,
+            driver_version,
+            switch,
+            force,
+            base.od.is_some(),
+            base.small.is_some(),
+        )
+    });
 
     if log_decision {
         static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -724,6 +772,14 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
                     file = %sidecar.display(),
                     "nvidia-small sidecar missing or unreadable; falling back to generic translation"
                 );
+            } else if decision.reason == STRUCTURED_MISSING {
+                let sidecar = structured_sidecar_path(&base.path);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    file = %sidecar.display(),
+                    "nvidia-structured sidecar missing or unreadable; falling back to generic translation"
+                );
             } else if decision.build == ShadowReplaceBuild::None
                 && decision.reason == "switch override (0)"
             {
@@ -750,6 +806,7 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
     match decision.build {
         ShadowReplaceBuild::O3 => Some(base),
         ShadowReplaceBuild::Small => base.small.as_deref(),
+        ShadowReplaceBuild::Structured => base.structured.as_deref(),
         ShadowReplaceBuild::Od => base.od.as_deref(),
         ShadowReplaceBuild::None => None,
     }
@@ -1073,6 +1130,34 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
         }
     }
+    // Attach optional structured `-O3` sidecars from `nvidia-structured/<file>`.
+    let structured_dir = dir.join(NVIDIA_STRUCTURED_SUBDIR);
+    if structured_dir.is_dir() {
+        for base in files.values_mut() {
+            let Some(fname) = base.path.file_name() else {
+                continue;
+            };
+            let structured_path = structured_dir.join(fname);
+            if !structured_path.is_file() {
+                continue;
+            }
+            match load(&structured_path) {
+                Ok((_, mut structured_file)) => {
+                    structured_file.views.clone_from(&base.views);
+                    structured_file.interface.clone_from(&base.interface);
+                    structured_file.heap = base.heap;
+                    base.structured = Some(Box::new(structured_file));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(
+                        file = %structured_path.display(),
+                        "nvidia-structured shader replacement refused: {why}"
+                    );
+                }
+            }
+        }
+    }
     // Attach optional diagnostic RT-counters sidecars from `rt-counters/<file>`.
     let rt_counters_dir = dir.join(RT_COUNTERS_SUBDIR);
     if rt_counters_dir.is_dir() {
@@ -1103,11 +1188,13 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     }
     // A wide variant inherits the portable file's interface and structure views.
     // Only installed replacements qualify, so removing one also removes its variant.
-    // If matching wide `-Od`, `-O3` small, or `rt-counters` sidecars exist under
-    // `heap-2097152/`, attach them to `wide.od` / `wide.small` / `wide.rt_counters`.
+    // If matching wide `-Od`, `-O3` small, structured `-O3`, or `rt-counters` sidecars exist under
+    // `heap-2097152/`, attach them to `wide.od` / `wide.small` / `wide.structured` /
+    // `wide.rt_counters`.
     let wide_dir = dir.join("heap-2097152");
     let wide_od_dir = wide_dir.join(NVIDIA_OD_SUBDIR);
     let wide_small_dir = wide_dir.join(NVIDIA_SMALL_SUBDIR);
+    let wide_structured_dir = wide_dir.join(NVIDIA_STRUCTURED_SUBDIR);
     let wide_rt_counters_dir = wide_dir.join(RT_COUNTERS_SUBDIR);
     for file in files.values_mut() {
         let fname = file.path.file_name().expect("loaded from the folder");
@@ -1153,6 +1240,26 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                                     tracing::warn!(
                                         file = %wide_small_path.display(),
                                         "wide nvidia-small shader replacement refused: {why}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if wide_structured_dir.is_dir() {
+                        let wide_structured_path = wide_structured_dir.join(fname);
+                        if wide_structured_path.is_file() {
+                            match load(&wide_structured_path) {
+                                Ok((_, mut structured_file)) => {
+                                    structured_file.views.clone_from(&file.views);
+                                    structured_file.interface.clone_from(&file.interface);
+                                    structured_file.heap = file.heap;
+                                    wide.structured = Some(Box::new(structured_file));
+                                }
+                                Err(why) => {
+                                    refused += 1;
+                                    tracing::warn!(
+                                        file = %wide_structured_path.display(),
+                                        "wide nvidia-structured shader replacement refused: {why}"
                                     );
                                 }
                             }
@@ -1247,6 +1354,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         with_od = files.values().filter(|f| f.od.is_some()).count(),
         with_small = files.values().filter(|f| f.small.is_some()).count(),
+        with_structured = files.values().filter(|f| f.structured.is_some()).count(),
         with_rt_counters,
         rt_counters = rt_counters_on,
         with_wide = files.values().filter(|f| f.wide.is_some()).count(),
@@ -1488,6 +1596,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         od: None,
         small: None,
+        structured: None,
         rt_counters: None,
         wide: None,
         intel: None,
@@ -2230,13 +2339,46 @@ mod tests {
 
     #[test]
     fn compiled_replacement_folder_loads_with_zero_refusals() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("shader-replace");
-        if !dir.is_dir() {
-            return;
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xiaohu-shader-fixture-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _fixture = Fixture(dir.clone());
+        let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let dxc = std::env::var_os("DXC").map(PathBuf::from).or_else(|| {
+            let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+            std::fs::read_dir(kits).ok()?.filter_map(Result::ok)
+                .map(|entry| entry.path().join("x64/dxc.exe")).filter(|exe| exe.is_file()).max()
+        }).unwrap_or_else(|| PathBuf::from("dxc"));
+        for entry in std::fs::read_dir(sources).unwrap() {
+            let path = entry.unwrap().path();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("views" | "interface") => {
+                    std::fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
+                }
+                Some("hlsl") => {
+                    let stem = Path::new(path.file_stem().unwrap());
+                    let profile = match stem.extension().and_then(|stage| stage.to_str()) {
+                        Some("compute") => "cs_6_6",
+                        Some("pixel") => "ps_6_6",
+                        Some("vertex") => "vs_6_6",
+                        Some("mesh") => "ms_6_6",
+                        stage => panic!("unexpected stage {stage:?} in {}", path.display()),
+                    };
+                    let output = std::process::Command::new(&dxc)
+                        .args(["-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect",
+                               "-Qstrip_debug", "-DXIAOHU_VIEW_HEAP_SIZE=1000000u"])
+                        .arg(&path).arg("-Fo").arg(dir.join(path.file_name().unwrap()).with_extension("dxil"))
+                        .output().expect("start dxc for shader fixture");
+                    assert!(output.status.success(), "{}: {}", path.display(), String::from_utf8_lossy(&output.stderr));
+                }
+                _ => {}
+            }
         }
         let before_refused = REFUSED.load(Relaxed);
         let loaded = read(&dir).expect("shader-replace folder should read cleanly");
@@ -2269,6 +2411,7 @@ mod tests {
             interface: iface,
             od: None,
             small: None,
+            structured: None,
             rt_counters: None,
             wide: None,
             intel: None,
@@ -2487,6 +2630,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            structured: None,
             rt_counters: None,
             wide: None,
             intel: None,
@@ -2501,6 +2645,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            structured: None,
             rt_counters: None,
             wide: None,
             intel: None,
@@ -2515,6 +2660,7 @@ mod tests {
             interface: None,
             od: Some(Box::new(od)),
             small: Some(Box::new(small)),
+            structured: None,
             rt_counters: None,
             wide: None,
             intel: None,
@@ -2534,6 +2680,50 @@ mod tests {
         assert_ne!(d_od, d_skip);
     }
 
+    /// `structured` is the only value that selects the structured sidecar; every other value
+    /// (and `auto`) leaves the choice to `decide_nvidia_shadow_replace`, unchanged. Without the
+    /// sidecar the replacement is left out, and the build's digest differs from the others.
+    #[test]
+    fn structured_shadow_sidecar_is_opt_in_only() {
+        assert_eq!(structured_shadow_choice(None, true), None);
+        for s in ["auto", "1", "o3", "on", "small", "od", "0", "off", "skip", ""] {
+            assert_eq!(structured_shadow_choice(Some(s), true), None, "{s}");
+        }
+        for s in ["structured", " Structured "] {
+            let d = structured_shadow_choice(Some(s), true).expect("structured");
+            assert_eq!(d.build, ShadowReplaceBuild::Structured);
+            assert_eq!(d.build.as_str(), "structured");
+            let m = structured_shadow_choice(Some(s), false).expect("structured");
+            assert_eq!(m.build, ShadowReplaceBuild::None);
+            assert_eq!(m.reason, STRUCTURED_MISSING);
+        }
+        let leaf = |name: &str, bytes: Vec<u8>| File {
+            path: PathBuf::from(name),
+            bytes,
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: None,
+            small: None,
+            structured: None,
+            rt_counters: None,
+            wide: None,
+            intel: None,
+        };
+        let mut o3 = leaf("191ecaed66eea3b1.compute.dxil", vec![1, 2, 3, 4]);
+        o3.small = Some(Box::new(leaf("nvidia-small/191ecaed66eea3b1.compute.dxil", vec![4, 3, 2, 1])));
+        o3.structured = Some(Box::new(leaf("nvidia-structured/191ecaed66eea3b1.compute.dxil", vec![9, 9, 9, 9])));
+        let mut m = HashMap::new();
+        m.insert((ReplacementHash::parse(NVIDIA_616_OOM_HASH).unwrap(), NVIDIA_616_OOM_STAGE), o3);
+        let d_o3 = hash_files_with_resolver(&m, false, |_, _, f| Some(f));
+        let d_small = hash_files_with_resolver(&m, false, |_, _, f| f.small.as_deref());
+        let d_structured = hash_files_with_resolver(&m, false, |_, _, f| f.structured.as_deref());
+        assert_ne!(d_structured, d_o3);
+        assert_ne!(d_structured, d_small);
+    }
+
     #[test]
     fn wide_variant_and_wide_od_sidecar_paths_and_digests() {
         let wide_od = File {
@@ -2546,6 +2736,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            structured: None,
             rt_counters: None,
             wide: None,
             intel: None,
@@ -2560,6 +2751,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            structured: None,
             rt_counters: None,
             wide: None,
             intel: None,
@@ -2574,6 +2766,7 @@ mod tests {
             interface: None,
             od: Some(Box::new(wide_od)),
             small: Some(Box::new(wide_small)),
+            structured: None,
             rt_counters: None,
             wide: None,
             intel: None,
@@ -2596,6 +2789,7 @@ mod tests {
             interface: None,
             od: None,
             small: None,
+            structured: None,
             rt_counters: None,
             wide: Some(Box::new(wide)),
             intel: None,

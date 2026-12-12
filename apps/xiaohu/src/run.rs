@@ -49,8 +49,14 @@ pub fn run(
     crate::outln!("console        {}", xiaohu_hle::console::current().name());
     xiaohu_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let cfg = xiaohu_core::Config::load()?;
-    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = xiaohu_loader::prepare(&original)?;
+    let mut original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let reuse_image = std::env::var("XIAOHU_REUSE_TITLE_IMAGE")
+        .is_ok_and(|value| crate::launch_gate::is_truthy(&value));
+    let prepared = if reuse_image {
+        xiaohu_loader::prepare::prepare_owned(std::mem::take(&mut original))?
+    } else {
+        xiaohu_loader::prepare(&original)?
+    };
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = xiaohu_game::identify(&hash);
@@ -94,6 +100,8 @@ pub fn run(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    let threads = xiaohu_hle::settings::layer_value(&settings, "preload_threads");
+    xiaohu_hle::modules::d3d12x::configure_preload_threads(preload_threads_setting(threads.as_deref()));
     let images = cfg.cache_subdir("images")?;
     let pipelines = pipelines_dir(&cfg, &settings)?;
     let pipelines_for_report = pipelines.clone();
@@ -101,6 +109,15 @@ pub fn run(
     // Our replacement shaders, before warmup key stamping or the title starts.
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     if execute {
+        if xiaohu_core::switch::prewarm_opt_in("XIAOHU_PREWARM_PIPELINE_KEYS") {
+            xiaohu_gpu::pipeline::prewarm_pipeline_keys();
+        }
+        if xiaohu_core::switch::prewarm_opt_in("XIAOHU_PREWARM_DSTORAGE") {
+            xiaohu_hle::modules::dstorage::prewarm();
+        }
+        if xiaohu_gpu::prewarm_xma_codebooks() {
+            xiaohu_hle::modules::audio::prewarm_codebooks();
+        }
         crate::preload::spawn_auto_stamp_after_warmup(cfg.cache_dir.clone());
     }
     // DirectStorage's decoded results, beside the translations.
@@ -247,6 +264,19 @@ pub fn run(
         }
         xiaohu_hle::modules::gameinput::install_dualsense_triggers();
     }
+    if build.is_some_and(|build| build.blake3 == xiaohu_game::KNOWN_BUILDS[0].blake3)
+        && pause_settings_wanted()
+    {
+        // The one script-event hook, before any module registers a receiver.
+        // SAFETY: the recognized title image is mapped and has not started yet.
+        let events = unsafe { xiaohu_hle::scriptevents::install(&image) };
+        if let Err(why) = install_pause_after_dispatcher(events, || {
+            // SAFETY: the recognized title image is mapped and has not started yet.
+            unsafe { xiaohu_hle::settings::pause::install(&image) }
+        }) {
+            tracing::warn!(why, "pause menu: installation skipped");
+        }
+    }
     // Release any active DualSense adaptive triggers if `run` returns normally or unwinds.
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
@@ -259,13 +289,14 @@ pub fn run(
     xiaohu_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     xiaohu_hle::settings::load(xiaohu_hle::runtime::title().settings_file());
+    xiaohu_gpu::frame::prewarm_present();
     crate::outln!(
         "vsync          {}",
         xiaohu_gpu::dxgi::vsync_status_line(xiaohu_gpu::dxgi::vsync_requested())
     );
     if let Some(res) = xiaohu_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if uses_native_ultrawide(res) {
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res)? };
             let _ = xiaohu_core::NATIVE_OUTPUT.set(res);
@@ -304,7 +335,10 @@ pub fn run(
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
+    let _mainwake = crate::hooks::mainwake(&hash, image.base());
     crate::hooks::constant_uploads(&hash, image.base());
+    #[cfg(windows)]
+    crate::p1_ops::install(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
@@ -313,8 +347,9 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
+    crate::lighting_after_prepass::install(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
-    crate::hooks::reflex(&hash, image.base());
+    let _tick_ready = crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
@@ -324,8 +359,19 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The vignette switch (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::screenfx::install(&hash, image.base()) };
+    // The gameplay camera's field of view (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     let weather_status = crate::hooks::weather(&hash, image.base(), image.info().size_of_image as usize);
+    #[cfg(windows)]
+    let _mod_image = crate::mod_api::attach(&hash, image.base(), image.info().size_of_image as usize, _tick_ready);
+    // Game time against wall time (`XIAOHU_GAME_CLOCK_LOG` opt-in, `XIAOHU_REAL_GAME_TIME` default on).
+    // SAFETY: the mapped title image.
+    unsafe { xiaohu_hle::gameclock::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::hooks::audio_lock_fix(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
@@ -373,10 +419,14 @@ pub fn run(
     );
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
+    let _achievements = xiaohu_hle::achievements::start();
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
-        unsafe { image.clone().spawn_main(dlls, xiaohu_hle::modules::placement::title_thread)? };
+        unsafe { image.clone().spawn_main(dlls, || {
+            xiaohu_gpu::mainwake::mark_main();
+            xiaohu_hle::modules::placement::title_thread();
+        })? };
     xiaohu_hle::playtime::track(&main, settings.with_file_name("playtime.txt"));
     let code = main
         .join()
@@ -385,6 +435,31 @@ pub fn run(
     crate::outln!("title exited with {code}");
     xiaohu_core::logging::flush();
     Ok(())
+}
+
+fn uses_native_ultrawide(size: (u32, u32)) -> bool {
+    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+}
+
+#[cfg(test)]
+#[test]
+fn native_ultrawide_modes_are_explicit_startup_choices() {
+    use xiaohu_game::settings::{SETTINGS, When, size_of};
+
+    let setting = SETTINGS.iter().find(|s| s.env == Some("XIAOHU_RESOLUTION")).unwrap();
+    assert!(matches!(setting.when, When::Start(_)));
+    for (label, size) in [
+        ("3840x1200", (3840, 1200)),
+        ("3440x1440", (3440, 1440)),
+        ("5120x1440", (5120, 1440)),
+    ] {
+        let choice = setting.choices.iter().find(|c| c.text == label);
+        assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
+        assert!(uses_native_ultrawide(size), "{label}");
+    }
+    assert!(!uses_native_ultrawide((3840, 2160)));
+    assert!(!uses_native_ultrawide((2560, 800)));
+    assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
 
 /// The folder compiled pipelines are kept in: `XIAOHU_PIPELINE_CACHE_DIR`,
@@ -444,6 +519,47 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
     }
 }
 
+/// The "Settings PC" row in the title's pause menu (opens the F1 settings menu, so a
+/// pad reaches it). On by default; `XIAOHU_PAUSE_SETTINGS=0` (or
+/// `VICTORY_PAUSE_SETTINGS=0`) leaves the title's pause menu and its script-event
+/// dispatcher untouched.
+fn pause_settings_wanted() -> bool {
+    let off = std::env::var("XIAOHU_PAUSE_SETTINGS")
+        .or_else(|_| std::env::var("VICTORY_PAUSE_SETTINGS"))
+        .is_ok_and(|v| v.trim() == "0");
+    if off {
+        tracing::info!("XIAOHU_PAUSE_SETTINGS=0: no settings row in the pause menu");
+    }
+    !off
+}
+
+fn install_pause_after_dispatcher(
+    dispatcher: Result<(), &'static str>,
+    install_pause: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    dispatcher.and_then(|()| install_pause())
+}
+
+#[cfg(test)]
+#[test]
+fn pause_hooks_are_not_installed_without_the_dispatcher() {
+    assert_eq!(
+        install_pause_after_dispatcher(Err("slot write failed"), || panic!("pause hooks ran")),
+        Err("slot write failed"),
+    );
+    assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
+}
+
+/// The pipeline worker count `preload_threads` in settings.ini asks for:
+/// its trimmed value, or none where it is empty or `default` (the count by
+/// processors and memory). Read here, before the title starts, as
+/// `keep_graphics_pipelines` is; `XIAOHU_PRELOAD_THREADS` (else
+/// `XIAOHU_PRELOAD_CPU`) still wins over it in `xiaohu_gpu`.
+fn preload_threads_setting(setting: Option<&str>) -> Option<String> {
+    let value = setting?.trim();
+    (!value.is_empty() && !value.eq_ignore_ascii_case("default")).then(|| value.to_owned())
+}
+
 #[cfg(test)]
 mod pipeline_residency_tests {
     use super::keep_graphics_pipelines;
@@ -468,6 +584,21 @@ mod pipeline_residency_tests {
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0 ")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("11")), None));
+    }
+}
+
+#[cfg(test)]
+mod preload_threads_tests {
+    use super::preload_threads_setting;
+
+    #[test]
+    fn the_settings_value_is_asked_for_unless_it_is_default() {
+        assert_eq!(preload_threads_setting(None), None);
+        assert_eq!(preload_threads_setting(Some("default")), None);
+        assert_eq!(preload_threads_setting(Some(" DEFAULT ")), None);
+        assert_eq!(preload_threads_setting(Some("")), None);
+        assert_eq!(preload_threads_setting(Some("low")), Some("low".to_owned()));
+        assert_eq!(preload_threads_setting(Some(" 3 ")), Some("3".to_owned()));
     }
 }
 

@@ -13,6 +13,9 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+mod reuse;
+pub use reuse::reuse_preload_entries;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -266,6 +269,14 @@ fn build() -> &'static [u8; 32] {
             hash.update(scope.as_bytes());
             hash.update(&[0]);
         }
+        // And whether pixel shaders keep the console's own waterfall loops (Windows AMD RDNA 1;
+        // `xiaohu_shader::emit::ps_keep_waterfall_enabled`), separating enabled vs. disabled
+        // translations within the same build (even when `XIAOHU_PS_KEEP_WATERFALL` is unset and
+        // resolved from the host default). Nothing is hashed when it is off, so other hosts keep
+        // their keys; the switch itself is normalized (listed below), its effect hashed here.
+        if xiaohu_shader::emit::ps_keep_waterfall_enabled() {
+            hash.update(b"ps_keep_waterfall");
+        }
         const NORMALIZED_SWITCHES: &[&str] = &[
             "XIAOHU_HW_RT",
             "XIAOHU_HW_RT_LIFT",
@@ -291,6 +302,8 @@ fn build() -> &'static [u8; 32] {
             "VICTORY_AMD_WAVE32_LANE_MASK",
             "XIAOHU_NVIDIA_USER_ZERO",
             "VICTORY_NVIDIA_USER_ZERO",
+            "XIAOHU_PS_KEEP_WATERFALL",
+            "VICTORY_PS_KEEP_WATERFALL",
             "XIAOHU_SHADER_CFG_SIMPLIFY",
             "VICTORY_SHADER_CFG_SIMPLIFY",
             "XIAOHU_SHADER_FLOAT_BITCAST_OPT",

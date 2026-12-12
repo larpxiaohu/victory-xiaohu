@@ -9,6 +9,7 @@
 mod file;
 mod menu;
 mod schema;
+pub mod pause;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1391,7 +1392,7 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::FrameGeneration => match text.trim() {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
@@ -1403,7 +1404,7 @@ fn env_with(
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => output_size_value(s, text.trim()),
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::Vignette | Target::FilmGrain | Target::LensFlares => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -1478,13 +1479,13 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 3", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::Reflex | Target::Weather => names(),
+        Target::Reflex | Target::Weather | Target::Fov(_) => names(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
-        Target::FirstPerson => format!("{}, or 0 or 1", names()),
+        Target::FirstPerson | Target::Vignette | Target::FilmGrain | Target::LensFlares => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv | Target::AntiLag2 | Target::MfgUnlocker | Target::Vsync => {
             "on, off, 1, 0, true, false, yes, no".to_owned()
         }
@@ -1534,6 +1535,10 @@ fn ours(target: Target, value: Option<f64>) {
             };
             WEATHER_MODE.store(mode, Ordering::Release);
         }
+        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+        Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
+        Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+        Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -1594,9 +1599,11 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => xiaohu_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => xiaohu_gpu::nvapi::status(),
         Target::Vsync
+        | Target::Vignette | Target::FilmGrain | Target::LensFlares
         | Target::Language
         | Target::FirstPerson
         | Target::Weather
+        | Target::Fov(_)
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -1618,7 +1625,7 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `xiaohu run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "preload_threads"];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -2068,6 +2075,10 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        // What a message may tell a player to pick (`xiaohu_gpu`'s frame
+        // generation size warning).
+        let offered: Vec<(u32, u32)> = o.def.choices.iter().map(|c| size_of(c.value)).collect();
+        xiaohu_gpu::set_output_sizes(&offered);
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             xiaohu_gpu::set_present_size(width, height);
@@ -2364,6 +2375,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Vsync
             | Target::FirstPerson
             | Target::Weather
+            | Target::Vignette | Target::FilmGrain | Target::LensFlares
+            | Target::Fov(_)
             | Target::Language => None,
         }
     }
@@ -2399,6 +2412,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Vsync
             | Target::FirstPerson
             | Target::Weather
+            | Target::Vignette | Target::FilmGrain | Target::LensFlares
+            | Target::Fov(_)
             | Target::Language => {}
         }
     }

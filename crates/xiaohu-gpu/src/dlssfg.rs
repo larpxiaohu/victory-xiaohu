@@ -75,7 +75,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -100,6 +100,9 @@ use crate::object::This;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
+
+/// `NVSDK_NGX_Result_FAIL_InvalidParameter`.
+const NGX_INVALID_PARAMETER: u32 = 0xBAD0_0005;
 
 /// The most frames generated to one of the title's (up to 6x MFG on RTX 50 Blackwell).
 const MOST_GENERATED: u32 = 5;
@@ -332,6 +335,13 @@ fn pace_made_enabled() -> bool {
         );
         on
     })
+}
+
+fn fence_spacing_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON, "XIAOHU_FG_FENCE_SPACING", "space app-managed presents from copy fence completion",
+    )
 }
 
 /// Whether the even-pacing anti-oscillation guard is active (`VICTORY_FG_EVEN_PACE=0` /
@@ -803,7 +813,7 @@ fn log_stood_down_if_needed(generator: Generator, asked_count: u32, upscaler_on:
 }
 
 /// The generator asked for, and the count asked for within what it offers.
-fn wanted() -> (Generator, u32) {
+pub(crate) fn wanted() -> (Generator, u32) {
     let generator = chosen();
     let offered_most = offered_by(generator).ok().filter(|_| can(generator));
     let asked_count = asked();
@@ -854,11 +864,24 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// Cross-check a perspective constant buffer against the title viewport on its
+/// recording thread. Other passes may have the same layout and field of view.
+pub(crate) fn matches_camera_pose(p: &[f32; 13]) -> bool {
+    CAMERA_SOURCE.get().and_then(|read| read()).is_some_and(|camera| {
+        (camera.fov_degrees - p[12]).abs() < 0.05 &&
+            (0..4).all(|row| (0..3).all(|col|
+                (camera.matrix[row][col] - p[row * 3 + col]).abs() <
+                    if row == 3 { 0.01 } else { 0.0005 }
+            ))
+    })
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
+    let _ = fence_spacing_enabled();
     if ASKED.load(Relaxed) == 0 {
         let env_fg = env_var("VICTORY_FRAMEGEN", "XIAOHU_FRAMEGEN");
         let env_x = env_var("VICTORY_FRAMEGEN_X", "XIAOHU_FRAMEGEN_X");
@@ -888,6 +911,7 @@ pub fn prepare() -> Vec<String> {
             Err(why) => format!("frame generation by {name} not there: {why}"),
         });
     }
+    crate::upscaler_prewarm::prepare(offered_by(Generator::Mvfg).is_ok());
     let ((generator, start), asked) = (wanted(), asked());
     let name = generator.name();
     let stood_down = asked > 0 && !crate::dlss::on();
@@ -1036,18 +1060,192 @@ fn file_version(file: &[u8]) -> Option<[u16; 4]> {
     ])
 }
 
+/// Formats a 4-part DLL file version (`VS_FIXEDFILEINFO`) as
+/// `major.minor.build.revision`.
+fn format_version(version: [u16; 4]) -> String {
+    format!("{}.{}.{}.{}", version[0], version[1], version[2], version[3])
+}
+
+/// A DLL loaded in this process: its full path and its `VS_FIXEDFILEINFO` file
+/// version.
+#[cfg_attr(test, derive(Clone))]
+struct LoadedDll {
+    path: String,
+    version: [u16; 4],
+}
+
+/// Queries the loaded module `name` for its on-disk path and `VS_FIXEDFILEINFO`
+/// version, pinning the module handle with `GetModuleHandleExW` while reading
+/// its path. Returns `None` if the module is not loaded, its path is truncated,
+/// or its version resource cannot be read.
+fn loaded_dll_path_and_version(name: &str) -> Option<(std::ffi::OsString, [u16; 4])> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut module = std::ptr::null_mut();
+    // SAFETY: null-terminated module name and valid out-pointer; increments refcount on success.
+    if unsafe { GetModuleHandleExW(0, wide.as_ptr(), &mut module) } == 0 || module.is_null() {
+        return None;
+    }
+    let mut path = [0u16; 1024];
+    // SAFETY: pinned module handle and buffer of the length given.
+    let length =
+        unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    // SAFETY: releases the reference acquired by GetModuleHandleExW above.
+    unsafe { FreeLibrary(module) };
+    // The whole buffer: a path cut short.
+    let path = path
+        .get(..length)
+        .filter(|p| !p.is_empty() && p.len() < 1024)?;
+    let os_path = std::ffi::OsString::from_wide(path);
+    let version = file_version(&std::fs::read(&os_path).ok()?)?;
+    Some((os_path, version))
+}
+
+/// Queries the loaded module `name` for its display path and version (used only
+/// on `0xbad00005` failure diagnostics).
+fn loaded_dll_info(name: &str) -> Option<LoadedDll> {
+    let (os_path, version) = loaded_dll_path_and_version(name)?;
+    Some(LoadedDll {
+        path: os_path.to_string_lossy().into_owned(),
+        version,
+    })
+}
+
+/// Whether the loaded `nvngx_dlss.dll` and `nvngx_dlssg.dll` 4-part file
+/// versions differ.
+fn version_mismatch(sr_ver: [u16; 4], fg_ver: [u16; 4]) -> bool {
+    sr_ver != fg_ver
+}
+
+/// Warning text when loaded `nvngx_dlss.dll` and `nvngx_dlssg.dll` versions
+/// disagree after `0xbad00005` (`InvalidParameter`); `None` when all four
+/// version components match.
+fn version_mismatch_warning(
+    sr: &LoadedDll,
+    fg: &LoadedDll,
+    model_folder: Option<&str>,
+    on_wine: bool,
+) -> Option<String> {
+    if !version_mismatch(sr.version, fg.version) {
+        return None;
+    }
+    let place = match model_folder {
+        Some(folder) => format!("the DLSS model folder ({folder}) or victory.exe's folder"),
+        None => "victory.exe's folder (or a folder named by XIAOHU_DLSS_PATH)".to_owned(),
+    };
+    let wine_note = if on_wine {
+        "; under Wine/Proton, the host NVIDIA driver's Wine copy of nvngx_dlssg.dll can shadow or mismatch a bundled nvngx_dlss.dll"
+    } else {
+        ""
+    };
+    Some(format!(
+        "DLSS frame generation: nvngx_dlss.dll ({sr_ver} at {sr_path}) and nvngx_dlssg.dll \
+         ({fg_ver} at {fg_path}) have mismatched versions; mismatched DLSS / DLSS-G DLLs can \
+         fail evaluation with 0xbad00005 (InvalidParameter); place a matching pair in {place} \
+         (NGX searches victory.exe's folder before the model folder; if 0xbad00005 recurs after \
+         restarting, re-check the loaded paths reported here{wine_note})",
+        sr_ver = format_version(sr.version),
+        sr_path = sr.path,
+        fg_ver = format_version(fg.version),
+        fg_path = fg.path,
+    ))
+}
+
+/// State for the one-shot `0xbad00005` DLL version mismatch check.
+///
+/// Retains already-read metadata for either DLL across retries so a loaded DLL
+/// is not re-read from disk on repeated `0xbad00005` failures while the
+/// companion DLL is absent, and stops all probing once both DLLs have been
+/// compared.
+struct VersionMismatchCheck {
+    done: bool,
+    sr: Option<LoadedDll>,
+    fg: Option<LoadedDll>,
+}
+
+impl VersionMismatchCheck {
+    const fn new() -> Self {
+        Self {
+            done: false,
+            sr: None,
+            fg: None,
+        }
+    }
+
+    fn evaluate<F, M>(
+        &mut self,
+        mut lookup: F,
+        model_folder: M,
+        on_wine: bool,
+    ) -> Option<([u16; 4], [u16; 4], String)>
+    where
+        F: FnMut(&str) -> Option<LoadedDll>,
+        M: FnOnce() -> Option<String>,
+    {
+        if self.done {
+            return None;
+        }
+        if self.sr.is_none() {
+            self.sr = lookup("nvngx_dlss.dll");
+        }
+        if self.fg.is_none() {
+            self.fg = lookup("nvngx_dlssg.dll");
+        }
+        let (Some(sr), Some(fg)) = (&self.sr, &self.fg) else {
+            return None;
+        };
+        self.done = true;
+        let sr_ver = sr.version;
+        let fg_ver = fg.version;
+        let folder = model_folder();
+        let message = version_mismatch_warning(sr, fg, folder.as_deref(), on_wine);
+        self.sr = None;
+        self.fg = None;
+        message.map(|msg| (sr_ver, fg_ver, msg))
+    }
+}
+
+/// Checks once (only after an `InvalidParameter` / `0xbad00005` evaluation
+/// failure) whether loaded `nvngx_dlss.dll` and `nvngx_dlssg.dll` have
+/// mismatched versions, emitting at most one warning per run. Caches
+/// already-read per-module metadata across retries if only one DLL is loaded,
+/// and does zero work on healthy runs.
+fn warn_if_dlss_version_mismatch() {
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    static STATE: Mutex<VersionMismatchCheck> = Mutex::new(VersionMismatchCheck::new());
+    if CHECKED.load(Acquire) {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let warning = state.evaluate(loaded_dll_info, crate::dlss::model_folder, crate::host::on_wine());
+    if state.done {
+        CHECKED.store(true, Release);
+    }
+    drop(state);
+    if let Some((sr_ver, fg_ver, message)) = warning {
+        tracing::warn!(
+            sr_version = %format_version(sr_ver),
+            fg_version = %format_version(fg_ver),
+            "{message}"
+        );
+    }
+}
+
 /// What a message says of the version of DLSS frame generation's model,
 /// `nvngx_dlssg.dll`: `loaded` is the version of the file the process has
 /// loaded by that name, `in_folder` that of the file in the model folder.
 /// NGX may load a model from elsewhere (one it downloaded, under a name of
 /// its own), so only a loaded file's version is said to be the one in use.
 fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> String {
-    let dotted = |v: [u16; 4]| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]);
     match (loaded, in_folder) {
-        (Some(version), _) => format!("the nvngx_dlssg.dll loaded is version {}", dotted(version)),
+        (Some(version), _) => {
+            format!("the nvngx_dlssg.dll loaded is version {}", format_version(version))
+        }
         (None, Some(version)) => format!(
             "the nvngx_dlssg.dll in the model folder is version {}; NGX may have loaded another",
-            dotted(version)
+            format_version(version)
         ),
         (None, None) => {
             "no nvngx_dlssg.dll is loaded by that name or in the model folder: its version is not known".to_owned()
@@ -1058,38 +1256,23 @@ fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> 
 /// [`dlssg_version_said`] of this process and its model folder; the
 /// folder's file is read only where none is loaded.
 fn dlssg_version() -> String {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     const FILE: &str = "nvngx_dlssg.dll";
-    let loaded = || {
-        let name: Vec<u16> = FILE.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: a terminated name.
-        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-        if module.is_null() {
-            return None;
-        }
-        let mut path = [0u16; 1024];
-        // SAFETY: a module's handle and a buffer of the length given.
-        let length =
-            unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
-        // The whole buffer: a path cut short.
-        let path = path
-            .get(..length)
-            .filter(|p| !p.is_empty() && p.len() < 1024)?;
-        file_version(&std::fs::read(std::ffi::OsString::from_wide(path)).ok()?)
-    };
     let in_folder = || {
         let folder = crate::dlss::model_folder()?;
         file_version(&std::fs::read(std::path::Path::new(&folder).join(FILE)).ok()?)
     };
-    let loaded = loaded();
+    let loaded = loaded_dll_path_and_version(FILE).map(|(_, version)| version);
     let in_folder = if loaded.is_none() { in_folder() } else { None };
     dlssg_version_said(loaded, in_folder)
 }
 
 #[cfg(test)]
 mod dlssg_version_tests {
-    use super::{NO_UPSCALER, count_note, dlssg_version, dlssg_version_said, file_version, models_place, no_upscaler};
+    use super::{
+        LoadedDll, NO_UPSCALER, VersionMismatchCheck, count_note, dlssg_version,
+        dlssg_version_said, file_version, format_version, models_place, no_upscaler,
+        version_mismatch, version_mismatch_warning,
+    };
 
     /// A `VS_FIXEDFILEINFO` up to its file version.
     fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {
@@ -1233,6 +1416,155 @@ mod dlssg_version_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn format_version_joins_all_four_parts() {
+        assert_eq!(format_version([310, 9, 16, 0]), "310.9.16.0");
+        assert_eq!(format_version([310, 2, 1, 0]), "310.2.1.0");
+        assert_eq!(format_version([3, 7, 20, 4]), "3.7.20.4");
+    }
+
+    #[test]
+    fn matching_dlss_versions_are_not_mismatched() {
+        assert!(!version_mismatch([310, 9, 16, 0], [310, 9, 16, 0]));
+        assert!(!version_mismatch([3, 7, 20, 4], [3, 7, 20, 4]));
+    }
+
+    #[test]
+    fn differing_dlss_and_dlssg_versions_are_mismatched() {
+        assert!(version_mismatch([310, 9, 16, 0], [310, 2, 1, 0]));
+        assert!(version_mismatch([310, 9, 16, 0], [310, 9, 15, 0]));
+        assert!(version_mismatch([310, 9, 16, 0], [310, 9, 16, 1]));
+        assert!(version_mismatch([3, 7, 20, 0], [310, 2, 1, 0]));
+    }
+
+    #[test]
+    fn version_mismatch_warning_names_both_paths_versions_and_remediation() {
+        let sr = LoadedDll {
+            path: r"Z:\xiaohu\dlss\nvngx_dlss.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+        let fg_old = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+        let fg_same = LoadedDll {
+            path: r"Z:\xiaohu\dlss\nvngx_dlssg.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+
+        assert_eq!(
+            version_mismatch_warning(&sr, &fg_same, Some(r"Z:\xiaohu\dlss"), true),
+            None
+        );
+
+        let warned_wine = version_mismatch_warning(&sr, &fg_old, Some(r"Z:\xiaohu\dlss"), true)
+            .expect("mismatch warning on Wine");
+        assert!(warned_wine.contains("310.9.16.0"), "{warned_wine}");
+        assert!(warned_wine.contains("310.2.1.0"), "{warned_wine}");
+        assert!(warned_wine.contains(&sr.path), "{warned_wine}");
+        assert!(warned_wine.contains(&fg_old.path), "{warned_wine}");
+        assert!(warned_wine.contains("0xbad00005"), "{warned_wine}");
+        assert!(warned_wine.contains(r"Z:\xiaohu\dlss"), "{warned_wine}");
+        assert!(warned_wine.contains("Wine/Proton"), "{warned_wine}");
+
+        let warned_win = version_mismatch_warning(&sr, &fg_old, None, false)
+            .expect("mismatch warning on native Windows");
+        assert!(warned_win.contains("victory.exe's folder"), "{warned_win}");
+        assert!(warned_win.contains("XIAOHU_DLSS_PATH"), "{warned_win}");
+        assert!(!warned_win.contains("Wine/Proton"), "{warned_win}");
+    }
+
+    #[test]
+    fn mismatch_check_caches_present_dll_across_retries_until_companion_loads() {
+        use std::cell::Cell;
+
+        let sr = LoadedDll {
+            path: r"Z:\xiaohu\dlss\nvngx_dlss.dll".to_owned(),
+            version: [310, 9, 16, 0],
+        };
+        let fg = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+
+        let mut check = VersionMismatchCheck::new();
+        let sr_lookups = Cell::new(0usize);
+        let fg_lookups = Cell::new(0usize);
+        let fg_loaded = Cell::new(false);
+
+        let lookup = |name: &str| match name {
+            "nvngx_dlss.dll" => {
+                sr_lookups.set(sr_lookups.get() + 1);
+                Some(sr.clone())
+            }
+            "nvngx_dlssg.dll" => {
+                fg_lookups.set(fg_lookups.get() + 1);
+                fg_loaded.get().then(|| fg.clone())
+            }
+            other => panic!("unexpected module query: {other}"),
+        };
+
+        // First two retries: only nvngx_dlss.dll is loaded. It must be read once and cached.
+        assert!(check.evaluate(lookup, || panic!("folder queried early"), true).is_none());
+        assert!(check.evaluate(lookup, || panic!("folder queried early"), true).is_none());
+        assert!(!check.done);
+        assert_eq!(sr_lookups.get(), 1);
+        assert_eq!(fg_lookups.get(), 2);
+
+        // Third retry: companion DLL loads; cached SR metadata is reused and warning fires once.
+        fg_loaded.set(true);
+        let (sr_ver, fg_ver, msg) = check
+            .evaluate(lookup, || Some(r"Z:\xiaohu\dlss".to_owned()), true)
+            .expect("mismatch warning once both DLLs are loaded");
+        assert_eq!(sr_ver, [310, 9, 16, 0]);
+        assert_eq!(fg_ver, [310, 2, 1, 0]);
+        assert!(msg.contains("310.9.16.0") && msg.contains("310.2.1.0"), "{msg}");
+        assert!(check.done);
+        assert_eq!(sr_lookups.get(), 1);
+        assert_eq!(fg_lookups.get(), 3);
+
+        // Subsequent retries after completion must perform zero lookups.
+        assert!(check.evaluate(lookup, || panic!("folder queried after done"), true).is_none());
+        assert_eq!(sr_lookups.get(), 1);
+        assert_eq!(fg_lookups.get(), 3);
+    }
+
+    #[test]
+    fn mismatch_check_does_not_reread_fg_dll_when_sr_is_never_loaded() {
+        let fg = LoadedDll {
+            path: r"C:\windows\system32\nvngx_dlssg.dll".to_owned(),
+            version: [310, 2, 1, 0],
+        };
+
+        let mut check = VersionMismatchCheck::new();
+        let mut sr_lookups = 0usize;
+        let mut fg_lookups = 0usize;
+
+        for _ in 0..8 {
+            let res = check.evaluate(
+                |name| match name {
+                    "nvngx_dlss.dll" => {
+                        sr_lookups += 1;
+                        None
+                    }
+                    "nvngx_dlssg.dll" => {
+                        fg_lookups += 1;
+                        Some(fg.clone())
+                    }
+                    other => panic!("unexpected module query: {other}"),
+                },
+                || panic!("folder queried while SR absent"),
+                false,
+            );
+            assert!(res.is_none());
+        }
+
+        // Only nvngx_dlss.dll (not loaded) is probed on retries; loaded nvngx_dlssg.dll is read once.
+        assert_eq!(sr_lookups, 8);
+        assert_eq!(fg_lookups, 1);
+        assert!(!check.done);
     }
 }
 
@@ -1659,6 +1991,7 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
+    title_frame: AtomicU64,
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
@@ -1734,6 +2067,36 @@ struct PaceAnchor {
     base: Instant,
     interval: Duration,
     each: u32,
+}
+
+/// After each back-buffer copy, wait for its graphics fence and then one
+/// display slot. Observing completion late only moves the next deadline later.
+#[derive(Clone, Copy)]
+enum CopySpacing {
+    Pending { value: u64, slot: Duration, armed: bool },
+    Until(Instant),
+}
+
+impl CopySpacing {
+    fn deadline(self, scheduled: Instant) -> Instant {
+        match self {
+            Self::Until(at) => scheduled.max(at),
+            Self::Pending { .. } => unreachable!("pending copy checked before timer selection"),
+        }
+    }
+
+    fn pending(value: u64, interval: Duration, each: u32, armed: bool) -> Self {
+        Self::Pending { value, slot: interval / (each + 1), armed }
+    }
+
+    fn observe(self, completed: u64, now: Instant) -> Option<Self> {
+        match self {
+            Self::Pending { .. } if completed == u64::MAX => None, // device removed
+            Self::Pending { value, slot, .. } if completed >= value => Some(Self::Until(now + slot)),
+            Self::Until(at) if now >= at => None,
+            other => Some(other),
+        }
+    }
 }
 
 /// One picture queued for [`pacer`] to copy into the swap chain and present.
@@ -1920,6 +2283,7 @@ struct Presenting {
     next_batch_id: u64,
     /// Optional GPU fence anchor pending for the current batch in `waiting`.
     anchor: Option<PaceAnchor>,
+    copy_spacing: Option<CopySpacing>,
     /// The title's last present, and the median-filtered time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1939,6 +2303,174 @@ struct Presenting {
     vram_low_streak: u32,
     /// Present counter for periodic steady-state VRAM headroom sampling.
     vram_sample_tick: u32,
+    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`XIAOHU_FG_MIDPOINT_PACER`).
+    mid: Midframe,
+}
+
+static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
+static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+fn parse_midpoint_pacer(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
+/// (`XIAOHU_FG_MIDPOINT_PACER=1` / `VICTORY_FG_MIDPOINT_PACER=1` enables;
+/// default OFF everywhere until A/B verified).
+fn midframe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_midpoint_pacer(
+            env_var("VICTORY_FG_MIDPOINT_PACER", "XIAOHU_FG_MIDPOINT_PACER").as_deref(),
+        );
+        tracing::info!(
+            on,
+            "frame generation: midpoint pacer (XIAOHU_FG_MIDPOINT_PACER=1 / VICTORY_FG_MIDPOINT_PACER=1 enables; default off)"
+        );
+        on
+    })
+}
+
+struct Midframe {
+    prev_lists: f64,
+    split_frac: f64,
+    /// Pending GPU fence observations: `(fence_value, is_generated, was_injected)`.
+    observe: VecDeque<(u64, bool, bool)>,
+    last_gpu_gen: Option<Instant>,
+    last_gpu_kept: Option<Instant>,
+    last_dt_gen_to_kept: Option<(f64, bool)>,
+}
+
+impl Midframe {
+    fn new() -> Self {
+        Self {
+            prev_lists: 0.0,
+            split_frac: 0.50,
+            observe: VecDeque::new(),
+            last_gpu_gen: None,
+            last_gpu_kept: None,
+            last_dt_gen_to_kept: None,
+        }
+    }
+
+    /// Updates smoothed command-list count from the completed frame and returns
+    /// the next frame's injection threshold (0 when midframe pacing should not arm).
+    fn arm_for_next_frame(&mut self, prev: usize, each: u32) -> usize {
+        if prev > 0 {
+            self.prev_lists = if self.prev_lists == 0.0 {
+                prev as f64
+            } else {
+                self.prev_lists * 0.85 + prev as f64 * 0.15
+            };
+        }
+        if each == 1 && self.prev_lists >= 4.0 {
+            (self.prev_lists * self.split_frac).round().clamp(1.0, self.prev_lists) as usize
+        } else {
+            0
+        }
+    }
+
+    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
+        if self.observe.len() >= 12 {
+            self.observe.pop_front();
+        }
+        self.observe.push_back((fence, is_gen, injected));
+    }
+
+    /// Records one completed GPU present timestamp and nudges `split_frac` so
+    /// `Gen -> Kept` and `Kept -> Gen` converge to an equal 50/50 split.
+    fn record_gpu_completion(&mut self, now: Instant, is_gen: bool, injected: bool) {
+        if is_gen {
+            if let Some(t_kept) = self.last_gpu_kept {
+                let dt2 = now.saturating_duration_since(t_kept).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt2)
+                    && let Some((dt1, was_injected)) = self.last_dt_gen_to_kept.take()
+                    && was_injected
+                {
+                    let total = dt1 + dt2;
+                    if (4.0..=150.0).contains(&total) {
+                        let ratio = dt1 / total;
+                        let err = (ratio - 0.50).clamp(-0.20, 0.20);
+                        self.split_frac = (self.split_frac - 0.10 * err).clamp(0.10, 0.90);
+                    }
+                }
+            }
+            self.last_gpu_gen = Some(now);
+        } else {
+            if let Some(t_gen) = self.last_gpu_gen {
+                let dt1 = now.saturating_duration_since(t_gen).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt1) {
+                    self.last_dt_gen_to_kept = Some((dt1, injected));
+                }
+            }
+            self.last_gpu_kept = Some(now);
+        }
+    }
+
+    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+        // SAFETY: our fence.
+        let done = unsafe { fence.GetCompletedValue() };
+        let now = Instant::now();
+        while let Some(&(val, is_gen, injected)) = self.observe.front() {
+            if done < val {
+                break;
+            }
+            self.observe.pop_front();
+            self.record_gpu_completion(now, is_gen, injected);
+        }
+    }
+}
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        MIDFRAME_TARGET.store(0, Release);
+    }
+}
+
+/// Called on the graphics submission thread right after a batch of `n_lists`
+/// command lists has been sent to `GRAPHICS` (with no `Host` lock held).
+/// When `XIAOHU_FG_MIDPOINT_PACER` is active and `Kept(N)` is still waiting while
+/// Frame N+1 crosses the self-calibrated GPU-work midpoint, injects `Kept(N)`
+/// directly onto `GRAPHICS` so `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)` split
+/// the GPU frame evenly on a single graphics queue.
+pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
+    if !midframe_on() || n_lists == 0 {
+        return;
+    }
+    let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    let _swap = held(&SWAP_PRESENT);
+    let to_present = {
+        let mut presenting = held(&PRESENTING);
+        let Some(p) = presenting.as_mut() else {
+            MIDFRAME_TARGET.store(0, Release);
+            return;
+        };
+        let target = MIDFRAME_TARGET.load(Acquire);
+        if target == 0 || total < target {
+            return;
+        }
+        if !p.waiting.front().is_some_and(|w| w.shown == Shown::Kept) {
+            return;
+        }
+        MIDFRAME_TARGET.store(0, Release);
+        let item = p.waiting.pop_front().expect("checked front is Kept");
+        p.anchor = None;
+        let before = p.sent;
+        let sc = if *xiaohu_core::mod_api::ENABLED { p.record_show_from::<true>(host, &item.pictures, item.shown) } else { p.record_show_from::<false>(host, &item.pictures, item.shown) };
+        if p.sent > before {
+            p.mid.push_observe(p.sent, false, true);
+        }
+        sc
+    };
+    if let Some(sc) = to_present {
+        present_swap_chain(host, &sc, false);
+    }
+    drop(_swap);
+    notify_pacer();
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1993,26 +2525,55 @@ fn notify_pacer() {
     }
 }
 
-fn present_swap_chain(swap_chain: &IDXGISwapChain3, interpolated: bool) {
+fn present_swap_chain(host: &Host, swap_chain: &IDXGISwapChain3, interpolated: bool) {
     let _zone = xiaohu_tracy::zone!("frame generation: swap chain Present");
     crate::antilag2::set_frame_gen_frame_type(interpolated);
     // SAFETY: our swap chain, serialized by `SWAP_PRESENT`, whose current
     // buffer a list on the queue writes.
-    if crate::host::present_swap_chain(swap_chain) {
+    if host.present_swap_chain(swap_chain) {
         PRESENTED.fetch_add(1, Relaxed);
     }
 }
 
+fn new_fg_list(host: &Host) -> windows::core::Result<OwnList> {
+    // SAFETY: the new direct list has a fresh allocator and is closed before publication.
+    unsafe {
+        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList =
+            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        list.Close()?;
+        Ok(OwnList { allocator, list, sent: 0, zones: Default::default() })
+    }
+}
+
+type FirstPresentObjects = (ID3D12Fence, OwnList);
+static FIRST_PRESENT: OnceLock<Mutex<Option<FirstPresentObjects>>> = OnceLock::new();
+
+pub(crate) fn prewarm_first_present(host: &Host) -> windows::core::Result<()> {
+    crate::upscaler_prewarm::publish(&FIRST_PRESENT, || {
+        // SAFETY: a fresh, unsignalled fence on the process-lifetime host device.
+        let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }?;
+        Ok(Mutex::new(Some((fence, new_fg_list(host)?))))
+    })
+}
+
 impl Presenting {
-    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
-        // SAFETY: plain object creation.
-        let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-        Some(Presenting {
+    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> windows::core::Result<Presenting> {
+        let prepared = FIRST_PRESENT.get().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let (fence, lists) = match prepared {
+            Some((fence, list)) => (fence, vec![list]),
+            None => {
+                // SAFETY: plain object creation.
+                let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }?;
+                (fence, Vec::new())
+            }
+        };
+        Ok(Presenting {
             swap_chain: swap_chain.clone(),
             window,
             fence,
             sent: 0,
-            lists: Vec::new(),
+            lists,
             pictures_pool: Vec::new(),
             feature: None,
             refused: None,
@@ -2020,6 +2581,7 @@ impl Presenting {
             waiting: VecDeque::new(),
             next_batch_id: 1,
             anchor: None,
+            copy_spacing: None,
             last: None,
             interval: Duration::from_micros(33_333),
             interval_filter: IntervalFilter::new(),
@@ -2031,6 +2593,7 @@ impl Presenting {
             vram_paused: false,
             vram_low_streak: 0,
             vram_sample_tick: 0,
+            mid: Midframe::new(),
         })
     }
 
@@ -2067,22 +2630,7 @@ impl Presenting {
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
-                // SAFETY: plain object creation.
-                let made = unsafe {
-                    (|| -> windows::core::Result<OwnList> {
-                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList =
-                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                        list.Close()?;
-                        Ok(OwnList {
-                            allocator,
-                            list,
-                            sent: 0,
-                            zones: Default::default(),
-                        })
-                    })()
-                };
-                match made {
+                match new_fg_list(host) {
                     Ok(list) => {
                         self.lists.push(list);
                         self.lists.len() - 1
@@ -2131,16 +2679,15 @@ impl Presenting {
     /// back buffer (with planes and overlay over it) and returns a handle to
     /// the swap chain so [`present_swap_chain`] can run outside [`PRESENTING`].
     /// Caller MUST hold [`SWAP_PRESENT`] until `Present()` finishes.
-    fn record_show_from(&mut self, host: &Host, pictures: &Arc<Pictures>, shown: Shown) -> Option<IDXGISwapChain3> {
+    fn record_show_from<const MODS: bool>(&mut self, host: &Host, pictures: &Arc<Pictures>, shown: Shown) -> Option<IDXGISwapChain3> {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain (serialized by `SWAP_PRESENT`).
-        let back = unsafe {
-            let index = self.swap_chain.GetCurrentBackBufferIndex();
-            self.swap_chain.GetBuffer::<ID3D12Resource>(index)
-        };
+        let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() };
+        let back = unsafe { self.swap_chain.GetBuffer::<ID3D12Resource>(index) };
+        let frame = if MODS { pictures.title_frame.load(Relaxed) } else { 0 };
         let Ok(back) = back else { return None };
         let (size, format) = self.window;
         // Copied directly only when both size and DXGI format match the swap-chain
@@ -2155,6 +2702,8 @@ impl Presenting {
         );
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        let chain = self.swap_chain.as_raw() as usize;
+        let mut notification = None;
         let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -2174,20 +2723,23 @@ impl Presenting {
                 }
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
-                    }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
-                    }
+                    crate::planes::record(
+                        host, list, &back, size, format,
+                        (!whole).then_some((source, DXGI_FORMAT(pictures.made_for.2))),
+                        pictures.over.iter().map(|(plane, viewed)| (plane, *viewed)),
+                    );
                 }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+                if MODS && shown == Shown::Kept { notification = host.mod_present(frame, &back, list, index, chain); }
             }
         });
+        if MODS && let Some(ticket) = notification {
+            host.mod_submitted(ticket, frame, &self.fence, self.sent, ran);
+        }
         if ran {
             self.retire(Box::new(pictures.clone()));
         }
@@ -2270,8 +2822,10 @@ impl Presenting {
     /// pictures are let go and the latest title picture is recorded for
     /// immediate presentation outside [`PRESENTING`]. Caller MUST hold
     /// [`SWAP_PRESENT`].
-    fn record_catch_up(&mut self, host: &Host) -> Option<IDXGISwapChain3> {
+    fn record_catch_up<const MODS: bool>(&mut self, host: &Host) -> Option<IDXGISwapChain3> {
+        MIDFRAME_TARGET.store(0, Release);
         self.anchor = None;
+        self.copy_spacing = None;
         let waiting = std::mem::take(&mut self.waiting);
         let mut latest_kept: Option<Arc<Pictures>> = None;
         let mut dropped = 0u64;
@@ -2294,7 +2848,7 @@ impl Presenting {
                 "catch_up",
             );
         }
-        latest_kept.and_then(|pics| self.record_show_from(host, &pics, Shown::Kept))
+        latest_kept.and_then(|pics| self.record_show_from::<MODS>(host, &pics, Shown::Kept))
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -2336,6 +2890,20 @@ impl Presenting {
         even_pace: bool,
     ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
+        // Reuse a free slot directly when the entire pool still matches. Checking
+        // every slot preserves retirement of stale layouts on the slow path.
+        static POOL_FAST: OnceLock<bool> = OnceLock::new();
+        if *POOL_FAST.get_or_init(|| std::env::var("XIAOHU_FG_POOL_FAST").as_deref() == Ok("1"))
+            && let Some(first) = self.pictures_pool.first()
+            && first.over_for.len() == over.len()
+            && self.pictures_pool.iter().all(|p| {
+                p.made_for == key && p.generated.len() == count && p.over_for == first.over_for
+            })
+            && let Some(free) = self.pictures_pool.iter().find(|p| !self.is_pictures_in_waiting(p))
+            && over.iter().map(|plane| describe(&plane.0.texture).1).eq(first.over_for.iter().copied())
+        {
+            return Some(free.clone());
+        }
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         // Retire any cached slots whose dimensions/format/overlay layout no longer match.
         let mut kept_pool = Vec::with_capacity(self.pictures_pool.len());
@@ -2378,7 +2946,7 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { title_frame: AtomicU64::new(0), kept, generated, over, made_for: key, over_for });
         let max_slots = if even_pace { 2 } else { 1 };
         while self.pictures_pool.len() >= max_slots {
             if let Some(old) = self.pictures_pool.pop() {
@@ -2880,10 +3448,10 @@ fn forget_inputs() {
 /// Turns frame generation off under `SWAP_PRESENT` -> `PRESENTING`, returning
 /// any pending `Shown::Kept` swap-chain handle to present and the owned
 /// `Presenting` state to drain (`wait()`) outside [`PRESENTING`].
-fn switch_off(presenting: &mut Option<Presenting>, host: &Host) -> (Option<IDXGISwapChain3>, Option<Presenting>) {
+fn switch_off<const MODS: bool>(presenting: &mut Option<Presenting>, host: &Host) -> (Option<IDXGISwapChain3>, Option<Presenting>) {
     let mut late = None;
     let taken = presenting.take().map(|mut p| {
-        late = p.record_catch_up(host);
+        late = p.record_catch_up::<MODS>(host);
         p
     });
     forget_inputs();
@@ -2904,7 +3472,7 @@ fn refused_cooldown_active(refused: Option<(Made, Instant)>, wanted: Made, now: 
 /// Takes up `wanted` (`wanted > 0`), the generator and count asked for, at this
 /// present of the title's where they are not the ones in use; returns the count
 /// in use after.
-fn switch_on(
+fn switch_on<const MODS: bool>(
     presenting: &mut Option<Presenting>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
@@ -2919,6 +3487,7 @@ fn switch_on(
     match presenting {
         Some(p) => {
             p.anchor = None;
+            p.copy_spacing = None;
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
@@ -2929,14 +3498,17 @@ fn switch_on(
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
-            let Some(made) = Presenting::new(host, swap_chain, window) else {
-                give_up(generator, format_args!("no fence"), || None);
-                return 0;
+            let made = match Presenting::new(host, swap_chain, window) {
+                Ok(made) => made,
+                Err(error) => {
+                    give_up(generator, format_args!("could not create the picture fence: {error}"), || None);
+                    return 0;
+                }
             };
             *presenting = Some(made);
             static PACER: Once = Once::new();
             PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("xiaohu-frame-pacer".into()).spawn(pacer);
+                let _ = std::thread::Builder::new().name("xiaohu-frame-pacer".into()).spawn(pacer::<MODS>);
             });
         }
     }
@@ -2955,7 +3527,7 @@ fn switch_on(
 /// `Shown::Kept` under `SWAP_PRESENT` -> `PRESENTING`, and waits on
 /// `SWAP_PRESENT` so any in-flight `pacer` `swap_chain.Present()` completes
 /// before the caller presents the title's own frame.
-fn step_aside(
+fn step_aside<const MODS: bool>(
     mut presenting: MutexGuard<'static, Option<Presenting>>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
@@ -2966,6 +3538,7 @@ fn step_aside(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        p.copy_spacing = None;
         need_drain = !p.waiting.is_empty();
     }
     drop(presenting);
@@ -2977,11 +3550,11 @@ fn step_aside(
                 if p.swap_chain != *swap_chain {
                     p.swap_chain = swap_chain.clone();
                 }
-                p.record_catch_up(host)
+                p.record_catch_up::<MODS>(host)
             })
         };
         if let Some(sc) = late_swap {
-            present_swap_chain(&sc, false);
+            present_swap_chain(host, &sc, false);
         }
         notify_pacer();
     }
@@ -2994,7 +3567,7 @@ fn step_aside(
 /// after the frames generated before it. False: the caller presents it as
 /// it always did (`plain`: it has to, the frame is read back at once), and
 /// nothing of ours waits to be shown.
-pub(crate) fn present(
+pub(crate) fn present<const MODS: bool>(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
@@ -3003,6 +3576,8 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    admitted_target: Option<(Generator, u32)>,
+    title_frame: u64,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
@@ -3010,7 +3585,7 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
-    let target = wanted();
+    let target = admitted_target.unwrap_or_else(wanted);
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
@@ -3022,10 +3597,10 @@ pub(crate) fn present(
         let _swap = held(&SWAP_PRESENT);
         let (off_swap, off_p) = {
             let mut presenting = held(&PRESENTING);
-            switch_off(&mut presenting, host)
+            switch_off::<MODS>(&mut presenting, host)
         };
         if let Some(sc) = off_swap {
-            present_swap_chain(&sc, false);
+            present_swap_chain(host, &sc, false);
         }
         if let Some(mut p) = off_p {
             p.wait();
@@ -3036,13 +3611,13 @@ pub(crate) fn present(
         return false;
     }
     let mut presenting = held(&PRESENTING);
-    let each = switch_on(&mut presenting, host, swap_chain, (window, format), target);
+    let each = switch_on::<MODS>(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
         drop(presenting);
         let _swap = held(&SWAP_PRESENT);
         return false;
     }
-    let even_pace = even_pace_enabled();
+    let even_pace = fence_spacing_enabled() || even_pace_enabled();
     let need_late_kept = if even_pace {
         // In even-pace mode, allow up to 1 prior batch to finish on `pacer`
         // without touching `SWAP_PRESENT`; only drain if `pacer` fell >= 2 full
@@ -3066,11 +3641,11 @@ pub(crate) fn present(
                 if p.swap_chain != *swap_chain {
                     p.swap_chain = swap_chain.clone();
                 }
-                p.record_catch_up(host)
+                p.record_catch_up::<MODS>(host)
             })
         };
         if let Some(sc) = late_swap {
-            present_swap_chain(&sc, false);
+            present_swap_chain(host, &sc, false);
         }
         drop(_swap);
         presenting = held(&PRESENTING);
@@ -3083,6 +3658,7 @@ pub(crate) fn present(
     };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
+        p.copy_spacing = None;
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
@@ -3097,10 +3673,10 @@ pub(crate) fn present(
     }
     let inputs = held(&SUBMITTED).take();
     if plain {
-        return step_aside(presenting, host, swap_chain, &STEPPED_ASIDE);
+        return step_aside::<MODS>(presenting, host, swap_chain, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else {
-        return step_aside(presenting, host, swap_chain, &NO_INPUTS);
+        return step_aside::<MODS>(presenting, host, swap_chain, &NO_INPUTS);
     };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -3114,7 +3690,7 @@ pub(crate) fn present(
                  are presented as they are (said once; counted)"
             );
         }
-        return step_aside(presenting, host, swap_chain, &NO_CAMERA);
+        return step_aside::<MODS>(presenting, host, swap_chain, &NO_CAMERA);
     };
     {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -3145,8 +3721,10 @@ pub(crate) fn present(
             }
         },
     };
-    if refused_cooldown_active(p.refused, wanted, Instant::now()) {
-        return step_aside(presenting, host, swap_chain, failed);
+    // With no prior refusal the cooldown predicate is always false.
+    // A pending refusal still samples its deadline here, after landing.
+    if (p.refused.is_some() || !crate::perf_flags::fg_skip_unused_clock()) && refused_cooldown_active(p.refused, wanted, Instant::now()) {
+        return step_aside::<MODS>(presenting, host, swap_chain, failed);
     }
     // Opt-in / <8.5 GiB FG VRAM headroom guard (`VICTORY_FG_VRAM_HEADROOM_MB` > 0):
     // checks DXGI local VRAM before allocating new FG textures / features, and
@@ -3184,7 +3762,7 @@ pub(crate) fn present(
                         tracing::warn!("{msg} (said {times} times so far)");
                     }
                 }
-                return step_aside(presenting, host, swap_chain, &VRAM_GUARDED);
+                return step_aside::<MODS>(presenting, host, swap_chain, &VRAM_GUARDED);
             } else if p.vram_paused {
                 p.vram_paused = false;
                 p.vram_low_streak = 0;
@@ -3204,14 +3782,18 @@ pub(crate) fn present(
                 || None,
             );
         }
-        return step_aside(presenting, host, swap_chain, failed);
+        return step_aside::<MODS>(presenting, host, swap_chain, failed);
     };
+    if MODS {
+        pictures.title_frame.store(title_frame, Relaxed);
+    }
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut eval_invalid_param = false;
     let swap_chain_raw = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -3292,6 +3874,7 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
+                                eval_invalid_param = result == NGX_INVALID_PARAMETER;
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
@@ -3375,12 +3958,15 @@ pub(crate) fn present(
             format_args!("a list of ours did not run"),
             || None,
         );
-        return step_aside(presenting, host, swap_chain, failed);
+        return step_aside::<MODS>(presenting, host, swap_chain, failed);
     }
     let eval_ok = feature.is_some() && failure.is_none();
     if !eval_ok {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
+            if eval_invalid_param {
+                warn_if_dlss_version_mismatch();
+            }
             static SAID: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
@@ -3482,8 +4068,19 @@ pub(crate) fn present(
         let mut presenting = held(&PRESENTING);
         presenting.as_mut().and_then(|p| {
             let first = if eval_ok { Shown::Generated(0) } else { Shown::Kept };
-            let sc = p.record_show_from(host, &pictures, first);
+            let before = p.sent;
+            let sc = p.record_show_from::<MODS>(host, &pictures, first);
             if eval_ok {
+                if midframe_on() {
+                    let prev = MIDFRAME_LISTS.swap(0, Relaxed);
+                    let target = p.mid.arm_for_next_frame(prev, each);
+                    if p.sent > before {
+                        p.mid.push_observe(p.sent, true, false);
+                        MIDFRAME_TARGET.store(target, Release);
+                    } else {
+                        MIDFRAME_TARGET.store(0, Release);
+                    }
+                }
                 let base = Instant::now();
                 let batch_id = p.next_batch_id;
                 p.next_batch_id = p.next_batch_id.wrapping_add(1).max(1);
@@ -3526,7 +4123,7 @@ pub(crate) fn present(
         })
     };
     if let Some((sc, interpolated)) = to_present {
-        present_swap_chain(&sc, interpolated);
+        present_swap_chain(host, &sc, interpolated);
     }
     drop(_swap);
     if eval_ok {
@@ -3538,9 +4135,11 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    MIDFRAME_TARGET.store(0, Release);
     let _swap = held(&SWAP_PRESENT);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.mid.observe.clear();
     let dropped_gen = p
         .waiting
         .iter()
@@ -3548,6 +4147,7 @@ pub(crate) fn before_resize() {
         .count() as u64;
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.copy_spacing = None;
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
@@ -3622,18 +4222,30 @@ impl Drop for FenceEvent {
     }
 }
 
+/// Safety fallback deadline for midframe-paced `Kept(N)` once `Gen(N)` completes
+/// on the GPU at `since + took` (`took >= step / 2`).
+///
+/// While GPU-bound, `graphics_submitted()` normally injects `Kept(N)` earlier at
+/// the 50% command-list mark of frame N+1. If the CPU stalls before reaching that
+/// mark, holding `Kept(N)` past `Gen_completed + step` (`since + took + step`)
+/// cannot improve pacing and only leaves the GPU idle until the stall clears.
+fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
+    since + took + step
+}
+
 /// The thread that shows the pictures that wait, each at its time, anchoring
 /// deadlines to the GPU fence completion of the first generated frame, using a
 /// Windows high-resolution waitable timer + short spin-tail, and releasing
 /// [`PRESENTING`] before calling `swap_chain.Present()`.
-fn pacer() {
+fn pacer<const MODS: bool>() {
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         INFINITE, ResetEvent, SetWaitableTimerEx, WaitForMultipleObjects, WaitForSingleObject,
     };
 
     enum Action {
-        Anchor(ID3D12Fence, PaceAnchor),
+        Anchor(ID3D12Fence, PaceAnchor, bool),
+        CopyFence,
         Sleep(Instant, u64),
         PresentNow,
     }
@@ -3643,13 +4255,37 @@ fn pacer() {
     let timer = HighResTimer::new();
     let fence_ev = FenceEvent::new();
     let ev = wake_event();
-    let even_pace = even_pace_enabled();
+    let spacing = fence_spacing_enabled();
+    let even_pace = spacing || even_pace_enabled();
     loop {
         let action = {
             let mut presenting = held(&PRESENTING);
             loop {
                 if let Some(p) = presenting.as_mut() {
                     p.land();
+                    if let Some(gate) = p.copy_spacing {
+                        if matches!(gate, CopySpacing::Pending { armed: true, .. }) {
+                            // SAFETY: process-lifetime wake event. Reset BEFORE reading
+                            // the fence: a subsequent GPU completion must wake the pacer.
+                            unsafe { ResetEvent(ev) };
+                        }
+                        // SAFETY: the presenter owns the graphics fence.
+                        let completed = unsafe { p.fence.GetCompletedValue() };
+                        p.copy_spacing = gate.observe(completed, Instant::now());
+                        if let Some(CopySpacing::Pending { armed, .. }) = p.copy_spacing {
+                            if armed {
+                                break Action::CopyFence;
+                            }
+                            // Event creation or registration failed. Release PRESENTING
+                            // while waiting, just as for the normal timed fallback.
+                            presenting = WAITING.wait_timeout(presenting, Duration::from_millis(1))
+                                .unwrap_or_else(|e| e.into_inner()).0;
+                            continue;
+                        }
+                    }
+                    if midframe_on() {
+                        p.mid.drain_completed(&p.fence);
+                    }
                 }
                 if let Some(p) = presenting.as_mut()
                     && let Some(anchor) = p.anchor
@@ -3661,21 +4297,46 @@ fn pacer() {
                     if !batch_at_front {
                         p.anchor = None;
                     } else {
+                        let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
                         let now = Instant::now();
-                        let cap_deadline =
-                            anchor.base + anchor_wait_cap_with(anchor.interval, anchor.each, even_pace);
+                        let cap_deadline = if mid_armed {
+                            anchor.base + anchor.interval.mul_f32(1.5)
+                        } else {
+                            anchor.base + anchor_wait_cap_with(anchor.interval, anchor.each, even_pace)
+                        };
                         // SAFETY: our live D3D12 fence.
                         let done = unsafe { p.fence.GetCompletedValue() } >= anchor.fence_value;
                         if done || now >= cap_deadline {
-                            let shift = smart_anchor_shift(
-                                done,
-                                anchor.base,
-                                now,
-                                anchor.interval,
-                                anchor.each,
-                                even_pace,
-                            );
-                            shift_waiting_batch(&mut p.waiting, anchor.batch_id, shift);
+                            if mid_armed && done {
+                                let took = now.saturating_duration_since(anchor.base);
+                                let step = anchor.interval / (anchor.each + 1);
+                                if took < step / 2 {
+                                    // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
+                                    MIDFRAME_TARGET.store(0, Release);
+                                    shift_waiting_batch(&mut p.waiting, anchor.batch_id, took);
+                                } else {
+                                    // Deep GPU queue (GPU-bound): keep midframe injection armed so
+                                    // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
+                                    // bound the fallback timer to `Gen_completed + step` so a CPU
+                                    // hitch before the 50% mark never leaves the GPU sitting idle.
+                                    let safety = midframe_safety_deadline(anchor.base, took, step);
+                                    for item in p.waiting.iter_mut() {
+                                        if item.batch_id == anchor.batch_id {
+                                            item.at = safety;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let shift = smart_anchor_shift(
+                                    done,
+                                    anchor.base,
+                                    now,
+                                    anchor.interval,
+                                    anchor.each,
+                                    even_pace,
+                                );
+                                shift_waiting_batch(&mut p.waiting, anchor.batch_id, shift);
+                            }
                             p.anchor = None;
                         } else if !fence_ev.0.is_null() && !ev.is_null() {
                             // Clear wake event under `PRESENTING` before waiting on the
@@ -3683,30 +4344,51 @@ fn pacer() {
                             // `before_resize()` immediately wakes us.
                             // SAFETY: valid process-lifetime event handle.
                             unsafe { ResetEvent(ev) };
-                            break Action::Anchor(p.fence.clone(), anchor);
+                            break Action::Anchor(p.fence.clone(), anchor, mid_armed);
                         } else {
                             p.anchor = None;
                         }
                     }
                 }
-                let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|w| w.at));
+                let due = presenting.as_ref().and_then(|p| {
+                    p.waiting.front().map(|w| p.copy_spacing.map_or(w.at, |gate| gate.deadline(w.at)))
+                });
+                let observing =
+                    midframe_on() && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
                 match due {
+                    None if observing => {
+                        presenting = WAITING
+                            .wait_timeout(presenting, Duration::from_micros(500))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
                     None => {
                         presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
                     }
                     Some(at) => {
                         let now = Instant::now();
                         if at > now {
-                            let epoch = WAITING_EPOCH.load(Relaxed);
-                            if !timer.0.is_null() && !ev.is_null() {
-                                // Clear wake event under `PRESENTING` so any subsequent
-                                // `notify_pacer()` from `present()` / `before_resize()`
-                                // cannot be missed after releasing `PRESENTING`.
-                                // SAFETY: valid process-lifetime event handle.
-                                unsafe { ResetEvent(ev) };
-                                break Action::Sleep(at, epoch);
+                            if observing {
+                                let wait = (at - now).min(Duration::from_micros(500));
+                                presenting = WAITING
+                                    .wait_timeout(presenting, wait)
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0;
+                            } else {
+                                let epoch = WAITING_EPOCH.load(Relaxed);
+                                if !timer.0.is_null() && !ev.is_null() {
+                                    // Clear wake event under `PRESENTING` so any subsequent
+                                    // `notify_pacer()` from `present()` / `before_resize()`
+                                    // cannot be missed after releasing `PRESENTING`.
+                                    // SAFETY: valid process-lifetime event handle.
+                                    unsafe { ResetEvent(ev) };
+                                    break Action::Sleep(at, epoch);
+                                }
+                                presenting = WAITING
+                                    .wait_timeout(presenting, at - now)
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0;
                             }
-                            presenting = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
                         } else {
                             break Action::PresentNow;
                         }
@@ -3716,12 +4398,21 @@ fn pacer() {
         };
 
         match action {
-            Action::Anchor(fence, anchor) => {
-                // Wait up to `anchor_wait_cap_with(interval, each, even_pace)` (from
-                // `anchor.base`) for the first generated frame to finish on the GPU,
-                // waking immediately if a new frame or resize signals `ev`.
-                let cap_deadline =
-                    anchor.base + anchor_wait_cap_with(anchor.interval, anchor.each, even_pace);
+            Action::CopyFence => {
+                // SAFETY: both GPU completion and producer/resize notifications
+                // signal this live event. Recheck the predicate after every wake.
+                unsafe { WaitForSingleObject(ev, 16) };
+                continue;
+            }
+            Action::Anchor(fence, anchor, mid_armed) => {
+                // Wait up to `cap_deadline` (from `anchor.base`) for the first generated
+                // frame to finish on the GPU, waking immediately if a new frame, midpoint
+                // injection, or resize signals `ev`.
+                let cap_deadline = if mid_armed {
+                    anchor.base + anchor.interval.mul_f32(1.5)
+                } else {
+                    anchor.base + anchor_wait_cap_with(anchor.interval, anchor.each, even_pace)
+                };
                 let remaining = cap_deadline.saturating_duration_since(Instant::now());
                 let mut woken_by_ev = false;
                 if !remaining.is_zero() {
@@ -3788,21 +4479,40 @@ fn pacer() {
                     }
                 }
                 if !woken_by_ev {
+                    let now = Instant::now();
                     // SAFETY: our live fence.
                     let fence_done = unsafe { fence.GetCompletedValue() } >= anchor.fence_value;
-                    let shift = smart_anchor_shift(
-                        fence_done,
-                        anchor.base,
-                        Instant::now(),
-                        anchor.interval,
-                        anchor.each,
-                        even_pace,
-                    );
                     let mut presenting = held(&PRESENTING);
                     if let Some(p) = presenting.as_mut()
                         && p.anchor.is_some_and(|a| a.fence_value == anchor.fence_value)
                     {
-                        shift_waiting_batch(&mut p.waiting, anchor.batch_id, shift);
+                        let still_armed =
+                            mid_armed && midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+                        if still_armed && fence_done {
+                            let took = now.saturating_duration_since(anchor.base);
+                            let step = anchor.interval / (anchor.each + 1);
+                            if took < step / 2 {
+                                MIDFRAME_TARGET.store(0, Release);
+                                shift_waiting_batch(&mut p.waiting, anchor.batch_id, took);
+                            } else {
+                                let safety = midframe_safety_deadline(anchor.base, took, step);
+                                for item in p.waiting.iter_mut() {
+                                    if item.batch_id == anchor.batch_id {
+                                        item.at = safety;
+                                    }
+                                }
+                            }
+                        } else {
+                            let shift = smart_anchor_shift(
+                                fence_done,
+                                anchor.base,
+                                now,
+                                anchor.interval,
+                                anchor.each,
+                                even_pace,
+                            );
+                            shift_waiting_batch(&mut p.waiting, anchor.batch_id, shift);
+                        }
                         p.anchor = None;
                     }
                 }
@@ -3853,8 +4563,35 @@ fn pacer() {
                 }
                 if let Some(item) = chosen {
                     let _zone = xiaohu_tracy::zone!("frame generation: show a waiting picture");
-                    let sc = p.record_show_from(host, &item.pictures, item.shown);
-                    if even_pace
+                    let before = p.sent;
+                    let sc = p.record_show_from::<MODS>(host, &item.pictures, item.shown);
+                    if midframe_on() {
+                        if item.shown == Shown::Generated(0) {
+                            let prev = MIDFRAME_LISTS.swap(0, Relaxed);
+                            let target = p.mid.arm_for_next_frame(prev, item.each);
+                            if p.sent > before {
+                                p.mid.push_observe(p.sent, true, false);
+                                MIDFRAME_TARGET.store(target, Release);
+                            } else {
+                                MIDFRAME_TARGET.store(0, Release);
+                            }
+                        } else if item.shown == Shown::Kept {
+                            MIDFRAME_TARGET.store(0, Release);
+                            if p.sent > before {
+                                p.mid.push_observe(p.sent, false, false);
+                            }
+                        }
+                    }
+                    if spacing && sc.is_some() {
+                        // SAFETY: record_show_from just signalled p.sent behind
+                        // the copy. Register once, on a process-lifetime handle.
+                        let armed = !ev.is_null() && unsafe {
+                            p.fence.SetEventOnCompletion(
+                                p.sent, windows::Win32::Foundation::HANDLE(ev),
+                            ).is_ok()
+                        };
+                        p.copy_spacing = Some(CopySpacing::pending(p.sent, item.interval, item.each, armed));
+                    } else if even_pace
                         && item.shown == Shown::Generated(0)
                         && sc.is_some()
                         && pace_made_enabled()
@@ -3884,7 +4621,7 @@ fn pacer() {
             );
         }
         if let Some((sc, interpolated)) = to_present {
-            present_swap_chain(&sc, interpolated);
+            present_swap_chain(host, &sc, interpolated);
         }
     }
 }
@@ -4287,6 +5024,36 @@ mod tests {
     }
 
     #[test]
+    fn fence_spacing_starts_only_after_the_copy_completes() {
+        let base = Instant::now();
+        let ms = Duration::from_millis;
+        let gate = CopySpacing::pending(7, ms(24), 1, true);
+        let late = base + ms(30);
+        assert!(matches!(gate.observe(6, late), Some(CopySpacing::Pending { .. })));
+        let observed = gate.observe(7, late).unwrap();
+        assert!(matches!(observed.observe(8, late + ms(11)), Some(CopySpacing::Until(at)) if at == late + ms(12)));
+        // A new batch may already be due. Its first copy still inherits the
+        // previous copy's floor, while a later existing deadline is preserved.
+        assert_eq!(observed.deadline(base), late + ms(12));
+        assert_eq!(observed.deadline(late + ms(20)), late + ms(20));
+        assert!(observed.observe(8, late + ms(12)).is_none());
+        assert!(gate.observe(u64::MAX, late).is_none());
+    }
+
+    #[test]
+    fn fence_spacing_uses_one_slot_at_each_multiplier() {
+        let now = Instant::now();
+        for each in 1..=5 {
+            let pending = CopySpacing::pending(9, Duration::from_millis(60), each, false);
+            let expected = now + Duration::from_millis(60 / u64::from(each + 1));
+            assert!(matches!(pending.observe(10, now), Some(CopySpacing::Until(at)) if at == expected));
+        }
+        let fractional = CopySpacing::pending(1, Duration::from_micros(16_667), 1, false);
+        assert!(matches!(fractional.observe(1, now), Some(CopySpacing::Until(at))
+            if at == now + Duration::from_nanos(8_333_500)));
+    }
+
+    #[test]
     fn take_due_skips_superseded_generated_frames_but_never_skips_kept() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
@@ -4612,6 +5379,86 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
 
+/// Why a submitted frame is not given to Streamline ([`for_streamline`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamlineRejected {
+    /// The render or motion-vector size is 0 or beyond our copy of the texture.
+    Size = 0,
+    /// A jitter or motion-vector scale that is not finite.
+    NotFinite = 1,
+    /// Planes or a field of view no projection is made of.
+    Projection = 2,
+}
+
+impl StreamlineRejected {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Size => "the render or motion-vector size is 0 or beyond the depth or motion-vector copy",
+            Self::NotFinite => "a jitter or motion-vector scale is not finite",
+            Self::Projection => "no projection from the dispatch's planes and field of view",
+        }
+    }
+}
+
+/// The checks of [`for_streamline`], in their original order.
+fn streamline_rejection(
+    render: [u32; 2],
+    vectors_size: [u32; 2],
+    made_for: [(u64, u32, i32); 2],
+    mut scales: impl Iterator<Item = f32>,
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Result<StreamlineProjection, StreamlineRejected> {
+    for (size, (width, height, _)) in [render, vectors_size].into_iter().zip(made_for) {
+        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+            return Err(StreamlineRejected::Size);
+        }
+    }
+    if !scales.all(f32::is_finite) {
+        return Err(StreamlineRejected::NotFinite);
+    }
+    StreamlineProjection::new(planes, fov, render, depth_inverted)
+        .ok_or(StreamlineRejected::Projection)
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_rejections_are_named_in_check_order() {
+    let copies = [(1920, 1080, 0), (1920, 1080, 0)];
+    let ok = |s: [f32; 4]| s.into_iter();
+    let rejection = |render, vectors, scales: [f32; 4], planes| {
+        streamline_rejection(render, vectors, copies, ok(scales), planes, 1.0, true).err()
+    };
+    let fine = [0.25, -0.25, 1.0, 1.0];
+    assert_eq!(rejection([1920, 1080], [1920, 1080], fine, [0.1, 1000.0]), None);
+    assert_eq!(
+        rejection([0, 1080], [1920, 1080], fine, [0.1, 1000.0]),
+        Some(StreamlineRejected::Size)
+    );
+    assert_eq!(
+        rejection([1920, 1080], [1920, 1200], fine, [0.1, 1000.0]),
+        Some(StreamlineRejected::Size)
+    );
+    assert_eq!(
+        rejection([2560, 1440], [1920, 1080], fine, [0.1, 1000.0]),
+        Some(StreamlineRejected::Size)
+    );
+    assert_eq!(
+        rejection([1920, 1080], [1920, 1080], [f32::NAN, 0.0, 1.0, 1.0], [0.1, 1000.0]),
+        Some(StreamlineRejected::NotFinite)
+    );
+    assert_eq!(
+        rejection([1920, 1080], [1920, 1080], fine, [0.0, 1000.0]),
+        Some(StreamlineRejected::Projection)
+    );
+    // A size problem is named before a non-finite scale, as in the original checks.
+    assert_eq!(
+        rejection([0, 0], [1920, 1080], [f32::NAN; 4], [0.1, 1000.0]),
+        Some(StreamlineRejected::Size)
+    );
+}
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
@@ -4628,17 +5475,41 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         return None;
     }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+    let projection = match streamline_rejection(
+        inputs.render,
+        inputs.vectors_size,
+        inputs.copies.made_for,
+        inputs.jitter.iter().chain(&inputs.vectors_scale).copied(),
+        inputs.planes,
+        inputs.fov,
+        inputs.depth_inverted,
+    ) {
+        Ok(projection) => projection,
+        Err(why) => {
+            // A frame not given to Streamline leaves frame generation off, and nothing
+            // else in play.log says why.
+            // Each reason is counted; log the first and every 1000th occurrence.
+            static REJECTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+            let count = REJECTED[why as usize].fetch_add(1, Relaxed) + 1;
+            if count % 1000 == 1 {
+                tracing::warn!(
+                    count,
+                    render = ?inputs.render,
+                    motion_vectors = ?inputs.vectors_size,
+                    copies = ?inputs.copies.made_for.map(|(w, h, _)| [w, u64::from(h)]),
+                    jitter = ?inputs.jitter,
+                    vectors_scale = ?inputs.vectors_scale,
+                    planes = ?inputs.planes,
+                    fov = inputs.fov,
+                    "Streamline: a frame not given to frame generation: {}",
+                    why.name()
+                );
+            }
+            if why == StreamlineRejected::Projection {
+                NO_CAMERA.fetch_add(1, Relaxed);
+            }
             return None;
         }
-    }
-    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
-        return None;
-    }
-    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
-        NO_CAMERA.fetch_add(1, Relaxed);
-        return None;
     };
     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
     let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
@@ -4914,5 +5785,88 @@ mod card_time_tests {
         ));
         assert!(!refused_cooldown_active(Some((a, t0)), a, t0 + REFUSED_RETRY_AFTER));
         assert!(!refused_cooldown_active(Some((a, t0)), b, t0));
+    }
+}
+
+#[cfg(test)]
+mod midframe_tests {
+    use super::{Duration, Instant, Midframe};
+
+    #[test]
+    fn midframe_converges_when_kept_too_late_or_too_early() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, true, false);
+        // Simulate Kept consistently finishing too late (20 ms after Gen, 5 ms before next Gen).
+        for _ in 0..10 {
+            t += Duration::from_millis(20);
+            mid.record_gpu_completion(t, false, true);
+            t += Duration::from_millis(5);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert!(mid.split_frac < 0.35, "split_frac should move earlier when Kept lands late: {}", mid.split_frac);
+        assert!(mid.split_frac >= 0.10, "split_frac must stay clamped >= 0.10");
+
+        // Now simulate Kept consistently finishing too early (4 ms after Gen, 21 ms before next Gen).
+        let before = mid.split_frac;
+        for _ in 0..40 {
+            t += Duration::from_millis(4);
+            mid.record_gpu_completion(t, false, true);
+            t += Duration::from_millis(21);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert!(mid.split_frac > before + 0.30, "split_frac should move later when Kept lands early: {}", mid.split_frac);
+        assert!(mid.split_frac <= 0.90, "split_frac must stay clamped <= 0.90");
+    }
+
+    #[test]
+    fn midframe_ignores_timer_frames_for_split_adjustment() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, true, false);
+        for _ in 0..10 {
+            t += Duration::from_millis(22);
+            mid.record_gpu_completion(t, false, false);
+            t += Duration::from_millis(3);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert_eq!(mid.split_frac, 0.50, "non-injected timer frames must not alter split_frac");
+    }
+
+    #[test]
+    fn midframe_arms_only_for_2x_with_enough_lists() {
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(2, 1), 0, "tiny frames should not arm midframe");
+        assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
+        let target = mid.arm_for_next_frame(200, 1);
+        assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
+    }
+
+    #[test]
+    fn midpoint_pacer_switch_defaults_off() {
+        use super::parse_midpoint_pacer;
+        assert!(!parse_midpoint_pacer(None));
+        assert!(!parse_midpoint_pacer(Some("")));
+        assert!(!parse_midpoint_pacer(Some("0")));
+        assert!(!parse_midpoint_pacer(Some("off")));
+        assert!(!parse_midpoint_pacer(Some("false")));
+        assert!(parse_midpoint_pacer(Some("1")));
+        assert!(parse_midpoint_pacer(Some("on")));
+        assert!(parse_midpoint_pacer(Some("true")));
+        assert!(parse_midpoint_pacer(Some("YES")));
+    }
+
+    #[test]
+    fn midframe_safety_deadline_matches_gen_completed_plus_step() {
+        use super::midframe_safety_deadline;
+        let since = Instant::now();
+        let interval = Duration::from_millis(30);
+        let step = interval / 2; // 15 ms
+        // Borderline CPU/GPU case: Gen(N) finishes after 10 ms (took >= step/2).
+        // Safety deadline must be Gen_completed + step (25 ms), not 1.5 * interval (45 ms).
+        let took = Duration::from_millis(10);
+        let deadline = midframe_safety_deadline(since, took, step);
+        assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
+        assert!(deadline < since + interval.mul_f32(1.5));
     }
 }

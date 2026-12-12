@@ -381,6 +381,8 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static WARNED: AtomicU64 = AtomicU64::new(0);
 static HIGH_INFO_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static BUDGET_OVER: AtomicBool = AtomicBool::new(false);
+static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Why the automatic high-memory INFO breakdown fired.
@@ -392,8 +394,10 @@ enum HighMemReason {
 }
 
 impl HighMemReason {
-    fn tag(self) -> &'static str {
+    fn tag(self, passed: bool) -> &'static str {
         match self {
+            Self::PassedBudget if !passed => ", while the card is over its budget",
+            Self::PassedBoth if !passed => ", while the card is over its budget and above 90% of its real memory",
             Self::PassedBudget => ", as the card's use passes its budget",
             Self::PassedReal90 => ", as the card's use passes 90% of the card's real memory",
             Self::PassedBoth => ", as the card's use passes its budget and 90% of the card's real memory",
@@ -420,7 +424,7 @@ fn high_mem_trigger(
         (false, false) => return None,
     };
     if last_written_ms != 0
-        && now_ms.saturating_sub(last_written_ms) < HIGH_INFO_EVERY.as_millis() as u64
+        && now_ms.saturating_sub(last_written_ms) < (if over_budget { EVERY } else { HIGH_INFO_EVERY }).as_millis() as u64
     {
         return None;
     }
@@ -452,23 +456,24 @@ fn log_at_info() -> bool {
 
 /// Once a second (the frame line's): always checks for VRAM budget overflow
 /// (logging rate-limited `WARN` lines), logs ONE rate-limited `INFO` breakdown
-/// (at most once a minute) whenever the card's own memory in use passes its
+/// (every 30 s over budget or every minute above 90% real memory) whenever the card's own memory in use passes its
 /// budget or 90% of the card's real memory, and writes the periodic breakdown
 /// every [`EVERY`] when `DEBUG` logging or `XIAOHU_HOSTMEM_LOG=1` is enabled.
 pub(crate) fn second() {
     let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
+    let now = (start.elapsed().as_millis() as u64).max(1);
     let host = crate::host::host_if_initialized();
-    let groups = host.and_then(|h| h.video_memory_groups());
+    let groups = || host.and_then(|h| h.video_memory_groups());
+    let figures = crate::cardmem::figures();
     let real_bytes = host.map_or(0, cached_adapter_memory);
-    let over = groups.is_some_and(|[own, _]| own[0] > 0 && own[1] > own[0]);
+    let over = figures.is_some_and(|f| f.system > 0 && f.used > f.system);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
     if over {
         let last_warn = WARNED.load(Ordering::Relaxed);
         if passed || last_warn == 0 || now.saturating_sub(last_warn) >= WARN_EVERY.as_millis() as u64 {
             WARNED.store(now.max(1), Ordering::Relaxed);
-            if let Some([own, shared]) = groups {
+            if let Some([own, shared]) = groups() {
                 let mb = |b: u64| b >> 20;
                 tracing::warn!(
                     "video memory: the card's own memory in use {} of a budget of {} MB ({} MB past its budget; \
@@ -482,34 +487,50 @@ pub(crate) fn second() {
             }
         }
     }
-    if let Some([own, _]) = groups {
-        let effective_budget = match crate::cardmem::asked_budget_mb() {
-            Some(mb) if own[0] > 0 => own[0].min(mb << 20),
-            Some(mb) => mb << 20,
-            None => own[0],
-        };
+    let budget_over = figures.is_some_and(|f| f.budget > 0 && f.used > f.budget);
+    if !BUDGET_OVER.swap(budget_over, Ordering::Relaxed) && budget_over {
+        PASS_UNSAID.store(true, Ordering::Relaxed);
+    }
+    if let Some(f) = figures {
         if let Some(reason) = high_mem_trigger(
-            own[1],
-            effective_budget,
+            f.used,
+            f.budget,
             real_bytes,
             now,
             HIGH_INFO_WRITTEN.load(Ordering::Relaxed),
         ) {
             HIGH_INFO_WRITTEN.store(now.max(1), Ordering::Relaxed);
             WRITTEN.store(now, Ordering::Relaxed);
-            line(groups, passed, Some(reason), true);
+            line(groups(), take_pass(budget_over, &PASS_UNSAID), Some(reason), true);
             return;
         }
     }
-    let at_info = log_at_info();
-    if !at_info && !tracing::enabled!(tracing::Level::DEBUG) {
-        return;
-    }
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    let at_info = log_at_info() || budget_over;
+    if !wanted(passed, at_info || tracing::enabled!(tracing::Level::DEBUG), now, WRITTEN.load(Ordering::Relaxed)) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed, None, at_info);
+    line(groups(), take_pass(budget_over, &PASS_UNSAID), None, at_info || passed);
+}
+
+/// Whether [`second`] writes the line (`now` and `written`, the last
+/// line's time, in milliseconds; `written` 0 for none yet): with debug on,
+/// [`EVERY`] after the last; when the card's use has just passed its
+/// budget, at once, but not again within [`EVERY`] of the last line, so
+/// that a use going back and forth over the budget gives a line every
+/// [`EVERY`] at most.
+fn wanted(passed: bool, debug: bool, now: u64, written: u64) -> bool {
+    let due = written == 0 || now >= written + EVERY.as_millis() as u64;
+    (passed || debug) && due
+}
+
+/// Whether the line written now says the use passed the budget: a pass
+/// not said yet (`unsaid`), while the use is still over it. Any line
+/// clears the pass: one that use went back under before a line was due
+/// is not said on a line under the budget, and a new pass sets it again.
+fn take_pass(over: bool, unsaid: &AtomicBool) -> bool {
+    let pending = unsaid.swap(false, Ordering::Relaxed);
+    over && pending
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
@@ -567,11 +588,11 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, reason: Option<HighMemReaso
         )
     };
     let why = match reason {
-        Some(r) => r.tag(),
+        Some(r) => r.tag(passed),
         None if passed => ", as the card's use passes its budget",
         None => "",
     };
-    let msg = format!(
+    let msg = continued(&format!(
         "the layer's memory on the host device, MB{why}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {system}{alias_summary}{}{}{}",
         mb(card),
@@ -588,9 +609,13 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, reason: Option<HighMemReaso
                 mb(size),
                 mb(largest),
                 match crate::wcdemand::figures() {
-                    Some(([now, most, outside, refused], [commits, commit_ms, decommits, decommit_ms])) => format!(
-                        ", committed for it {} (at most {}), {outside} pages committed for an access outside an \
-                         allocation, {refused} commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
+                    Some((
+                        [now, most, outside, refused],
+                        [commits, commit_ms, decommits, decommit_ms],
+                    )) => format!(
+                        ", live-range eager-commit credit {} (peak {}); shared pages can be credited once per overlapping \
+                         allocation, {outside} pages committed for an access outside an allocation, {refused} \
+                         commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
                          {decommits:.1} decommits ({decommit_ms:.3} ms) a frame",
                         mb(now),
                         mb(most)
@@ -605,12 +630,44 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, reason: Option<HighMemReaso
             n => format!("; {n} objects not counted (they took no private data)"),
         },
         crate::cardmem::line(&a, kept)
-    );
+    ));
     if at_info {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
     }
+}
+
+/// The longest line of a report ([`continued`]), as the logging rule has
+/// it (`xiaohu_core::logging`).
+const MOST: usize = 200;
+
+/// `text` laid out as the logging rule wants a long report: its first
+/// `; `-separated part on the first line, every further part on a line of
+/// its own indented two spaces, and a part that would pass [`MOST`]
+/// continued, after the `, ` where it would, on a further indented line.
+fn continued(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 32);
+    for (i, part) in text.split("; ").enumerate() {
+        let mut width = 0;
+        if i > 0 {
+            out.push_str(";\n  ");
+            width = 2;
+        }
+        for (j, piece) in part.split(", ").enumerate() {
+            // The `, ` before the piece and the `,` a later break leaves.
+            if j > 0 && width + 3 + piece.len() > MOST {
+                out.push_str(",\n  ");
+                width = 2;
+            } else if j > 0 {
+                out.push_str(", ");
+                width += 2;
+            }
+            out.push_str(piece);
+            width += piece.len();
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -648,6 +705,9 @@ mod tests {
             Some(HighMemReason::PassedBudget)
         );
 
+        assert_eq!(high_mem_trigger(8_001 * MIB, 8_000 * MIB, real, 39_999, 10_000), None);
+        assert_eq!(high_mem_trigger(8_001 * MIB, 8_000 * MIB, real, 40_000, 10_000), Some(HighMemReason::PassedBudget));
+
         // Over both budget and 90% real -> fires PassedBoth.
         assert_eq!(
             high_mem_trigger(11_500 * MIB, budget, real, 10_000, 0),
@@ -656,5 +716,68 @@ mod tests {
 
         // Zero budget / zero real -> never fires spuriously.
         assert_eq!(high_mem_trigger(10_000 * MIB, 0, 0, 10_000, 0), None);
+    }
+    const E: u64 = EVERY.as_millis() as u64;
+
+    #[test]
+    fn passing_the_budget_is_written_without_debug() {
+        assert!(wanted(true, false, 5_000, 0));
+        assert!(wanted(true, false, 100_000, 100_000 - E));
+    }
+
+    #[test]
+    fn without_debug_or_a_pass_nothing_is_written() {
+        assert!(!wanted(false, false, 100_000, 0));
+        assert!(!wanted(false, false, 100_000, 1));
+    }
+
+    #[test]
+    fn debug_writes_every_interval() {
+        assert!(wanted(false, true, 1_000, 0));
+        assert!(!wanted(false, true, 1_000 + E - 1, 1_000));
+        assert!(wanted(false, true, 1_000 + E, 1_000));
+    }
+
+    #[test]
+    fn a_use_going_back_and_forth_over_the_budget_is_written_once_an_interval() {
+        assert!(wanted(true, false, 10_000, 0));
+        assert!(!wanted(true, false, 12_000, 10_000));
+        assert!(wanted(true, false, 10_000 + E, 10_000));
+    }
+    #[test]
+    fn a_pass_the_use_went_back_under_from_is_not_said_under_the_budget() {
+        // Over at 10 s inside the window (no line due), under again by the
+        // next debug line: that line is under the budget and says no pass.
+        let unsaid = AtomicBool::new(true);
+        assert!(!take_pass(false, &unsaid));
+        // Nor does a later line over the budget without a new pass.
+        assert!(!take_pass(true, &unsaid));
+    }
+
+    #[test]
+    fn the_first_line_over_the_budget_after_a_pass_says_it_once() {
+        let unsaid = AtomicBool::new(true);
+        assert!(take_pass(true, &unsaid));
+        assert!(!take_pass(true, &unsaid));
+    }
+
+    #[test]
+    fn a_long_report_continues_on_indented_lines_none_past_the_most() {
+        let pools = (0..40).map(|i| format!("pool number {i} {}", i * 37)).collect::<Vec<_>>().join(", ");
+        let text = format!("the layer's memory, MB: on the card 9000: {pools}; free there 12; the system's count: 3 of 4");
+        let laid = continued(&text);
+        let lines = laid.lines().collect::<Vec<_>>();
+        assert!(lines.len() > 3);
+        assert!(lines.iter().all(|l| l.len() <= MOST), "{laid}");
+        assert!(lines[1..].iter().all(|l| l.starts_with("  ") && !l.starts_with("   ")));
+        assert!(lines.iter().any(|l| l == &"  free there 12;"));
+        let back = laid.replace(";\n  ", "; ").replace(",\n  ", ", ");
+        assert_eq!(back, text);
+    }
+
+    #[test]
+    fn a_short_report_stays_on_one_line_per_part() {
+        assert_eq!(continued("memory: a 1, b 2"), "memory: a 1, b 2");
+        assert_eq!(continued("memory: a 1; b 2"), "memory: a 1;\n  b 2");
     }
 }

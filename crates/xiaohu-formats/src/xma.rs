@@ -654,6 +654,11 @@ struct Codes {
     vec1: Vlc,
 }
 
+/// Builds the immutable entropy tables shared by all XMA voices.
+pub fn prewarm_codebooks() {
+    let _ = codes();
+}
+
 fn codes() -> &'static Codes {
     static CODES: OnceLock<Codes> = OnceLock::new();
     CODES.get_or_init(|| {
@@ -1195,8 +1200,34 @@ pub struct Decoder {
     esc_len: u32,
     transmit_num_vec_coeffs: bool,
     transform: bool,
+    stereo_block_enabled: bool,
+    all_bands_signaled: bool,
     transform_band: [bool; MAX_BANDS],
     parsed_all_subframes: bool,
+}
+
+// Within one source layout the band midpoints increase. Every target entry
+// skipped for the previous midpoint is also below the current one.
+fn scale_factor_offsets<const REUSE: bool>(
+    sfb_offsets: &[[usize; MAX_BANDS + 1]; BLOCK_SIZES],
+    num_sfb: &[usize; BLOCK_SIZES],
+) -> [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES] {
+    let mut sf_offsets = [[[0usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES];
+    for i in 0..BLOCK_SIZES {
+        let mut previous = [0; BLOCK_SIZES];
+        for b in 0..num_sfb[i] {
+            let offset = ((sfb_offsets[i][b] + sfb_offsets[i][b + 1] - 1) << i) >> 1;
+            for x in 0..BLOCK_SIZES {
+                let mut v = if REUSE { previous[x] } else { 0 };
+                while v + 1 < MAX_BANDS && (sfb_offsets[x][v + 1] << x) < offset {
+                    v += 1;
+                }
+                previous[x] = v;
+                sf_offsets[i][x][b] = v;
+            }
+        }
+    }
+    sf_offsets
 }
 
 /// What the decoder needs from the stream format: the channel count and
@@ -1232,19 +1263,15 @@ impl Decoder {
             offsets[band - 1] = subframe_len;
             num_sfb[i] = band - 1;
         }
-        let mut sf_offsets = [[[0usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES];
-        for i in 0..BLOCK_SIZES {
-            for b in 0..num_sfb[i] {
-                let offset = ((sfb_offsets[i][b] + sfb_offsets[i][b + 1] - 1) << i) >> 1;
-                for x in 0..BLOCK_SIZES {
-                    let mut v = 0;
-                    while v + 1 < MAX_BANDS && (sfb_offsets[x][v + 1] << x) < offset {
-                        v += 1;
-                    }
-                    sf_offsets[i][x][b] = v;
-                }
-            }
-        }
+        static WHOLE_BLOCK: OnceLock<bool> = OnceLock::new();
+        static BAND_CURSOR: OnceLock<bool> = OnceLock::new();
+        let sf_offsets = if *BAND_CURSOR.get_or_init(|| {
+            std::env::var("XIAOHU_XMA_BAND_CURSOR").is_ok_and(|v| v.trim() == "1")
+        }) {
+            scale_factor_offsets::<true>(&sfb_offsets, &num_sfb)
+        } else {
+            scale_factor_offsets::<false>(&sfb_offsets, &num_sfb)
+        };
         Decoder {
             channels,
             num_sfb,
@@ -1259,6 +1286,10 @@ impl Decoder {
             esc_len: 0,
             transmit_num_vec_coeffs: false,
             transform: false,
+            stereo_block_enabled: *WHOLE_BLOCK.get_or_init(|| {
+                std::env::var("XIAOHU_XMA_STEREO_BLOCK").is_ok_and(|v| v.trim() == "1")
+            }),
+            all_bands_signaled: false,
             transform_band: [false; MAX_BANDS],
             parsed_all_subframes: false,
         }
@@ -1345,6 +1376,7 @@ impl Decoder {
     /// ([`Decoder::carry`]); one of other channels is not taken.
     pub fn resume(&mut self, carry: &Carry) -> bool {
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels
+            || carry.samples.iter().any(|sample| !sample.is_finite())
             || (0..self.channels).any(|c| {
                 let len = usize::from(carry.block_len[c]);
                 !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two()
@@ -1488,7 +1520,8 @@ impl Decoder {
             }
         }
         if self.transform {
-            if !b.bit() {
+            self.all_bands_signaled = b.bit();
+            if !self.all_bands_signaled {
                 for i in 0..self.num_bands {
                     self.transform_band[i] = b.bit();
                 }
@@ -2054,6 +2087,11 @@ impl Decoder {
         if !self.transform || self.channels_for_cur_subframe != 2 {
             return;
         }
+        if self.stereo_block_enabled && self.all_bands_signaled {
+            let [a, b] = &mut self.ch;
+            stereo_block(&mut a.coeffs[..self.subframe_len], &mut b.coeffs[..self.subframe_len]);
+            return;
+        }
         let sfb = self.sfb_offsets[self.table_idx];
         let [a, b] = &mut self.ch;
         for band in 0..self.num_bands {
@@ -2070,6 +2108,13 @@ impl Decoder {
                 }
             }
         }
+    }
+}
+
+/// Apply the same mid/side transform across all active bands as one contiguous loop.
+fn stereo_block(left: &mut [f32], right: &mut [f32]) {
+    for (l, r) in left.iter_mut().zip(right) {
+        (*l, *r) = (*l - *r, *l + *r);
     }
 }
 
@@ -2253,6 +2298,62 @@ fn append_i16_stereo(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cx_audio_band_cursor_matches_origin_search_at_all_rate_boundaries() {
+        for rate in [0, 24_000, 24_001, 32_000, 32_001, 44_100, 44_101, 48_000, u32::MAX] {
+            let decoder = Decoder::new(1, rate);
+            assert_eq!(
+                scale_factor_offsets::<false>(&decoder.sfb_offsets, &decoder.num_sfb),
+                scale_factor_offsets::<true>(&decoder.sfb_offsets, &decoder.num_sfb),
+                "rate {rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn cx_audio_stereo_block_matches_all_bands_for_every_layout() {
+        for rate in [24_000, 32_000, 44_100, 48_000] {
+            let decoder = Decoder::new(2, rate);
+            for table in 0..BLOCK_SIZES {
+                let len = FRAME_SAMPLES >> table;
+                let mut left = noise(len, 9);
+                let mut right = noise(len, 13);
+                left[0] = -0.0;
+                right[0] = 0.0;
+                let (mut expected_l, mut expected_r) = (left.clone(), right.clone());
+                for band in decoder.sfb_offsets[table][..=decoder.num_sfb[table]].windows(2) {
+                    for i in band[0]..band[1].min(len) {
+                        let (l, r) = (left[i], right[i]);
+                        (expected_l[i], expected_r[i]) = (l - r, l + r);
+                    }
+                }
+                stereo_block(&mut left, &mut right);
+                for i in 0..len {
+                    assert_eq!(left[i].to_bits(), expected_l[i].to_bits());
+                    assert_eq!(right[i].to_bits(), expected_r[i].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cx_audio_stereo_decode_preserves_pcm_and_overlap() {
+        let (mut legacy, frame, bits) = stereo_frame();
+        legacy.stereo_block_enabled = false;
+        let mut optimized = legacy.clone();
+        optimized.stereo_block_enabled = true;
+        let (mut expected, mut actual) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            legacy.decode(&frame, bits, &mut expected).unwrap();
+            optimized.decode(&frame, bits, &mut actual).unwrap();
+            assert!(optimized.all_bands_signaled && optimized.transform);
+            assert_eq!(expected, actual);
+            let (a, b) = (legacy.carry(), optimized.carry());
+            assert_eq!(a.block_len, b.block_len);
+            assert!(a.samples.iter().zip(b.samples).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
 
     /// A decoder resumed from another's carry goes on as that one would:
     /// the same overlap and block lengths, so the same tail; other channel
@@ -3673,5 +3774,25 @@ mod tests {
         eprintln!(
             "CPUH_BENCH xma::Decoder::decode_out(stereo512): {dt_dec_off:.1} -> {dt_dec_on:.1} ns/call"
         );
+    }
+
+    #[test]
+    fn resume_rejects_non_finite_samples_without_clobbering_state() {
+        let mut dec = Decoder::new(1, 48_000);
+        let valid = Carry {
+            block_len: [128, 128],
+            samples: vec![0.125; FRAME_SAMPLES / 2],
+        };
+        assert!(dec.resume(&valid));
+        let before = dec.carry();
+
+        let mut bad = valid;
+        bad.samples[0] = f32::NAN;
+        assert!(!dec.resume(&bad));
+        assert_eq!(dec.carry(), before);
+
+        bad.samples[0] = f32::INFINITY;
+        assert!(!dec.resume(&bad));
+        assert_eq!(dec.carry(), before);
     }
 }

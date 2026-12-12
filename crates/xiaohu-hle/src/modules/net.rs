@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::SetLastError;
 
 use crate::modules::files::host;
-use crate::{HleExport, HleModule, hle_export};
+use crate::{HleModule, hle_export};
 
 const SOCKET_ERROR: i32 = -1;
 const INVALID_SOCKET: Socket = !0;
@@ -844,10 +844,6 @@ pub extern "system" fn WinHttpGetProxySettingsEx(
 }
 
 /// Winsock imports by ordinal; the Winsock 1.1 numbers are fixed.
-fn ordinal(name: &'static str, f: usize) -> HleExport {
-    HleExport { name, address: f }
-}
-
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "net",
@@ -884,13 +880,13 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WinHttpGetProxyForUrlEx),
             hle_export!(WinHttpGetProxyForUrlEx2),
             hle_export!(WinHttpGetProxySettingsEx),
-            ordinal("#2", bind as *const () as usize),
-            ordinal("#4", connect as *const () as usize),
-            ordinal("#20", sendto as *const () as usize),
-            ordinal("#51", gethostbyaddr as *const () as usize),
-            ordinal("#52", gethostbyname as *const () as usize),
-            ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
-            ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
+            hle_export!("#2", bind),
+            hle_export!("#4", connect),
+            hle_export!("#20", sendto),
+            hle_export!("#51", gethostbyaddr),
+            hle_export!("#52", gethostbyname),
+            hle_export!("#102", WSAAsyncGetHostByAddr),
+            hle_export!("#103", WSAAsyncGetHostByName),
         ],
     }
 }
@@ -898,6 +894,7 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     #[test]
     fn blocked_name_space_queries_clear_the_handle() {
@@ -956,6 +953,41 @@ mod tests {
         });
     }
 
+    #[test]
+    fn socket_address_helpers_reject_truncated_inputs() {
+        let mut v4 = [0u8; 16];
+        v4[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        v4[2..4].copy_from_slice(&443u16.to_be_bytes());
+        v4[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        for len in 0..16 {
+            assert_eq!(socket_addr(v4.as_ptr(), len), None, "IPv4 len {len}");
+        }
+        assert_eq!(
+            socket_addr(v4.as_ptr(), v4.len() as i32),
+            Some(SocketAddr::from(([127, 0, 0, 1], 443)))
+        );
+        let raw_v4 = [127, 0, 0, 1];
+        assert_eq!(raw_ip(raw_v4.as_ptr().cast(), 3, i32::from(AF_INET)), None);
+        assert!(raw_ip(raw_v4.as_ptr().cast(), 4, i32::from(AF_INET)).is_some());
+
+        let mut v6 = [0u8; 28];
+        v6[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        v6[2..4].copy_from_slice(&443u16.to_be_bytes());
+        v6[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        for len in 0..28 {
+            assert_eq!(socket_addr(v6.as_ptr(), len), None, "IPv6 len {len}");
+        }
+        assert_eq!(
+            socket_addr(v6.as_ptr(), v6.len() as i32),
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443))
+        );
+        let raw_v6 = Ipv6Addr::LOCALHOST.octets();
+        assert_eq!(raw_ip(raw_v6.as_ptr().cast(), 15, i32::from(AF_INET6)), None);
+        assert!(raw_ip(raw_v6.as_ptr().cast(), 16, i32::from(AF_INET6)).is_some());
+        assert_eq!(socket_addr(v4.as_ptr(), -1), None);
+        assert_eq!(raw_ip(v4.as_ptr().cast(), -1, i32::from(AF_INET)), None);
+    }
+
     /// `WSAConnectByNameA`/`W` return `BOOL`, so a blocked connect must be
     /// `FALSE` (0), not `SOCKET_ERROR`: -1 is nonzero, hence `TRUE` to a
     /// caller doing `if (!WSAConnectByNameA(...))`. The diagnostic error
@@ -994,6 +1026,36 @@ mod tests {
             0
         );
         assert_eq!(last_error(), WSAHOST_NOT_FOUND);
+    }
+
+    // An offline service hint still permits communication with a local peer.
+    #[cfg(windows)]
+    #[test]
+    fn offline_transport_delivers_loopback_datagrams() {
+        use std::net::UdpSocket;
+        use std::os::windows::io::AsRawSocket;
+        use std::time::Duration;
+
+        let peer = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let title = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let mut addr = [0u8; 16];
+        addr[..2].copy_from_slice(&AF_INET.to_ne_bytes());
+        addr[2..4].copy_from_slice(&peer.local_addr().unwrap().port().to_be_bytes());
+        addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let sent = sendto(
+            title.as_raw_socket() as Socket,
+            b"x".as_ptr(),
+            1,
+            0,
+            addr.as_ptr(),
+            16,
+        );
+        assert_eq!(sent, 1);
+        let mut received = [0; 1];
+        let (len, from) = peer.recv_from(&mut received).unwrap();
+        assert_eq!((len, from), (1, title.local_addr().unwrap()));
+        assert_eq!(&received, b"x");
     }
 
     /// The host's `WSAGetLastError`, as the title reads it.

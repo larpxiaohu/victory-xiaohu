@@ -11,15 +11,17 @@
 //! `%LOCALAPPDATA%\victory\logs\xiaohu-v3-<timestamp>-<pid>.log` (keeping the
 //! 10 newest logs).
 //!
-//! Async log writer: set `XIAOHU_LOG_THREAD=1` (or `VICTORY_LOG_THREAD=1`) to
+//! Async log writer: set `XIAOHU_ASYNC_LOG=1` to
 //! offload stderr/file writes onto a dedicated `xiaohu-log` thread so pipe
-//! backpressure never stalls frame submission. Call [`flush`] before exit.
+//! backpressure never stalls frame submission. Reported fatal errors and process
+//! exit get a bounded drain.
+//! The legacy LOG_THREAD switches retain their pipeline breadcrumb waits.
 
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -48,25 +50,46 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
-/// Maximum queued lines when `XIAOHU_LOG_THREAD=1` / `VICTORY_LOG_THREAD=1`.
+/// Maximum number of queued sink writes across console and file.
 const QUEUE: usize = 16_384;
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
-static SENT: AtomicU64 = AtomicU64::new(0);
-static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static ASYNC_LOG: AtomicBool = AtomicBool::new(false);
+static ISSUED: AtomicU64 = AtomicU64::new(0);
+static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until queued log lines are flushed (at most 250 ms); instant no-op
 /// when synchronous logging (the default) is active.
 pub fn flush() {
-    let target = SENT.load(Ordering::Acquire);
-    if target == 0 {
+    let target = ISSUED.load(Ordering::Acquire);
+    let drained = || {
+        let done = FINISHED.load(Ordering::Acquire);
+        if ASYNC_LOG.load(Ordering::Relaxed) {
+            done == ISSUED.load(Ordering::Acquire)
+        } else {
+            done >= target
+        }
+    };
+    if drained() {
         return;
     }
     let began = std::time::Instant::now();
-    while WRITTEN.load(Ordering::Acquire) < target
-        && began.elapsed() < std::time::Duration::from_millis(250)
-    {
+    while !drained() && began.elapsed() < std::time::Duration::from_millis(250) {
         std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Live pipeline breadcrumbs only wait with the legacy LOG_THREAD switches.
+pub fn flush_pipeline_breadcrumb() {
+    if !ASYNC_LOG.load(Ordering::Relaxed) {
+        flush();
+    }
+}
+
+/// Best-effort termination drain. Never take the sender lock from a crash handler.
+pub fn flush_on_termination() {
+    if ASYNC_LOG.load(Ordering::Acquire) {
+        flush();
     }
 }
 
@@ -125,6 +148,67 @@ pub fn prepare_run_log(logs_dir: &Path) -> Result<PathBuf> {
 enum Dest {
     Console,
     File,
+    Diagnostic(fn(&[u8])),
+}
+
+static DIAGNOSTICS: std::sync::OnceLock<SyncSender<(Dest, Vec<u8>)>> = std::sync::OnceLock::new();
+
+pub fn async_diagnostics_enabled() -> bool {
+    DIAGNOSTICS.get().is_some()
+}
+
+/// Returns true when the async worker owns this diagnostic (including a queue-full drop).
+pub fn queue_diagnostic(bytes: &[u8], write: fn(&[u8])) -> bool {
+    let Some(queue) = DIAGNOSTICS.get() else { return false };
+    drop(QueuedLine {
+        dest: Dest::Diagnostic(write),
+        bytes: bytes.to_vec(),
+        queue: queue.clone(),
+    });
+    true
+}
+
+static TRIGGER_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn trigger_trace_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        ["XIAOHU_TRIGGER_TRACE", "VICTORY_TRIGGER_TRACE"].into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .find(|value| !value.trim().is_empty())
+            .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    });
+    *ENABLED
+}
+
+fn trigger_logs_dir() -> PathBuf {
+    crate::config::Config::load()
+        .map(|c| c.logs_dir)
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
+pub fn open_trigger_trace() -> Option<std::fs::File> {
+    match TRIGGER_DIR.get() {
+        Some(dir) => open_trigger_trace_in(dir),
+        None => open_trigger_trace_in(&trigger_logs_dir()),
+    }
+}
+
+fn open_trigger_trace_in(logs_dir: &Path) -> Option<std::fs::File> {
+    let _ = std::fs::create_dir_all(logs_dir);
+    let path = logs_dir.join("trigger-trace.log");
+    let mut file = std::fs::File::create(&path).ok();
+    if let Some(f) = file.as_mut() {
+        let _ = writeln!(
+            f,
+            "# DualSense trigger trace (XIAOHU_TRIGGER_TRACE=1) path={}",
+            path.display()
+        );
+        let _ = f.flush();
+        tracing::info!(path = %path.display(), "trigger_trace: logging to file");
+    } else {
+        tracing::warn!(path = %path.display(), "trigger_trace: could not create file");
+    }
+    file
 }
 
 struct QueuedLine {
@@ -150,12 +234,28 @@ impl Drop for QueuedLine {
             return;
         }
         let bytes = std::mem::take(&mut self.bytes);
+        // In async-log mode reserve before publication. A concurrent drain
+        // must see the line even if try_send has not returned to this thread.
+        let reserve = ASYNC_LOG.load(Ordering::Relaxed);
+        if reserve {
+            ISSUED.fetch_add(1, Ordering::AcqRel);
+        }
         match self.queue.try_send((self.dest, bytes)) {
-            Ok(()) => {
-                SENT.fetch_add(1, Ordering::AcqRel);
+            Ok(()) if !reserve => {
+                ISSUED.fetch_add(1, Ordering::AcqRel);
             }
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                DROPPED.fetch_add(1, Ordering::Relaxed);
+            Ok(()) => {}
+            Err(_) => {
+                let prior = DROPPED.fetch_add(1, Ordering::Relaxed);
+                if reserve {
+                    // The worker can empty the queue between try_send and
+                    // the counter increment. Wake it for the first unreported
+                    // drop, transferring this reservation to the empty write.
+                    if prior == 0 && self.queue.try_send((self.dest, Vec::new())).is_ok() {
+                        return;
+                    }
+                    FINISHED.fetch_add(1, Ordering::Release);
+                }
             }
         }
     }
@@ -182,6 +282,9 @@ fn write_loop(lines: Receiver<(Dest, Vec<u8>)>, mut file: Option<std::fs::File>)
     let mut console = std::io::stderr();
     while let Ok((dest, bytes)) = lines.recv() {
         match dest {
+            Dest::Diagnostic(write) => {
+                if !bytes.is_empty() { write(&bytes); }
+            }
             Dest::Console => {
                 let _ = console.write_all(&bytes);
             }
@@ -191,7 +294,6 @@ fn write_loop(lines: Receiver<(Dest, Vec<u8>)>, mut file: Option<std::fs::File>)
                 }
             }
         }
-        WRITTEN.fetch_add(1, Ordering::Release);
         let dropped = DROPPED.swap(0, Ordering::Relaxed);
         if dropped > 0 {
             let note = format!("xiaohu-log: dropped {dropped} log lines (queue full)\n");
@@ -200,6 +302,7 @@ fn write_loop(lines: Receiver<(Dest, Vec<u8>)>, mut file: Option<std::fs::File>)
                 let _ = f.write_all(note.as_bytes());
             }
         }
+        FINISHED.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -232,9 +335,8 @@ fn log_file_env() -> Option<std::ffi::OsString> {
         .or_else(|| std::env::var_os("VICTORY_LOG_FILE").filter(|v| !v.is_empty()))
 }
 
-fn use_async_thread() -> bool {
-    let is_one = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
-    is_one("XIAOHU_LOG_THREAD") || is_one("VICTORY_LOG_THREAD")
+fn enabled(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|v| v.trim() == "1")
 }
 
 pub fn init() {
@@ -246,9 +348,11 @@ pub fn init() {
 
     let file = log_file_env().and_then(|p| open_log_file(&p));
 
-    if use_async_thread() {
+    let async_log = enabled("XIAOHU_ASYNC_LOG");
+    if async_log || enabled("XIAOHU_LOG_THREAD") || enabled("VICTORY_LOG_THREAD") {
         let (queue, lines) = std::sync::mpsc::sync_channel::<(Dest, Vec<u8>)>(QUEUE);
         let has_file = file.is_some();
+        if async_log && trigger_trace_enabled() { let _ = TRIGGER_DIR.set(trigger_logs_dir()); }
         let started = std::thread::Builder::new()
             .name("xiaohu-log".to_owned())
             .spawn(move || write_loop(lines, file))
@@ -263,7 +367,7 @@ pub fn init() {
                         queue: queue.clone(),
                     })
             });
-            let _ = tracing_subscriber::registry()
+            let installed = tracing_subscriber::registry()
                 .with(CAP)
                 .with(filter)
                 .with(
@@ -271,11 +375,15 @@ pub fn init() {
                         .with_target(true)
                         .with_writer(QueuedWriter {
                             dest: Dest::Console,
-                            queue,
+                            queue: queue.clone(),
                         }),
                 )
                 .with(file_layer)
                 .try_init();
+            if installed.is_ok() && async_log {
+                ASYNC_LOG.store(true, Ordering::Release);
+                let _ = DIAGNOSTICS.set(queue);
+            }
             return;
         }
         let retry_file = log_file_env().and_then(|p| open_log_file(&p));
@@ -284,6 +392,17 @@ pub fn init() {
     }
 
     init_sync(filter, file);
+}
+
+/// Put this guard at the outermost process entry point, outside recovery handlers.
+pub struct DrainOnPanic;
+
+impl Drop for DrainOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            flush_on_termination();
+        }
+    }
 }
 
 fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
@@ -413,6 +532,85 @@ mod tests {
             rust.map(str::to_owned),
         )
         .to_string()
+    }
+
+    // The subscriber, panic hook and queue counters are process-wide. A fresh
+    // test process also lets us exercise termination without changing the
+    // logger or environment of concurrently running tests.
+    #[test]
+    fn async_log_routes_drains_and_counts_drops() {
+        const MODE: &str = "XIAOHU_TEST_ASYNC_LOG_CHILD";
+        const LAST: &str = "async logger final record";
+        if let Ok(mode) = std::env::var(MODE) {
+            let path = PathBuf::from(std::env::var_os("XIAOHU_LOG_FILE").unwrap());
+            if mode == "overflow" {
+                ASYNC_LOG.store(true, Ordering::Release);
+                let (queue, lines) = std::sync::mpsc::sync_channel(1);
+                for text in ["kept\n", "dropped\n", "also dropped\n"] {
+                    drop(QueuedLine {
+                        dest: Dest::File,
+                        bytes: text.as_bytes().to_vec(),
+                        queue: queue.clone(),
+                    });
+                }
+                assert_eq!(ISSUED.load(Ordering::Acquire) - FINISHED.load(Ordering::Acquire), 1);
+                drop(queue);
+                write_loop(lines, Some(std::fs::File::create(path).unwrap()));
+                assert_eq!(ISSUED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire));
+                return;
+            }
+            init();
+            assert_eq!(ASYNC_LOG.load(Ordering::Acquire), mode != "off");
+            tracing::info!("{LAST}");
+            if mode == "panic" {
+                // Hold a diagnostic on the worker until a caught panic has returned.
+                static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let gate = GATE.lock().unwrap();
+                assert!(queue_diagnostic(b"wait", |_| { drop(GATE.lock().unwrap()); }));
+                let boundary = DrainOnPanic;
+                let started = std::time::Instant::now();
+                assert!(std::panic::catch_unwind(|| panic!("recover")).is_err());
+                assert!(started.elapsed() < std::time::Duration::from_millis(200));
+                drop(gate);
+                assert!(std::panic::catch_unwind(move || {
+                    let _boundary = boundary;
+                    panic!("leaving process boundary");
+                }).is_err());
+                assert_eq!(ISSUED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire));
+            }
+            flush_on_termination();
+            assert_eq!(ISSUED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire));
+            return;
+        }
+
+        for mode in ["off", "exit", "panic", "overflow"] {
+            let path = std::env::temp_dir().join(format!("xiaohu-async-{}-{mode}.log", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "logging::tests::async_log_routes_drains_and_counts_drops", "--nocapture"])
+                .env(MODE, mode)
+                .env_remove("XIAOHU_LOG_THREAD")
+                .env_remove("VICTORY_LOG_THREAD")
+                .env_remove("XIAOHU_ASYNC_LOG")
+                .env("XIAOHU_LOG", "info")
+                .env("XIAOHU_LOG_FILE", &path);
+            if mode != "off" {
+                child.env("XIAOHU_ASYNC_LOG", "1 ");
+            }
+            let output = child.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{mode}: {stderr}");
+            let file = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            if mode == "overflow" {
+                let note = "xiaohu-log: dropped 2 log lines (queue full)";
+                assert_eq!(file, format!("kept\n{note}\n"));
+                assert!(stderr.contains(note));
+            } else {
+                assert!(file.contains(LAST), "{mode}: {file}");
+                assert!(stderr.contains(LAST), "{mode}: {stderr}");
+            }
+        }
     }
 
     #[test]

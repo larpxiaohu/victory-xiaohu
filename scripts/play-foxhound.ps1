@@ -1,6 +1,8 @@
 # Xiaohu launcher script: starts your own copy of the title with tuned profiles (Series X 1440p, Series S,
 # 8 GB / 10 GB VRAM, 16 GB RAM, DLSS / AMD FSR Super Resolution & Frame Generation).
 #
+#   Optional environment switches: XIAOHU_WINDOWS_PERF_ADVICE=1 prints Windows gaming settings.
+#   XIAOHU_PLAY_HIGH_PERFORMANCE=1 temporarily selects High performance during play.
 #   .\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss off            the title's own upscaling, no DLSS
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss balanced -FrameGen
@@ -1651,7 +1653,14 @@ $budgetNote = ''
 if ($streamBudgetMB) { $budgetNote += " stream_budget=$streamBudgetMB" }
 if ($cardBudgetMB) { $budgetNote += " card_budget=$cardBudgetMB" }
 $xiaohuLogTag = if ($xiaohuVer) { "v$xiaohuVer" } else { 'v3' }
-Write-RunLog ("# xiaohu=$xiaohuLogTag exe=$([IO.Path]::GetFileName($victory)) console=$console build=$Build preload=$preload card_mb=$cardMB card8=$(if ($card8On) { 'on' } else { 'off' }) card12=$(if ($card12On) { 'on' } else { 'off' })$budgetNote switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+function Format-LoggedSwitch($Entry) {
+    $value = $Entry.Value
+    if ($Entry.Name -like 'XIAOHU_DIAG_*' -or $Entry.Name -in 'XIAOHU_HITCH_EXPLAIN','XIAOHU_REPORT_DIAGNOSTICS') {
+        $value = [int]("$value".Trim() -in '1','true','yes','on')
+    }
+    "$($Entry.Name)=$value"
+}
+Write-RunLog ("# xiaohu=$xiaohuLogTag exe=$([IO.Path]::GetFileName($victory)) console=$console build=$Build preload=$preload card_mb=$cardMB card8=$(if ($card8On) { 'on' } else { 'off' }) card12=$(if ($card12On) { 'on' } else { 'off' })$budgetNote switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { Format-LoggedSwitch $_ }) -join ' '))
 if ($card12On) { Write-RunLog "# launcher: 12 GB profile: on ($cardMB MB VRAM, Series X; -NoCard12GB turns it off)" }
 if ($reportDetails) {
     if ($card8On) { $launchReasons += "8 GB profile on $card8How." }
@@ -1841,8 +1850,35 @@ if ($cardBudgetMB) { $runArgs += @('--card-budget', [string]$cardBudgetMB) }
 if ($NoRam16GB) { $runArgs += '--no-ram-16gb' } elseif ($ram16On -or $ram16AutoOn) { $runArgs += '--ram-16gb' }
 if ($NoCard8GB) { $runArgs += '--no-card-8gb' } elseif ($card8On) { $runArgs += '--card-8gb' }
 if ($NoCard12GB) { $runArgs += '--no-card-12gb' } elseif ($Card12GB) { $runArgs += '--card-12gb' }
+$highPerformance = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+$planMutex = $null
+$ownsPlanMutex = $false
+$restorePlan = $null
 Push-Location $repo
 try {
+    # Launcher equivalents of perf_flags::env_bool_default_off. Environment or -More.
+    if ($checks -and ([string]$env:XIAOHU_WINDOWS_PERF_ADVICE).Trim() -in '1','on','true','yes') {
+        $advice = Get-WindowsPerfAdvice $readings
+        Write-Host $advice
+        Write-RunLog $advice
+    }
+    if ($checks -and ([string]$env:XIAOHU_PLAY_HIGH_PERFORMANCE).Trim() -in '1','on','true','yes') {
+        try {
+            $planMutex = [Threading.Mutex]::new($false, 'Global\XiaohuPlayPowerPlan')
+            try { $ownsPlanMutex = $planMutex.WaitOne(0) }
+            catch [Threading.AbandonedMutexException] { $ownsPlanMutex = $true }
+            if ($ownsPlanMutex) {
+                $previous = Get-PlayPowerPlan
+                if (!$previous) { Write-Warning 'Could not read the current plan. Skipping the power plan switch.' }
+                elseif ($previous -ne $highPerformance) {
+                    if (Set-PlayPowerPlan $highPerformance) {
+                        $restorePlan = $previous
+                        Write-Host "High performance selected for play. Original plan: $previous"
+                    } else { Write-Warning 'Windows could not activate the High performance plan.' }
+                }
+            } else { Write-Warning 'Another launcher owns the temporary power plan. Skipping the switch.' }
+        } catch { Write-Warning "Power plan switch skipped: $_" }
+    }
     $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
     & $victory @runArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog $line; $line }
     $code = $LASTEXITCODE
@@ -1851,7 +1887,21 @@ try {
         Save-PreloadedShaderStamp $victory $menuFile $libDir
     }
 }
-finally { Pop-Location; Close-RunLog }
+finally {
+    try {
+        if ($restorePlan) {
+            $active = Get-PlayPowerPlan
+            if (!$active -or ($active -eq $highPerformance -and !(Set-PlayPowerPlan $restorePlan))) {
+                Write-Warning "Could not restore the original power plan. To restore manually: powercfg /setactive $restorePlan"
+            }
+        }
+    } finally {
+        if ($ownsPlanMutex) { $planMutex.ReleaseMutex() }
+        if ($planMutex) { $planMutex.Dispose() }
+        Pop-Location
+        Close-RunLog
+    }
+}
 $menuRestarted = $localAppData -and (Test-Path -LiteralPath (Join-Path $localAppData 'victory\menu-restarted.txt') -PathType Leaf)
 $lastRunDir = if ($log) { Split-Path $log -Parent } elseif ($sbLogsDir) { $sbLogsDir } else { '' }
 if (-not $menuRestarted -and $lastRunDir) {

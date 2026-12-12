@@ -37,7 +37,23 @@ impl Drop for QueueGate {
     }
 }
 
-fn adapter_name(host: &Host) -> String {
+#[derive(Debug)]
+#[allow(dead_code)] // shown in assertion messages
+pub(crate) struct QueueState {
+    pub signalled: u64,
+    pub completed: u64,
+    pub waited_for_other: u64,
+}
+
+pub(crate) fn queue_state(host: &Host, queue: usize) -> QueueState {
+    QueueState {
+        signalled: host.signalled[queue].load(Ordering::Acquire),
+        completed: unsafe { host.fences[queue].GetCompletedValue() },
+        waited_for_other: host.waited.lock().unwrap_or_else(|e| e.into_inner())[queue],
+    }
+}
+
+pub(crate) fn adapter_name(host: &Host) -> String {
     let adapter = host
         .adapter
         .as_ref()

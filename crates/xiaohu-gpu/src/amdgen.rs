@@ -162,9 +162,7 @@ pub(crate) fn log_amd_switches(is_amd: bool, device_id: u32) {
         Some(ref s) if s == "all" => "all".to_string(),
         Some(_) => "1".to_string(),
     };
-    let glass_keep = std::env::var_os("VICTORY_AMD_GLASS_PREPASS")
-        .or_else(|| std::env::var_os("XIAOHU_AMD_GLASS_PREPASS"))
-        .is_some_and(|v| v == "1");
+    let glass_keep = xiaohu_core::config::amd_glass_prepass();
     let leave_out = crate::pipeline::amd_leave_out_summary();
     tracing::info!(
         is_amd,

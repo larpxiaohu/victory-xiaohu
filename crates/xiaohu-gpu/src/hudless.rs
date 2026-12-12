@@ -142,7 +142,9 @@ pub(crate) const CARD_COPY: &str =
 /// each with their shader hashes: the interface is in the copy if one of
 /// them draws it before the composite, and the hashes say whether the
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
-pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
+pub(crate) fn before_target_draw(
+    list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool, resume_draw_zone: impl FnOnce(),
+) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
@@ -192,9 +194,8 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     };
     let Some(copy) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
-    list.leave_mesh();
-    // To a layout that holds the copy's read, the copy, back to the layout
-    // the draw's own preparation finds it in.
+    // Draw preparation already bound the graphics pipeline. Only change the
+    // target layout around the copy, leaving its bindings ready for the draw.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
@@ -202,6 +203,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // family.
     unsafe { list.list.CopyResource(&copy, texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+    resume_draw_zone();
     list.keep(&copy);
     // The host copy outlives the title's release of its resource until the
     // list has run.

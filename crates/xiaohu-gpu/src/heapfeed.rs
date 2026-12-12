@@ -113,6 +113,16 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// buffer that finds it cannot be ([`feeding`], [`refused`]).
 static NOT_FED: AtomicBool = AtomicBool::new(false);
 
+/// Select the fast unbatched writeback handler when installing title hooks.
+pub fn specialize_writeback_hook() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON,
+        "XIAOHU_SPECIALIZE_WRITEBACK_HOOK",
+        "specialize the writeback hook",
+    )
+}
+
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
 pub fn hooked() {

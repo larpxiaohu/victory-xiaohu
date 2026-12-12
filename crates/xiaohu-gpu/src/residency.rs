@@ -107,6 +107,16 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Opt-in priority for the shared alias heap containing placed render targets.
+pub(crate) fn alias_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("XIAOHU_RESIDENCY_ALIAS_POOL")
+            .or_else(|_| std::env::var("VICTORY_RESIDENCY_ALIAS_POOL"))
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
 /// default `NORMAL` priority.
@@ -159,6 +169,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
         }
         return;
     };
+    let _hitch = crate::hitch::Kind::Paging.enter();
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
     // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.

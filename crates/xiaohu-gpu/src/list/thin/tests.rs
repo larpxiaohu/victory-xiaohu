@@ -4,6 +4,230 @@
 use super::*;
 use std::sync::atomic::AtomicU32;
 
+#[test]
+fn submit_order_promotes_only_queued_recordings_in_batch_order() {
+    let lists = (0..5).map(|_| thin_list()).collect::<Vec<_>>();
+    let recs = lists.iter().map(|list| front(list).rec().clone()).collect::<Vec<_>>();
+    let mut ready = Ready { lists: recs[..4].iter().cloned().collect(), has_reserve: false, waiting_regular: 0 };
+    // Recording 4 has left the queue. Repeating 3 must not displace another recording.
+    ready.prioritize(&[(recs[3].clone(), 1), (recs[4].clone(), 1), (recs[3].clone(), 1), (recs[1].clone(), 1)]);
+    assert_eq!(ready.lists.len(), 4);
+    for (queued, expected) in ready.lists.iter().zip([3, 1, 0, 2]) {
+        assert!(Arc::ptr_eq(queued, &recs[expected]));
+    }
+}
+
+#[test]
+fn submit_order_budget_applies_to_the_whole_batch() {
+    let lists = (0..16).map(|_| thin_list()).collect::<Vec<_>>();
+    let recs = lists.iter().map(|list| front(list).rec().clone()).collect::<Vec<_>>();
+    let mut ready = Ready { lists: recs.iter().cloned().collect(), has_reserve: false, waiting_regular: 0 };
+    let mut pending = recs.iter().rev().map(|r| (r.clone(), 1)).collect::<Vec<_>>();
+    pending.push((recs[0].clone(), 1));
+    ready.prioritize(&pending);
+    assert_eq!(ready.lists.len(), recs.len());
+    assert!(ready.lists.iter().zip(&recs).all(|(a, b)| Arc::ptr_eq(a, b)));
+    pending.pop();
+    ready.prioritize(&pending);
+    assert_eq!(ready.lists.len(), recs.len());
+    assert!(ready.lists.iter().zip(recs.iter().rev()).all(|(a, b)| Arc::ptr_eq(a, b)));
+}
+
+#[test]
+fn submit_order_distinguishes_recordings_of_a_reused_list() {
+    let list = thin_list();
+    let other = thin_list();
+    let f = front(&list);
+    let old = f.rec().clone();
+    f.end();
+    f.begin(this_of(&list));
+    let current = f.rec().clone();
+    let unrelated = front(&other).rec().clone();
+    assert_eq!(old.list, current.list);
+
+    let mut ready = Ready {
+        lists: VecDeque::from([old.clone(), unrelated.clone(), current.clone()]),
+        has_reserve: false,
+        waiting_regular: 0,
+    };
+    ready.prioritize(&[(current.clone(), 1)]);
+    for expected in [current, old, unrelated] {
+        assert!(Arc::ptr_eq(&ready.lists.pop_front().unwrap(), &expected));
+    }
+    assert!(ready.lists.is_empty());
+}
+
+#[test]
+fn submit_order_reprioritizes_remaining_work_after_a_worker_dequeues() {
+    let lists = (0..5).map(|_| thin_list()).collect::<Vec<_>>();
+    let recs = lists.iter().map(|list| front(list).rec().clone()).collect::<Vec<_>>();
+    let mut ready = Ready { lists: recs.iter().cloned().collect(), has_reserve: false, waiting_regular: 0 };
+    ready.prioritize(&[(recs[3].clone(), 1), (recs[2].clone(), 1)]);
+    assert!(Arc::ptr_eq(&ready.lists.pop_front().unwrap(), &recs[3]));
+
+    // The next batch also needs the recording already taken by the worker.
+    ready.prioritize(&[(recs[3].clone(), 2), (recs[4].clone(), 1), (recs[0].clone(), 1)]);
+    for index in [4, 0, 2, 1] {
+        assert!(Arc::ptr_eq(&ready.lists.pop_front().unwrap(), &recs[index]));
+    }
+    assert!(ready.lists.is_empty());
+}
+
+#[test]
+fn merged_draw_max_keeps_the_exact_ordered_record_range() {
+    let a = [1, 2, 3, 16, 0, 8];
+    let b = [1, 3, 3, 56, 0, 4];
+    assert_eq!(merged_draw_max(&a, &b, 20, 116), Some(5));
+    assert_eq!(merged_draw_max(&a, &b, 20, 115), None);
+    assert_eq!(merged_draw_max(&b, &a, 20, 116), None);
+    let mut counted = a;
+    counted[4] = 1;
+    assert_eq!(merged_draw_max(&counted, &b, 20, 116), None);
+    for stride in [0, 13, 24] {
+        assert_eq!(merged_draw_max(&a, &b, stride, 1024), None);
+    }
+    for (field, value) in [(0, 7), (1, 0), (2, 9), (3, 52), (3, 60), (4, 1)] {
+        let mut changed = b;
+        changed[field] = value;
+        assert_eq!(merged_draw_max(&a, &changed, 20, 1024), None);
+    }
+}
+
+#[test]
+fn merged_draw_max_rejects_overflow() {
+    let a = [1, u64::from(u32::MAX), 3, 0, 0, 0];
+    let b = [1, 1, 3, a[1] * 16, 0, 0];
+    assert_eq!(merged_draw_max(&a, &b, 16, u64::MAX), None);
+    let a = [1, 1, 3, u64::MAX - 15, 0, 0];
+    assert_eq!(merged_draw_max(&a, &b, 16, u64::MAX), None);
+}
+
+#[test]
+fn merged_draw_lookahead_stops_at_publication_and_command_boundaries() {
+    let mut block = Block::new(16);
+    let base = block.words;
+    let r = Reader { block: &mut *block, pos: 1, total: 8, frame: 0, scope: None };
+    let payload = [4u64, 2, 7, 64, 0, 0];
+    // SAFETY: two complete packets fit at position one, with no other writer.
+    unsafe {
+        base.add(1).write((6u64 << 16) | u64::from(EXECUTE_INDIRECT));
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), base.add(2), 6);
+        std::ptr::copy_nonoverlapping(base.add(1), base.add(8), 7);
+        base.add(15).write(u64::from(NEXT));
+    }
+    assert_eq!(r.following_indirect(14).count(), 0);
+    assert_eq!(r.following_indirect(15).next(), Some(&payload));
+    assert_eq!(r.following_indirect(21).count(), 1);
+    assert_eq!(r.following_indirect(22).count(), 2);
+    assert_eq!(r.following_indirect(100).count(), 2);
+    for op in [NEXT, FRAME, SCOPE, TOPOLOGY] {
+        // SAFETY: the previous borrow of the packet ended.
+        unsafe { base.add(1).write(u64::from(op)) };
+        assert_eq!(r.following_indirect(22).count(), 0);
+    }
+}
+
+#[test]
+fn merged_draw_max_accepts_the_last_record_without_wrapping() {
+    let stride = 20u32;
+    let bytes = u64::MAX - 3;
+    let count = u64::from(u32::MAX);
+    let start = bytes - count * u64::from(stride);
+    let prefix = [1, count - 2, 3, start, 0, 0];
+    let tail = [1, 2, 3, bytes - 40, 0, 0];
+
+    assert_eq!(merged_draw_max(&prefix, &tail, stride, bytes), Some(u32::MAX));
+    assert_eq!(merged_draw_max(&prefix, &tail, stride, bytes - 1), None);
+    let mut beyond_address_space = tail;
+    beyond_address_space[1] += 1;
+    let mut shorter_prefix = prefix;
+    shorter_prefix[1] -= 1;
+    shorter_prefix[3] += 20;
+    assert_eq!(merged_draw_max(&shorter_prefix, &beyond_address_space, stride, u64::MAX), None);
+}
+
+#[test]
+fn merged_draw_lookahead_preserves_order_across_publications_and_stops_at_block_link() {
+    let mut writer = Front::new();
+    writer.begin(std::ptr::null());
+    // SAFETY: begin installed the first block and writer owns its recording.
+    let cap = unsafe { (*writer.block).cap };
+    let slots = (cap - 1) / INDIRECT_PACKET_WORDS;
+    let packet = |i: usize| [0, 1, 0, i as u64 * 16, 0, 0];
+    for i in 0..slots - 2 {
+        writer.raw(EXECUTE_INDIRECT, &packet(i), &[]);
+    }
+    let reader = Reader { block: writer.block, pos: writer.pos, total: writer.written, frame: 0, scope: None };
+    writer.raw(EXECUTE_INDIRECT, &packet(slots - 2), &[]);
+    writer.publish();
+    let first_target = writer.rec().published.load(Ordering::Acquire);
+    writer.raw(EXECUTE_INDIRECT, &packet(slots - 1), &[]);
+    writer.raw(EXECUTE_INDIRECT, &packet(slots), &[]);
+    writer.publish();
+    let full_target = writer.rec().published.load(Ordering::Acquire);
+    assert_ne!(reader.block, writer.block);
+    assert_eq!(reader.following_indirect(first_target).copied().collect::<Vec<_>>(), [packet(slots - 2)]);
+    assert_eq!(
+        reader.following_indirect(full_target).copied().collect::<Vec<_>>(),
+        [packet(slots - 2), packet(slots - 1)]
+    );
+    let next = Reader { block: writer.block, pos: 0, total: full_target - 7, frame: 0, scope: None };
+    assert_eq!(next.following_indirect(full_target).copied().collect::<Vec<_>>(), [packet(slots)]);
+}
+
+#[test]
+fn camera_dump_replays_every_indirect_packet_even_when_merging_is_enabled() {
+    let words = 3 * INDIRECT_PACKET_WORDS;
+    let mut block = Block::new(words);
+    let stream = unsafe { std::slice::from_raw_parts_mut(block.words, words) };
+    for (i, packet) in stream.chunks_exact_mut(INDIRECT_PACKET_WORDS).enumerate() {
+        packet.copy_from_slice(&[6 << 16 | u64::from(EXECUTE_INDIRECT), 1, 1, 3, i as u64 * 20, 0, 0]);
+    }
+    let mut r = Reader { block: &mut *block, pos: 0, total: 0, frame: 0, scope: None };
+    let mut offsets = Vec::new();
+    translate_packets::<true>(&mut r, words as u64, true, |_, _| panic!("merged during camera dump"),
+        |_, op, packet| {
+            assert_eq!(op, EXECUTE_INDIRECT);
+            offsets.push(packet[3]);
+        });
+    assert_eq!(offsets, [0, 20, 40]);
+}
+
+#[test]
+fn merged_draw_failed_execution_replays_each_packet_once() {
+    for count in [128, 256] {
+        // Two compatible packets after the rejected range can still merge.
+        let words = (count + 2) * INDIRECT_PACKET_WORDS;
+        let mut block = Block::new(words);
+        // SAFETY: the block is exclusively owned and contains exactly this many words.
+        let stream = unsafe { std::slice::from_raw_parts_mut(block.words, words) };
+        for (i, packet) in stream.chunks_exact_mut(INDIRECT_PACKET_WORDS).enumerate() {
+            let signature = if i < count { 1 } else { 2 };
+            packet.copy_from_slice(&[6 << 16 | u64::from(EXECUTE_INDIRECT), signature, 1, 3, i as u64 * 20, 0, 0]);
+        }
+        let mut r = Reader { block: &mut *block, pos: 0, total: 0, frame: 0, scope: None };
+        let mut inspected = 0;
+        let mut rejected = 0;
+        let saved = translate_packets::<false>(&mut r, words as u64, true, |r, first| {
+            inspected += 1;
+            let extra = r.following_indirect(words as u64).take_while(|packet| {
+                inspected += 1;
+                packet[0] == first[0]
+            }).count();
+            Some(if first[0] == 1 { MergeRun::Replay(extra) } else { MergeRun::Executed(extra) })
+        }, |_, op, packet| {
+            assert_eq!(op, EXECUTE_INDIRECT);
+            assert_eq!(packet[0], 1);
+            assert_eq!(packet[3], rejected as u64 * 20);
+            rejected += 1;
+        });
+        assert_eq!(saved, 1);
+        assert_eq!(rejected, count);
+        assert_eq!(inspected, count + 3);
+        assert_eq!(r.total, words as u64);
+    }
+}
+
 /// A title list with no host list (calls reach the methods and do nothing
 /// on a GPU) whose calls are written down.
 fn thin_list() -> Box<List> {
@@ -78,7 +302,103 @@ fn calls(list: &List) -> Vec<(u16, Vec<u64>)> {
 /// Translating threads for the tests that want them (once per run).
 fn with_threads() {
     static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| start(2));
+    // Exercise one regular and one reserve in the concurrent submit tests.
+    STARTED.call_once(|| {
+        assert_eq!(start(2, false, true, false).map(|n| n.get()), Some(2));
+    });
+}
+
+#[test]
+fn worker_start_all_failures_disable_thin_recording() {
+    let mut attempts = 0;
+    let pool = start_workers(4, true, |_, reserve| {
+        attempts += 1;
+        assert!(!reserve);
+        Err(std::io::ErrorKind::WouldBlock.into())
+    });
+    assert_eq!(attempts, 4);
+    assert_eq!(pool, None);
+}
+
+#[test]
+fn worker_start_partial_pool_counts_successes_and_fills_regular_slots_first() {
+    let mut roles = Vec::new();
+    let pool = start_workers(5, true, |i, reserve| {
+        roles.push(reserve);
+        if i == 0 { Err(std::io::ErrorKind::WouldBlock.into()) } else { Ok(()) }
+    });
+    assert_eq!(roles, [false, false, false, false, true]);
+    assert_eq!(pool.map(|n| n.get()), Some(4));
+}
+
+#[test]
+fn load_reserves_only_take_backlogged_work() {
+    let list = thin_list();
+    let mut ready = Ready { lists: VecDeque::new(), has_reserve: true, waiting_regular: 1 };
+    assert!(!ready.can_take(false));
+    assert!(!ready.can_take(true));
+    ready.lists.push_back(front(&list).rec().clone());
+    assert!(ready.can_take(false));
+    assert!(!ready.can_take(true));
+    ready.lists.push_back(front(&list).rec().clone());
+    assert!(ready.can_take(true));
+    ready.lists.pop_front();
+    ready.waiting_regular = 0;
+    assert!(ready.can_take(true));
+}
+
+#[test]
+fn thin_load_reserves_leave_one_recording_per_waiting_regular() {
+    let list = thin_list();
+    let rec = front(&list).rec().clone();
+    let mut ready = Ready { lists: VecDeque::from(vec![rec; 3]), has_reserve: true, waiting_regular: 2 };
+    assert!(ready.can_take(true));
+    ready.lists.pop_front();
+    assert!(!ready.can_take(true));
+    assert!(ready.can_take(false));
+    ready.waiting_regular += 1;
+    assert!(!ready.can_take(true));
+    ready.waiting_regular = 1;
+    assert!(ready.can_take(true));
+}
+
+#[test]
+fn thin_load_batch_submission_preserves_each_lists_uploads_across_an_open_prefix() {
+    with_threads();
+    let lists = [thin_list(), thin_list(), thin_list()];
+    let handles = lists.each_ref().map(|list| this_of(list));
+    let mut addresses = [Vec::new(), Vec::new(), Vec::new()];
+    for _ in 0..8 {
+        for (i, &this) in handles.iter().enumerate() {
+            let address = t_allocate_upload(this, 16, 16);
+            assert!(!address.is_null());
+            addresses[i].push(address as usize);
+        }
+    }
+    assert_eq!(t_close(handles[0]), S_OK);
+    assert_eq!(t_close(handles[2]), S_OK);
+    let batch = [handles[2], handles[1], handles[0], handles[1]];
+    submitted(&batch);
+    for (i, list) in lists.iter().enumerate() {
+        let f = front(list);
+        assert_eq!(f.rec().translated.load(Ordering::Acquire), f.written);
+        assert_eq!(f.rec().done.load(Ordering::Acquire), i != 1);
+    }
+
+    let last = t_allocate_upload(handles[1], 16, 16);
+    assert!(!last.is_null());
+    addresses[1].push(last as usize);
+    assert_eq!(t_close(handles[1]), S_OK);
+    submitted(&batch);
+    for (list, expected) in lists.iter().zip(addresses) {
+        assert!(front(list).rec().done.load(Ordering::Acquire));
+        let uploads = list.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), expected.len());
+        for (block, address) in uploads.iter().zip(expected) {
+            let start = block.as_ptr() as usize;
+            assert!((start..start + block.len()).contains(&address));
+        }
+    }
 }
 
 #[test]
@@ -206,6 +526,34 @@ fn a_reset_translates_what_was_recorded_before_and_begins_anew() {
     let after = front(&list).rec().clone();
     assert!(!Arc::ptr_eq(&before, &after) && front(&list).open);
     assert_eq!(t_reset(this, std::ptr::null(), std::ptr::null()), E_INVALIDARG);
+}
+
+#[test]
+fn late_recording_runs_inline_for_one_reuse() {
+    for enabled in [false, true] {
+        let list = thin_list();
+        let this = this_of(&list);
+        let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+        // Close without kicking a worker, so the submitting thread always finds
+        // the close pending regardless of other tests sharing the worker pool.
+        let f = front(&list);
+        f.put(CLOSE, &[], &[]);
+        f.open = false;
+        f.publish();
+        let previous = f.rec().clone();
+        submitted_with_policy(&[this], enabled);
+        assert!(previous.done.load(Ordering::Acquire));
+
+        assert_eq!(t_reset(this, allocator, std::ptr::null()), S_OK);
+        assert_eq!(front(&list).rec.is_none(), enabled);
+        assert!(!t_allocate_upload(this, 32, 16).is_null());
+        assert_eq!(list.uploads.lock().unwrap().len(), usize::from(enabled));
+        assert_eq!(t_close(this), S_OK);
+        submitted_with_policy(&[this], false);
+        assert_eq!(t_reset(this, allocator, std::ptr::null()), S_OK);
+        assert!(list.uploads.lock().unwrap().is_empty());
+        assert!(front(&list).open && front(&list).rec.is_some());
+    }
 }
 
 #[test]
@@ -369,6 +717,10 @@ fn objects_named_by_a_call_are_held_until_the_close_is_translated() {
     let list = thin_list();
     let this = this_of(&list);
     let (adds, releases) = (ADDS.load(Ordering::SeqCst), RELEASES.load(Ordering::SeqCst));
+    // Claim the reader so a parallel test's worker cannot translate the close
+    // between t_close and our lifetime assertion. Drive that translation below.
+    let rec = front(&list).rec().clone();
+    assert_eq!(rec.state.compare_exchange(IDLE, RUNNING, Ordering::SeqCst, Ordering::Relaxed), Ok(IDLE));
     // The same heap set again: held once.
     t_heaps(this, 1, &heap_this);
     t_heaps(this, 1, &heap_this);
@@ -376,6 +728,7 @@ fn objects_named_by_a_call_are_held_until_the_close_is_translated() {
     assert_eq!(RELEASES.load(Ordering::SeqCst), releases);
     t_close(this);
     assert_eq!(RELEASES.load(Ordering::SeqCst), releases, "held until the close is translated");
+    run(&rec);
     submitted(&[this]);
     assert_eq!(RELEASES.load(Ordering::SeqCst) - releases, 1);
 }
@@ -460,4 +813,86 @@ fn a_persistent_table_rewrite_waits_for_recordings_that_bound_it() {
     t_close(this_of(&b));
     submitted(&[this_of(&a), this_of(&b)]);
     assert!(!held(&TABLE_RECS).iter().any(|r| Arc::ptr_eq(r, &ra) || Arc::ptr_eq(r, &rb)));
+}
+
+#[test]
+fn clear_packet_matches_vec_encoding() {
+    for view in [None, Some(record(17))] {
+        let present = u64::from(view.is_some());
+        let rtv = [present, 1, 3];
+        let dsv = [present, 3, 0x3f800000, 0xff, 2];
+        let color = [0x7fc00000_3f800000, 0x80000000_00000000];
+        for (header, tail) in [(&rtv[..], &color[..]), (&dsv[..], &[][..])] {
+            let mut expected = header.to_vec();
+            push_record(&mut expected, &view);
+            expected.extend_from_slice(tail);
+            assert_eq!(clear_packet(header, &view, tail).as_slice(), expected.as_slice());
+        }
+    }
+}
+
+#[test]
+fn the_default_is_off_at_every_processor_count_and_the_switch_turns_it_on() {
+    // Nothing asked (or a value that is neither): off.
+    for asked in ["", "auto", " ", "2"] {
+        let d = decide(asked);
+        assert!(!d.on, "asked {asked:?}");
+        assert!(d.reason.starts_with("default: off"), "asked {asked:?}");
+    }
+    for asked in ["1", "on", "TRUE", " yes "] {
+        let d = decide(asked);
+        assert!(d.on && d.reason.contains("=1"), "asked {asked:?}");
+    }
+    for asked in ["0", "off", "False", " no"] {
+        let d = decide(asked);
+        assert!(!d.on && d.reason.contains("=0"), "asked {asked:?}");
+    }
+}
+
+#[test]
+fn our_threads_are_behind_when_as_many_recordings_wait_as_there_are_threads() {
+    assert!(!behind(0, 2));
+    assert!(!behind(1, 2));
+    assert!(behind(2, 2));
+    assert!(behind(9, 2));
+    // With no thread (none started), one waiting is behind.
+    assert!(!behind(0, 0));
+    assert!(behind(1, 0));
+}
+
+#[test]
+fn a_recording_thread_translates_its_own_list_while_ours_are_behind() {
+    FORCE_SELF.set(true);
+    let list = thin_list();
+    let this = this_of(&list);
+    let rec = front(&list).rec().clone();
+    // A fill of this thread's not bound yet: its note outlives the binds
+    // replayed on this thread.
+    crate::tablefill::replay_note(0x1234_0000, 0x5678);
+    let (mut kicks, mut last) = (0, 0);
+    for i in 0..3000u32 {
+        t_topology(this, i);
+        if i % 100 == 0 {
+            t_graphics_table(this, 0, 0x9999_0000 + u64::from(i));
+            t_allocate_upload(this, 16, 16);
+        }
+        let f = front(&list);
+        if f.kicked != last {
+            kicks += 1;
+            last = f.kicked;
+        }
+        // Translated here, at each kick, up to it: nothing waits for a
+        // thread of ours.
+        assert_eq!(rec.translated.load(Ordering::Acquire), f.kicked);
+    }
+    assert!(kicks >= 10, "{kicks} kicks");
+    assert_eq!(t_close(this), S_OK);
+    // The close too: the submission finds it done.
+    assert!(rec.done.load(Ordering::Acquire), "the close was translated at the close");
+    assert_eq!(rec.translated.load(Ordering::Acquire), front(&list).written);
+    assert_eq!(rec.state.load(Ordering::Acquire), IDLE);
+    submitted(&[this]);
+    assert_eq!(list.uploads.lock().unwrap().len(), 30);
+    FORCE_SELF.set(false);
+    assert_eq!(crate::tablefill::noted(0x1234_0000), Some(0x5678), "the title's own note is kept");
 }

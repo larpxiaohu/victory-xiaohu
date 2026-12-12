@@ -85,6 +85,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 /// Read-only gameplay/vehicle state base for adaptive triggers & trigger trace
 /// (does not flip `active()` / `keyboard_driving()`, and installs no hooks).
 static TELEMETRY_BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image is build 1.0.2.1 and its base is known: the seat can be read.
+static BUILD_OK: AtomicBool = AtomicBool::new(false);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
@@ -208,7 +210,7 @@ pub fn active() -> bool {
 
 /// Keyboard driving is active (the build is known and the option is enabled).
 pub fn keyboard_driving() -> bool {
-    active() && mouse::keyboard_driving_wanted()
+    BUILD_OK.load(Ordering::Acquire) && mouse::keyboard_driving_wanted()
 }
 
 /// Enables read-only gameplay/vehicle telemetry (`gameplay_state`) for build
@@ -236,16 +238,19 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
-    if !driving && !hook_auto_center && !weapon_read && !flight_keys {
-        return;
-    }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
-        );
+        if driving || hook_auto_center || weapon_read || flight_keys {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+            );
+        }
         return;
     }
+    // Always record `BASE` for this build (when M&K is enabled) so keyboard
+    // driving can be turned on live from the menu while playing: the seat is
+    // read only when a feature that needs it is on.
     BASE.store(base, Ordering::Release);
+    BUILD_OK.store(true, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
         tracing::info!(
@@ -559,7 +564,10 @@ pub fn is_cinematic_camera_active() -> bool {
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
-        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+        // Info for the same reason as the seat line above: the change-only
+        // camera state is what vehicle input reports need from a
+        // release log bundle, and it fires once per toggle, not per frame.
+        tracing::info!(cinematic = active, director, "vehicle controls: cinematic camera changed");
     }
     active
 }
@@ -987,5 +995,25 @@ mod tests {
             write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
             assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
         }
+    }
+
+    /// Keyboard driving follows the menu at once, and only on the supported build.
+    #[test]
+    fn keyboard_driving_follows_the_setting_live() {
+        let _lock = mouse::test_lock();
+        let was_ok = BUILD_OK.load(Ordering::Relaxed);
+        let was_driving = mouse::swap_keyboard_driving_for_test(true);
+
+        BUILD_OK.store(false, Ordering::Release);
+        assert!(!keyboard_driving());
+
+        BUILD_OK.store(true, Ordering::Release);
+        assert!(keyboard_driving());
+
+        mouse::swap_keyboard_driving_for_test(false);
+        assert!(!keyboard_driving());
+
+        BUILD_OK.store(was_ok, Ordering::Release);
+        mouse::swap_keyboard_driving_for_test(was_driving);
     }
 }

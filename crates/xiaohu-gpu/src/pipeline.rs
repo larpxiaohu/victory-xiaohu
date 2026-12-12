@@ -76,6 +76,13 @@ pub(crate) struct Shader {
     /// Cached check for tessellation-domain mesh shaders whose indirect
     /// `DispatchMesh` arguments may carry 1D console `(x, 0, 0)` counts.
     tess_domain_mesh: OnceLock<bool>,
+    /// The original translation retained once if a replacement's PSO is refused.
+    unreplaced: OnceLock<Option<Translated>>,
+    /// The original quad-mask translation, when that variant needs the same fallback.
+    unreplaced_quad: OnceLock<Option<Translated>>,
+    /// Like `quad_mask_ps`, made from the original translation for a pipeline
+    /// whose first stage runs it after its replacement was refused.
+    quad_mask_ps_fallback: OnceLock<Option<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -135,6 +142,9 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 native_meta: OnceLock::new(),
                 quad_mask_ps: OnceLock::new(),
                 tess_domain_mesh: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                unreplaced_quad: OnceLock::new(),
+                quad_mask_ps_fallback: OnceLock::new(),
             })
         })
         .clone()
@@ -329,6 +339,65 @@ impl Shader {
             .get_or_init(|| is_tess_domain_mesh_bytes(self.stage, &self.container))
     }
 
+    /// The original translation without applying a shader replacement. Made once
+    /// per shader (and variant), shared by every pipeline that needs the fallback.
+    pub(crate) fn translate_unreplaced(&self, quad: bool) -> Option<&Translated> {
+        let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
+        timed(cell, || {
+            let zone = xiaohu_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, quad);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    Some(t)
+                }
+                Err(error) => {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, %error, "shader fallback translation: does not translate");
+                    None
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        stage: &'static str,
+        hash: &str,
+        translated: Translated,
+        unreplaced: Option<Translated>,
+    ) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        let fallback = OnceLock::new();
+        if let Some(unreplaced) = unreplaced {
+            let _ = fallback.set(Some(unreplaced));
+        }
+        let native_meta = OnceLock::new();
+        let _ = native_meta.set(NativeMeta {
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+        });
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
+            container: Vec::new(),
+            translated: cell,
+            quad: OnceLock::new(),
+            native_meta,
+            quad_mask_ps: OnceLock::new(),
+            tess_domain_mesh: OnceLock::new(),
+            unreplaced: fallback,
+            unreplaced_quad: OnceLock::new(),
+            quad_mask_ps_fallback: OnceLock::new(),
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -435,48 +504,61 @@ pub(crate) fn is_tess_domain_mesh_bytes(stage: &str, container: &[u8]) -> bool {
     stage == "mesh" && container.windows(7).any(|w| w == b"MST_DS_")
 }
 
+fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
+    if fallback {
+        first.translate_unreplaced(false)
+    } else {
+        first.translated()
+    }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`xiaohu_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing. Cached once per `first` shader.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    first
-        .quad_mask_ps
-        .get_or_init(|| {
-            let host = match xiaohu_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
-                Ok(host) => host,
-                Err(e) => {
-                    tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
-                    return None;
-                }
-            };
-            let translated = OnceLock::new();
-            let _ = translated.set(Some(Translated {
-                host,
-                replaced: false,
-                plan: OnceLock::new(),
-            }));
-            let native_meta = OnceLock::new();
-            let _ = native_meta.set(NativeMeta {
-                used: Vec::new(),
-                stores: false,
-                stores_by_address: false,
-                stores_images: false,
-                threads: None,
-            });
-            Some(Arc::new(Shader {
-                stage: "pixel",
-                // (not a program's hash: nothing is found by it)
-                hash: format!("{}-quad-mask", first.hash),
-                hash_u64: first.hash_u64,
-                container: Vec::new(),
-                translated,
-                quad: OnceLock::new(),
-                native_meta,
-                quad_mask_ps: OnceLock::new(),
-                tess_domain_mesh: OnceLock::new(),
-            }))
-        })
-        .clone()
+/// On a replacement fallback, `fallback` makes its input signature from the
+/// same original translation that the first stage will use (cached apart).
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let cell = if fallback { &first.quad_mask_ps_fallback } else { &first.quad_mask_ps };
+    cell.get_or_init(|| {
+        let source = quad_mask_source(first, fallback)?;
+        let host = match xiaohu_shader::emit::quad_mask_ps(&source.host.dxil) {
+            Ok(host) => host,
+            Err(e) => {
+                tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+                return None;
+            }
+        };
+        let translated = OnceLock::new();
+        let _ = translated.set(Some(Translated {
+            host,
+            replaced: false,
+            plan: OnceLock::new(),
+        }));
+        let native_meta = OnceLock::new();
+        let _ = native_meta.set(NativeMeta {
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+        });
+        Some(Arc::new(Shader {
+            stage: "pixel",
+            // (not a program's hash: nothing is found by it)
+            hash: format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }),
+            hash_u64: first.hash_u64,
+            container: Vec::new(),
+            translated,
+            quad: OnceLock::new(),
+            native_meta,
+            quad_mask_ps: OnceLock::new(),
+            tess_domain_mesh: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
+            quad_mask_ps_fallback: OnceLock::new(),
+        }))
+    })
+    .clone()
 }
 
 /// For a program that does not translate, what its replacement binds when
@@ -724,6 +806,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<host::HostPipelineRef<'a>>
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
+/// if it is already made, without queuing, waiting, or advancing drop tracking.
+/// Used by read-only draw probes so a single draw call never invokes
+/// [`make::ready`] twice before `prepare`.
+pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<host::HostPipelineRef<'a>> {
+    if this.is_null() {
+        return None;
+    }
+    make::peek(&pipeline(this).host)
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -1130,7 +1223,9 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) mod pso_first;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+mod catalog;
 mod created;
 mod drive;
 pub(crate) mod host;
@@ -1163,7 +1258,8 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
-pub use make::configure_graphics_pipeline_residency;
+pub use make::{configure_graphics_pipeline_residency, prewarm_pipeline_keys};
+pub use make::configure_preload_threads;
 
 /// Returns `(effective_cap, human_reason)` for `XIAOHU_PIPELINE_LRU_CAP`
 /// (including the SSD seek-penalty check and `XIAOHU_PIPELINE_LRU_CAP_ANY_DRIVE`

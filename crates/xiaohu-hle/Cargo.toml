@@ -20,6 +20,7 @@ blake3.workspace = true
 tracing.workspace = true
 xiaohu-tracy.workspace = true
 # Spatial audio endpoint diagnostics and fallback (`spatial_fallback.rs`).
+windows-core.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
@@ -43,6 +44,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

@@ -60,14 +60,13 @@ fn resolve_cache_dir() -> Result<PathBuf> {
 }
 
 /// Parses `XIAOHU_*` / `VICTORY_*` key-value lines from a settings file.
-fn read_settings_kv(path: &Path) -> BTreeMap<String, String> {
-    let mut kv = BTreeMap::new();
-    if let Ok(text) = xiaohu_core::config::read_settings_text(path) {
-        for (key, value) in xiaohu_core::config::parse_settings_file(&text) {
-            kv.insert(key, value);
-        }
-    }
-    kv
+fn read_settings_kv(path: &Path, mut inherited: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let entries = xiaohu_core::config::read_settings_text(path)
+        .map(|text| xiaohu_core::config::parse_settings_file(&text))
+        .unwrap_or_default();
+    let updates = xiaohu_core::config::resolve_settings_updates(&inherited, &entries);
+    inherited.extend(updates);
+    inherited
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -308,9 +307,22 @@ fn install_ctrl_c_handler(flag: Arc<AtomicBool>) {
 
 /// Computes the deterministic 64-hex BLAKE3 fingerprint of the shader translator
 /// sources, version, active replacement shaders (`shader-replace/`), and
-/// normalized shader switches (reading only `settings_file` when `Some` so GUI
-/// and launcher env produce identical hashes).
+/// normalized shader switches.
 pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
+    fingerprint(KeyInputs::Requested(settings_file.map(|p| read_settings_kv(p, std::env::vars().collect()))))
+}
+
+// Startup applied the saved settings to the environment, preserving process overrides.
+fn runtime_shader_key() -> String {
+    fingerprint(KeyInputs::Runtime)
+}
+
+enum KeyInputs {
+    Requested(Option<BTreeMap<String, String>>),
+    Runtime,
+}
+
+fn fingerprint(inputs: KeyInputs) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"xiaohu-v3-shader-key-v2\n");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
@@ -321,10 +333,13 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
         hasher.update(b"\0");
     }
 
-    let file_kv = settings_file.map(read_settings_kv);
+    let file_kv = match &inputs {
+        KeyInputs::Requested(settings) => settings.as_ref(),
+        KeyInputs::Runtime => None,
+    };
     let get = |key: &str| -> Option<String> {
-        if let Some(ref kv) = file_kv {
-            kv.get(key).cloned()
+        if let Some(kv) = file_kv {
+            kv.get(key).map(|v| v.trim().to_owned())
         } else {
             std::env::var(key).ok().map(|v| v.trim().to_owned())
         }
@@ -344,21 +359,25 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
     // Normalized boolean switches so unset and explicit defaults produce the
     // exact same cache key. Hardware ray tracing uses the single policy
     // resolver so `shader-key`, `preload`, and `run` always agree.
-    let rt_decision = xiaohu_hle::hwrt_policy::resolve_with_overrides(
-        get("XIAOHU_HW_RT").as_deref(),
-        get("VICTORY_HW_RT").as_deref(),
-        None,
-    );
-    let hw_rt_val = if rt_decision.enabled { "1" } else { "0" };
-    let host_nvidia = xiaohu_gpu::dxgi::selected_adapter()
-        .is_some_and(|a| a.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID);
-    let user_zero_raw = get("XIAOHU_NVIDIA_USER_ZERO")
-        .filter(|s| !s.is_empty())
-        .or_else(|| get("VICTORY_NVIDIA_USER_ZERO").filter(|s| !s.is_empty()));
-    let user_zero_on = xiaohu_shader::emit::parse_nvidia_user_zero_override(
-        user_zero_raw.as_deref(),
-    )
-    .unwrap_or(host_nvidia);
+    let hw_rt = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::hw_rt(),
+        KeyInputs::Requested(_) => xiaohu_hle::hwrt_policy::resolve_with_overrides(
+            get("XIAOHU_HW_RT").as_deref(), get("VICTORY_HW_RT").as_deref(), None,
+        ).enabled,
+    };
+    let hw_rt_val = if hw_rt { "1" } else { "0" };
+    let user_zero_on = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::nvidia_user_zero(),
+        KeyInputs::Requested(_) => {
+            let raw = get("XIAOHU_NVIDIA_USER_ZERO")
+                .filter(|s| !s.is_empty())
+                .or_else(|| get("VICTORY_NVIDIA_USER_ZERO"));
+            xiaohu_shader::emit::parse_nvidia_user_zero_override(raw.as_deref()).unwrap_or_else(|| {
+                xiaohu_gpu::dxgi::selected_adapter()
+                    .is_some_and(|a| a.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID)
+            })
+        }
+    };
     let norm: &[(&str, &str)] = &[
         ("hw_rt", hw_rt_val),
         ("hw_rt_lift", bool_on("XIAOHU_HW_RT_LIFT", "VICTORY_HW_RT_LIFT", true)),
@@ -366,7 +385,7 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
         ("bvh_miss", bool_on("XIAOHU_BVH_MISS", "VICTORY_BVH_MISS", true)),
         (
             "amd_glass_prepass",
-            bool_on("XIAOHU_AMD_GLASS_PREPASS", "VICTORY_AMD_GLASS_PREPASS", false),
+            if xiaohu_core::config::amd_glass_prepass_with(&get) { "1" } else { "0" },
         ),
         ("nvidia_user_zero", if user_zero_on { "1" } else { "0" }),
     ];
@@ -376,6 +395,18 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
         hasher.update(val.as_bytes());
         hasher.update(b"\n");
     }
+
+    let optimizer = match &file_kv {
+        Some(kv) => xiaohu_shader::emit::effective_shader_opt(
+            kv.get("XIAOHU_SHADER_OPT").map(String::as_str),
+            kv.get("XIAOHU_SHADER_HOIST").or_else(|| kv.get("VICTORY_SHADER_HOIST"))
+                .map(std::ffi::OsStr::new),
+        ),
+        None => xiaohu_shader::emit::shader_opt(),
+    };
+    hasher.update(b"shader_opt=");
+    hasher.update(&optimizer.to_le_bytes());
+    hasher.update(b"\n");
 
     let extra_switches: &[&str] = &[
         "XIAOHU_LEAVE_OUT",
@@ -388,6 +419,7 @@ pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
         // already reaches the key through the replacement digest below.
     ];
     let normalized_skip: &[&str] = &[
+        "XIAOHU_SHADER_OPT",
         "XIAOHU_HW_RT",
         "XIAOHU_HW_RT_LIFT",
         "XIAOHU_HWRT_MIN_T",
@@ -452,6 +484,13 @@ pub fn append_preloaded_key(pipelines_dir: &Path, key: &str) -> Result<()> {
     Ok(())
 }
 
+// All runtime stamp writers use the same key for the warmed list and its scope.
+fn record_runtime_key(pipelines_dir: &Path) -> (String, Result<()>) {
+    let key = runtime_shader_key();
+    let result = append_preloaded_key(pipelines_dir, &key);
+    (key, result)
+}
+
 /// Spawns a lightweight background thread during `run --execute` that stamps
 /// `preloaded-keys.txt` the moment in-game startup shader warmup completes
 /// (`holding_input()` transitions `true -> false`), so the launcher shows
@@ -466,7 +505,7 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
     // overriding a saved VICTORY_HW_RT=1 in victory-settings.txt).
     let file_rt_on = settings_file
         .as_deref()
-        .map(read_settings_kv)
+        .map(|path| read_settings_kv(path, BTreeMap::new()))
         .map_or_else(
             || xiaohu_hle::hwrt_policy::decision().enabled,
             |kv| {
@@ -483,7 +522,6 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
         return;
     }
 
-    let key = compute_shader_key(settings_file.as_deref());
     let pipelines_dir = cache_dir.join("pipelines");
 
     let _ = std::thread::Builder::new()
@@ -505,7 +543,9 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
             while xiaohu_hle::modules::d3d12x::holding_input() {
                 std::thread::sleep(Duration::from_millis(250));
             }
-            if let Err(e) = append_preloaded_key(&pipelines_dir, &key) {
+            // Host-dependent translation defaults have been configured by warmup.
+            let (key, result) = record_runtime_key(&pipelines_dir);
+            if let Err(e) = result {
                 tracing::warn!(error = %e, "shaders: could not auto-stamp preloaded-keys.txt");
             } else {
                 tracing::info!(
@@ -608,6 +648,7 @@ pub fn run(
         xiaohu_hle::modules::d3d12x::run_preload_child(shaders_dir)?;
         return Ok(PreloadOutcome::Completed);
     }
+    xiaohu_gpu::shader_cache::reuse_preload_entries(&shaders_dir);
     xiaohu_hle::modules::d3d12x::use_shader_cache(shaders_dir, pipelines_dir.clone());
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 
@@ -630,15 +671,10 @@ pub fn run(
     #[cfg(windows)]
     install_ctrl_c_handler(Arc::clone(&cancel_flag));
 
-    let settings_file = std::env::var_os("VICTORY_MENU_FILE")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let checkpoint_settings = settings_file.clone();
     let checkpoint_dir = pipelines_dir.clone();
     let on_tier1_ready: Option<Arc<dyn Fn(usize, usize) + Send + Sync>> = if !used_only {
         Some(Arc::new(move |stage1_built: usize, stage1_total: usize| {
-            let checkpoint_key = compute_shader_key(checkpoint_settings.as_deref());
-            let _ = append_preloaded_key(&checkpoint_dir, &checkpoint_key);
+            let (checkpoint_key, _) = record_runtime_key(&checkpoint_dir);
             let probe = xiaohu_hle::modules::d3d12x::probe_cache(&checkpoint_dir);
             let _ = write_prebuild_state(
                 &checkpoint_dir,
@@ -703,8 +739,7 @@ pub fn run(
     if report.failed > 0 && xiaohu_hle::modules::d3d12x::intel_preload_enabled() {
         anyhow::bail!("{} pipelines failed; partial cache retained for resume", report.failed);
     }
-    let key = compute_shader_key(settings_file.as_deref());
-    let _ = append_preloaded_key(&pipelines_dir, &key);
+    let (key, _) = record_runtime_key(&pipelines_dir);
     let probe = xiaohu_hle::modules::d3d12x::probe_cache(&pipelines_dir);
     let _ = write_prebuild_state(
         &pipelines_dir,
@@ -744,8 +779,19 @@ pub fn export_common(caches: Vec<PathBuf>, includes: Vec<PathBuf>, out: &Path) -
 /// Runs `xiaohu shader-key`: prints the deterministic 64-hex BLAKE3 fingerprint
 /// of the shader translator sources, version, and normalized shader switches.
 /// With `--probe-cache`, also reports v3 cache state, driver stamp, and disk headroom.
-pub fn shader_key(settings_file: Option<&Path>, probe_cache: bool) -> Result<()> {
-    let hash = compute_shader_key(settings_file);
+pub fn shader_key(
+    settings_file: Option<&Path>,
+    probe_cache: bool,
+    explicit_keys: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    // Startup may already have loaded a different file from the one requested.
+    let settings = settings_file.map(|path| {
+        let inherited = explicit_keys.iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
+            .collect();
+        read_settings_kv(path, inherited)
+    });
+    let hash = fingerprint(KeyInputs::Requested(settings));
     println!("{hash}");
 
     if probe_cache
@@ -801,6 +847,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn amd_glass_preload_key_uses_the_trimmed_override() {
+        let dir = test_dir("glass");
+        let file = dir.join("settings.env");
+        let key = |value: &str| {
+            std::fs::write(&file, format!("VICTORY_AMD_GLASS_PREPASS={value}\n")).unwrap();
+            compute_shader_key(Some(&file))
+        };
+        assert_ne!(key("0"), key("1"));
+        assert_eq!(key("1"), key("1 "));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_key_tracks_effective_hoist_mask() {
+        let dir = test_dir("hoist");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let off = key("");
+        let on = key("XIAOHU_SHADER_HOIST=1");
+        assert_ne!(off, on);
+        assert_eq!(off, key("XIAOHU_SHADER_HOIST=0"));
+        assert_eq!(off, key("XIAOHU_SHADER_HOIST=0\nVICTORY_SHADER_HOIST=1"));
+        assert_eq!(on, key("VICTORY_SHADER_HOIST=yes"));
+        assert_eq!(on, key("XIAOHU_SHADER_OPT=1279"));
+        assert_eq!(on, key("XIAOHU_SHADER_HOIST=1\nXIAOHU_SHADER_HOIST= \nVICTORY_SHADER_HOIST=1"));
+        assert_eq!(off, key("XIAOHU_SHADER_HOIST=0"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_stamp_uses_process_shader_overrides() {
+        const OUTPUT: &str = "XIAOHU_TEST_RUNTIME_STAMP_OUTPUT";
+        if let Some(output) = std::env::var_os(OUTPUT) {
+            let dir = PathBuf::from(output);
+            let file = PathBuf::from(std::env::var_os("VICTORY_MENU_FILE").unwrap());
+            let keys = std::env::vars().map(|(k, _)| k).collect();
+            shader_key(Some(&file), false, &keys).unwrap();
+            let (key, result) = record_runtime_key(&dir);
+            result.unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join("preloaded-keys.txt")).unwrap().trim(), key);
+            return;
+        }
+        let dir = test_dir("runtime-stamp");
+        let file = dir.join("settings.env");
+        std::fs::write(&file, "XIAOHU_NVIDIA_USER_ZERO=0\nXIAOHU_SHADER_HOIST=0").unwrap();
+        let stamp = |user_zero: &str, hoist: &str| {
+            let output = dir.join(format!("stamp-{user_zero}-{hoist}"));
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "preload::tests::runtime_stamp_uses_process_shader_overrides", "--nocapture"])
+                .env(OUTPUT, &output)
+                .env("XIAOHU_HW_RT", "0")
+                .env("VICTORY_MENU_FILE", &file)
+                .env("XIAOHU_NVIDIA_USER_ZERO", user_zero)
+                .env_remove("XIAOHU_SHADER_OPT")
+                .env("XIAOHU_SHADER_HOIST", hoist)
+                .output().unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+            let stamp = std::fs::read_to_string(output.join("preloaded-keys.txt")).unwrap();
+            assert!(String::from_utf8_lossy(&child.stdout).split_whitespace().any(|word| word == stamp.trim()));
+            stamp
+        };
+        let baseline = stamp("0", "0");
+        assert_ne!(baseline, stamp("1", "0"));
+        assert_ne!(baseline, stamp("0", "1"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

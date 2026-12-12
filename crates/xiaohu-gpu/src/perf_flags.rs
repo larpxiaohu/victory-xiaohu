@@ -6,6 +6,177 @@
 
 use std::sync::OnceLock;
 
+pub(crate) fn prewarm_enabled(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = xiaohu_core::switch::prewarm_opt_in(var);
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+/// Retry a failed critical-frame ideal processor hint on later role entries.
+pub fn critical_ideal_retry() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ENABLED,
+        "XIAOHU_CRITICAL_IDEAL_RETRY",
+        "retry critical ideal processor",
+    )
+}
+
+pub fn diag_p1_ops() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_DIAG_P1_OPS", "lighting recorder operation samples")
+}
+
+static AMBIENT_GATHER_TILE128: OnceLock<bool> = OnceLock::new();
+
+/// Resolve this frame-path switch after startup overrides and logging setup.
+pub fn init_ambient_gather_tile128() {
+    env_bool_default_off(
+        &AMBIENT_GATHER_TILE128,
+        "XIAOHU_AMBIENT_GATHER_TILE128",
+        "stage 128 ambient gather cells per tile",
+    );
+}
+
+pub(crate) fn ambient_gather_tile128() -> bool {
+    AMBIENT_GATHER_TILE128.get().copied().unwrap_or(false)
+}
+
+static SKIP_UNREGISTERED_HEAP_SNAPSHOT: OnceLock<bool> = OnceLock::new();
+
+/// Resolve this frame-path switch after startup overrides and logging setup.
+pub fn init_skip_unregistered_heap_snapshot() {
+    env_bool_default_off(
+        &SKIP_UNREGISTERED_HEAP_SNAPSHOT,
+        "XIAOHU_SKIP_UNREGISTERED_HEAP_SNAPSHOT",
+        "skip range snapshots when dropping unregistered descriptor heaps",
+    );
+}
+
+pub(crate) fn skip_unregistered_heap_snapshot() -> bool {
+    SKIP_UNREGISTERED_HEAP_SNAPSHOT.get().copied().unwrap_or(false)
+}
+
+static FG_SKIP_UNUSED_CLOCK: OnceLock<bool> = OnceLock::new();
+
+/// Resolve this frame-path switch after startup overrides and logging setup.
+pub fn init_fg_skip_unused_clock() {
+    env_bool_default_off(
+        &FG_SKIP_UNUSED_CLOCK,
+        "XIAOHU_FG_SKIP_UNUSED_CLOCK",
+        "skip the frame generation cooldown clock without a refusal",
+    );
+}
+
+pub(crate) fn fg_skip_unused_clock() -> bool {
+    FG_SKIP_UNUSED_CLOCK.get().copied().unwrap_or(false)
+}
+
+static REUSE_COPY_BOUNCE: OnceLock<bool> = OnceLock::new();
+
+/// Resolve this frame-path switch after startup overrides and logging setup.
+pub fn init_reuse_copy_bounce() {
+    env_bool_default_off(
+        &REUSE_COPY_BOUNCE,
+        "XIAOHU_REUSE_COPY_BOUNCE",
+        "reuse the first same-buffer copy bounce within a recording",
+    );
+}
+
+pub(crate) fn reuse_copy_bounce() -> bool {
+    REUSE_COPY_BOUNCE.get().copied().unwrap_or(false)
+}
+
+static DEFER_SAMPLER_PADDING: OnceLock<bool> = OnceLock::new();
+
+/// Resolve this frame-path switch after startup overrides and logging setup.
+pub fn init_defer_sampler_padding() {
+    env_bool_default_off(
+        &DEFER_SAMPLER_PADDING,
+        "XIAOHU_DEFER_SAMPLER_PADDING",
+        "defer redundant sampler heap padding",
+    );
+}
+
+pub(crate) fn defer_sampler_padding() -> bool {
+    DEFER_SAMPLER_PADDING.get().copied().unwrap_or(false)
+}
+
+static BLOCK_LAYOUT_COMPARE: OnceLock<bool> = OnceLock::new();
+
+/// Resolve this frame-path switch after startup overrides and logging setup.
+pub fn init_block_layout_compare() {
+    env_bool_default_off(
+        &BLOCK_LAYOUT_COMPARE,
+        "XIAOHU_BLOCK_LAYOUT_COMPARE",
+        "compare descriptor layout shapes in blocks",
+    );
+}
+
+pub(crate) fn block_layout_compare() -> bool {
+    BLOCK_LAYOUT_COMPARE.get().copied().unwrap_or(false)
+}
+
+#[cfg(test)]
+#[path = "perf_flag_startup_test.rs"]
+mod startup_test;
+
+#[test]
+fn ambient_gather_tile128_startup_thread() {
+    startup_test::check(
+        "XIAOHU_AMBIENT_GATHER_TILE128",
+        init_ambient_gather_tile128,
+        ambient_gather_tile128,
+    );
+}
+
+#[test]
+fn skip_unregistered_heap_snapshot_startup_thread() {
+    startup_test::check(
+        "XIAOHU_SKIP_UNREGISTERED_HEAP_SNAPSHOT",
+        init_skip_unregistered_heap_snapshot,
+        skip_unregistered_heap_snapshot,
+    );
+}
+
+#[test]
+fn fg_skip_unused_clock_startup_thread() {
+    startup_test::check(
+        "XIAOHU_FG_SKIP_UNUSED_CLOCK",
+        init_fg_skip_unused_clock,
+        fg_skip_unused_clock,
+    );
+}
+
+#[test]
+fn reuse_copy_bounce_startup_thread() {
+    startup_test::check(
+        "XIAOHU_REUSE_COPY_BOUNCE",
+        init_reuse_copy_bounce,
+        reuse_copy_bounce,
+    );
+}
+
+#[test]
+fn defer_sampler_padding_startup_thread() {
+    startup_test::check(
+        "XIAOHU_DEFER_SAMPLER_PADDING",
+        init_defer_sampler_padding,
+        defer_sampler_padding,
+    );
+}
+
+#[test]
+fn block_layout_compare_startup_thread() {
+    startup_test::check(
+        "XIAOHU_BLOCK_LAYOUT_COMPARE",
+        init_block_layout_compare,
+        block_layout_compare,
+    );
+}
+
 /// Where a tri-state CPU fast-path switch got its effective value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuSwitchSource {
@@ -250,6 +421,34 @@ pub(crate) fn env_bool_alias(cell: &OnceLock<bool>, var: &str, alias: &str, labe
     })
 }
 
+#[inline]
+pub(crate) fn env_bool_with_alias(
+    cell: &OnceLock<bool>,
+    var: &str,
+    alias: &str,
+    label: &str,
+) -> bool {
+    *cell.get_or_init(|| {
+        let raw = std::env::var_os(var)
+            .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var_os(alias).filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
+            });
+        let on = flag_on(raw.as_deref());
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+pub fn prewarm_xma_codebooks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    prewarm_enabled(
+        &ON,
+        "XIAOHU_PREWARM_XMA_CODEBOOKS",
+        "build XMA codebooks during title loading",
+    )
+}
+
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
@@ -258,6 +457,25 @@ pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &str, label: &str
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
+}
+
+/// Request worker placement by role on Intel hybrid hosts.
+pub fn hybrid_workers_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_HYBRID_WORKERS", "Intel hybrid worker placement")
+}
+
+/// Whether startup CPU topology reporting was explicitly requested.
+pub fn diag_topology() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_DIAG_TOPOLOGY", "startup CPU topology")
+}
+
+/// Only consult the legacy name when the primary name is unset. Even a
+/// malformed primary value must keep an opt-in feature disabled.
+pub(crate) fn opt_in_with_alias(primary: &str, alias: &str) -> bool {
+    let value = std::env::var_os(primary).or_else(|| std::env::var_os(alias));
+    flag_on_default_off(value.as_deref())
 }
 
 /// Whether a flag's value leaves its optimization on: unset, or anything but
@@ -274,15 +492,7 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
 /// after trimming ASCII whitespace.
 #[allow(dead_code)]
 fn flag_on_default_off(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_some_and(|v| {
-            v == "1"
-                || v.eq_ignore_ascii_case("on")
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("yes")
-        })
+    xiaohu_core::switch::explicit_on(value)
 }
 
 #[inline]
@@ -345,6 +555,24 @@ pub(crate) fn opt_dedup_fixed_state() -> bool {
 }
 
 #[inline]
+pub(crate) fn submit_upcast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_SUBMIT_UPCAST", "use the inherited command list interface at submission")
+}
+
+#[inline]
+pub(crate) fn submit_reuse_ranges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_SUBMIT_REUSE_RANGES", "skip publishing covered in-flight write ranges")
+}
+
+#[inline]
+pub(crate) fn opt_target_heap_ranges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_TARGET_HEAP_RANGES", "reuse target heap starts and bind contiguous RTVs")
+}
+
+#[inline]
 pub(crate) fn opt_fast_present() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
@@ -352,6 +580,34 @@ pub(crate) fn opt_fast_present() -> bool {
         "XIAOHU_OPT_FAST_PRESENT",
         "fast-path execute_own and skip redundant backbuffer barrier",
     )
+}
+
+#[inline]
+pub(crate) fn heap_pass_slot_bitmap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_HEAP_PASS_SLOT_BITMAP", "track heap-pass candidates in slot bitmaps")
+}
+
+#[inline]
+pub(crate) fn heap_pass_incremental_snapshot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_HEAP_PASS_INCREMENTAL_SNAPSHOT",
+        "bound writer lock holds during full heap bitmap snapshots",
+    )
+}
+
+#[inline]
+pub(crate) fn heap_pass_bound_watch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_HEAP_PASS_BOUND_WATCH", "visit each indexed buffer watch at most once per query")
+}
+
+#[inline]
+pub(crate) fn heap_pass_sources() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_HEAP_PASS_SOURCES", "report sources of slow heap passes")
 }
 
 #[inline]
@@ -415,12 +671,44 @@ pub(crate) fn opt_shadow_index_keep() -> bool {
 }
 
 #[inline]
+pub(crate) fn opt_heap_pass_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_HEAP_PASS_FAST",
+        "order dense heap pass nominations with a bitmap",
+    )
+}
+
+#[inline]
 pub(crate) fn opt_heap_pass_watch_index() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
         &ON,
         "XIAOHU_HEAP_PASS_WATCH_INDEX",
         "use a lazy sorted interval index over Picks::by_watch in heap_buffers",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_heap_pass_claim_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_with_alias(
+        &ON,
+        "XIAOHU_HEAP_PASS_CLAIM_EARLY",
+        "VICTORY_HEAP_PASS_CLAIM_EARLY",
+        "claim heap pass frame before WHOLE_PASS so sibling recorders do not stall",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_card_dirty_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_with_alias(
+        &ON,
+        "XIAOHU_CARD_DIRTY_FAST",
+        "VICTORY_CARD_DIRTY_FAST",
+        "lock-free card_dirty fast path skipping CARDED/dirty/sent locks when clean",
     )
 }
 
@@ -452,6 +740,24 @@ pub(crate) fn opt_pipeline_static_meta() -> bool {
         "XIAOHU_PIPELINE_STATIC_META",
         "precompute static compute/mesh dispatch metadata on HostPipeline",
     )
+}
+
+#[inline]
+pub(crate) fn split_root_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_SPLIT_ROOT_REUSE", "keep known root constants after a split dispatch restores its base")
+}
+
+#[inline]
+pub(crate) fn shadow_hash_bind_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_SHADOW_HASH_BIND_ONCE", "reuse shadow hash bindings within one list")
+}
+
+#[inline]
+pub(crate) fn mvfg_bind_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_MVFG_BIND_REUSE", "reuse MVFG pipeline and table bindings between dispatches")
 }
 
 #[inline]
@@ -680,6 +986,12 @@ pub(crate) fn bind_raw_const_cache() -> bool {
         "XIAOHU_BIND_RAW_CONST_CACHE",
         "per-list card-buffer constant SRV slot cache",
     )
+}
+
+#[inline]
+pub(crate) fn byte_view_word_hash() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_BYTE_VIEW_WORD_HASH", "hash byte-view keys by descriptor word")
 }
 
 /// Per-list dynamic-slot SRV cache for confirmed `carried_bytes` fed-heap
@@ -1429,6 +1741,13 @@ pub(crate) fn texture_stated_fast() -> bool {
     )
 }
 
+/// Reuse identical consecutive transient tables in the same command list.
+#[inline]
+pub(crate) fn identical_table_fill() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_IDENTICAL_TABLE_FILL", "reuse identical consecutive transient tables")
+}
+
 /// Single unaligned `u64` header read and AVX2 8-wide SIMD comparison (with
 /// bounds-check-free scalar tail) in `tablefill::matches_transient_layout`.
 /// Pure waste removal with identical GPU output; default ON.
@@ -1455,6 +1774,19 @@ pub(crate) fn allocators_lockfree() -> bool {
         "XIAOHU_ALLOCATORS_LOCKFREE",
         "VICTORY_ALLOCATORS_LOCKFREE",
         "lock-free allocator lease state and reusable reset-worker buffers",
+    )
+}
+
+/// Reads in place of up to 1 KiB copied by the unrolled SSE2 leaf routine
+/// instead of `rep movsb` (`crate::safecopy`; `XIAOHU_SAFECOPY_SMALL`,
+/// default OFF until measured in the game). Same bytes either way.
+#[inline]
+pub(crate) fn safecopy_small() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "XIAOHU_SAFECOPY_SMALL",
+        "SSE2 leaf copy for reads in place up to 1 KiB",
     )
 }
 
@@ -2228,9 +2560,33 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_alias_never_overrides_a_present_primary() {
+        // Child processes isolate these environment changes from parallel tests.
+        const CHILD: &str = "XIAOHU_TEST_OPT_IN_ALIAS_CHILD";
+        const X: &str = "XIAOHU_TEST_OPT_IN_ALIAS";
+        const V: &str = "VICTORY_TEST_OPT_IN_ALIAS";
+        if let Some(expected) = std::env::var_os(CHILD) {
+            assert_eq!(super::opt_in_with_alias(X, V), expected == "1");
+            return;
+        }
+        for (primary, alias, expected) in [
+            (None, None, "0"), (Some("flase"), Some("1"), "0"),
+            (Some("0"), Some("1"), "0"), (Some("1"), None, "1"),
+            (None, Some(" YES "), "1"),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "perf_flags::tests::opt_in_alias_never_overrides_a_present_primary"])
+                .env_remove(X).env_remove(V).env(CHILD, expected);
+            if let Some(value) = primary { cmd.env(X, value); }
+            if let Some(value) = alias { cmd.env(V, value); }
+            assert!(cmd.status().unwrap().success());
+        }
+    }
+
+    #[test]
     fn default_off_flags_require_explicit_enable() {
         assert!(!flag_on_default_off(None));
-        for v in ["", "0", "off", "false", "no"] {
+        for v in ["", "0", "off", "false", "no", "private-fixture"] {
             assert!(!flag_on_default_off(Some(OsStr::new(v))));
         }
         for v in ["1", " 1 ", "on", "ON", "true", "yes\r\n"] {
@@ -2444,4 +2800,9 @@ mod tests {
         assert!(default_on_bool(Some("1"), Some("0"), "X"));
         assert!(!default_on_bool(Some("0"), Some("1"), "X"));
     }
+}
+
+pub fn diag_hle_calls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "XIAOHU_DIAG_HLE_CALLS", "count calls to HLE exports")
 }

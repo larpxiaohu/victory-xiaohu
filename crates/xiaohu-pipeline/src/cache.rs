@@ -30,6 +30,10 @@ impl CacheKey {
         CacheKey(h.finalize())
     }
 
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        blake3::Hash::from_hex(hex).ok().map(Self)
+    }
+
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }

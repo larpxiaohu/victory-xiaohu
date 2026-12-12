@@ -54,10 +54,18 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// What a request reports when running it panicked on a worker
+/// (`execute_guarded`, `landed_guarded`): the worker fails it with this
+/// rather than dying and leaving its lane's staging held, its status
+/// unwritten and `close_lane` waiting on its `running` set forever.
+/// `E_FAIL`: the panic is a fault on our side, not something wrong with
+/// the title's request, so it is not reported as `E_INVALIDARG`.
+const WORKER_PANICKED: HRESULT = E_FAIL;
 
 type Out = *mut *mut c_void;
 
@@ -1539,6 +1547,17 @@ impl Scheduler {
     }
 }
 
+/// Initialize workers and the selected decoder's tables before the title can
+/// query streaming allocation overlaps or submit its first texture request.
+pub fn prewarm() {
+    let _ = scheduler();
+    if bcpack_fast_enabled() {
+        let _ = fast_bcpack_tables();
+    } else {
+        let _ = bcpack_tables();
+    }
+}
+
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
@@ -1585,10 +1604,9 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
         // decompression does not starve gameplay/render threads.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
     }
-    let wake_fast = dstorage_wake_fast();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(job) = lanes.start() else {
             lanes.idle_workers += 1;
             let (guard, timeout) = scheduler
                 .work
@@ -1604,19 +1622,45 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Source buffers have been dropped by `execute()`. Release the staging
-        // budget BEFORE `xiaohu_gpu::mips::landed(into)` so slow texture
-        // detiling / GPU upload queuing never starves concurrent DirectStorage
-        // disk reads on other workers.
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
+        lanes = run_job(scheduler, job, execute, xiaohu_gpu::mips::landed);
+    }
+}
+
+/// Runs one started job to its finish: the request, the early staging
+/// release before the mip landing, the landing, then `finish`.
+/// A panic in the request or the landing fails the request
+/// ([`WORKER_PANICKED`]) instead of killing this worker, after whose
+/// death no job of its running ones would finish: their staging would
+/// never be freed, their status never written, and their lane never
+/// closed. So `finish` runs on every path, and the job's staging is
+/// released exactly once on each of them: either the early
+/// [`Lanes::release_staged`] takes it (zeroing `job.staging`, so
+/// `finish` subtracts nothing), or `finish` subtracts it; `finish`
+/// also removes the job from its lane's `running` set, once.
+///
+/// Returns the lock `finish` left held, which `work` takes its next
+/// job under.
+fn run_job<'a>(
+    scheduler: &'a Scheduler,
+    mut job: Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> MutexGuard<'a, Lanes> {
+    let wake_fast = dstorage_wake_fast();
+    stats::started(job.queued);
+    let mut result = execute_guarded(&job, execute);
+    // Source buffers have been dropped by `execute()`. Release the staging
+    // budget BEFORE the landing (`xiaohu_gpu::mips::landed`) so slow texture
+    // detiling / GPU upload queuing never starves concurrent DirectStorage
+    // disk reads on other workers.
+    // A read into a mip handle's transient buffer: its bytes are in
+    // (or failed), and the buffer it completes is detiled and its copy
+    // queued here, before the status entry after it is written
+    // (`Lanes::finish`): a view the title writes after the status never
+    // names a level whose copy is not queued. Its hold on the buffer's
+    // memory goes with it.
+    let landed_panicked = match job.into.take() {
+        Some(into) => {
             let staging = std::mem::take(&mut job.staging);
             let wake_idle = if staging > 0 {
                 let mut g = scheduler.lock();
@@ -1631,20 +1675,90 @@ fn work(scheduler: &'static Scheduler, priority: i32) {
             if wake_idle > 0 {
                 scheduler.work.notify_all();
             }
-            xiaohu_gpu::mips::landed(into, result.is_ok());
+            landed_guarded(&job, into, result.is_ok(), landed)
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        // Release the file handle before taking the scheduler lock and before
-        // `Lanes::finish` publishes status completion.
-        job.request.release_file();
-        lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) && (!wake_fast || lanes.idle_workers > 0) {
-            scheduler.work.notify_all();
+        None => false,
+    };
+    if landed_panicked && result.is_ok() {
+        result = Err(WORKER_PANICKED);
+    }
+    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    // Release the file handle before taking the scheduler lock and before
+    // `Lanes::finish` publishes status completion.
+    job.request.release_file();
+    let mut lanes = scheduler.lock();
+    lanes.finish(&job, result.map(drop));
+    if std::mem::take(&mut lanes.starved) && (!wake_fast || lanes.idle_workers > 0) {
+        scheduler.work.notify_all();
+    }
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
+    lanes
+}
+
+/// `execute` with its panic caught: the request fails
+/// ([`WORKER_PANICKED`], said here) and this worker lives to its
+/// `finish` in [`run_job`]. The request runs without the scheduler
+/// lock held and the job is only read, so unwinding out of it leaves
+/// nothing of the scheduler's locked or borrowed. It costs nothing
+/// when the request returns: `catch_unwind` consults the unwind
+/// table only on a panic.
+fn execute_guarded(
+    job: &Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+) -> Result<Served, HRESULT> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref()))) {
+        Ok(result) => result,
+        Err(payload) => {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                options = format_args!("{:#x}", job.request.options),
+                offset = job.request.offset,
+                source_size = job.request.source_size,
+                destination_size = job.request.destination_size,
+                intermediate_size = job.request.intermediate_size,
+                tag = job.request.tag,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: request panicked; failing it and keeping the worker"
+            );
+            Err(WORKER_PANICKED)
         }
-        if lanes.finished_waiters > 0 {
-            scheduler.finished.notify_all();
+    }
+}
+
+/// `xiaohu_gpu::mips::landed` with its panic caught (and said): whether
+/// it panicked. As in [`execute_guarded`], no scheduler lock is held.
+fn landed_guarded(job: &Job, into: Destination, ok: bool, landed: fn(Destination, bool)) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| landed(into, ok))) {
+        Ok(()) => false,
+        Err(payload) => {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                ok,
+                destination_size = job.request.destination_size,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: landing a read panicked; failing the request and keeping the worker"
+            );
+            true
         }
+    }
+}
+
+/// A caught panic's message, for the log.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown".to_owned()
     }
 }
 
@@ -2281,8 +2395,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             // Read into our pooled bounce buffer BEFORE opening the title
             // destination so title pages are not opened or marked dirty while
             // waiting on disk I/O or on failed reads.
-            let mut data = buffer_pool::PooledBuf::take(size);
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            let data = read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?;
             return stats::timed(Phase::Write, || {
                 into_destination(request, into, size, |out| {
                     out.copy_from_slice(&data);
@@ -2616,6 +2729,32 @@ fn fast_bcpack_tables() -> Result<&'static bcpack::fast::Tables, HRESULT> {
     }
 }
 
+/// Reads `request.source`'s file for `source_size` bytes at `offset`.
+///
+/// The range is checked against the file's length first: a request past the
+/// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
+/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing. The bytes
+/// land in a pooled scratch buffer, as before.
+fn read_file_bytes(request: &Request) -> Result<buffer_pool::PooledBuf, HRESULT> {
+    let size = request.source_size as usize;
+    if size == 0 {
+        return Ok(buffer_pool::PooledBuf::take(0));
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    if request
+        .offset
+        .checked_add(u64::from(request.source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(END_OF_FILE);
+    }
+    let mut bytes = buffer_pool::PooledBuf::take(size);
+    read_into(request, &mut bytes)?;
+    Ok(bytes)
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file into a pooled scratch buffer.
 fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
@@ -2626,9 +2765,7 @@ fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = buffer_pool::PooledBuf::take(size);
-    read_into(request, &mut bytes)?;
-    Ok(SourceBytes::Pooled(bytes))
+    Ok(SourceBytes::Pooled(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -2748,6 +2885,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let _hitch = xiaohu_gpu::hitch_file_read();
     let reader = state.reader();
     let use_overlapped = reader.is_none() && state.overlapped;
     let file = reader.as_ref().map_or(&state.file, |r| &r.file);
@@ -3146,6 +3284,20 @@ mod queue_tests {
     /// every reopened handle without leaking OS handles.
     #[test]
     fn opening_and_closing_many_files_does_not_leak_handles() {
+        // GetProcessHandleCount includes every test thread. Run the measurement
+        // alone so unrelated workers cannot change its baseline.
+        const CHILD: &str = "XIAOHU_TEST_DSTORAGE_HANDLE_COUNT";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env(CHILD, "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
         let handle_count = || -> u32 {
             let mut count = 0u32;
@@ -3164,7 +3316,6 @@ mod queue_tests {
 
         let files_n = 400usize;
         let cap = 4usize;
-        // Warm up once before taking the baseline handle count.
         let before = handle_count();
         for i in 0..files_n {
             let state = File::new_with_cap(std::fs::File::open(&path).unwrap(), Some(false), None, cap);
@@ -3200,7 +3351,7 @@ mod queue_tests {
         }
         let after = handle_count();
         // 400 primary + 1600 reopened = 2000 handles created and closed;
-        // allow small noise from parallel test threads but catch any real leak.
+        // allow small runtime fluctuations but catch cumulative leaks.
         let delta = after.saturating_sub(before);
         assert!(
             delta < 64,
@@ -3708,6 +3859,78 @@ mod queue_tests {
         assert_eq!(status_result(array, 0), E_PENDING);
         assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
         release(queue);
+        release(array);
+    }
+
+    fn panicking_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        panic!("injected execute panic");
+    }
+
+    fn succeeding_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        Ok(Served::Plain)
+    }
+
+    fn panicking_landed(_into: Destination, _ok: bool) {
+        panic!("injected landed panic");
+    }
+
+    fn quiet_landed(_into: Destination, _ok: bool) {}
+
+    /// A scheduler of one lane, its one plain read started (16 staging
+    /// bytes held, the job in `running`), for `run_job`.
+    fn scheduler_with_started_read(into: Option<Destination>) -> (Scheduler, Job, Array) {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes_with_staging(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), into));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 0));
+        lanes.submit(1);
+        let scheduler = Scheduler {
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            workers: AtomicUsize::new(1),
+        };
+        let mut lanes = scheduler.lock();
+        let job = lanes.start().expect("the submitted read");
+        assert_eq!(lanes.staged, 16);
+        assert_eq!(lanes.lanes[&1].running.len(), 1);
+        drop(lanes);
+        (scheduler, job, array)
+    }
+
+    /// What `run_job` must leave behind on every path: no staging held,
+    /// nothing running (the set `close_lane` waits on), the status
+    /// written.
+    fn assert_lane_freed(scheduler: &Scheduler, array: Array, hr: HRESULT) {
+        let lanes = scheduler.lock();
+        assert_eq!(lanes.staged, 0, "the job's staging is released exactly once");
+        assert!(lanes.lanes[&1].running.is_empty(), "close_lane would not wait");
+        assert!(lanes.lanes[&1].statuses.is_empty(), "the status entry was written");
+        assert_eq!(status_result(array, 0), hr);
+    }
+
+    #[test]
+    fn a_panicking_execute_fails_the_request_and_frees_its_lane() {
+        let (scheduler, job, array) = scheduler_with_started_read(None);
+        drop(run_job(&scheduler, job, panicking_execute, quiet_landed));
+        assert_lane_freed(&scheduler, array, WORKER_PANICKED);
+        release(array);
+    }
+
+    #[test]
+    fn a_panicking_landing_fails_the_request_and_frees_its_lane() {
+        let (scheduler, job, array) = scheduler_with_started_read(Some(Destination::Title));
+        drop(run_job(&scheduler, job, succeeding_execute, panicking_landed));
+        assert_lane_freed(&scheduler, array, WORKER_PANICKED);
+        release(array);
+    }
+
+    #[test]
+    fn a_job_that_runs_and_lands_reports_success() {
+        let (scheduler, job, array) = scheduler_with_started_read(Some(Destination::Title));
+        drop(run_job(&scheduler, job, succeeding_execute, quiet_landed));
+        assert_lane_freed(&scheduler, array, S_OK);
         release(array);
     }
 
@@ -4353,6 +4576,35 @@ mod queue_tests {
         release(q4);
 
         assert_eq!(release::<File>(file), 0);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file read whose range runs past the file's end fails with
+    /// `END_OF_FILE` before the request's size is allocated.
+    #[test]
+    fn a_past_eof_file_read_fails_without_allocating_source_size() {
+        let path = std::env::temp_dir().join(format!("xiaohu-dstorage-eof-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: u32::MAX,
+            source: file.cast_const(),
+            offset: 2,
+            source_size: u32::MAX,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(read_file_bytes(&request).err(), Some(END_OF_FILE));
+        assert_eq!(read_source(&request).err(), Some(END_OF_FILE));
+        // A range that fits is still read, and its bytes still come back.
+        let in_range = Request { offset: 1, source_size: 4, ..request };
+        assert_eq!(&*read_file_bytes(&in_range).unwrap(), b"ello");
+        release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
 }

@@ -122,6 +122,32 @@ fn interval_override_us() -> Option<Duration> {
     })
 }
 
+static PREWARM_PRESENT: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn present_prewarmed() -> bool {
+    PREWARM_PRESENT.get() == Some(&true)
+}
+
+/// Resolve read-once pacing options and start the configured meter worker before title entry.
+pub fn prewarm_present() {
+    if !crate::perf_flags::prewarm_enabled(
+        &PREWARM_PRESENT,
+        "XIAOHU_PREWARM_PRESENT",
+        "prewarm present pacing",
+    ) {
+        return;
+    }
+    let _ = asked_ms();
+    let _ = interval_override_us();
+    let _ = fps_cap_interval();
+    skip_missed_cap_wait();
+    pace::on();
+    fg_telemetry::rescue_switches();
+    if crate::host::meter_async_on() {
+        pacing::prewarm_meter();
+    }
+}
+
 /// Runtime-updatable FPS cap interval in nanoseconds (`0` = uncapped).
 /// Initialized from `VICTORY_FPS_CAP` / `XIAOHU_FPS_CAP` on first read.
 static FPS_CAP_NS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -234,25 +260,55 @@ fn cap_deadline(
     if skip_missed { now } else { now + interval }
 }
 
+// A waiter can finish after another caller has already reserved the next slot.
+fn record_cap_wake(next: &mut Option<Instant>, target: Instant, wake: Instant) {
+    if *next == Some(target) {
+        *next = Some(wake);
+    }
+}
+
+static NEXT_CAP: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub(crate) fn publish_capped_real_frame(previous: &mut Option<Instant>, at: Instant, seed_late_gate: bool) {
+    *previous = Some(at);
+    if seed_late_gate {
+        let mut next = NEXT_CAP.lock().unwrap_or_else(|e| e.into_inner());
+        *next = Some(next.map_or(at, |reserved| reserved.max(at)));
+    }
+}
+
+pub(crate) fn reserve_cap_target(now: impl FnOnce() -> Instant, interval: Duration, skip_missed: bool) -> Instant {
+    let mut next = NEXT_CAP.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = cap_deadline(*next, now(), interval, skip_missed);
+    *next = Some(deadline);
+    deadline
+}
+
 /// Optional present-side monotonic FPS-cap pacer (hybrid sleep + short spin finish).
 /// No-op in one relaxed atomic load when no FPS cap is active.
 pub fn pace_fps_cap() {
     let Some(interval) = fps_cap_interval() else {
         return;
     };
-    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
-    let target = {
-        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let deadline = cap_deadline(*next, now, interval, skip_missed_cap_wait());
-        *next = Some(deadline);
-        deadline
-    };
+    static EXACT: OnceLock<bool> = OnceLock::new();
+    let exact = crate::perf_flags::env_bool_default_off(
+        &EXACT,
+        "XIAOHU_EXACT_FPS_CAP",
+        "anchor FPS cap to actual wake time",
+    );
+    let target = reserve_cap_target(Instant::now, interval, exact || skip_missed_cap_wait());
+    let wake = wait_for_cap_target(target);
+    if exact && wake > target {
+        record_cap_wake(&mut NEXT_CAP.lock().unwrap_or_else(|e| e.into_inner()), target, wake);
+    }
+}
+
+pub(crate) fn wait_for_cap_target(target: Instant) -> Instant {
     let spin_guard = Duration::from_millis(2);
     loop {
         let now = Instant::now();
         if now >= target {
-            break;
+            return now;
         }
         let rem = target - now;
         if rem > spin_guard {
@@ -328,9 +384,47 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Reserved start in nanoseconds since EVEN_EPOCH, plus one (zero is unreserved).
+static LAST_BEGIN: AtomicU64 = AtomicU64::new(0);
+static EVEN_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn reserve_even(last: &AtomicU64, now: u64, interval: u64, limit: u64) -> Option<u64> {
+    let mut previous = last.load(Ordering::Relaxed);
+    loop {
+        let target = if previous == 0 { now } else { now.max(previous.saturating_add(interval)) };
+        if target - now > limit {
+            return None;
+        }
+        match last.compare_exchange_weak(previous, target, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(target),
+            Err(actual) => previous = actual,
+        }
+    }
+}
+
+/// `XIAOHU_EVEN_PACING=1`: frames begin at least one interval apart, never
+/// sooner to catch up (see [`wait`]). Off unless set.
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_EVEN_PACING")
+            .or_else(|_| std::env::var("XIAOHU_EVEN_PACING"))
+            .is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+        }
+        on
+    })
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The interval our frame clock ticks at now (zero: frames wait for nothing
+/// of ours, uncapped), or `None` before the title set one.
+pub fn pace_interval() -> Option<Duration> {
+    clock().as_ref().map(|c| c.interval)
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -494,7 +588,14 @@ pub(crate) extern "system" fn wait(
             .or_else(|_| std::env::var("XIAOHU_LATE_WAITS"))
             .is_ok_and(|v| v.trim() == "1")
     });
-    if !sleep_late && limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
+    let even = origin && !interval.is_zero() && limit >= interval && even_pacing();
+    let mut reserved = None;
+    if even {
+        let epoch = EVEN_EPOCH.get_or_init(Instant::now);
+        let now = epoch.elapsed().as_nanos() as u64 + 1;
+        reserved = reserve_even(&LAST_BEGIN, now, interval.as_nanos() as u64, limit.as_nanos() as u64);
+        wait = reserved.map_or(limit + Duration::from_nanos(1), |target| Duration::from_nanos(target - now));
+    } else if !sleep_late && limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
     }
@@ -509,6 +610,12 @@ pub(crate) extern "system" fn wait(
             std::thread::sleep(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if let Some(target) = reserved {
+            let now = EVEN_EPOCH.get().unwrap().elapsed().as_nanos() as u64 + 1;
+            if now.saturating_sub(target) >= 2_000_000 {
+                LAST_BEGIN.fetch_max(now, Ordering::Relaxed);
+            }
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]
@@ -521,10 +628,12 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::drawpairs::report();
         pace::begun();
         // The title's frame as it begins one: the origin event's new token.
         xiaohu_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::cardmem::pressure_tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();
         crate::xell::submit_begin();
@@ -569,7 +678,7 @@ mod pace {
 
     static STATS: Mutex<Option<Stats>> = Mutex::new(None);
 
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             std::env::var("VICTORY_TIMER_LOG")
@@ -752,20 +861,82 @@ pub mod pacing {
 
     static METER_WORKER: OnceLock<Option<MeterWorker>> = OnceLock::new();
 
+    fn meter_worker() -> Option<&'static MeterWorker> {
+        METER_WORKER
+            .get_or_init(|| MeterWorker::spawn("xiaohu-meter", METER_QUEUE_DEPTH))
+            .as_ref()
+    }
+
+    pub(super) fn prewarm_meter() {
+        let _ = meter_worker();
+    }
+
     /// Submits a periodic telemetry/logging job to `"xiaohu-meter"` without blocking
     /// the submit/present thread. Falls back to inline execution if the worker could
     /// not spawn or its bounded queue is full (no report line is ever lost).
     pub fn submit_meter_job(job: impl FnOnce() + Send + 'static) {
         let boxed: Box<dyn FnOnce() + Send + 'static> = Box::new(job);
-        let worker =
-            METER_WORKER.get_or_init(|| MeterWorker::spawn("xiaohu-meter", METER_QUEUE_DEPTH));
-        if let Some(worker) = worker {
+        if let Some(worker) = meter_worker() {
             if let Err(unplaced) = worker.try_submit(boxed) {
                 unplaced();
             }
         } else {
             boxed();
         }
+    }
+
+    #[test]
+    fn prewarm_respects_meter_mode() {
+        const CHILD: &str = "XIAOHU_TEST_PREWARM_METER_EXPECTED";
+        if let Ok(expected) = std::env::var(CHILD) {
+            assert!(METER_WORKER.get().is_none());
+            super::prewarm_present();
+            match expected.as_str() {
+                "1" => assert!(matches!(METER_WORKER.get(), Some(Some(_)))),
+                "0" => assert!(METER_WORKER.get().is_none()),
+                _ => panic!("unexpected prewarm expectation"),
+            }
+            return;
+        }
+
+        // Each child starts with fresh read-once process configuration.
+        for (prewarm, meter, expected) in [
+            ("0", None, "0"),
+            ("1", Some("0"), "0"),
+            ("1", None, "1"),
+            ("1", Some("1"), "1"),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "frame::pacing::prewarm_respects_meter_mode"])
+                .env(CHILD, expected)
+                .env("XIAOHU_PREWARM_PRESENT", prewarm)
+                .env_remove("VICTORY_METER_ASYNC")
+                .env_remove("XIAOHU_METER_ASYNC");
+            if let Some(meter) = meter {
+                cmd.env("VICTORY_METER_ASYNC", meter);
+            }
+            assert!(cmd.status().unwrap().success(), "prewarm={prewarm} meter={meter:?}");
+        }
+    }
+
+    #[test]
+    fn meter_spawn_failure_runs_inline() {
+        const CHILD: &str = "XIAOHU_TEST_METER_SPAWN_FAILURE";
+        if std::env::var_os(CHILD).is_some() {
+            // Inject the cached result of a failed spawn in this isolated process.
+            assert!(METER_WORKER.set(None).is_ok());
+            let caller = std::thread::current().id();
+            let (tx, rx) = std::sync::mpsc::channel();
+            submit_meter_job(move || tx.send(std::thread::current().id()).unwrap());
+            assert_eq!(rx.try_recv().unwrap(), caller);
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "frame::pacing::meter_spawn_failure_runs_inline"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[cfg(test)]
@@ -1446,6 +1617,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cap_deadline_after_long_fg_frames_at_30_fps() {
+        let cap = Duration::from_nanos(33_333_333);
+        let mut previous = Instant::now();
+        for work_ms in [40, 40, 12, 34, 40] {
+            let work = Duration::from_millis(work_ms);
+            let arrival = previous + work;
+            let deadline = cap_deadline(Some(previous), arrival, cap, true);
+            assert_eq!(deadline - previous, work.max(cap));
+            previous = deadline;
+        }
+    }
+
+    #[test]
+    fn cap_deadline_after_oversleep() {
+        let target = Instant::now();
+        let interval = Duration::from_millis(16);
+        let wake = target + Duration::from_millis(3);
+        let mut next = Some(target);
+        record_cap_wake(&mut next, target, wake);
+        assert_eq!(cap_deadline(next, wake, interval, true), wake + interval);
+        let late = wake + interval * 3;
+        assert_eq!(cap_deadline(next, late, interval, true), late);
+
+        let mut reserved = Some(target + interval);
+        record_cap_wake(&mut reserved, target, wake);
+        assert_eq!(reserved, Some(target + interval));
+    }
+
+    #[test]
     fn cap_deadline_after_miss() {
         let start = Instant::now();
         let interval = Duration::from_millis(25);
@@ -1476,6 +1676,20 @@ mod tests {
         assert_eq!(parse_fps_cap("0"), None);
         assert_eq!(parse_fps_cap("-60"), None);
         assert_eq!(parse_fps_cap("2000"), None);
+    }
+
+    #[test]
+    fn port2512_even_waiters_reserve_unique_ticks_and_timeouts_leave_no_gap() {
+        let last = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| reserve_even(&last, 1, 10, 100).unwrap())).collect();
+            let mut ticks: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            ticks.sort_unstable();
+            assert_eq!(ticks, [1, 11, 21, 31, 41, 51, 61, 71]);
+        });
+        assert_eq!(reserve_even(&last, 1, 10, 10), None);
+        assert_eq!(reserve_even(&last, 72, 10, 10), Some(81));
+        assert_eq!(reserve_even(&last, 150, 10, 10), Some(150));
     }
 
     #[test]

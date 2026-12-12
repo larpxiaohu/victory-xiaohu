@@ -2,6 +2,8 @@
 # Both launchers enable VICTORY_REPORT_DETAILS=1 unless explicitly set. Up to 30 extra lines for an unfinished
 # start or a failed run: startup progress, current SDK files, Application crash records and the final log lines.
 #
+# Set XIAOHU_REPORT_DIAGNOSTICS=1 before running this report to include switch overrides,
+# startup topology (XIAOHU_DIAG_TOPOLOGY=1 during play) and hitch timing (XIAOHU_HITCH_EXPLAIN=1 during play).
 # What it reads: the newest run log (VICTORY_LOG_FILE / XIAOHU_LOG_FILE, else the newest *.log in
 # %LOCALAPPDATA%\victory\logs such as xiaohu-v3-*.log or victory-nvidia-*.log, VICTORY_HOME\logs, or
 # %LOCALAPPDATA%\xiaohu\logs / XIAOHU_HOME\logs fallback), this PC's readings (scripts\launch-checks.ps1's or
@@ -40,6 +42,7 @@ $script:CommitStateOverride = $null
 $script:CommitProcessesOverride = $null
 $script:CommitEvent2004Override = $null
 $untaggedImage = '^victory-image-[0-9a-f]{16}\.dll$'
+$testerDiagnostics = "$env:XIAOHU_REPORT_DIAGNOSTICS".Trim() -in '1','true','yes','on'
 $details = $env:VICTORY_REPORT_DETAILS -eq '1' -or $SelfTest
 try {
     $lcTop = Join-Path $PSScriptRoot 'launch-checks.ps1'
@@ -96,6 +99,9 @@ function New-PrivacyContext([string[]]$GameDirs, [string[]]$Extra = @()) {
 function Protect-Text([string]$Text, $Ctx) {
     try {
         $t = "$Text"
+        if ($t -match 'in effect: (?:unknown_settings|switches|changed):|settings: .* line \d+: unknown key ') {
+            return '<see settings summary>'
+        }
         # Scrub exception detail separately so a path cannot consume its closing bracket.
         if ($t.StartsWith('Layer:') -and $t -match '^(Layer: +0x[\da-f]{8} at .+?) ([(\[])(.*)([)\]])$') {
             $prefix = $Matches[1]; $open = $Matches[2]; $inside = $Matches[3]; $close = $Matches[4]
@@ -103,6 +109,8 @@ function Protect-Text([string]$Text, $Ctx) {
             if (($inside -replace '(?:\\+|/)<(?:path|game folder)>', '') -match '[\\/]') { $inside = '<path in detail>' }
             $t = "$prefix $open$inside$close"
         }
+        # Older loader errors printed the full path. Keep the DLL leaf through masking.
+        $t = $t -replace '(?i)(\bError: preparing )[^"\r\n]*?[\\/]([^\\/:*?"<>|\r\n]+\.dll)(?=: |$)', '$1<path> $2'
         # Known folders, written with either slash (and Rust's doubled backslashes).
         foreach ($f in $Ctx.Folders) {
             $pat = [regex]::Escape($f.Path) -replace '\\\\', '(?:\\{1,2}|/)'
@@ -623,11 +631,19 @@ function Format-HitchCause([string]$Msg, [double]$WallMs) {
 
 # Top-level VICTORY_* / XIAOHU_* switches from a run log's header line, ignoring quoted --set/-More arguments inside
 # VICTORY_MENU_ARGS=... so e.g. --set 'VICTORY_DLSS=1' never overwrites VICTORY_DLSS=1 with "1'".
-function Get-HeaderSwitches([string]$Header) {
+function Get-HeaderSwitches([string]$Header, [switch]$MaskQuoted) {
     $sw = [ordered]@{}
     if (-not $Header) { return $sw }
     $body = if ($Header -match ' switches:\s*(.*)$') { $Matches[1] } else { $Header }
-    $unquoted = [regex]::Replace($body, "'(?:[^']|'')*'|""(?:[^""\\]|\\.)*""", ' ')
+    $unquoted = [regex]::Replace($body, "'(?:[^']|'')*'|""(?:[^""\\]|\\.)*""", {
+        param($m)
+        if (-not $MaskQuoted -or $m.Length -eq 2) { return ' ' }
+        $word = $m.Value.Substring(1, $m.Length - 2).Trim()
+        if ($word -match $reportSafeSwitchValue) {
+            return $word
+        }
+        '<set>'
+    })
     foreach ($m in [regex]::Matches($unquoted, '(?:^|\s)((?:VICTORY|XIAOHU)_[A-Z0-9_]+)=(\S*)')) {
         $k = $m.Groups[1].Value
         if (-not $sw.Contains($k)) { $sw[$k] = $m.Groups[2].Value }
@@ -929,6 +945,7 @@ function Read-RunLog([string]$Path) {
         # Startup / config
         BuildRev = ''; BuildProfile = ''; StartupConsole = ''; StartupDlssMode = ''; StartupDlssAvail = $null; StartupFgSummary = ''
         StartupDriver = ''; StartupVramMB = 0; StartupDxgiBudgetMB = 0; StartupRamTotalMB = 0; StartupRamAvailMB = 0; StartupCommitMB = 0
+        HitchSamples = 0; LongestHitchUs = 0; HitchFields = ''; TopologySummary = ''
         ShaderKey = ''; EffectiveSwitches = ''; StreamBound = ''; HwRtSwitch = ''; RtSwitches = @(); VsyncState = ''
         # Hitches & CPU saturation
         WorldHitches = (New-Object Collections.Generic.List[object]); AllHitches = (New-Object Collections.Generic.List[object])
@@ -1015,6 +1032,14 @@ function Read-RunLog([string]$Path) {
     $unsizedRe = [regex]'windows of title memory outside buffers: \d+ alive \d+ MB .*?of them (\d+) asked for without a length .*? (\d+) MB'
     $resRe = [regex]'^new memory waited for .*?since the start: (\d+) times, ([\d.]+) ms, the longest ([\d.]+) ms'
     $roomRe = [regex]'the texture queue''s room: (\d+) MB in use .*?budget of (\d+) MB'
+    # The placement event also contains free-form fields. Copy only known fields and value grammars.
+    $topologyFields = '(?:^|\s)(?:' + (@(
+        'mode=(?:Fast|Hybrid|Title|Free)'
+        '(?:inferred_multi_ccd|asymmetric_l3)=(?:true|false)'
+        '(?:process_mask|smt_cores|title_and_frame_hard_mask|frame_and_recording_first_choice_mask)=(?:None|Some\([0-9]+\))'
+        '(?:p_sets|e_sets|lpe_sets|group0_ccd_masks)=\[[0-9, ]*\]'
+        'group0_l3_bytes_mask=\[(?:\([0-9]+, [0-9]+\)(?:, )?)*\]'
+    ) -join '|') + ')(?=\s|$)'
     $inBlock = $false; $lastFt = $null; $lastFg = $null; $past = $false
     $budgetSeconds = New-Object 'System.Collections.Generic.HashSet[string]'
     $keptSeconds = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -1097,6 +1122,26 @@ function Read-RunLog([string]$Path) {
         elseif ($past -eq 2) { $null = $keptSeconds.Add($m.Groups[1].Value.Substring(0, 19)) }
         $level = $m.Groups[2].Value; $target = $m.Groups[3].Value; $msg = $m.Groups[4].Value
         $nt = $target -replace '^(?:xiaohu|xiaohu)(_gpu|_hle)?(?=$|::)', 'victory$1'
+        if ($testerDiagnostics -and $nt -eq 'victory_gpu::hitch' -and $msg.Contains('hitch explainer:')) {
+            $fields = [ordered]@{}
+            foreach ($field in [regex]::Matches($msg, '(?:^|\s)(frame|frame_us|heap_pass_us|pipeline_us|allocation_us|paging_api_us|file_read_us|thin_settle_us|dxgi_present_us)=([0-9]{1,20})(?=\s|$)')) {
+                $fields[$field.Groups[1].Value] = $field.Groups[2].Value
+            }
+            if ($fields.Contains('frame_us')) {
+                $r.HitchSamples++
+                $duration = [decimal]$fields.frame_us
+                if ($duration -gt $r.LongestHitchUs) {
+                    $r.LongestHitchUs = $duration
+                    $r.HitchFields = ($fields.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
+                }
+            }
+        }
+        if ($testerDiagnostics -and $nt -eq 'victory_hle::modules::placement' -and $msg.Contains('CPU topology and placement plan')) {
+            $summary = foreach ($field in [regex]::Matches($msg, $topologyFields)) {
+                $field.Value.Trim()
+            }
+            $r.TopologySummary = $summary -join ' '
+        }
         if ($level -eq 'INFO') { $r.InfoLines++ } elseif ($level -eq 'WARN') { $r.WarnLines++ }
         if ($target -eq 'xiaohu_loader::console_insn' -or $target -eq 'victory_loader::console_insn') {
             if ($msg -match '^this processor lacks:\s*([a-z0-9, ]+?)(?:;\s*patched ahead of time:\s*([a-z0-9, ()]+?))?(?:\s+[a-z_]+=\S+)*\s*$') {
@@ -2478,6 +2523,12 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
     $gpuRemovedText = if ($Run.DeviceRemoved) { $Run.DeviceRemoved } elseif ($layer -and $layer.Summary -match 'host GPU failure') { $layer.Summary } else { '' }
     $appName = if ($record -and $record.App) { $record.App } else { 'victory.exe' }
     $verdict = if ($foreign) { "this crash record is from another build of the program, not from this folder's victory.exe" }
+        elseif ($terminal -match '(?im)^Error: game file not readable: ([^\\/:*?"<>|\r\n]+\.dll), ([0-9]+ bytes)\.') {
+            "game file not readable: $($Matches[1]), $($Matches[2])"
+        }
+        elseif ($terminal -match '(?im)^Error: preparing [^\r\n]*?[\\/]([^\\/:*?"<>|\r\n]+\.dll)(?:: |\s+Caused by:\s+)malformed image:') {
+            "game file not readable: $($Matches[1]), size unknown"
+        }
         elseif ($early -and $fault.Code -eq '0x80000003' -and $fault.Module -match $tagged) {
             if ($fault.Offset -match '^0x0*2219650$' -and $Run.Header -match '\bconsole=series-s\b' -and $Run.Stage -eq 6 -and -not $Run.World) {
                 'Series S with DLAA (fixed in v1.9.17; on older versions put VICTORY_MENU_DLSS=quality in victory-settings.txt)'
@@ -2511,6 +2562,7 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
     foreach ($line in $tail) {
         # The command header contains arbitrary environment values, and title output can contain save/player names.
         $safe = if ($line.StartsWith('# console=') -or $line.StartsWith('# xiaohu=')) { '# launcher settings (see Mode)' }
+            elseif ($testerDiagnostics -and ($line.Contains('in effect: switches:') -or $line.Contains('hitch explainer:') -or $line.Contains('CPU topology and placement plan'))) { '<see diagnostic summary>' }
             elseif ($line -match '^(.+?\s(?:INFO|WARN|ERROR|DEBUG|TRACE)\s+title:).*') { "$($Matches[1]) <title text omitted>" }
             else { $line }
         "Tail: $safe"
@@ -2829,18 +2881,88 @@ function Format-WeatherLine($Run) {
     return ''
 }
 
+# Public report vocabulary. Copied logs can contain personal text even in key names.
+$reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|fast|hybrid|title|free|quality|balanced|performance)$'
+$reportSwitchNames = 'VICTORY_ADAPTER VICTORY_DLSS VICTORY_DLSS_MODE VICTORY_FLICKER_TRACE VICTORY_FPS_CAP
+VICTORY_FRAMEGEN VICTORY_FRAMEGEN_X VICTORY_FRAME_INTERVAL_MS VICTORY_FRAME_INTERVAL_US
+VICTORY_FRAME_RATE VICTORY_FSR_FRAMEGEN VICTORY_GAME_DIR VICTORY_HOME VICTORY_HW_RT VICTORY_LOG
+VICTORY_LOG_FILE VICTORY_MENU_ARGS VICTORY_MENU_DLSS VICTORY_MENU_FPS VICTORY_MENU_FRAMEGEN
+VICTORY_MENU_PLAY VICTORY_MENU_RES VICTORY_MESH_REST VICTORY_PC_FSR VICTORY_READ_BOUNCE
+VICTORY_REFLEX VICTORY_REPORT_DETAILS VICTORY_STREAMLINE_DIR VICTORY_TEARING VICTORY_TEST_VENDOR
+VICTORY_UPSCALER VICTORY_VFG_X VICTORY_VSYNC XIAOHU_ADAPTER XIAOHU_AMD_BVH_FENCES
+XIAOHU_AMD_COHERENT_VIEWS XIAOHU_AMD_COMPARE_SPLIT XIAOHU_AMD_COMPILER_GUARD
+XIAOHU_AMD_GLASS_PREPASS XIAOHU_AMD_HEAP_FIRST_LANE XIAOHU_AMD_HEAP_INDEX_SPLIT
+XIAOHU_AMD_JOIN_EDGES XIAOHU_AMD_LEAVE_OUT XIAOHU_AMD_LOOP_EXIT XIAOHU_AMD_NO_LIVE_QUADS
+XIAOHU_AMD_SAMPLER_GUARD XIAOHU_AMD_WAVE32_FALLBACK XIAOHU_AMD_WAVE32_LANE_MASK
+XIAOHU_AMD_WORKER_CAP XIAOHU_CACHE_DIR XIAOHU_CARD_TIMES XIAOHU_DIAG_DRAWPAIRS XIAOHU_DIAG_FENCE
+XIAOHU_DIAG_HLE_CALLS XIAOHU_DIAG_MAINWAKE XIAOHU_DIAG_P1_OPS XIAOHU_DIAG_PAGING
+XIAOHU_DIAG_PSO_FIRST XIAOHU_DIAG_THINQUEUE XIAOHU_DIAG_TOPOLOGY XIAOHU_FPS_CAP
+XIAOHU_FRAME_GENERATION XIAOHU_FRAME_INTERVAL_MS XIAOHU_FRAME_INTERVAL_US XIAOHU_FRAME_RATE
+XIAOHU_HITCH_EXPLAIN XIAOHU_HOME XIAOHU_HW_RT XIAOHU_INTEL_CMD_SIG_UNLOCK XIAOHU_INTEL_COPY_GUARD
+XIAOHU_INTEL_IGC_LOCK XIAOHU_INTEL_MAX_CS_DXIL_KB XIAOHU_INTEL_MESH_REST
+XIAOHU_INTEL_NO_BACKGROUND_WORK XIAOHU_INTEL_SINGLE_SUBMIT XIAOHU_LOG XIAOHU_LOG_FILE
+XIAOHU_MENU_ARGS XIAOHU_NO_MODS XIAOHU_REFLEX XIAOHU_REPORT_DIAGNOSTICS XIAOHU_TEARING
+XIAOHU_TEST_VENDOR XIAOHU_UPSCALER XIAOHU_VSYNC' -split '\s+'
+$reportSettingNames = 'alpha_transmission antilag2 async_compute_enabled bvh_quality damage_models_enabled decal_quality
+decoration_texture_shift deepsurface_quality desired_fps directional_screen_space_shadow_quality
+directional_shadow_quality dlss_preset ds5_icons ds5_triggers exposure first_person fps_pill
+frame_generation frame_generator frame_rate fur_display_quality gamma global_illumination_quality
+graphics_quality_preset grass_lod hair_gpu_memory_budget hair_simulation_quality hdr
+hdr_paper_white hdr_peak imposter_quality language lens_flares_screen_res_div_exponent
+lighting_quality local_shadow_quality map_msaa mfg_unlocker mirror_quality mnk_mode mnk_preset
+motion_blur motion_blur_limit motion_blur_scale nvapi_cvv object_detail_distance particle_quality
+people_props_texture_limit people_texture_limit perf_panel pom_quality ray_tracing
+reflection_quality reflex resolution rt_directional_shadows rt_dynamic_shadows rt_local_shadows
+rt_lod_light_shadows scaling_mode shadow_alpha_shadow_quality shadow_alpha_tinted_shadows
+shadow_grass_shadows shadow_long_shadows shadow_particle_shadows shadow_soft_shadows
+sharpen_intensity small_cull_threshold ssro_sample_count subsurface_scatter_quality sync_interval
+taa tessellation texture_detail texture_distance_all texture_distance_buildings
+texture_distance_distant texture_distance_far_1 texture_distance_far_2 texture_distance_far_3
+texture_distance_far_4 texture_distance_hd_models texture_distance_high_mat
+texture_distance_lone_hd texture_distance_low_mat texture_distance_medium_mat
+texture_distance_objects texture_level_bias texture_quality texture_streaming_quality
+texture_upgrades_a_frame timecycle_quality transfer_queues_enabled tree_quality
+tree_tessellation_enabled upscaler upscaler_mode upscaler_sharpening vehicle_hd_count
+vehicle_lod_bias vehicle_texture_limit volumetrics_lighting_quality volumetrics_quality
+volumetrics_raymarch_resolution_unclamped vrs_enabled vsync water_lighting_quality water_quality
+water_reflection_res_x water_reflection_res_y water_reflection_ssr water_simulation_quality
+water_surface_wave_sim_quality water_tessellation_quality weapon_texture_limit weather
+world_height_shadow_quality' -split '\s+'
+
 function Format-RunSwitchesLine($Run) {
     $parts = @()
-    if ($Run.InEffectSwitches -and $Run.InEffectSwitches -ne 'none') {
-        $parts += $Run.InEffectSwitches
+    $switches = Get-HeaderSwitches $Run.InEffectSwitches -MaskQuoted
+    if ($testerDiagnostics) {
+        $header = Get-HeaderSwitches $Run.Header -MaskQuoted
+        foreach ($key in $header.Keys) {
+            if (-not $switches.Contains($key)) { $switches[$key] = $header[$key] }
+        }
     }
-    if ($Run.InEffectUnknownSettings.Count -gt 0) {
-        $parts += "unknown settings.ini keys: $($Run.InEffectUnknownSettings -join ', ')"
-    } elseif ($Run.InferredUnknownSettings.Count -gt 0) {
-        $parts += "unknown settings.ini keys: $($Run.InferredUnknownSettings -join ', ') (inferred)"
+    $unknown = 0
+    $enabled = foreach ($key in ($switches.Keys | Sort-Object)) {
+        if ($key -cnotin $reportSwitchNames) { $unknown++; continue }
+        $value = $switches[$key]
+        if ($testerDiagnostics -and $value -in '0','off','false','no','none','') { continue }
+        if ($value -notmatch $reportSafeSwitchValue) {
+            $value = '<set>'
+        }
+        "$key=$value"
     }
-    if ($parts.Count -gt 0) { return ($parts -join '; ') }
-    return ''
+    if ($enabled) { $parts += $enabled -join ' ' }
+    if ($unknown) { $parts += "unlisted switches: $unknown" }
+    if ($Run.InEffectUnknownSettings.Count) {
+        $parts += "unknown settings.ini keys: $($Run.InEffectUnknownSettings.Count)"
+    } elseif ($Run.InferredUnknownSettings.Count) {
+        $parts += "unknown settings.ini keys: $($Run.InferredUnknownSettings.Count) (inferred)"
+    }
+    return $parts -join '; '
+}
+
+function Format-ChangedValue($Key, $Value) {
+    if ($Key -cin 'ray_tracing','hdr','async_compute_enabled','transfer_queues_enabled' -and
+        $Value -cin 'on','off','true','false','0','1') { return $Value }
+    if ($Key -ceq 'sync_interval' -and $Value -cin '0','1','2','3','4') { return $Value }
+    return '<redacted>'
 }
 
 function Format-ChangedLine($Run) {
@@ -2850,10 +2972,12 @@ function Format-ChangedLine($Run) {
     $count = $Run.ChangedSettings.Count
     for ($idx = 0; $idx -lt [math]::Min($count, $maxShow); $idx++) {
         $c = $Run.ChangedSettings[$idx]
+        if ($c.Key -cnotin $reportSettingNames) { $items += '<unlisted setting>'; continue }
         $tStr = Format-ElapsedShort ([int]$c.Secs)
-        $chg = "$tStr $($c.Key) $($c.Was)->$($c.Now)"
+        $chg = "$tStr $($c.Key) $(Format-ChangedValue $c.Key $c.Was)->$(Format-ChangedValue $c.Key $c.Now)"
         if ($c.When -eq 'next_restart') { $chg += ' (restart)' }
-        elseif ($c.Source) { $chg += " ($($c.Source))" }
+        elseif ($c.Source -cin 'F1 menu','Alt+Enter') { $chg += " ($($c.Source))" }
+        elseif ($c.Source) { $chg += ' (<redacted>)' }
         $items += $chg
     }
     if ($count -gt $maxShow) { $items += "+$($count - $maxShow) more" }
@@ -3043,7 +3167,7 @@ function Get-VerdictHints($Run, $FolderFlags, [string[]]$Overlays, $ProgFree, $C
     if ($Run) {
         $unk = if ($Run.InEffectUnknownSettings.Count -gt 0) { @($Run.InEffectUnknownSettings) } elseif ($Run.InferredUnknownSettings.Count -gt 0) { @($Run.InferredUnknownSettings) } else { @() }
         if ($unk.Count -gt 0) {
-            $hints.Add("a settings line was ignored (unknown key $($unk -join ', '))")
+            $hints.Add("unknown settings.ini keys ignored: $($unk.Count)")
         }
         $rtAskedButOff = $false
         $rtOff = $false
@@ -3394,6 +3518,8 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         if ($wLine) { & $say "Weather:   $wLine" }
     } catch { }
     try {
+        if ($run.TopologySummary) { & $say "CPU placement at startup: $($run.TopologySummary)" }
+        if ($run.HitchSamples) { & $say "Hitch explainer: $($run.HitchSamples) recorded; longest interval (subsystem thread times overlap): $($run.HitchFields)" }
         $swLine = Format-RunSwitchesLine $run
         if ($swLine) { & $say "Switches:  $swLine" }
     } catch { }
@@ -3922,6 +4048,13 @@ function Invoke-SelfTest {
         $run.ExitCode = $null; $run.World = $null; $run.Closed = $true
         if ((Get-FailureLines $run $none 'release' '') -notcontains 'Verdict:   closed by the user') { throw 'user close verdict missing' }
         $run.Closed = $false
+        $run.Tail.Enqueue('Error: game file not readable: sample.dll, 0 bytes. This game file may be damaged or still encrypted.')
+        if ((Get-FailureLines $run $none 'release' '') -notcontains 'Verdict:   game file not readable: sample.dll, 0 bytes') { throw 'unreadable DLL verdict missing' }
+        $legacy = 'Error: preparing ' + (Join-Path $dir 'sample.dll') + ': malformed image: Could not read file magic'
+        $run.Tail.Clear(); $run.Tail.Enqueue($legacy)
+        if ((Protect-Text "Tail: $legacy" $null) -ne 'Tail: Error: preparing <path> sample.dll: malformed image: Could not read file magic') { throw 'legacy DLL leaf masking failed' }
+        if ((Get-FailureLines $run $none 'release' '') -notcontains 'Verdict:   game file not readable: sample.dll, size unknown') { throw 'legacy DLL verdict missing' }
+        $run.Tail.Clear()
         $run.Tail.Enqueue('Error: allocation failed (0x8007000E)')
         if ((Get-FailureLines $run $none 'release' '') -notcontains 'Verdict:   ran out of memory (0x8007000E)') { throw 'OOM verdict missing' }
         # Old logs have no footer. A world run with earlier errors and a normal ending stays short.
@@ -4582,7 +4715,7 @@ function Invoke-SelfTest {
             "$(& $st 4)  INFO xiaohu_gpu::antilag2: Anti-Lag 2: not available (NVIDIA adapter)",
             "$(& $st 10)  INFO xiaohu_gpu::host: 55.0 fps, 18.2 ms/frame (3.0 ms preparing: copies 1.0 ms 1.0 MB; 5.0 ms on the GPU; 0.2 ms copying back 0.1 MB), 3200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions",
             "$(& $st 12)  WARN xiaohu_gpu::host: The Present operation was invisible to the user (0x087a0001)",
-            "$(& $st 42)  INFO xiaohu_hle::settings: in effect: changed: key=upscaler; was=dlss; now=fsr; source=F1 menu; when=now",
+            "$(& $st 42)  INFO xiaohu_hle::settings: in effect: changed: key=upscaler; was=FixtureOldValue; now=FixtureNewValue; source=FixtureSource; when=now",
             "$(& $st 75)  INFO xiaohu_hle::settings: in effect: changed: key=ray_tracing; was=off; now=on; source=F1 menu; when=next_restart",
             '# xiaohu exit code: 0'
         )
@@ -4608,8 +4741,17 @@ function Invoke-SelfTest {
         & $assertEq 'in-effect Mods' (Format-ModsLine $ieRun) 'XIAOHU_NO_MODS=off (default); loaded 2 (camera.dll, fov.asi); mfg=mfg.dll'
         & $assertEq 'in-effect CPU fast' (Format-CpuFastLine $ieRun) 'on (default)'
         & $assertEq 'in-effect Weather' (Format-WeatherLine $ieRun) 'varied (environment / launcher); patched=yes'
-        & $assertEq 'in-effect Switches' (Format-RunSwitchesLine $ieRun) 'XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>; unknown settings.ini keys: ray_traceing, bad_opt'
-        & $assertEq 'in-effect Changed' (Format-ChangedLine $ieRun) '+42s upscaler dlss->fsr (F1 menu); +1m15s ray_tracing off->on (restart)'
+        & $assertEq 'in-effect Switches' (Format-RunSwitchesLine $ieRun) 'XIAOHU_HW_RT=1; unlisted switches: 1; unknown settings.ini keys: 2'
+        & $assertEq 'in-effect Changed' (Format-ChangedLine $ieRun) '+42s upscaler <redacted>-><redacted> (<redacted>); +1m15s ray_tracing off->on (restart)'
+        & {
+            $testerDiagnostics = $true
+            $fixture = @{
+                Header = " switches: XIAOHU_PRIVATE_FIXTURE=1 XIAOHU_CACHE_DIR='synthetic account'"
+                InEffectSwitches = 'XIAOHU_DIAG_FENCE=1'
+                InEffectUnknownSettings = @('synthetic.private.key')
+            }
+            & $assertEq 'copied switch and INI names' (Format-RunSwitchesLine $fixture) 'XIAOHU_CACHE_DIR=<set> XIAOHU_DIAG_FENCE=1; unlisted switches: 1; unknown settings.ini keys: 1'
+        }
         # XeSS upscaler reporting in Settings and Picture lines.
         $xessLog = Join-Path $dir 'xiaohu-v3-xess.log'
         $xessRows = @(
@@ -4624,7 +4766,7 @@ function Invoke-SelfTest {
         & $assertEq 'XeSS in-effect Picture' (Format-PictureLine $xessRun) 'output 1920x1080 (environment / launcher); render 960x544 (scale 0.50); XeSS performance (environment / launcher); HDR off'
         & $assertEq 'in-effect Title' (Format-TitleLine $ieRun) 'build 1.0.23.45, image b99f876b74d4a77f, id 7952987A'
         $ieHints = Get-VerdictHints $ieRun @{ ProgramFiles = $false; OneDrive = $false; Desktop = $false; Network = $false } @('RTSS') @{ Drive = 'E:'; FreeGB = 200.0 } @{ Drive = 'C:'; FreeGB = 40.0 }
-        & $assertEq 'Verdict hints (max 3 cap & priority)' $ieHints 'a settings line was ignored (unknown key ray_traceing, bad_opt); ray tracing was asked for but is not in effect (GPU lacks DXR 1.1); the game window was not in front: generated frames stop'
+        & $assertEq 'Verdict hints (max 3 cap & priority)' $ieHints 'unknown settings.ini keys ignored: 2; ray tracing was asked for but is not in effect (GPU lacks DXR 1.1); the game window was not in front: generated frames stop'
         # Full Invoke-Report on the new `in effect:` log + privacy check.
         $script:Log = $ieLog; $script:GameDir = ''; $script:NoSave = $true
         $ieRep = @(Invoke-Report)
@@ -4639,15 +4781,19 @@ function Invoke-SelfTest {
             'Shaders:   cold start; key 0123456789abcdef; pipelines 0 from cache, 42 made, 3 skipped',
             'Mods:      XIAOHU_NO_MODS=off (default); loaded 2 (camera.dll, fov.asi)',
             'CPU fast:  on (default)',
-            'Switches:  XIAOHU_HW_RT=1 XIAOHU_CUSTOM_FILE=<path>; unknown settings.ini keys: ray_traceing, bad_opt',
-            'Changed:   +42s upscaler dlss->fsr (F1 menu); +1m15s ray_tracing off->on (restart)',
+            'Switches:  XIAOHU_HW_RT=1; unlisted switches: 1; unknown settings.ini keys: 2',
+            'Changed:   +42s upscaler <redacted>-><redacted> (<redacted>); +1m15s ray_tracing off->on (restart)',
             'Title:     build 1.0.23.45, image b99f876b74d4a77f, id 7952987A',
-            'Verdict hints: a settings line was ignored (unknown key ray_traceing, bad_opt)'
+            'Verdict hints: unknown settings.ini keys ignored: 2'
         )) {
             & $assertHas "report contains '$($ieNeed.Substring(0, [math]::Min(32, $ieNeed.Length)))'" $ieAll $ieNeed
         }
         foreach ($n in @($ctxNames + ($secret | Where-Object { $_ -ne 'Thing' }))) {
             if ($ieAll.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $bad++; Write-Host "LEAK in in-effect report: $n" }
+        }
+        if ($ieAll -match 'FixtureOldValue|FixtureNewValue|FixtureSource') { throw 'Copied changed-setting content survived into the final report.' }
+        if ($ieAll -match 'XIAOHU_CUSTOM_FILE|ray_traceing|bad_opt') {
+            throw 'An unlisted switch or INI key survived into the final report.'
         }
         if ($ieRep.Count -gt 70) { $stCounts.Fail++; Write-Host "in-effect report exceeded 70 lines ($($ieRep.Count))" } else { $stCounts.Pass++ }
 
@@ -4697,10 +4843,10 @@ function Invoke-SelfTest {
         & $assertEq 'legacy Input (inferred)' (Format-InputLine $oldRun) 'controls xbox (inferred)'
         & $assertEq 'legacy Shaders (inferred cold)' (Format-ShadersLine $oldRun) 'cold start; pipelines 0 from cache, 25 made (inferred)'
         & $assertEq 'legacy Mods (v304 format)' (Format-ModsLine $oldRun) '1 loaded (camera_fix.dll)'
-        & $assertEq 'legacy Switches (inferred unknown key)' (Format-RunSwitchesLine $oldRun) 'unknown settings.ini keys: old_typo (inferred)'
+        & $assertEq 'legacy Switches (inferred unknown key)' (Format-RunSwitchesLine $oldRun) 'unknown settings.ini keys: 1 (inferred)'
         & $assertEq 'legacy Title (inferred hash)' (Format-TitleLine $oldRun) 'image 1122334455667788 (inferred)'
         $oldHints = Get-VerdictHints $oldRun $null @() $null $null
-        & $assertEq 'legacy Verdict hints (RT off + cold + unknown)' $oldHints 'a settings line was ignored (unknown key old_typo); ray tracing is off: white speckles and flat indoor light are expected; turn it on in F1 and restart; first start after an update: pipelines were still being made'
+        & $assertEq 'legacy Verdict hints (RT off + cold + unknown)' $oldHints 'unknown settings.ini keys ignored: 1; ray tracing is off: white speckles and flat indoor light are expected; turn it on in F1 and restart; first start after an update: pipelines were still being made'
 
         # 4. Pure Windows helper tests (driver numbering, driver date, protected/synced folder, overlay allow-list, low-space hint).
         & $assertEq 'NVIDIA driver numbering 32.0.16.2147' (Format-VendorDriverVersion 'NVIDIA GeForce RTX 4070' '32.0.16.2147' '') '621.47'

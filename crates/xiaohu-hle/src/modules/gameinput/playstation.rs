@@ -210,18 +210,7 @@ pub(super) fn enabled() -> bool {
 
 /// Whether `XIAOHU_TRIGGER_TRACE=1` (`VICTORY_TRIGGER_TRACE=1`) is enabled.
 pub(super) fn trace_enabled() -> bool {
-    static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        first_env(&["XIAOHU_TRIGGER_TRACE", "VICTORY_TRIGGER_TRACE"])
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|v| {
-                v == "1"
-                    || v.eq_ignore_ascii_case("on")
-                    || v.eq_ignore_ascii_case("true")
-                    || v.eq_ignore_ascii_case("yes")
-            })
-    });
-    *TRACE
+    xiaohu_core::logging::trigger_trace_enabled()
 }
 
 mod trace {
@@ -249,16 +238,38 @@ mod trace {
     }
 
     struct Sink {
-        file: Option<std::fs::File>,
+        file: TraceFile,
         last_rumble: Option<[u32; 4]>,
         last_state: Option<(GameplayState, bool, bool)>,
         last_apply: Option<Vec<(u32, i32, [u8; 16])>>,
     }
 
-    static SINK: LazyLock<Mutex<Sink>> = LazyLock::new(|| {
-        let logs_dir = xiaohu_core::config::Config::load()
+    enum TraceFile {
+        Sync(Option<std::fs::File>),
+        Async,
+    }
+
+    #[cfg(test)]
+    static TEST_LOG_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+    #[cfg(test)]
+    fn logs_dir() -> std::path::PathBuf {
+        #[cfg(test)]
+        if let Some(path) = TEST_LOG_DIR.get() {
+            return path.clone();
+        }
+        xiaohu_core::config::Config::load()
             .map(|c| c.logs_dir)
-            .unwrap_or_else(|_| std::env::temp_dir());
+            .unwrap_or_else(|_| std::env::temp_dir())
+    }
+
+    #[cfg(not(test))]
+    use xiaohu_core::logging::open_trigger_trace as open_file;
+
+    #[cfg(test)]
+    fn open_file() -> Option<std::fs::File> {
+        if TEST_LOG_DIR.get().is_none() { return xiaohu_core::logging::open_trigger_trace(); }
+        let logs_dir = logs_dir();
         let _ = std::fs::create_dir_all(&logs_dir);
         let path = logs_dir.join("trigger-trace.log");
         let mut file = std::fs::File::create(&path).ok();
@@ -273,6 +284,18 @@ mod trace {
         } else {
             tracing::warn!(path = %path.display(), "trigger_trace: could not create file");
         }
+        file
+    }
+
+    static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    static ASYNC_OPEN: std::sync::Once = std::sync::Once::new();
+
+    static SINK: LazyLock<Mutex<Sink>> = LazyLock::new(|| {
+        let file = if xiaohu_core::logging::async_diagnostics_enabled() {
+            TraceFile::Async
+        } else {
+            TraceFile::Sync(open_file())
+        };
         Mutex::new(Sink {
             file,
             last_rumble: None,
@@ -281,12 +304,89 @@ mod trace {
         })
     });
 
-    fn write_line(sink: &mut Sink, line: &str) {
+    fn write_line(file: &mut TraceFile, line: &str) {
         tracing::info!(target: "trigger_trace", "{line}");
-        if let Some(f) = sink.file.as_mut() {
-            let _ = writeln!(f, "{line}");
+        if let TraceFile::Sync(handle) = file {
+            if !xiaohu_core::logging::async_diagnostics_enabled() {
+                append_line(handle.as_mut(), line.as_bytes());
+                return;
+            }
+            // Logging initialized after the first trace. Hand the open file
+            // to the worker once, preserving the header and earlier records.
+            ASYNC_OPEN.call_once(|| *FILE.lock().unwrap_or_else(PoisonError::into_inner) = handle.take());
+            *file = TraceFile::Async;
+        }
+        xiaohu_core::logging::queue_diagnostic(line.as_bytes(), write_file);
+    }
+
+    fn write_file(line: &[u8]) {
+        ASYNC_OPEN.call_once(|| *FILE.lock().unwrap_or_else(PoisonError::into_inner) = open_file());
+        append_line(FILE.lock().unwrap_or_else(PoisonError::into_inner).as_mut(), line);
+    }
+
+    fn append_line(file: Option<&mut std::fs::File>, line: &[u8]) {
+        if let Some(f) = file {
+            let _ = f.write_all(line);
+            let _ = f.write_all(b"\n");
             let _ = f.flush();
         }
+    }
+
+    #[test]
+    fn sync_log_rumble_uses_sink_file() {
+        const CHILD: &str = "XIAOHU_TEST_SYNC_TRIGGER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("sync_log_rumble_uses_sink_file")
+                .env(CHILD, "1")
+                .env("XIAOHU_TRIGGER_TRACE", "1")
+                .env("XIAOHU_ASYNC_LOG", "0")
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+        let home = xiaohu_core::test_home::TestHome::new("sync-trigger");
+        super::trace_rumble(0.75, 0.0, 0.0, 0.0);
+        super::trace_rumble(0.75, 0.0, 0.0, 0.0);
+        let saved = std::fs::read_to_string(home.logs_dir().join("trigger-trace.log")).unwrap();
+        assert_eq!(saved.matches("kind=rumble low=0.750").count(), 1);
+        assert!(FILE.lock().unwrap().is_none());
+        if let TraceFile::Sync(handle) = &mut SINK.lock().unwrap().file {
+            handle.take();
+        }
+    }
+
+    #[test]
+    fn async_log_rumble_returns_while_file_is_locked() {
+        const CHILD: &str = "XIAOHU_TEST_ASYNC_TRIGGER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("async_log_rumble_returns_while_file_is_locked")
+                .env(CHILD, "1")
+                .env("XIAOHU_TRIGGER_TRACE", "1")
+                .env("XIAOHU_ASYNC_LOG", "1")
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+        let home = xiaohu_core::test_home::TestHome::new("async-trigger");
+        // TestHome is thread-local. Give the logger worker this child process's directory.
+        TEST_LOG_DIR.set(home.logs_dir()).unwrap();
+        xiaohu_core::logging::init();
+        let file = FILE.lock().unwrap();
+        let (sent, done) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            super::trace_rumble(0.75, 0.0, 0.0, 0.0);
+            sent.send(()).unwrap();
+        });
+        let returned = done.recv_timeout(std::time::Duration::from_secs(2));
+        drop(file);
+        caller.join().unwrap();
+        returned.unwrap();
+        xiaohu_core::logging::flush();
+        let saved = std::fs::read_to_string(home.logs_dir().join("trigger-trace.log")).unwrap();
+        assert!(saved.contains("kind=rumble low=0.750"));
+        FILE.lock().unwrap().take();
     }
 
     fn t_ms() -> u64 {
@@ -324,7 +424,61 @@ mod trace {
             g.seat,
             g.cinematic as u8,
         );
-        write_line(&mut sink, &line);
+        write_line(&mut sink.file, &line);
+    }
+
+    #[test]
+    fn async_rumble_returns_while_log_writer_is_blocked() {
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        const CHILD: &str = "XIAOHU_TEST_BLOCKED_TRIGGER_SINK";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = std::path::PathBuf::from(dir);
+            let home = xiaohu_core::test_home::TestHome::new("blocked-trigger");
+            let trace = home.logs_dir().join("trigger-trace.log");
+            xiaohu_core::logging::init();
+            assert!(xiaohu_core::logging::async_diagnostics_enabled());
+            // The parent holds stderr unread until our second rumble returns.
+            tracing::info!("{}", "x".repeat(1024 * 1024));
+            rumble(0.25, 0.0, 0.0, 0.0);
+            rumble(0.75, 0.0, 0.0, 0.0);
+            assert!(!trace.exists());
+            std::fs::write(dir.join("returned"), []).unwrap();
+            let start = Instant::now();
+            loop {
+                if std::fs::read_to_string(&trace)
+                    .is_ok_and(|s| s.contains("low=0.250") && s.contains("low=0.750")) {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(15));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("trigger-trace-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, &dir)
+            .env("XIAOHU_LOG", "info")
+            .env("XIAOHU_ASYNC_LOG", "1")
+            .env("XIAOHU_TRIGGER_TRACE", "1")
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let start = Instant::now();
+        while !dir.join("returned").exists() && child.try_wait().unwrap().is_none() {
+            if start.elapsed() >= Duration::from_secs(15) {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let tail = &output.stderr[output.stderr.len().saturating_sub(1024)..];
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(tail));
     }
 
     pub(super) fn state(focused: bool, f1_open: bool) {
@@ -351,7 +505,7 @@ mod trace {
             pad_lt,
             pad_rt,
         );
-        write_line(&mut sink, &line);
+        write_line(&mut sink.file, &line);
     }
 
     pub(super) fn apply(items: &[(u32, i32, [u8; 16])]) {
@@ -374,7 +528,7 @@ mod trace {
                 g.in_play as u8,
                 g.seat,
             );
-            write_line(&mut sink, &line);
+            write_line(&mut sink.file, &line);
             return;
         }
         for &(target, ty, raw) in items {
@@ -396,7 +550,7 @@ mod trace {
                 g.in_play as u8,
                 g.seat,
             );
-            write_line(&mut sink, &line);
+            write_line(&mut sink.file, &line);
         }
     }
     pub(super) fn hid(reason: &str, bluetooth: bool, outgoing: super::Triggers) {
@@ -416,7 +570,7 @@ mod trace {
             outgoing.right[1],
             outgoing.right[2],
         );
-        write_line(&mut sink, &line);
+        write_line(&mut sink.file, &line);
     }
 }
 
@@ -1060,6 +1214,10 @@ impl PadTriggerDriver {
         self.sent.any_active()
     }
 
+    fn sent_triggers(&self) -> &Triggers {
+        &self.sent
+    }
+
     fn plan_side(
         now_ms: u64,
         sent: Trigger,
@@ -1529,6 +1687,40 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     })
 }
 
+/// How far a trigger has to travel to read as fully pressed while the pad
+/// holds a resistance effect on it: 95%.
+///
+/// The Xbox build's input checks were written for pads whose triggers never
+/// push back, and some of them ask for a press of very nearly 1.0. Under the
+/// PS5 build's resistance, which xiaohu adds, a DualSense trigger can stop a
+/// few percent short of its end: one player's L2 peaked at 243-249 under a
+/// title's resistance yet read 255 without it, and the title's hold-both
+/// prompt never completed.
+#[cfg(any(windows, test))]
+const FULL_UNDER_RESISTANCE: f32 = 0.95;
+
+/// Whether an effect the pad was sent resists the pull (Feedback `0x21`,
+/// which the title's feedback, multi-feedback and slope kinds encode to, and
+/// Weapon `0x25`). Vibration and the release do not hold the trigger back.
+#[cfg(any(windows, test))]
+fn resists(effect: &Trigger) -> bool {
+    matches!(effect[0], 0x21 | 0x25)
+}
+
+/// Rescales each trigger the pad holds a resistance effect on so that
+/// [`FULL_UNDER_RESISTANCE`] of its travel reads as 1.0, keeping the pull
+/// proportional below it. Triggers without resistance are left as they are.
+#[cfg(any(windows, test))]
+fn full_press_under_resistance(state: &mut PadState, sent: &Triggers) {
+    let stretch = |value: f32| (value / FULL_UNDER_RESISTANCE).min(1.0);
+    if resists(&sent.left) {
+        state.left_trigger = stretch(state.left_trigger);
+    }
+    if resists(&sent.right) {
+        state.right_trigger = stretch(state.right_trigger);
+    }
+}
+
 /// The Bluetooth address in a pairing feature report (0x09, the address at
 /// 1..7 on both transports), `None` when it is too short or all zeros.
 fn mac(pairing: &[u8]) -> Option<[u8; 6]> {
@@ -1790,8 +1982,9 @@ mod host {
 
     use super::{
         BT_RELEASE_RETRIES, DONGLE, PadState, PadTriggerDriver, SONY, STOPPING, Sony, Triggers,
-        clear_triggers_for_exit, configured_lightbar, dongle_empty, effect_off, enabled, mac,
-        parse, rumble_report_with_lightbar, serial_mac, trace, trigger_clock_ms, triggers,
+        clear_triggers_for_exit, configured_lightbar, dongle_empty, effect_off, enabled,
+        full_press_under_resistance, mac, parse, rumble_report_with_lightbar, serial_mac, trace,
+        trigger_clock_ms, triggers,
     };
 
     unsafe extern "C" {
@@ -2366,7 +2559,12 @@ mod host {
             let state = if dongle && dongle_empty(report) {
                 Some(None)
             } else {
-                parse(kind, report, bluetooth).map(Some)
+                parse(kind, report, bluetooth).map(|mut state| {
+                    if kind == Sony::DualSense {
+                        full_press_under_resistance(&mut state, driver.sent_triggers());
+                    }
+                    Some(state)
+                })
             };
             if let Some(state) = state {
                 let rgen = RUMBLE_GEN.load(Ordering::Acquire);
@@ -2561,6 +2759,77 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// Under a resistance effect a trigger that stops a few percent short of
+    /// its end reads as fully pressed, the pull stays proportional below that,
+    /// and a trigger without resistance (vibration, release, none) is left as
+    /// it reads.
+    #[test]
+    fn a_trigger_under_resistance_reads_full_a_little_before_its_end() {
+        use super::super::PadState;
+        use super::{Triggers, effect_off, full_press_under_resistance};
+        let mut feedback = [0u8; 11];
+        feedback[..7].copy_from_slice(&[0x21, 0xFF, 0x03, 0xFF, 0xFF, 0xFF, 0x3F]);
+        let mut weapon = [0u8; 11];
+        weapon[..4].copy_from_slice(&[0x25, 0x44, 0x00, 0x07]);
+        let mut vibration = [0u8; 11];
+        vibration[0] = 0x26;
+        vibration[9] = 40;
+        let read = |left: u8, right: u8, sent: Triggers| {
+            let mut state = PadState {
+                left_trigger: f32::from(left) / 255.0,
+                right_trigger: f32::from(right) / 255.0,
+                ..PadState::default()
+            };
+            full_press_under_resistance(&mut state, &sent);
+            (state.left_trigger, state.right_trigger)
+        };
+
+        // The held L2 that stalled the title's prompt (243-249 of 255).
+        let both = Triggers {
+            left: feedback,
+            right: feedback,
+        };
+        assert_eq!(read(243, 255, both), (1.0, 1.0));
+        assert_eq!(read(249, 243, both), (1.0, 1.0));
+        // Proportional below the full point, and at rest stays at rest.
+        let (short, rest) = read(242, 0, both);
+        assert!(
+            short < 1.0 && (short - 242.0 / 255.0 / 0.95).abs() < 1e-6,
+            "{short}"
+        );
+        let (half, _) = read(121, 0, both);
+        assert!((half - 121.0 / 255.0 / 0.95).abs() < 1e-6, "{half}");
+        assert_eq!(rest, 0.0);
+        // Weapon resists too; each trigger follows its own effect.
+        let weapon_left = Triggers {
+            left: weapon,
+            right: [0; 11],
+        };
+        let (left, right) = read(243, 243, weapon_left);
+        assert_eq!(left, 1.0);
+        assert!((right - 243.0 / 255.0).abs() < 1e-6);
+        // No resistance: untouched.
+        for sent in [
+            Triggers::default(),
+            Triggers {
+                left: vibration,
+                right: vibration,
+            },
+            Triggers {
+                left: effect_off(),
+                right: effect_off(),
+            },
+            // The reader's state before its first report goes out.
+            Triggers {
+                left: [0xFF; 11],
+                right: [0xFF; 11],
+            },
+        ] {
+            let (left, right) = read(243, 200, sent);
+            assert!((left - 243.0 / 255.0).abs() < 1e-6);
+            assert!((right - 200.0 / 255.0).abs() < 1e-6);
+        }
+    }
     #[test]
     fn a_playstation_pad_is_found_by_its_device_path() {
         use super::{Sony, in_path};

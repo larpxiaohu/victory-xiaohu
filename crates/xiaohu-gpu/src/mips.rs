@@ -1559,6 +1559,21 @@ fn detile(
     d
 }
 
+/// Assemble the slices in key order in the final shared allocation.
+fn shared_slice_bytes(slices: BTreeMap<u32, Vec<u8>>) -> Option<Arc<[u8]>> {
+    let len = slices.values().try_fold(0usize, |sum, bytes| sum.checked_add(bytes.len()))?;
+    let mut image = Arc::<[u8]>::new_uninit_slice(len);
+    let mut remaining = Arc::get_mut(&mut image)?;
+    for bytes in slices.into_values() {
+        let (dst, rest) = remaining.split_at_mut(bytes.len());
+        // SAFETY: the allocations are distinct and dst has exactly bytes.len() slots.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr().cast::<u8>(), bytes.len()) };
+        remaining = rest;
+    }
+    // SAFETY: len is the sum of the slice lengths, and every slot was written above.
+    Some(unsafe { image.assume_init() })
+}
+
 /// The plain image of level 0 of `shape`, once each of its slices was detiled.
 fn cpu_image_of(slices: BTreeMap<u32, Vec<u8>>, shape: &Shape) -> Option<CpuImage> {
     let layout = shape.layout();
@@ -1566,9 +1581,14 @@ fn cpu_image_of(slices: BTreeMap<u32, Vec<u8>>, shape: &Shape) -> Option<CpuImag
         return None;
     }
     let m = layout.mips.first()?;
-    let bytes: Vec<u8> = slices.into_values().flatten().collect();
+    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let bytes = if *DIRECT.get_or_init(|| std::env::var("XIAOHU_MIPS_DIRECT_CPU_IMAGE").as_deref() == Ok("1")) {
+        shared_slice_bytes(slices)?
+    } else {
+        slices.into_values().flatten().collect::<Vec<u8>>().into()
+    };
     Some(CpuImage {
-        bytes: bytes.into(),
+        bytes,
         width: layout.desc.width,
         height: layout.desc.height,
         depth: layout.slices,
@@ -2082,15 +2102,22 @@ fn trim_deficit(f: crate::cardmem::Figures) -> u64 {
 /// heap queries (`crate::texheap::bytes`), and evicted [`Hosted`] drops all
 /// performed OUTSIDE the `MIPS` mutex.
 fn trim_store() {
-    let frame = crate::frame::current();
-    let (need_query, evicted) = with_mips(|m| {
+    trim_store_inner(None);
+}
+
+fn trim_store_inner(submission: Option<&AtomicU64>) {
+    let (frame, need_query, evicted) = with_mips(|m| {
+        let frame = crate::frame::current();
+        if submission.is_some_and(|trimmed| !claim_trim_frame(trimmed, frame)) {
+            return (frame, false, Vec::new());
+        }
         if m.store.kept.is_empty() {
-            return (false, Vec::new());
+            return (frame, false, Vec::new());
         }
         if m.store.looked == Some(frame) {
-            return (false, m.store.trim_to_limit(frame, MAX_TRIM_EVICTIONS));
+            return (frame, false, m.store.trim_to_limit(frame, MAX_TRIM_EVICTIONS));
         }
-        (true, Vec::new())
+        (frame, true, Vec::new())
     });
     drop(evicted);
     if !need_query {
@@ -2117,10 +2144,77 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The latest title frame checked by a submission, plus one. Zero means
+/// no submission has checked the store yet.
+static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Check the store at the first submission of each title frame. New kept
+/// textures enforce the same limit in `Store::release`. The caller holds
+/// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
-    trim_store();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        let name = if std::env::var_os("XIAOHU_MIP_TRIM_ONCE_PER_FRAME").is_some() {
+            "XIAOHU_MIP_TRIM_ONCE_PER_FRAME"
+        } else {
+            "VICTORY_MIP_TRIM_ONCE_PER_FRAME"
+        };
+        xiaohu_core::switch::on(name)
+    }) {
+        trim_store();
+        return;
+    }
+    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
+        trim_store_inner(Some(&SUBMISSION_TRIMMED));
+    }
+}
+
+// Called with the store locked. A second submit can miss the outer fast path.
+fn claim_trim_frame(trimmed: &AtomicU64, frame: u64) -> bool {
+    trimmed.fetch_max(frame.saturating_add(1), Relaxed) <= frame
+}
+
+#[test]
+fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
+    let mips = Mutex::new(());
+    let trimmed = AtomicU64::new(0);
+    let mut checks = 0;
+    for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
+        let _guard = mips.lock().unwrap();
+        if claim_trim_frame(&trimmed, frame) { checks += 1; }
+    }
+    assert_eq!(checks, 3);
+}
+
+#[test]
+fn concurrent_mip_submissions_recheck_under_the_store_lock() {
+    let mips = Mutex::new(());
+    let trimmed = AtomicU64::new(0);
+    let frame = AtomicU64::new(0);
+    let checks = AtomicU64::new(0);
+    let ready = std::sync::Barrier::new(3);
+    let wait = std::sync::Barrier::new(3);
+
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                // Both callers miss the fast path in frame zero.
+                assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
+                ready.wait();
+                wait.wait();
+                let _guard = mips.lock().unwrap();
+                if claim_trim_frame(&trimmed, frame.load(Relaxed)) {
+                    checks.fetch_add(1, Relaxed);
+                }
+            });
+        }
+        ready.wait();
+        frame.store(1, Relaxed);
+        wait.wait();
+    });
+
+    assert_eq!(checks.load(Relaxed), 1);
+    assert_eq!(trimmed.load(Relaxed), 2);
 }
 
 /// Diagnostics builds with `XIAOHU_KEPT_CHECK=1` (read once): a change
@@ -3241,6 +3335,18 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_slice_bytes_matches_flattened_order() {
+        for slices in [
+            BTreeMap::new(),
+            BTreeMap::from([(0, vec![7; 513])]),
+            BTreeMap::from([(2, vec![9; 17]), (0, vec![2; 511]), (1, vec![])]),
+        ] {
+            let expected: Vec<_> = slices.values().flatten().copied().collect();
+            assert_eq!(shared_slice_bytes(slices).unwrap().as_ref(), expected.as_slice());
+        }
+    }
 
     fn sample_range(content: Option<Content>, texinfo: usize) -> Range {
         Range {

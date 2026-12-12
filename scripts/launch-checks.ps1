@@ -392,6 +392,35 @@ function Get-CardOwnMB([string]$Named, [switch]$NameOnly) {
     return [int64]0
 }
 
+# DLSS availability is independent of hardware RT. Match known model families only.
+function Get-NoRtCardAdvice([string]$Name) {
+    if ($env:XIAOHU_NO_RT_CARD_ADVICE -ne '1') { return }
+    if ($Name -match '\bGeForce\s+GTX\s*\d' -or
+        $Name -match '\bGeForce\s+GT\s+\d' -or
+        $Name -match '\bRadeon(?:\s*\(TM\))?\s+RX\s*(?:[45]\d{2}|5\d{3}|Vega)\b' -or
+        $Name -match '\bIntel(?:\(R\))?\s+(?:UHD|HD)\s+Graphics\b') {
+        if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\Raise-GPU-Timeout.cmd') -PathType Leaf)) {
+            return 'Hardware ray tracing defaults to Off on this card.'
+        }
+        return 'Hardware ray tracing defaults to Off on this card. If Windows reports device removed (0x887A0005), Raise-GPU-Timeout.cmd can show and optionally raise the GPU timeout (TdrDelay).'
+    }
+}
+
+# Select only existing presets, based on dedicated VRAM and physical cores.
+function Get-AutoProfileCores {
+    try {
+        $packages = Get-CimInstance Win32_Processor -Property NumberOfCores -OperationTimeoutSec 3 -ErrorAction Stop
+        return [int](($packages | Measure-Object NumberOfCores -Sum).Sum)
+    } catch { return 0 }
+}
+
+function Get-AutoProfileMode([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [int]$PhysicalCores) {
+    if ($RamMB -gt 0 -and $RamMB -lt $ram16BelowMB) { return '16' }
+    if ($GpuName -match '\bGTX\s*16\d\d' -or ($CardMB -gt 0 -and $CardMB -lt $card8BelowMB)) { return '7' }
+    if ($RamMB -ge $ram16BelowMB -and $PhysicalCores -gt 6 -and $CardMB -ge 15000 -and $GpuName -match '\bRTX\s*\d') { return '9' }
+    return '3'
+}
+
 # Unknown adapters keep the existing launcher defaults.
 function Test-CardWithoutDlss([string]$Name) {
     return $Name -match 'Radeon|\bAMD\b|Intel|GeForce GTX|GeForce GT\s'
@@ -601,6 +630,37 @@ function Initialize-FsrFiles([string]$Name, [string]$FgType, [string]$Dir) {
 }
 
 # Hardware-accelerated GPU scheduling: 'on', 'default' (not set; on in Windows 11), 'off', or '' (not read).
+# Localized powercfg output always includes the scheme GUID.
+function Get-PlayPowerPlan {
+    try {
+        $line = & "$env:SystemRoot\System32\powercfg.exe" /getactivescheme 2>$null
+        if ($LASTEXITCODE -eq 0 -and "$line" -match '\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b') { return $Matches[0] }
+    } catch { }
+}
+
+function Set-PlayPowerPlan([guid]$Plan) {
+    try {
+        & "$env:SystemRoot\System32\powercfg.exe" /setactive $Plan.ToString() 2>&1 | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false }
+}
+
+function Get-WindowsPerfAdvice($Readings) {
+    $plan = switch ([string](Get-PlayPowerPlan)) {
+        '381b4222-f694-41f0-9685-ff5bb260df2e' { 'Balanced (try High performance on AC)' }
+        'a1841308-3541-4fab-bc81-f71556f20b4a' { 'Power saver (try High performance on AC)' }
+        '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' { 'High performance' }
+        '' { 'unknown' }
+        default { 'custom' }
+    }
+    $game = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\GameBar' AutoGameModeEnabled -ErrorAction SilentlyContinue
+    $capture = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' HistoricalCaptureEnabled -ErrorAction SilentlyContinue
+    $gameMode = switch ($game) { 0 { 'off (try on)' } 1 { 'on' } default { 'Windows default/unknown' } }
+    $recording = switch ($capture) { 1 { 'enabled (disable if unused)' } 0 { 'disabled' } default { 'Windows default/unknown' } }
+    $hags = if ($Readings.Hags) { $Readings.Hags } else { 'unknown' }
+    return "Windows gaming settings: plan=$plan | Game Mode=$gameMode | HAGS=$hags | Game Bar background capture=$recording"
+}
+
 function Get-HagsState {
     try {
         $v = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
@@ -1072,6 +1132,37 @@ function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [strin
     return $st
 }
 
+# The shader-heap part of one `victory.exe nv-profile` status line ("shader heap 2048 MiB (0x80000000)"
+# up to the next comma), or the whole line when it has none. Pure.
+function Get-NvidiaHeapPart([string]$Line) {
+    if ("$Line" -match '(?i)shader heap\s+([^,]*)') { return $Matches[1] }
+    return "$Line"
+}
+
+# victory-settings.txt keys for the NVIDIA driver's own shader cache (DXCache), applied by
+# Fix-NVIDIA-ShaderHeap.cmd together with the shader heap (one Administrator prompt):
+#   XIAOHU_NV_DXCACHE_DIR=auto        -> --isolate-dxcache (folder nv-dxcache in the Xiaohu cache folder)
+#   XIAOHU_NV_DXCACHE_DIR=D:\NvCache  -> --dxcache-dir D:\NvCache (a local fixed drive; created if missing)
+#   XIAOHU_NV_DXCACHE_MB=16384        -> --dxcache-mb 16384 (4096..1048576, or unlimited)
+# VICTORY_* spellings are accepted too. Unset or empty adds nothing. Returns the extra nv-profile arguments. Pure.
+function Get-NvDxcacheProfileArgs($Map) {
+    $out = @()
+    if ($null -eq $Map) { return $out }
+    $pick = {
+        param($name)
+        foreach ($k in @("XIAOHU_$name", "VICTORY_$name")) {
+            if ($Map.Contains($k) -and "$($Map[$k])".Trim().Length -gt 0) { return "$($Map[$k])".Trim() }
+        }
+        return ''
+    }
+    $dir = & $pick 'NV_DXCACHE_DIR'
+    if ($dir -ieq 'auto') { $out += '--isolate-dxcache' }
+    elseif ($dir) { $out += @('--dxcache-dir', $dir) }
+    $mb = & $pick 'NV_DXCACHE_MB'
+    if ($mb) { $out += @('--dxcache-mb', $mb) }
+    return $out
+}
+
 # Pure parser for `victory.exe nv-profile` stdout/stderr. Never throws.
 function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint = $true) {
     $notChecked = @{ Checked = $false; IsNvidia = $IsNvidiaHint; NeedsFix = $false; HeapMB = 0; Detail = '' }
@@ -1091,10 +1182,13 @@ function ConvertFrom-NvidiaShaderHeapOutput([string]$Text, [bool]$IsNvidiaHint =
             $isXiaohu = $line -match '(?i)^xiaohu\.exe:'
             if (-not $isVictory -and -not $isXiaohu) { continue }
             $mb = $null
-            if ($line -match '(?i)not\s+set') {
+            # Only the shader-heap part counts: the line may go on with the DXCache folder and cap
+            # (", dxcache dir not set (driver default), dxcache cap 4096 MiB").
+            $heapPart = Get-NvidiaHeapPart $line
+            if ($heapPart -match '(?i)not\s+set') {
                 $mb = 512
                 if ($isVictory) { $victoryNotSet = $true } else { $xiaohuNotSet = $true }
-            } elseif ($line -match '(?i)(\d+)\s*MiB') {
+            } elseif ($heapPart -match '(?i)(\d+)\s*MiB') {
                 $mb = [int]$Matches[1]
             }
             if ($null -ne $mb) {

@@ -437,66 +437,68 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     true
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+#[inline]
+fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    j.has_ahead(first, last)
+        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
+}
+
+#[inline]
+fn writes_ahead_into(j: &Journal, first: usize, last: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    if j.has_ahead(first, last) {
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        Some(j.ahead_asked)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation check of whether any page written in `[start, end)` matches
+/// `pred` when the submission's ahead asking covers the range. Returns `None`
+/// if the kernel would have to be asked.
+pub(crate) fn asked_any(
+    start: usize,
+    end: usize,
+    pred: impl FnMut(usize, u64) -> bool,
+) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    j.has_ahead(first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    asked_any_in(&j, first, last, pred)
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
-/// written since tracking began: `(page number, asking)` in page order, and
-/// this asking's number, which is higher than any in the list but those the
-/// kernel just reported. `None` if the memory is neither write-watched nor
-/// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// written since tracking began: fills `out` (cleared first) with
+/// `(page number, asking)` in page order and returns this asking's number,
+/// which is higher than any in the list but those the kernel just reported.
+/// `None` if the memory is neither write-watched nor view memory, which is
+/// guarded.
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let _zone = xiaohu_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Read-only fast path under shared `RwLock`: parallel shadow refreshes
     // covered by `ahead` (or over completely clean guarded views) never block
     // each other on `JOURNAL`.
     {
         let j = journal_read();
-        if j.has_ahead(first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+        if let Some(asked) = writes_ahead_into(&j, first, last, out) {
+            return Some(asked);
         }
         if j.asked > 0 && first < last && is_all_clean(&guards(), first, last) {
             crate::vmcalls::spared();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Watches, 1);
-            return Some((
-                j.asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+            return Some(j.asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check under the write lock in case `ask_ahead`/`ask_once` populated `ahead`.
-    if j.has_ahead(first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+    if let Some(asked) = writes_ahead_into(j, first, last, out) {
+        return Some(asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -552,13 +554,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         j.written.insert(page, now);
     }
-    Some((
-        now,
-        j.written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(now)
 }
 
 /// Guarded blocks of view memory.
@@ -569,6 +566,8 @@ struct Guards {
     protected: BTreeSet<usize>,
     /// Of those, the ones not written since a copy took them.
     clean: BTreeSet<usize>,
+    /// Span proven clean under GUARDS. Additions preserve it, removals invalidate it.
+    clean_span: std::cell::Cell<(usize, usize)>,
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: BTreeSet<usize>,
@@ -593,6 +592,17 @@ struct Guards {
 }
 
 impl Guards {
+    fn remove_clean(&mut self, block: usize) -> bool {
+        let removed = self.clean.remove(&block);
+        if removed {
+            let (start, end) = self.clean_span.get();
+            if start <= block && block < end {
+                self.clean_span.set((0, 0));
+            }
+        }
+        removed
+    }
+
     /// Whether `block` lies in an in-flight [`our_write`] range and must not
     /// be made read-only until that write completes.
     fn is_writing(&self, block: usize) -> bool {
@@ -615,6 +625,7 @@ impl Drop for WritePin {
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: BTreeSet::new(),
     clean: BTreeSet::new(),
+    clean_span: std::cell::Cell::new((0, 0)),
     absent: BTreeSet::new(),
     alias: BTreeMap::new(),
     alias_of: BTreeMap::new(),
@@ -687,17 +698,27 @@ fn known_view_in_range(g: &Guards, first: usize, last: usize) -> bool {
 /// Whether every block in `[first, last)` (`first < last`) is currently guarded
 /// and clean (no writes since the last copy), checked without allocating.
 fn is_all_clean(g: &Guards, first: usize, last: usize) -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cache = *CACHE.get_or_init(|| std::env::var("XIAOHU_WATCH_CLEAN_SPAN").as_deref() == Ok("1"));
+    all_clean_span(g, first, last, cache)
+}
+
+fn all_clean_span(g: &Guards, first: usize, last: usize, cache: bool) -> bool {
     if first >= last {
         return false;
     }
-    let mut expected = first;
-    for &b in g.clean.range(first..last) {
-        if b != expected {
-            return false;
+    if cache {
+        let (start, end) = g.clean_span.get();
+        if start <= first && last <= end {
+            return true;
         }
-        expected += 1;
     }
-    expected == last
+    let clean = first_missing(&g.clean, first, last) == last;
+    // Keep a useful large span when a small unrelated buffer is queried.
+    if cache && clean && last - first >= 16 {
+        g.clean_span.set((first, last));
+    }
+    clean
 }
 
 fn note_lock_wait(which: usize, started: std::time::Instant) {
@@ -1134,7 +1155,7 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     let g = &mut *g;
     crate::titleviews::aliases_of_range(at, len, MANY_VIEWS, |a| {
         let block = a / BLOCK;
-        if g.protected.contains(&block) && g.clean.remove(&block) {
+        if g.protected.contains(&block) && g.remove_clean(block) {
             ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
@@ -1218,7 +1239,7 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
                 // An alias that cannot be guarded stays writable; leave the
                 // block dirty so subsequent refreshes re-read it instead of
                 // silently treating writes through the open alias as clean.
-                g.clean.remove(&block);
+                g.remove_clean(block);
                 continue;
             }
             g.alias.entry(a).or_default().insert(block);
@@ -1276,7 +1297,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     // `on_write` and single-piece `writing`/`our_write`) when no aliases exist.
     if first + 1 == last && g.alias.is_empty() {
         if g.protected.remove(&first) {
-            g.clean.remove(&first);
+            g.remove_clean(first);
             set_block(first, windows_sys::Win32::System::Memory::PAGE_READWRITE);
             return true;
         }
@@ -1334,7 +1355,7 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
     // not itself an alias: avoids allocating `blocks` and `shown` `Vec`s.
     if first + 1 == last && (g.alias.is_empty() || !g.alias.contains_key(&first)) {
         if g.protected.remove(&first) {
-            g.clean.remove(&first);
+            g.remove_clean(first);
             to_open.push(first);
             let _ = release_aliases(g, first);
             return true;
@@ -1353,7 +1374,7 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
     let mut opened = false;
     for block in blocks.into_iter().chain(shown) {
         if g.protected.remove(&block) {
-            g.clean.remove(&block);
+            g.remove_clean(block);
             // A block we made read-only.
             to_open.push(block);
             opened = true;
@@ -1882,7 +1903,7 @@ fn unguarded(at: usize, len: usize) {
         g.absent.remove(&first);
         g.views.remove(&first);
         if g.protected.remove(&first) {
-            g.clean.remove(&first);
+            g.remove_clean(first);
             let _opened = release_aliases(&mut g, first);
             #[cfg(feature = "diagnostics")]
             crate::vmcalls::aliases_released(_opened);
@@ -1917,7 +1938,7 @@ fn unguarded(at: usize, len: usize) {
         let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
         for block in blocks {
             g.protected.remove(&block);
-            g.clean.remove(&block);
+            g.remove_clean(block);
             // Its aliases elsewhere still show the old pages, read-only by us.
             let _opened = release_aliases(&mut g, block);
             #[cfg(feature = "diagnostics")]
@@ -2223,6 +2244,7 @@ mod tests {
         Guards {
             protected: BTreeSet::new(),
             clean: BTreeSet::new(),
+            clean_span: std::cell::Cell::new((0, 0)),
             absent: BTreeSet::new(),
             alias: BTreeMap::new(),
             alias_of: BTreeMap::new(),
@@ -2242,6 +2264,25 @@ mod tests {
         assert_eq!(written.len(), 2);
         assert_eq!(written.get(&3), Some(&42));
         assert_eq!(written.get(&7), Some(&42));
+    }
+
+    #[test]
+    fn clean_span_matches_the_set_after_writes_and_reprotection() {
+        let mut g = empty_guards();
+        g.clean.extend(10..100);
+        assert!(all_clean_span(&g, 10, 100, true));
+        assert!(all_clean_span(&g, 20, 75, true));
+        assert!(!g.remove_clean(100));
+        assert_eq!(g.clean_span.get(), (10, 100));
+        for block in [10, 99, 44] {
+            assert!(g.remove_clean(block));
+            assert_eq!(g.clean_span.get(), (0, 0));
+            assert!(!all_clean_span(&g, 10, 100, true));
+            g.clean.insert(block);
+            assert!(all_clean_span(&g, 10, 100, false));
+            assert_eq!(g.clean_span.get(), (0, 0));
+            assert!(all_clean_span(&g, 10, 100, true));
+        }
     }
 
     #[test]
@@ -2268,7 +2309,7 @@ mod tests {
         // Clean path in `guard_view_locked` returns empty without touching OS APIs.
         assert!(guard_view_locked(&mut g, 20, 25).is_empty());
 
-        g.clean.remove(&22);
+        g.remove_clean(22);
         assert!(!is_all_clean(&g, 20, 25));
         assert!(is_all_clean(&g, 20, 22));
         assert!(is_all_clean(&g, 23, 25));
@@ -2789,7 +2830,6 @@ mod tests {
             old_ahead_ms / new_ahead_ms
         );
     }
-
     #[test]
     fn our_write_updates_journal_while_ask_once_is_active() {
         struct Cleanup;
@@ -2799,6 +2839,13 @@ mod tests {
             }
         }
         let _cleanup = Cleanup;
+        let snapshot = |start: usize, end: usize| -> Option<(u64, Vec<(usize, u64)>)> {
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            let j = journal_read();
+            let mut out = Vec::new();
+            let asked = writes_ahead_into(&j, first, last, &mut out)?;
+            Some((asked, out))
+        };
 
         // Simulate an active submission-wide `ask_once` covering pages [200, 204).
         let base_page = 200usize;
@@ -2817,7 +2864,7 @@ mod tests {
         };
 
         // Before `our_write`, the covered page shows no write after `before_asked`.
-        let (asked0, written0) = asked(base_addr + PAGE, base_addr + 2 * PAGE).expect("covered by ask_once");
+        let (asked0, written0) = snapshot(base_addr + PAGE, base_addr + 2 * PAGE).expect("covered by ask_once");
         assert_eq!(asked0, before_asked);
         assert!(written0.is_empty());
 
@@ -2825,17 +2872,137 @@ mod tests {
         // the journal while `ask_once` is active so subsequent refreshes see it.
         our_write(base_addr + PAGE + 128, 64, || {});
 
-        let (asked1, written1) = asked(base_addr + PAGE, base_addr + 2 * PAGE).expect("still covered by ask_once");
+        let (asked1, written1) = snapshot(base_addr + PAGE, base_addr + 2 * PAGE).expect("still covered by ask_once");
         assert!(asked1 > before_asked);
         assert_eq!(written1, vec![(base_page + 1, asked1)]);
+        assert_eq!(
+            asked_any(base_addr + PAGE, base_addr + 2 * PAGE, |p, w| p == base_page + 1 && w > before_asked),
+            Some(true)
+        );
 
         // Unwritten sibling page remains clean relative to `before_asked`.
-        let (_, sibling) = asked(base_addr + 2 * PAGE, base_addr + 3 * PAGE).expect("sibling covered");
-        assert!(sibling.iter().all(|&(_, w)| w <= before_asked));
+        assert_eq!(
+            asked_any(base_addr + 2 * PAGE, base_addr + 3 * PAGE, |_, w| w > before_asked),
+            Some(false)
+        );
 
         // Ending `ask_once` clears `kept()` so later flushes re-query the kernel.
         ask_once_end();
         assert!(!kept());
-        assert!(asked(base_addr + PAGE, base_addr + 2 * PAGE).is_none());
+        assert!(snapshot(base_addr + PAGE, base_addr + 2 * PAGE).is_none());
+        assert_eq!(asked_any(base_addr + PAGE, base_addr + 2 * PAGE, |_, _| true), None);
+    }
+
+    #[test]
+    fn asked_any_and_writes_ahead_into_reuse_buffer_and_honor_ahead_bounds() {
+        let mut j = Journal {
+            asked: 42,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: vec![(10, 20), (30, 40)],
+            ahead_asked: 42,
+            kept: false,
+        };
+        j.written.insert(12, 39);
+        j.written.insert(15, 42);
+        j.written.insert(35, 41);
+
+        // Uncovered range returns None without touching `out`.
+        let mut out = Vec::with_capacity(16);
+        let cap_before = out.capacity();
+        assert_eq!(asked_any_in(&j, 5, 15, |_, _| true), None);
+        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out), None);
+        assert!(out.is_empty());
+
+        // Covered range checks predicate without allocating.
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w >= 42), Some(true));
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w > 42), Some(false));
+        assert_eq!(asked_any_in(&j, 16, 20, |_, _| true), Some(false));
+
+        // Covered writes fill `out` in order and preserve caller capacity across reuse.
+        assert_eq!(writes_ahead_into(&j, 10, 20, &mut out), Some(42));
+        assert_eq!(out, vec![(12, 39), (15, 42)]);
+        out.clear();
+        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out), Some(42));
+        assert_eq!(out, vec![(35, 41)]);
+        assert_eq!(out.capacity(), cap_before);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_asked_any_and_writes_into_zero_alloc() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut j = Journal {
+            asked: 100,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: vec![(0, 4096)],
+            ahead_asked: 100,
+            kept: false,
+        };
+        for p in (0..4096).step_by(2) {
+            j.written.insert(p, if p % 64 == 0 { 100 } else { 50 });
+        }
+
+        const QUERIES: usize = 200_000;
+        let ranges: Vec<(usize, usize)> = (0..64).map(|i| (i * 64, i * 64 + 64)).collect();
+
+        // 1. asked() allocating Vec vs asked_any_in() short-circuiting without allocation.
+        let t0 = Instant::now();
+        let mut old_any = 0usize;
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            let hit = ahead_covers(&j.ahead, first, last).then(|| {
+                let v: Vec<(usize, u64)> =
+                    j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+                black_box(&v).iter().any(|&(_, w)| w >= 100)
+            });
+            old_any += usize::from(hit == Some(true));
+        }
+        let old_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_any = 0usize;
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            let hit = asked_any_in(black_box(&j), first, last, |_, w| w >= 100);
+            new_any += usize::from(hit == Some(true));
+        }
+        let new_any_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_any, new_any);
+
+        // 2. writes() allocating fresh Vec per call vs writes_ahead_into() reusing scratch Vec.
+        let t2 = Instant::now();
+        let mut old_pages = 0usize;
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            let v: Vec<(usize, u64)> =
+                j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+            old_pages += black_box(&v).len();
+        }
+        let old_writes_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        let mut new_pages = 0usize;
+        let mut scratch = Vec::new();
+        for i in 0..QUERIES {
+            let (first, last) = ranges[i & 63];
+            scratch.clear();
+            let _ = writes_ahead_into(black_box(&j), first, last, &mut scratch);
+            new_pages += black_box(&scratch).len();
+        }
+        let new_writes_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_pages, new_pages);
+
+        println!(
+            "watch asked_any vs allocating asked (32 entries/range x {QUERIES}): old={old_any_ms:.2} ms -> new={new_any_ms:.2} ms ({:.2}x)",
+            old_any_ms / new_any_ms
+        );
+        println!(
+            "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
+            old_writes_ms / new_writes_ms
+        );
     }
 }

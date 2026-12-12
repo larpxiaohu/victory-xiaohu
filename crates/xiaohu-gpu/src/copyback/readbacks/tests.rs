@@ -174,7 +174,7 @@ fn run_writes(
     let runs: Vec<_> = lists.iter().collect();
     let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
-    commands.push(Some(behind));
+    commands.push(Some(behind.list));
     gpu_finished(host, queue, &commands);
     after_gpu();
     lists.last().unwrap().land_readbacks_for_test();
@@ -248,7 +248,7 @@ fn compare_full_object(
     gpu_finished(
         host,
         queue,
-        &[Some(list.list.cast().unwrap()), Some(behind)],
+        &[Some(list.list.cast().unwrap()), Some(behind.list)],
     );
     list.land_readbacks_for_test();
     // SAFETY: as above, now after delivery, through the same guest pointer.
@@ -478,6 +478,8 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
     let equal_count = Arc::new(AtomicUsize::new(0));
     let not_judged_count = Arc::new(AtomicUsize::new(0));
     let false_diff_count = Arc::new(AtomicUsize::new(0));
+    // Let both readers take a stable sample before the writer can race them.
+    let ready = Arc::new(std::sync::Barrier::new(3));
 
     let readers: Vec<_> = (0..2)
         .map(|_| {
@@ -487,7 +489,9 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
             let equal_count = equal_count.clone();
             let not_judged_count = not_judged_count.clone();
             let false_diff_count = false_diff_count.clone();
+            let ready = ready.clone();
             std::thread::spawn(move || {
+                let mut first = true;
                 let mut local = [0u8; LEN];
                 while !done.load(Ordering::Acquire) {
                     let outcome = rb.compare_seqlocked(|| {
@@ -507,11 +511,16 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
                             false_diff_count.fetch_add(1, Relaxed);
                         }
                     }
+                    if first {
+                        first = false;
+                        ready.wait();
+                    }
                 }
             })
         })
         .collect();
 
+    ready.wait();
     let mut scratch = [0u8; LEN];
     for step in 1u32..=20_000 {
         let byte = (step & 0xFF) as u8;

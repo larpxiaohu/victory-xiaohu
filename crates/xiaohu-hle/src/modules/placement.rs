@@ -29,6 +29,9 @@
 //!   placement for new title threads, and Xbox mask remapping onto primary
 //!   P-cores + all compute-tile E-cores (`VICTORY_HYBRID_TITLE_AFFINITY` =
 //!   `remap` | `free` | `keep`). No-op override on homogeneous desktop CPUs.
+//! - `XIAOHU_HYBRID_WORKERS=1`: on Intel hybrids, default to soft title pools,
+//!   use frame placement for deferred translators and background placement
+//!   for XMA/APU and storage-cache workers. Explicit core and pool selections take precedence.
 //! - `XIAOHU_HYBRID_POOLS` / `VICTORY_HYBRID_POOLS`: opt-in hybrid pool policy
 //!   in `Mode::Hybrid` (`legacy` default/off, `pcore-first`, or `soft`):
 //!   - `legacy` (default): keeps single-core pins 1:1 and maps multi-core bits
@@ -788,6 +791,39 @@ pub fn parse_hybrid_pools_policy(raw: Option<&str>) -> HybridPoolsPolicy {
     HybridPoolsPolicy::Legacy
 }
 
+/// The preset needs both an Intel CPU and distinct Windows efficiency classes.
+fn hybrid_workers_requested() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        if !xiaohu_gpu::hybrid_workers_requested() || !topology().is_hybrid {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let vendor = std::arch::x86_64::__cpuid(0);
+            vendor.ebx.to_le_bytes() == *b"Genu"
+                && vendor.edx.to_le_bytes() == *b"ineI"
+                && vendor.ecx.to_le_bytes() == *b"ntel"
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    })
+}
+
+pub(super) fn place_background_worker() {
+    if hybrid_workers_requested() && mode() == Mode::Hybrid {
+        hint_e_cores();
+    }
+}
+
+fn worker_pool_policy(raw: Option<&str>, hybrid_workers: bool) -> HybridPoolsPolicy {
+    if raw.is_none() && hybrid_workers {
+        HybridPoolsPolicy::Soft
+    } else {
+        parse_hybrid_pools_policy(raw)
+    }
+}
+
 /// Cached opt-in hybrid pool placement policy (`XIAOHU_HYBRID_POOLS` /
 /// `VICTORY_HYBRID_POOLS`, default [`HybridPoolsPolicy::Legacy`]).
 pub fn hybrid_pools_policy() -> HybridPoolsPolicy {
@@ -801,7 +837,7 @@ pub fn hybrid_pools_policy() -> HybridPoolsPolicy {
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             });
-        parse_hybrid_pools_policy(raw.as_deref())
+        worker_pool_policy(raw.as_deref(), hybrid_workers_requested())
     })
 }
 
@@ -1918,6 +1954,152 @@ fn frame_cache_mask() -> Option<usize> {
     })
 }
 
+/// Stable roles identified by the title's per-frame hooks.
+#[derive(Clone, Copy)]
+pub enum CriticalFrameRole {
+    Render,
+    Simulation,
+}
+
+static CRITICAL_IDEALS: OnceLock<[u8; 2]> = OnceLock::new();
+
+/// Identify six complete SMT pairs in the process mask. Core indices identify
+/// siblings even when Windows numbers their LPs nonconsecutively.
+fn critical_ideals(entries: &[CpuSetEntry], allowed: usize) -> Option<[u8; 2]> {
+    if allowed.count_ones() != 12 {
+        return None;
+    }
+    let mut domain = None;
+    let mut pairs = BTreeMap::<u8, usize>::new();
+    for e in entries.iter().filter(|e| e.group == 0) {
+        let bit = 1usize.checked_shl(u32::from(e.logical_processor))?;
+        if allowed & bit == 0 {
+            continue;
+        }
+        let class = (e.efficiency_class, e.last_level_cache);
+        if *domain.get_or_insert(class) != class {
+            return None;
+        }
+        *pairs.entry(e.core_index).or_default() |= bit;
+    }
+    if pairs.len() != 6 || pairs.values().any(|pair| pair.count_ones() != 2) {
+        return None;
+    }
+    let mut primaries = pairs.values().map(|pair| pair.trailing_zeros() as u8);
+    Some([primaries.next()?, primaries.next()?])
+}
+
+#[derive(Clone, Copy)]
+enum HintState {
+    First,
+    Retry(u8),
+    Done,
+}
+
+impl HintState {
+    fn enter(self, retry: bool, apply: impl FnOnce() -> bool) -> Self {
+        match self {
+            Self::Done => Self::Done,
+            Self::Retry(n) if n > 0 => Self::Retry(n - 1),
+            _ if apply() || !retry => Self::Done,
+            // Retry the first miss immediately on the next entry, then limit
+            // OS queries to once per 64 entries while the mask is restricted.
+            Self::First => Self::Retry(0),
+            Self::Retry(_) => Self::Retry(63),
+        }
+    }
+}
+
+/// Hint once successfully on each participating OS thread. A thread serving both roles
+/// keeps its first hint. Windows retains the final dispatch decision.
+pub fn hint_critical_frame_role(role: CriticalFrameRole) {
+    let Some(ideals) = CRITICAL_IDEALS.get() else { return };
+    thread_local! {
+        static HINT: std::cell::Cell<HintState> = const { std::cell::Cell::new(HintState::First) };
+    }
+    HINT.with(|hint| {
+        let state = hint.get();
+        if !matches!(state, HintState::Done) {
+            hint.set(state.enter(xiaohu_gpu::critical_ideal_retry(), || {
+                apply_critical_ideal(ideals[role as usize])
+            }));
+        }
+    });
+}
+
+fn apply_critical_ideal(lp: u8) -> bool {
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadGroupAffinity, SetThreadIdealProcessor,
+    };
+
+    let mut affinity = GROUP_AFFINITY::default();
+    // SAFETY: current-thread pseudo-handle and a writable GROUP_AFFINITY.
+    unsafe {
+        let thread = GetCurrentThread();
+        GetThreadGroupAffinity(thread, &mut affinity) != 0
+            && affinity.Group == 0
+            && affinity.Mask & (1usize << lp) != 0
+            && SetThreadIdealProcessor(thread, u32::from(lp)) != u32::MAX
+    }
+}
+
+/// One startup event. CPU set IDs and group-local LP numbers are different
+/// namespaces; the per-core map connects them and exposes SMT siblings.
+fn log_topology_plan(m: Mode, topo: &CpuTopology, ccd: &CcdTopology, pools: HybridPoolsPolicy) {
+    let mut siblings = BTreeMap::new();
+    for cpu in query_system_cpu_sets() {
+        siblings
+            .entry((cpu.group, cpu.core_index))
+            .or_insert_with(Vec::new)
+            .push((cpu.logical_processor, cpu.id, cpu.efficiency_class, cpu.last_level_cache));
+    }
+    let hybrid = m == Mode::Hybrid && topo.is_hybrid;
+    let bound = bound_to();
+    let frame_cache = frame_cache_mask();
+    let affinity = hybrid.then(title_affinity_mode);
+    let (thread_mask_action, group_mask_action) = match affinity {
+        Some(TitleAffinityMode::Keep) => ("pass through", "pass through"),
+        Some(TitleAffinityMode::Free) => ("ignore", "ignore"),
+        Some(TitleAffinityMode::Remap) => ("hybrid pool remap", "group 0 hybrid pool remap"),
+        None if m == Mode::Title => ("pass through", "translate console cores"),
+        None if bound.is_some() => ("ignore", "ignore"),
+        None => ("pass through", "ignore"),
+    };
+    let single_pin_map = (affinity == Some(TitleAffinityMode::Remap)).then(|| {
+        (0..CONSOLE_PROCESSORS)
+            .map(|bit| plan_hybrid_affinity(topo, 1 << bit, pools, TitlePoolRole::SingleCorePin))
+            .collect::<Vec<_>>()
+    });
+    let pool_examples = (affinity == Some(TitleAffinityMode::Remap)).then(|| {
+        [CONSOLE_MASK_RECORDING_WORKERS, CONSOLE_MASK_JOB_WORKERS, 0x3f00].map(|mask| {
+            (mask, plan_hybrid_affinity(topo, mask, pools, TitlePoolRole::FrameCritical),
+             plan_hybrid_affinity(topo, mask, pools, TitlePoolRole::Background))
+        })
+    });
+    tracing::info!(
+        mode = ?m,
+        process_mask = ?process_affinity_mask(),
+        smt_cores = ?(!siblings.is_empty()).then(|| siblings.values().filter(|lps| lps.len() > 1).count()),
+        cores_group_core_to_lp_set_class_llc = ?siblings,
+        p_sets = ?topo.p_core_sets, e_sets = ?topo.e_core_sets, lpe_sets = ?topo.lpe_core_sets,
+        group0_l3_bytes_mask = ?l3_caches(),
+        inferred_multi_ccd = ccd.is_dual_ccd, asymmetric_l3 = ccd.asymmetric_l3,
+        group0_ccd_masks = ?[ccd.ccd0_mask, ccd.ccd1_mask],
+        title_and_frame_hard_mask = ?bound,
+        frame_and_recording_first_choice_mask = ?frame_cache,
+        title_create_soft_sets = ?hybrid.then(|| hybrid_create_thread_sets(topo, pools)),
+        title_entry_soft_sets = ?hybrid.then_some(&topo.p_core_sets),
+        frame_fallback_soft_sets = ?hybrid.then(|| hybrid_frame_thread_sets(topo, pools)),
+        background_and_compile_watcher_soft_sets = ?background_offload_sets(),
+        thread_mask_action, group_mask_action, hybrid_pool_policy = ?pools,
+        title_console_core_masks = ?(m == Mode::Title).then(host_cores),
+        single_pin_plans_before_process_clamp = ?single_pin_map,
+        pool_mask_critical_background_before_process_clamp = ?pool_examples,
+        "CPU topology and placement plan (XIAOHU_DIAG_TOPOLOGY)"
+    );
+}
+
 /// Reads the mode and, in [`Mode::Fast`] or [`Mode::Hybrid`], configures
 /// processor placement and registers the layer's frame-thread hook. Called
 /// once, before any title code runs.
@@ -1930,6 +2112,14 @@ pub fn start() {
     let pools_policy = hybrid_pools_policy();
     static LOGGED: Once = Once::new();
     LOGGED.call_once(|| {
+        if xiaohu_core::switch::on("XIAOHU_CRITICAL_IDEALS")
+            && let Some(allowed) = process_affinity_mask()
+            && let Some(ideals) = critical_ideals(&query_system_cpu_sets(), allowed)
+        {
+            let _ = xiaohu_gpu::critical_ideal_retry();
+            let _ = CRITICAL_IDEALS.set(ideals);
+            tracing::info!(render_lp = ideals[0], simulation_lp = ideals[1], "selected critical frame ideal processors");
+        }
         if topo.is_hybrid && topo.p_core_physical_count > 0 {
             xiaohu_core::threads::set_hybrid_fast_cores(topo.p_core_physical_count);
         }
@@ -1952,6 +2142,9 @@ pub fn start() {
             offload_sets = offload_sets.map_or(0, |s| s.len()),
             "Xiaohu thread placement initialized"
         );
+        if xiaohu_gpu::diag_topology() {
+            log_topology_plan(m, topo, ccd, pools_policy);
+        }
         if let Some(sets) = offload_sets {
             spawn_runtime_compile_watcher(sets);
         }
@@ -1965,6 +2158,9 @@ pub fn start() {
             hybrid_pools = ?pools_policy,
             "thread placement: Intel hybrid P-core/E-core soft CpuSet placement active (LP-E excluded)"
         );
+        if hybrid_workers_requested() {
+            xiaohu_gpu::list::on_translation_thread(frame_thread);
+        }
         xiaohu_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         xiaohu_gpu::on_report(report);
@@ -2225,6 +2421,23 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+fn resume_created_thread(
+    thread: *mut c_void,
+    flags: u32,
+    resume: impl FnOnce(*mut c_void) -> u32,
+    close: impl FnOnce(*mut c_void),
+) -> bool {
+    if flags & CREATE_SUSPENDED != 0 {
+        return true;
+    }
+    if resume(thread) == u32::MAX {
+        close(thread);
+        false
+    } else {
+        true
+    }
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -2290,8 +2503,16 @@ pub extern "system" fn CreateThread(
         if apply_selected_cpu_sets(thread, sets) {
             BOUND_THREADS[Side::Title as usize].fetch_add(1, Relaxed);
         }
-        if flags & CREATE_SUSPENDED == 0 {
-            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        if !resume_created_thread(
+            thread,
+            flags,
+            |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
+            |thread| {
+                host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+            },
+        ) {
+            tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
+            return std::ptr::null_mut();
         }
         return thread;
     }
@@ -2313,8 +2534,16 @@ pub extern "system" fn CreateThread(
     }
     register_protected_tid(thread_id_of(thread));
     bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    if !resume_created_thread(
+        thread,
+        flags,
+        |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
+        |thread| {
+            host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+        },
+    ) {
+        tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
+        return std::ptr::null_mut();
     }
     thread
 }
@@ -2650,6 +2879,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn critical_ideals_retry_until_accepted() {
+        let restricted = HintState::First.enter(true, || false);
+        let widened = restricted.enter(true, || true);
+        assert!(matches!(widened.enter(true, || panic!("already placed")), HintState::Done));
+
+        let mut waiting = restricted.enter(true, || false);
+        for _ in 0..63 {
+            waiting = waiting.enter(true, || panic!("unexpected affinity query"));
+        }
+        assert!(matches!(waiting.enter(true, || true), HintState::Done));
+        assert!(matches!(HintState::First.enter(false, || false), HintState::Done));
+    }
+
+    #[test]
+    fn critical_ideals_apply_after_thread_mask_widens() {
+        use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadGroupAffinity, SetThreadAffinityMask, SetThreadIdealProcessor,
+        };
+
+        // The disposable thread owns all changes to affinity and ideal processor.
+        std::thread::spawn(|| unsafe {
+            let thread = GetCurrentThread();
+            let mut affinity = GROUP_AFFINITY::default();
+            assert_ne!(GetThreadGroupAffinity(thread, &mut affinity), 0);
+            if affinity.Group != 0 || affinity.Mask.count_ones() < 2 {
+                return;
+            }
+            let first = affinity.Mask.trailing_zeros();
+            let narrow = 1usize << first;
+            let target = (affinity.Mask & !narrow).trailing_zeros();
+            let original = SetThreadAffinityMask(thread, narrow);
+            assert_ne!(original, 0);
+            assert_ne!(SetThreadIdealProcessor(thread, first), u32::MAX);
+            let state = HintState::First.enter(true, || apply_critical_ideal(target as u8));
+            assert!(matches!(state, HintState::Retry(0)));
+            assert_ne!(SetThreadAffinityMask(thread, original), 0);
+            let state = state.enter(true, || apply_critical_ideal(target as u8));
+            assert!(matches!(state, HintState::Done));
+            // The setter returns the previous ideal processor on success.
+            assert_eq!(SetThreadIdealProcessor(thread, first), target);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn shared_l3_placement() {
         let zen = [(0, 3), (0, 12), (0, 48), (0, 192), (0, 768), (0, 3072)];
         let ccx = [(16, 0x3f), (16, 0xfc0)];
@@ -2817,6 +3093,23 @@ mod tests {
     }
 
     #[test]
+    fn critical_ideals_use_real_smt_pairs_within_the_process_mask() {
+        let mut entries = synthetic_ryzen_9800x3d();
+        for e in &mut entries {
+            e.core_index = e.logical_processor % 8;
+        }
+        entries.reverse();
+        assert_eq!(critical_ideals(&entries, 0xfcfc), Some([2, 3]));
+        assert_eq!(critical_ideals(&entries, 0xffff), None);
+        assert_eq!(critical_ideals(&entries, 0x0fff), None);
+        entries[0].last_level_cache = 1;
+        assert_eq!(critical_ideals(&entries, 0xfcfc), None);
+        entries[0].last_level_cache = 0;
+        entries[0].efficiency_class = 1;
+        assert_eq!(critical_ideals(&entries, 0xfcfc), None);
+    }
+
+    #[test]
     fn mode_resolution_composes_xiaohu_and_victory_aliases() {
         // Default is Fast.
         assert_eq!(resolve_mode(None, None, false, false), Mode::Fast);
@@ -2897,6 +3190,15 @@ mod tests {
             .fold(0, |m, &p| m | (1 << p));
         assert_eq!(remap_title_affinity_mask_for(&t265, 0x00FF), expected_p);
         assert_eq!(remap_title_affinity_mask_for(&t265, 0x3F00), expected_e);
+    }
+
+    #[test]
+    fn hybrid_workers_default_and_explicit_pool_policy() {
+        assert_eq!(super::worker_pool_policy(None, false), HybridPoolsPolicy::Legacy);
+        assert_eq!(super::worker_pool_policy(None, true), HybridPoolsPolicy::Soft);
+        for value in ["off", "legacy", "pcore-first", "soft"] {
+            assert_eq!(super::worker_pool_policy(Some(value), true), parse_hybrid_pools_policy(Some(value)));
+        }
     }
 
     #[test]
@@ -3435,9 +3737,11 @@ mod tests {
 #[cfg(test)]
 mod symmetric_l3_tests {
     use super::{
-        CONSOLE_PROCESSORS, Mode, largest_cache_mask, largest_cache_mask_with,
-        parse_mode_with_hybrid, parse_symmetric_ccd_pin_enabled, select_better_mask_with,
+        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, largest_cache_mask, largest_cache_mask_with,
+        parse_mode_with_hybrid, parse_symmetric_ccd_pin_enabled, resume_created_thread,
+        select_better_mask_with,
     };
+    use std::ffi::c_void;
     use std::ffi::OsStr;
 
     #[test]
@@ -3458,6 +3762,30 @@ mod symmetric_l3_tests {
         for value in ["", " ", "fre", "freely", "1"] {
             assert_eq!(mode(value), Mode::Fast, "{value:?}");
         }
+    }
+
+    #[test]
+    fn failed_resume_closes_the_new_thread() {
+        let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        let mut closed = std::ptr::null_mut();
+        assert!(!resume_created_thread(
+            thread,
+            0,
+            |_| u32::MAX,
+            |handle| closed = handle,
+        ));
+        assert_eq!(closed, thread);
+    }
+
+    #[test]
+    fn caller_suspended_threads_are_not_resumed_or_closed() {
+        let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        assert!(resume_created_thread(
+            thread,
+            CREATE_SUSPENDED,
+            |_| panic!("a caller-suspended thread must stay suspended"),
+            |_| panic!("a caller-suspended thread must stay open"),
+        ));
     }
 
     #[test]

@@ -15,9 +15,30 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// `println!` and `eprintln!` for this crate, over `xiaohu_core::out`: the
+/// standard ones panic when the write fails (a closed pipe, a full disk),
+/// which from a hook the title calls ends the game. Defined before the
+/// modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.)
+#[cfg(not(test))]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::xiaohu_core::out::stdout(format_args!($($line)*))
+    };
+}
+// (In some builds only the tests say a line to the standard error.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::xiaohu_core::out::stderr(format_args!($($line)*))
+    };
+}
+
 mod lockzone;
 mod submitzones;
 pub mod framewaits;
+pub mod mainwake;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -37,6 +58,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyheaps;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -64,6 +86,7 @@ pub mod xell;
 pub mod xess;
 mod fsrfg;
 mod mvfg;
+mod upscaler_prewarm;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -80,10 +103,13 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drawpairs;
 mod latency;
 mod slowtrace;
+mod hitch;
+pub use hitch::file_read as hitch_file_read;
 mod perf_flags;
-pub use perf_flags::opt_fence_wait;
+pub use perf_flags::{critical_ideal_retry, diag_hle_calls, diag_p1_ops, diag_topology, hybrid_workers_requested, init_ambient_gather_tile128, init_block_layout_compare, init_defer_sampler_padding, init_fg_skip_unused_clock, init_reuse_copy_bounce, init_skip_unregistered_heap_snapshot, opt_fence_wait, prewarm_xma_codebooks};
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -139,7 +165,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
+pub mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
@@ -160,12 +186,12 @@ pub use perf_flags::{
 };
 pub use host::{
     WindowMessageHandler, alt_enter, apply_window_icon, card_mapped_path,
-    dispatch_presenter_message, dxgi_budget_mb, erase_background, is_borderless, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
-    on_window_close, raytracing_tier_current, raytracing_tier_text, set_borderless,
-    set_startup_borderless,
+    dispatch_presenter_message, dxgi_budget_mb, erase_background, is_borderless, is_title_window,
+    on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
+    on_window_close, presentation_hwnd, raytracing_tier_current, raytracing_tier_text, report_removed_device,
+    set_borderless, set_startup_borderless, window_destroyed,
 };
-pub use output_mode::{set_default_present_cap, set_present_size};
+pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use planes::present_picture_rect_norm;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

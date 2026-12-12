@@ -15,14 +15,20 @@
 //! list opened on it holds a [`Lease`] until its recording is done with:
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
-//! and every lease is back, the allocator is reset and kept for the next
-//! thread that needs one. The lists the card may still run hold their
-//! leases, and only those: that is what keeps an allocator from being reset
-//! under them, whichever thread recorded, submitted or landed them.
+//! and every lease is back, the allocator is reset and returned to the
+//! thread that created it (or dropped if that thread has ended) when
+//! `XIAOHU_ALLOCATOR_AFFINE` is on (the default). Keeping reset allocators
+//! affine to their thread prevents a thread that records dozens of lists a
+//! frame from rotating its allocators into lighter threads' pools and
+//! inflating every pool's command-buffer high-water mark. The lists the card
+//! may still run hold their leases, and only those: that is what keeps an
+//! allocator from being reset under them, whichever thread recorded,
+//! submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
+use std::ffi::OsStr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -51,6 +57,53 @@ fn per_list() -> bool {
         if on {
             tracing::info!(
                 "command allocators: one allocator per host list (XIAOHU_ALLOCATOR_PER_LIST=0: share per thread/frame)"
+            );
+        }
+        on
+    })
+}
+
+/// Parses `XIAOHU_ALLOCATOR_AFFINE` (with `VICTORY_ALLOCATOR_AFFINE` alias).
+/// Default is on (`true`); `0`/`off`/`false`/`no` turn it off.
+fn parse_affine(primary: Option<&OsStr>, alias: Option<&OsStr>) -> bool {
+    let pick = |v: Option<&OsStr>| {
+        v.and_then(|s| {
+            let trimmed = s.to_string_lossy().trim().to_ascii_lowercase();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+    };
+    let (name, val) = match pick(primary) {
+        Some(v) => ("XIAOHU_ALLOCATOR_AFFINE", Some(v)),
+        None => ("VICTORY_ALLOCATOR_AFFINE", pick(alias)),
+    };
+    match val.as_deref() {
+        None => true,
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        Some(other) => {
+            tracing::warn!("{name}: {other:?} is not a switch word, read as on; use 1 or 0");
+            true
+        }
+    }
+}
+
+/// Whether reset command allocators stay affine to the thread that created
+/// them (`XIAOHU_ALLOCATOR_AFFINE` / `VICTORY_ALLOCATOR_AFFINE`, default on).
+/// `0` returns reset allocators to the shared global `FREE` pool instead.
+fn affine() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_affine(
+            std::env::var_os("XIAOHU_ALLOCATOR_AFFINE").as_deref(),
+            std::env::var_os("VICTORY_ALLOCATOR_AFFINE").as_deref(),
+        );
+        if on {
+            tracing::info!(
+                "command allocators: thread-affine reset pool on (XIAOHU_ALLOCATOR_AFFINE=0: shared global pool)"
+            );
+        } else {
+            tracing::info!(
+                "command allocators: thread-affine reset pool off (XIAOHU_ALLOCATOR_AFFINE=0: shared global pool)"
             );
         }
         on
@@ -133,11 +186,67 @@ impl AllocState {
     }
 }
 
+/// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
+struct Home<T> {
+    state: Mutex<([Vec<T>; 3], bool)>,
+}
+
+impl<T> Home<T> {
+    fn new() -> Self {
+        Self { state: Mutex::new(([Vec::new(), Vec::new(), Vec::new()], false)) }
+    }
+
+    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 {
+            // Thread already ended and drained this pool; drop `item` without
+            // leaking `free_count`.
+            return;
+        }
+        guard.0[kind].push(item);
+        free_count.fetch_add(1, Relaxed);
+    }
+
+    fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
+        let item = self.state.lock().unwrap_or_else(|e| e.into_inner()).0[kind].pop();
+        if item.is_some() {
+            free_count.fetch_sub(1, Relaxed);
+        }
+        item
+    }
+
+    fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        let by_kind = &mut guard.0;
+        let mut drained = Vec::with_capacity(by_kind.iter().map(Vec::len).sum());
+        for q in by_kind.iter_mut() {
+            free_count.fetch_sub(q.len(), Relaxed);
+            drained.append(q);
+        }
+        drained
+    }
+}
+
+/// Reset allocators currently held across all threads' [`Home`] pools.
+static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Where a reset allocator returns once every lease and thread lets go of it.
+enum PoolTarget {
+    /// Owned by a live thread's affine [`Home`] pool; dropped if that thread ended.
+    Home(Weak<Home<Arc<Pooled>>>),
+    /// Shared global [`FREE`] pool (`XIAOHU_ALLOCATOR_AFFINE=0` or `per_list()`).
+    Global,
+    /// One-shot allocator for a terminating thread: drop instead of pooling.
+    DropOnFree,
+}
+
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     atomic_state: AllocState,
+    target: PoolTarget,
     state: Mutex<State>,
 }
 
@@ -245,7 +354,7 @@ fn ensure_reset_worker() {
                 let (lock, cv) = &TO_RESET;
                 let reuse_bufs = crate::perf_flags::allocators_lockfree();
                 let mut batches: [Vec<Arc<Pooled>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-                let mut ready: [Vec<Arc<Pooled>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                let mut global_ready: [Vec<Arc<Pooled>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
                 loop {
                     {
                         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -266,16 +375,29 @@ fn ensure_reset_worker() {
                     }
                     let _zone = xiaohu_tracy::zone!("allocators: background reset");
                     for kind in 0..3 {
-                        ready[kind].reserve(batches[kind].len());
                         for pooled in batches[kind].drain(..) {
-                            reset_one(&pooled);
-                            ready[kind].push(pooled);
+                            match &pooled.target {
+                                PoolTarget::Home(weak) => {
+                                    let Some(home) = weak.upgrade() else {
+                                        continue;
+                                    };
+                                    reset_one(&pooled);
+                                    home.push(kind, pooled, &FREE_COUNT);
+                                }
+                                PoolTarget::Global => {
+                                    reset_one(&pooled);
+                                    global_ready[kind].push(pooled);
+                                }
+                                PoolTarget::DropOnFree => {}
+                            }
                         }
                     }
-                    let mut free = crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE");
-                    free[DIRECT].extend(ready[DIRECT].drain(..));
-                    free[COPY].extend(ready[COPY].drain(..));
-                    free[COMPUTE].extend(ready[COMPUTE].drain(..));
+                    if global_ready.iter().any(|r| !r.is_empty()) {
+                        let mut free = crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE");
+                        free[DIRECT].extend(global_ready[DIRECT].drain(..));
+                        free[COPY].extend(global_ready[COPY].drain(..));
+                        free[COMPUTE].extend(global_ready[COMPUTE].drain(..));
+                    }
                 }
             });
         if let Err(e) = spawned {
@@ -284,9 +406,16 @@ fn ensure_reset_worker() {
     });
 }
 
-/// Queues an allocator no lease and no thread holds for off-thread reset and reuse.
+/// Queues an allocator no lease and no thread holds for off-thread reset and
+/// return to its [`PoolTarget`], or drops it immediately if its owning thread
+/// has already ended.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    match &pooled.target {
+        PoolTarget::Home(weak) if weak.strong_count() == 0 => return,
+        PoolTarget::DropOnFree => return,
+        _ => {}
+    }
     ensure_reset_worker();
     let kind = pooled.kind;
     let (lock, cv) = &TO_RESET;
@@ -294,10 +423,11 @@ fn free(pooled: Arc<Pooled>) {
     cv.notify_one();
 }
 
-/// A thread's allocators for the frame, by kind.
+/// A thread's allocators for the frame, by kind, and its affine free pool.
 struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 3],
+    home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -308,7 +438,11 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use std::ffi::OsStr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use super::{COPY, DIRECT, Home, drain_preserving_capacity, parse_affine};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -324,6 +458,62 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
+    }
+
+    #[test]
+    fn home_keeps_allocators_affine_per_thread_and_tracks_free_count() {
+        let free_count = AtomicUsize::new(0);
+        let heavy = Arc::new(Home::new());
+        let light = Arc::new(Home::new());
+
+        heavy.push(DIRECT, "heavy-1", &free_count);
+        heavy.push(DIRECT, "heavy-2", &free_count);
+        light.push(DIRECT, "light-1", &free_count);
+        light.push(COPY, "light-copy", &free_count);
+        assert_eq!(free_count.load(Relaxed), 4);
+
+        assert_eq!(light.pop(DIRECT, &free_count), Some("light-1"));
+        assert_eq!(light.pop(DIRECT, &free_count), None);
+        assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-2"));
+        assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
+        assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
+        assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn dropping_home_drains_buffered_items_and_invalidates_weak_return() {
+        let free_count = AtomicUsize::new(0);
+        let home = Arc::new(Home::new());
+        let weak = Arc::downgrade(&home);
+
+        home.push(DIRECT, 10u32, &free_count);
+        home.push(COPY, 20u32, &free_count);
+        assert_eq!(free_count.load(Relaxed), 2);
+
+        let drained = home.drain_all(&free_count);
+        assert_eq!(drained, [10, 20]);
+        assert_eq!(free_count.load(Relaxed), 0);
+
+        // Late push after drain_all must drop the item without inflating free_count.
+        home.push(DIRECT, 30u32, &free_count);
+        assert_eq!(free_count.load(Relaxed), 0);
+
+        drop(home);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn parse_affine_defaults_on_and_honours_off_words_and_alias() {
+        assert!(parse_affine(None, None));
+        assert!(parse_affine(Some(OsStr::new("")), None));
+        assert!(parse_affine(Some(OsStr::new("1")), None));
+        assert!(parse_affine(Some(OsStr::new(" on ")), None));
+        assert!(!parse_affine(Some(OsStr::new("0")), None));
+        assert!(!parse_affine(Some(OsStr::new("off")), None));
+        assert!(!parse_affine(Some(OsStr::new("FALSE")), None));
+        assert!(!parse_affine(Some(OsStr::new("no")), None));
+        assert!(!parse_affine(None, Some(OsStr::new("0"))));
+        assert!(parse_affine(Some(OsStr::new("1")), Some(OsStr::new("0"))));
     }
 }
 
@@ -367,12 +557,17 @@ impl Taken {
 
 impl Drop for Taken {
     fn drop(&mut self) {
+        if let Some(home) = self.home.take() {
+            drop(home.drain_all(&FREE_COUNT));
+        }
         self.let_go();
     }
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const {
+        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None })
+    };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -383,8 +578,10 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = if per_list() {
-        let p = take(kind, false)?;
+    let is_per_list = per_list();
+    let use_affine = affine();
+    let pooled = if is_per_list {
+        let p = take(kind, false, None, true)?;
         claim(&p, frame);
         p
     } else {
@@ -399,7 +596,12 @@ fn open_with<T>(
                 match found {
                     Some(p) => Ok(p),
                     None => {
-                        let p = take(kind, true)?;
+                        let p = if use_affine {
+                            let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+                            take(kind, true, Some(&home), false)?
+                        } else {
+                            take(kind, true, None, true)?
+                        };
                         claim(&p, frame);
                         taken.by_kind[kind].push(p.clone());
                         Ok(p)
@@ -408,7 +610,7 @@ fn open_with<T>(
             })
             .unwrap_or_else(|_| {
                 // The thread is ending: one allocator for this list alone.
-                let p = take(kind, false)?;
+                let p = take(kind, false, None, !use_affine)?;
                 claim(&p, frame);
                 Ok(p)
             })?
@@ -444,16 +646,44 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     true
 }
 
-/// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
-/// or by one list alone.
-fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE")[kind].pop();
+/// A reset allocator of `kind`, kept in this thread's [`Home`] pool (or global
+/// [`FREE`] when `use_global` is set) or made, taken by a thread (`taken`) or
+/// by one list alone.
+fn take(
+    kind: usize,
+    taken: bool,
+    home: Option<&Arc<Home<Arc<Pooled>>>>,
+    use_global: bool,
+) -> windows::core::Result<Arc<Pooled>> {
+    let kept = if let Some(h) = home {
+        h.pop(kind, &FREE_COUNT)
+    } else if use_global {
+        crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE")[kind].pop()
+    } else {
+        None
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {
-            // Reclaim one allocator waiting in the background reset queue before
-            // allocating a fresh D3D12 command allocator during a sudden burst.
-            let pending = crate::lockzone::lock_zone!(&TO_RESET.0, "wait: alloc TO_RESET", "hold: alloc TO_RESET")[kind].pop();
+            // Reclaim one matching allocator waiting in the background reset
+            // queue before allocating a fresh D3D12 command allocator during a
+            // sudden burst (never stealing another thread's affine allocator).
+            let pending = if let Some(h) = home {
+                let home_ptr = Arc::as_ptr(h);
+                let mut q = crate::lockzone::lock_zone!(&TO_RESET.0, "wait: alloc TO_RESET", "hold: alloc TO_RESET");
+                q[kind]
+                    .iter()
+                    .rposition(|p| matches!(&p.target, PoolTarget::Home(w) if std::ptr::eq(w.as_ptr(), home_ptr)))
+                    .map(|idx| q[kind].swap_remove(idx))
+            } else if use_global {
+                let mut q = crate::lockzone::lock_zone!(&TO_RESET.0, "wait: alloc TO_RESET", "hold: alloc TO_RESET");
+                q[kind]
+                    .iter()
+                    .rposition(|p| matches!(p.target, PoolTarget::Global))
+                    .map(|idx| q[kind].swap_remove(idx))
+            } else {
+                None
+            };
             if let Some(p) = pending {
                 let _z = xiaohu_tracy::zone!("alloc: inline Reset");
                 reset_one(&p);
@@ -467,7 +697,14 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
                 // SAFETY: plain object creation.
                 let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
                 COUNTS[ALIVE].fetch_add(1, Relaxed);
-                Arc::new(Pooled { allocator, kind, atomic_state: AllocState::new(), state: Mutex::default() })
+                let target = if let Some(h) = home {
+                    PoolTarget::Home(Arc::downgrade(h))
+                } else if use_global {
+                    PoolTarget::Global
+                } else {
+                    PoolTarget::DropOnFree
+                };
+                Arc::new(Pooled { allocator, kind, atomic_state: AllocState::new(), target, state: Mutex::default() })
             }
         }
     };
@@ -536,7 +773,8 @@ pub(crate) fn skipped_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let free = FREE_COUNT.load(Relaxed)
+        + FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists skipped as untouched (no work or barriers) {:.1}",

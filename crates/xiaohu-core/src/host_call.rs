@@ -10,7 +10,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{
-    AtomicU16, AtomicU32,
+    AtomicU16, AtomicU32, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -77,9 +77,17 @@ impl Slot {
     }
 }
 
+const CACHE_LINE: usize = 64;
+const SLOTS_PER_LINE: usize = CACHE_LINE / std::mem::size_of::<Slot>();
+const _: () = assert!(CACHE_LINE % std::mem::size_of::<Slot>() == 0);
+
+#[repr(align(64))]
+struct SlotStorage([Slot; MAX_SLOTS * SLOTS_PER_LINE]);
+
 /// Fixed lock-free table of active host D3D12 calls across threads.
 pub struct HostCallTable {
-    slots: [Slot; MAX_SLOTS],
+    slots: SlotStorage,
+    stride: AtomicUsize,
 }
 
 impl Default for HostCallTable {
@@ -91,19 +99,35 @@ impl Default for HostCallTable {
 impl HostCallTable {
     pub const fn new() -> Self {
         Self {
-            slots: [const { Slot::new() }; MAX_SLOTS],
+            slots: SlotStorage([const { Slot::new() }; MAX_SLOTS * SLOTS_PER_LINE]),
+            stride: AtomicUsize::new(0),
+        }
+    }
+
+    // Zero means no layout has been selected. The first selection is permanent
+    // because TLS and crash readers address slots by physical index.
+    fn select_stride(&self, stride: usize) -> usize {
+        match self.stride.compare_exchange(0, stride, Relaxed, Relaxed) {
+            Ok(_) => stride,
+            Err(selected) => selected,
         }
     }
 
     fn claim_for(&self, tid: u32) -> Option<usize> {
+        let stride = match self.stride.load(Relaxed) {
+            // Also support embedders entering a marker before application startup.
+            0 => self.select_stride(1),
+            stride => stride,
+        };
+        let slots = || self.slots.0.iter().enumerate().step_by(stride).take(MAX_SLOTS);
         // First look for an existing slot owned by this thread.
-        for (i, slot) in self.slots.iter().enumerate() {
+        for (i, slot) in slots() {
             if slot.thread_id.load(Relaxed) == tid {
                 return Some(i);
             }
         }
         // Otherwise claim a free slot (`thread_id == 0`) or steal an idle slot (`call_id == 0`).
-        for (i, slot) in self.slots.iter().enumerate() {
+        for (i, slot) in slots() {
             if slot
                 .thread_id
                 .compare_exchange(0, tid, Acquire, Relaxed)
@@ -112,7 +136,7 @@ impl HostCallTable {
                 return Some(i);
             }
         }
-        for (i, slot) in self.slots.iter().enumerate() {
+        for (i, slot) in slots() {
             if slot.call_id.load(Acquire) == 0 {
                 let prev = slot.thread_id.load(Relaxed);
                 if prev != 0
@@ -135,7 +159,13 @@ impl HostCallTable {
     /// Snapshot every active thread's current host call, faulting thread first.
     pub fn snapshot(&self, faulting_thread: Option<u32>) -> Vec<(u32, HostCall, bool)> {
         let mut out = Vec::new();
-        for slot in &self.slots {
+        // No slot is claimed until the stride is published. A crash reader
+        // can interrupt initialization and must never wait for it.
+        let stride = self.stride.load(Relaxed);
+        if stride == 0 {
+            return out;
+        }
+        for slot in self.slots.0.iter().step_by(stride).take(MAX_SLOTS) {
             let raw = slot.call_id.load(Acquire);
             let Some(call) = HostCall::from_u16(raw) else {
                 continue;
@@ -170,6 +200,12 @@ impl HostCallTable {
 /// Process-wide host-call marker table read by `xiaohu-loader::crash`.
 pub static HOST_CALLS: HostCallTable = HostCallTable::new();
 
+/// Select the marker layout on the startup thread before workers enter host calls.
+pub fn init_layout() {
+    let padded = crate::switch::exact_on("XIAOHU_PAD_HOST_CALL_SLOTS", "1");
+    HOST_CALLS.select_stride(if padded { SLOTS_PER_LINE } else { 1 });
+}
+
 #[cfg(windows)]
 fn current_thread_id() -> u32 {
     unsafe extern "system" {
@@ -202,7 +238,7 @@ impl HostCallGuard {
         let slot = THREAD_SLOT.with(|c| {
             if let Some((idx, cached_tid)) = c.get()
                 && cached_tid == tid
-                && HOST_CALLS.slots[idx].thread_id.load(Relaxed) == tid
+                && HOST_CALLS.slots.0[idx].thread_id.load(Relaxed) == tid
             {
                 return Some(idx);
             }
@@ -215,7 +251,7 @@ impl HostCallGuard {
         let Some(idx) = slot else {
             return Self { slot: None, prev: 0 };
         };
-        let prev = HOST_CALLS.slots[idx].call_id.swap(call as u16, Release);
+        let prev = HOST_CALLS.slots.0[idx].call_id.swap(call as u16, Release);
         Self {
             slot: Some(idx),
             prev,
@@ -227,7 +263,7 @@ impl Drop for HostCallGuard {
     #[inline]
     fn drop(&mut self) {
         if let Some(idx) = self.slot {
-            HOST_CALLS.slots[idx].call_id.store(self.prev, Release);
+            HOST_CALLS.slots.0[idx].call_id.store(self.prev, Release);
         }
     }
 }
@@ -252,10 +288,10 @@ mod tests {
         let table = HostCallTable::new();
         let s1 = table.claim_for(100).unwrap();
         let s2 = table.claim_for(200).unwrap();
-        table.slots[s1]
+        table.slots.0[s1]
             .call_id
             .store(HostCall::ExecuteCommandLists as u16, Release);
-        table.slots[s2]
+        table.slots.0[s2]
             .call_id
             .store(HostCall::CreatePipelineState as u16, Release);
 
@@ -278,11 +314,58 @@ mod tests {
             ]
         );
 
-        table.slots[s2].call_id.store(0, Release);
+        table.slots.0[s2].call_id.store(0, Release);
         assert_eq!(
             table.format_crash_lines(Some(100)),
             vec!["  calling: thread 100 ExecuteCommandLists (faulting)"]
         );
+    }
+
+    #[test]
+    fn both_layouts_track_all_workers_and_preserve_capacity() {
+        for stride in [1, SLOTS_PER_LINE] {
+            let table = HostCallTable::new();
+            assert_eq!(table.select_stride(stride), stride);
+            for i in 0..MAX_SLOTS {
+                let tid = i as u32 + 1;
+                let idx = table.claim_for(tid).unwrap();
+                assert_eq!(idx, i * stride);
+                if stride == SLOTS_PER_LINE {
+                    let addr = std::ptr::from_ref(&table.slots.0[idx]) as usize;
+                    assert_eq!(addr % CACHE_LINE, 0);
+                }
+                table.slots.0[idx].call_id.store(HostCall::Present as u16, Release);
+                assert_eq!(table.claim_for(tid), Some(idx));
+            }
+            assert_eq!(table.claim_for(1000), None);
+            let calls = table.snapshot(Some(MAX_SLOTS as u32));
+            assert_eq!(calls.len(), MAX_SLOTS);
+            assert_eq!(calls[0], (MAX_SLOTS as u32, HostCall::Present, true));
+        }
+    }
+
+    #[test]
+    fn concurrent_first_claims_keep_one_layout() {
+        let table = HostCallTable::new();
+        let gate = std::sync::Barrier::new(9);
+        std::thread::scope(|scope| {
+            for tid in 1..=8 {
+                let (table, gate) = (&table, &gate);
+                scope.spawn(move || {
+                    gate.wait();
+                    let idx = table.claim_for(tid).unwrap();
+                    table.slots.0[idx].call_id.store(HostCall::Present as u16, Release);
+                });
+            }
+            gate.wait();
+            let selected = table.select_stride(SLOTS_PER_LINE);
+            assert!(selected == 1 || selected == SLOTS_PER_LINE);
+        });
+        let calls = table.snapshot(None);
+        assert_eq!(calls.len(), 8);
+        for (i, entry) in calls.into_iter().enumerate() {
+            assert_eq!(entry, (i as u32 + 1, HostCall::Present, false));
+        }
     }
 
     #[test]

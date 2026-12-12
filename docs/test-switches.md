@@ -73,5 +73,12 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
   generated frames, so they no longer jitter while the camera moves.
 
 ## Multi-threaded list translation (CPU-limited PCs; test)
-- `XIAOHU_THIN_LISTS=1`: the title's command lists are recorded on threads of ours and replayed in order. Off by default.
-  On the owner's PC it gave about 9 % more fps when the processor is the limit. Send the log if you try it.
+- `XIAOHU_THIN_LISTS`: the title's command lists are recorded on threads of ours and replayed in order. Off by default
+  at every processor count: in the city (10-11k draws a frame) our threads fall behind (a bench of an on-from-12-processors
+  default: +10.9 % fps but six hitch windows against one). `=1` turns it on. The log's start line says which and why.
+- `XIAOHU_THIN_SELF=1` (test, default off; only with the above on): while our threads are behind, the game's own
+  recording thread translates its list itself, as without the switch. Meant for PCs with few processors.
+- `XIAOHU_THIN_BIND=1` (test, default off): apply frame-thread placement and request above-normal Windows
+  priority for thin translators. Placement follows the configured frame-core policy.
+- `XIAOHU_THIN_LOAD=1` (test, default off): prefer half the pool (rounded up) for isolated lists. Reserve
+  workers take queued recordings when those outnumber the sleeping regular workers. All workers start with the pool.

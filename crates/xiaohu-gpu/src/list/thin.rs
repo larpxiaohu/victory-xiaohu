@@ -1,5 +1,6 @@
-//! Deferred translation of the title's command lists (`XIAOHU_THIN_LISTS=1`,
-//! default off).
+//! Deferred translation of the title's command lists (`XIAOHU_THIN_LISTS`:
+//! off by default at every processor count, `=1` turns it on; see
+//! [`decide`]).
 //!
 //! Why: on a six-core CPU the frame waits for one title worker that records
 //! the lighting phase (13.6 ms, 59 % of it this layer's translation of the
@@ -62,6 +63,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Whether the switch is on (set once, before the first thin list is made).
 pub(crate) static ACTIVE: AtomicBool = AtomicBool::new(false);
+static SUBMIT_ORDER: AtomicBool = AtomicBool::new(false);
 
 /// Words of a standard block of a stream (32 KiB).
 const BLOCK_WORDS: usize = 4096;
@@ -74,36 +76,144 @@ const POOL_MOST: usize = 256;
 /// The most translating threads.
 const MOST_THREADS: usize = 16;
 
-/// Whether the title's lists are translated by threads of ours
-/// (`XIAOHU_THIN_LISTS=1`, also `VICTORY_THIN_LISTS`; default off). Decided
-/// and said once, when the first list is made (after the host device).
+/// The recording thread translates its own list when our threads are
+/// behind (`XIAOHU_THIN_SELF=1`; default off): see [`Front::kick`].
+static SELF_ON: AtomicBool = AtomicBool::new(false);
+/// Translating threads started.
+static THREADS_N: AtomicUsize = AtomicUsize::new(0);
+/// Recordings waiting in [`READY`] (its length, kept beside it).
+static QUEUED_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the title's lists are translated by threads of ours, and why
+/// (said once).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Decision {
+    pub(super) on: bool,
+    pub(super) reason: &'static str,
+}
+
+/// `asked`: the value of `XIAOHU_THIN_LISTS` (or `VICTORY_THIN_LISTS`),
+/// empty when unset. `1` (on/true/yes) turns it on; anything else leaves it
+/// off, at every processor count.
+///
+/// Why off by default: in the city (10-11k draws a frame) our translating
+/// threads fall behind and the frame waits on them. A bench of the 12-or-more
+/// processors default against the released build gave +10.9 % fps but six
+/// hitch windows against one, and the owner's rule is never more stutter by
+/// default. (Earlier camera-turn runs: 12 logical processors +9 % fps, 4 no
+/// gain with more hitches.)
+pub(super) fn decide(asked: &str) -> Decision {
+    match asked.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Decision { on: true, reason: "XIAOHU_THIN_LISTS=1 asks for it on" },
+        "0" | "off" | "false" | "no" => Decision { on: false, reason: "XIAOHU_THIN_LISTS=0 asks for it off" },
+        _ => Decision {
+            on: false,
+            reason: "default: off at every processor count (our threads fall behind in the city at 10-11k draws a frame: more hitches; XIAOHU_THIN_LISTS=1 turns it on)",
+        },
+    }
+}
+
+/// Whether the title's lists are translated by threads of ours: see
+/// [`decide`] (`XIAOHU_THIN_LISTS=1`, also `VICTORY_THIN_LISTS`, turns it on).
+/// Decided and said once, with the reason, when the first list is made
+/// (after the host device).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("XIAOHU_THIN_LISTS")
             .or_else(|_| std::env::var("VICTORY_THIN_LISTS"))
-            .map(|v| v.trim().to_ascii_lowercase())
             .unwrap_or_default();
-        let wanted = matches!(asked.as_str(), "1" | "on" | "true" | "yes");
-        if !wanted {
-            tracing::info!(on = false, "perf: deferred list translation by threads of ours (XIAOHU_THIN_LISTS)");
+        let processors = allowed_processors();
+        let decision = decide(&asked);
+        if !decision.on {
+            tracing::info!(
+                on = false,
+                processors,
+                reason = decision.reason,
+                "perf: deferred list translation by threads of ours (XIAOHU_THIN_LISTS)"
+            );
             return false;
         }
         if crate::host::host().is_none() {
             tracing::warn!("perf: XIAOHU_THIN_LISTS asked for before the host device was made: off for this run");
             return false;
         }
-        let threads = threads();
+        let enabled = |name: &str| {
+            let value = std::env::var(format!("XIAOHU_{name}")).or_else(|_| std::env::var(format!("VICTORY_{name}")));
+            value.is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        };
+        let bind = enabled("THIN_BIND");
+        let load = enabled("THIN_LOAD");
+        static ORDER: OnceLock<bool> = OnceLock::new();
+        let order_var = if std::env::var("XIAOHU_THIN_SUBMIT_ORDER").is_err()
+            && std::env::var_os("VICTORY_THIN_SUBMIT_ORDER").is_some()
+        {
+            "VICTORY_THIN_SUBMIT_ORDER"
+        } else {
+            "XIAOHU_THIN_SUBMIT_ORDER"
+        };
+        let submit_order = crate::perf_flags::env_bool_default_off(&ORDER, order_var, "thin submit order");
+        let requested = threads();
+        let diag = queue_diag::start();
+        let Some(threads) = start(requested, bind, load, diag) else {
+            tracing::warn!(on = false, threads = 0, requested, "deferred lists: no workers started, using ordinary recording");
+            return false;
+        };
+        SUBMIT_ORDER.store(submit_order, Ordering::Relaxed);
+        let self_translate = enabled("THIN_SELF");
+        THREADS_N.store(threads.get(), Ordering::Relaxed);
+        SELF_ON.store(self_translate, Ordering::Relaxed);
         crate::frame::enable_override();
         ACTIVE.store(true, Ordering::SeqCst);
-        start(threads);
         tracing::info!(
             on = true,
-            threads,
+            threads = threads.get(),
+            processors,
+            reason = decision.reason,
+            self_translate,
+            requested,
+            bind,
+            load,
+            submit_order,
             "perf: deferred list translation by threads of ours (XIAOHU_THIN_LISTS)"
         );
         true
     })
+}
+
+/// Our threads are behind: at least as many recordings wait for one as
+/// there are threads.
+fn behind(queued: usize, threads: usize) -> bool {
+    queued >= threads.max(1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread's kicks act as with `XIAOHU_THIN_SELF=1` and our
+    /// threads behind.
+    static FORCE_SELF: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a kick on this thread translates here ([`Front::kick`]).
+fn translate_here_now() -> bool {
+    #[cfg(test)]
+    if FORCE_SELF.get() {
+        return true;
+    }
+    SELF_ON.load(Ordering::Relaxed)
+        && behind(QUEUED_LEN.load(Ordering::Relaxed), THREADS_N.load(Ordering::Relaxed))
+}
+
+/// Translates `rec` on this thread, up to what is published, if no thread
+/// is translating it now (one of ours may have it queued: it finds it idle
+/// and lets it be). Whether it did.
+fn translate_here(rec: &Arc<Rec>) -> bool {
+    let state = rec.state.load(Ordering::Acquire);
+    if state != RUNNING && rec.state.compare_exchange(state, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+        run(rec);
+        return true;
+    }
+    false
 }
 
 /// Translating threads: `XIAOHU_THIN_THREADS` (1-16), else half the logical
@@ -230,6 +340,8 @@ pub(super) struct Rec {
     reader: UnsafeCell<Reader>,
     /// Its close was translated.
     done: AtomicBool,
+    /// Submission found this recording behind. Its next reuse can record inline.
+    late_at_submit: AtomicBool,
     /// Persistent tables it bound (index modulo 128).
     tables: [AtomicU64; 2],
     registered: AtomicBool,
@@ -388,10 +500,21 @@ impl Front {
         self.rec().published.store(self.written, Ordering::SeqCst);
     }
 
+    /// Publishes and asks a thread of ours to translate. With
+    /// `XIAOHU_THIN_SELF=1` and our threads behind, this (the title's
+    /// recording) thread translates what it published itself instead, as it
+    /// did with the switch off: on a CPU with no processor to spare the
+    /// work stays spread over the title's recording threads rather than
+    /// piling up for the submitting thread ([`submitted`]).
     fn kick(&mut self) {
         self.publish();
         self.kicked = self.written;
-        schedule(self.rec());
+        let rec = self.rec();
+        if translate_here_now() && translate_here(rec) {
+            add(N::SelfRuns, 1);
+            return;
+        }
+        schedule(rec);
     }
 
     /// Starts a recording (the list was reset at once).
@@ -408,6 +531,7 @@ impl Front {
             state: AtomicU8::new(IDLE),
             reader: UnsafeCell::new(Reader { block: first, pos: 0, total: 0, frame, scope }),
             done: AtomicBool::new(false),
+            late_at_submit: AtomicBool::new(false),
             tables: [AtomicU64::new(0), AtomicU64::new(0)],
             registered: AtomicBool::new(false),
             writer: AtomicUsize::new(me()),
@@ -511,7 +635,8 @@ fn release_refs(refs: Vec<usize>) {
 /// Submissions; of their lists, those not translated to their end when
 /// submitted; microseconds the submitting thread waited or translated;
 /// waits before a persistent-table rewrite and their microseconds; other
-/// waits (a reset, an upscaler's recording, ...) and their microseconds.
+/// waits (a reset, an upscaler's recording, ...) and their microseconds;
+/// kicks a recording thread translated itself (`XIAOHU_THIN_SELF=1`).
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum N {
@@ -522,8 +647,10 @@ enum N {
     RewriteUs,
     OtherWaits,
     OtherUs,
+    IndirectCallsSaved,
+    SelfRuns,
 }
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 fn add(n: N, v: u64) {
     COUNTS[n as usize].fetch_add(v, Ordering::Relaxed);
 }
@@ -544,7 +671,7 @@ fn report() {
             _ => *last = Some(now),
         }
     }
-    let c: [u64; 7] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 9] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let subs = c[N::Submissions as usize].max(1) as f64;
     tracing::info!(
         submissions = c[N::Submissions as usize],
@@ -554,7 +681,9 @@ fn report() {
         rewrite_waits = c[N::RewriteWaits as usize],
         rewrite_wait_ms_total = format_args!("{:.1}", c[N::RewriteUs as usize] as f64 / 1000.0),
         other_waits = c[N::OtherWaits as usize],
+        indirect_calls_saved = merge_draws_enabled().then_some(c[N::IndirectCallsSaved as usize]),
         other_wait_ms_total = format_args!("{:.1}", c[N::OtherUs as usize] as f64 / 1000.0),
+        self_translations = c[N::SelfRuns as usize],
         "deferred lists (XIAOHU_THIN_LISTS): waits for translation over the last 10 s"
     );
 }
@@ -562,8 +691,50 @@ fn report() {
 // ---------------------------------------------------------------------------
 // Translating.
 
-static READY: Mutex<VecDeque<Arc<Rec>>> = Mutex::new(VecDeque::new());
+mod queue_diag;
+
+struct Ready {
+    lists: VecDeque<Arc<Rec>>,
+    has_reserve: bool,
+    // Only tracked when load-sensitive scheduling is requested.
+    waiting_regular: usize,
+}
+
+static READY: Mutex<Ready> = Mutex::new(Ready { lists: VecDeque::new(), has_reserve: false, waiting_regular: 0 });
 static WORK: Condvar = Condvar::new();
+// A shallow queue must wake a worker that can take its last item.
+static RESERVE_WORK: Condvar = Condvar::new();
+
+// Limit total search work under READY, including all misses in the submission.
+const PROMOTION_BUDGET: usize = 256;
+
+impl Ready {
+    /// Move queued members of this submission to the front in submit order.
+    /// Removing from the suffix preserves FIFO order for all other entries.
+    fn prioritize(&mut self, pending: &[(Arc<Rec>, u64)]) {
+        // Check before moving anything so an over-budget batch retains FIFO.
+        if pending.len().saturating_mul(self.lists.len()) > PROMOTION_BUDGET {
+            return;
+        }
+        let mut prefix = 0;
+        for (rec, _) in pending {
+            if prefix == self.lists.len() {
+                break;
+            }
+            if let Some(offset) = self.lists.range(prefix..).position(|queued| Arc::ptr_eq(queued, rec)) {
+                if offset != 0 {
+                    let queued = self.lists.remove(prefix + offset).expect("position in queue");
+                    self.lists.insert(prefix, queued);
+                }
+                prefix += 1;
+            }
+        }
+    }
+
+    fn can_take(&self, reserve: bool) -> bool {
+        self.lists.len() > if reserve { self.waiting_regular } else { 0 }
+    }
+}
 
 thread_local! {
     /// The title list this thread translates now (0: none).
@@ -574,31 +745,101 @@ fn schedule(rec: &Arc<Rec>) {
     if rec.state.load(Ordering::SeqCst) == IDLE
         && rec.state.compare_exchange(IDLE, QUEUED, Ordering::SeqCst, Ordering::Relaxed).is_ok()
     {
-        held(&READY).push_back(rec.clone());
-        WORK.notify_one();
+        let mut ready = held(&READY);
+        ready.lists.push_back(rec.clone());
+        QUEUED_LEN.store(ready.lists.len(), Ordering::Relaxed);
+        if queue_diag::enabled() {
+            queue_diag::depth(ready.lists.len());
+        }
+        let wake_reserve = ready.has_reserve && ready.can_take(true);
+        let wake_regular = !ready.has_reserve || ready.waiting_regular > 0;
+        drop(ready);
+        if wake_regular {
+            WORK.notify_one();
+        }
+        if wake_reserve {
+            RESERVE_WORK.notify_one();
+        }
     }
 }
 
-fn start(n: usize) {
-    for i in 0..n {
-        let worker = move || loop {
-            let rec = {
-                let mut ready = held(&READY);
-                loop {
-                    if let Some(r) = ready.pop_front() {
-                        break r;
-                    }
-                    ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+fn start(n: usize, bind: bool, load: bool, diag: bool) -> Option<std::num::NonZeroUsize> {
+    start_workers(n, load, |i, reserve| {
+        let worker = move || {
+            if bind {
+                // Bound where the title's threads and the layer's frame
+                // threads run (the host's better cores), as they are.
+                crate::host::frame_thread();
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                // SAFETY: the pseudo-handle identifies this worker.
+                if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0 {
+                    tracing::warn!(worker = i, error = %std::io::Error::last_os_error(), "thin worker priority");
                 }
-            };
-            if rec.state.compare_exchange(QUEUED, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
-                run(&rec);
+            } else if let Some(start) = super::TRANSLATION_THREAD_START.get() {
+                start();
+            }
+            let work = if reserve { &RESERVE_WORK } else { &WORK };
+            loop {
+                let rec = {
+                    let mut ready = held(&READY);
+                    loop {
+                        if ready.can_take(reserve) {
+                            let r = ready.lists.pop_front().expect("nonempty ready queue");
+                            QUEUED_LEN.store(ready.lists.len(), Ordering::Relaxed);
+                            if diag {
+                                queue_diag::depth(ready.lists.len());
+                            }
+                            break r;
+                        }
+                        if load && !reserve {
+                            ready.waiting_regular += 1;
+                        }
+                        ready = work.wait(ready).unwrap_or_else(|e| e.into_inner());
+                        if load && !reserve {
+                            ready.waiting_regular -= 1;
+                        }
+                    }
+                };
+                if rec.state.compare_exchange(QUEUED, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                    if diag {
+                        queue_diag::BUSY.fetch_add(1, Ordering::Relaxed);
+                    }
+                    run(&rec);
+                    if diag {
+                        queue_diag::BUSY.fetch_sub(1, Ordering::Relaxed);
+                    }
+                } else if diag {
+                    queue_diag::STALE.fetch_add(1, Ordering::Relaxed);
+                }
             }
         };
-        if let Err(e) = std::thread::Builder::new().name(format!("xiaohu-thin-{i}")).spawn(worker) {
-            tracing::warn!(error = %e, "deferred lists: a translating thread less");
+        std::thread::Builder::new().name(format!("xiaohu-thin-{i}")).spawn(worker)?;
+        if diag {
+            queue_diag::WORKERS.fetch_add(1, Ordering::Relaxed);
+        }
+        if reserve {
+            held(&READY).has_reserve = true;
+        }
+        Ok(())
+    })
+}
+
+fn start_workers(
+    n: usize,
+    load: bool,
+    mut spawn: impl FnMut(usize, bool) -> std::io::Result<()>,
+) -> Option<std::num::NonZeroUsize> {
+    let mut started = 0;
+    for i in 0..n {
+        let reserve = load && started >= n.div_ceil(2);
+        match spawn(i, reserve) {
+            Ok(()) => started += 1,
+            Err(e) => tracing::warn!(worker = i, error = %e, "deferred lists: a translating thread less"),
         }
     }
+    std::num::NonZeroUsize::new(started)
 }
 
 /// Translates what is published of `rec`; the caller set its state to
@@ -607,6 +848,10 @@ fn run(rec: &Arc<Rec>) {
     let before = TRANSLATING.replace(rec.list);
     let frame_before = crate::frame::set_override(0);
     let scope_before = crate::cardzones::title_records(None);
+    // A table bind's replay sets this thread's fill note: on a title thread
+    // (a submission, a reset, `XIAOHU_THIN_SELF`) the note of a fill it made
+    // and has not bound yet is kept for its own bind.
+    let note_before = crate::tablefill::swap_note((0, 0));
     loop {
         // SAFETY: this thread set the state to RUNNING; nobody else touches
         // the reader until it is IDLE again.
@@ -631,6 +876,7 @@ fn run(rec: &Arc<Rec>) {
         }
         break;
     }
+    crate::tablefill::swap_note(note_before);
     crate::cardzones::title_records(scope_before);
     crate::frame::set_override(frame_before);
     TRANSLATING.set(before);
@@ -639,6 +885,7 @@ fn run(rec: &Arc<Rec>) {
 /// Waits until `rec` is translated up to `target` (at most what is
 /// published), translating it here if no thread of ours has begun.
 fn settle_rec(rec: &Arc<Rec>, target: u64) {
+    let _hitch = crate::hitch::Kind::ThinSettle.enter();
     loop {
         if rec.translated.load(Ordering::Acquire) >= target {
             return;
@@ -700,6 +947,16 @@ pub(crate) fn settle_list(this: This) {
 /// The queue submits `lists`: each translated to its end first, the
 /// submitting thread translating those no thread of ours has begun.
 pub(crate) fn submitted(lists: &[This]) {
+    static INLINE_LATE: OnceLock<bool> = OnceLock::new();
+    let inline_late = crate::perf_flags::env_bool_default_off(
+        &INLINE_LATE,
+        "XIAOHU_THIN_INLINE_LATE",
+        "record a late thin list inline on its next reset",
+    );
+    submitted_with_policy(lists, inline_late);
+}
+
+fn submitted_with_policy(lists: &[This], inline_late: bool) {
     let t0 = std::time::Instant::now();
     add(N::Submissions, 1);
     let mut pending: Vec<(Arc<Rec>, u64)> = Vec::new();
@@ -717,6 +974,9 @@ pub(crate) fn submitted(lists: &[This]) {
             rec.published.load(Ordering::Acquire)
         };
         if rec.translated.load(Ordering::Acquire) < target {
+            if inline_late {
+                rec.late_at_submit.store(true, Ordering::Relaxed);
+            }
             pending.push((rec, target));
         }
     }
@@ -724,7 +984,13 @@ pub(crate) fn submitted(lists: &[This]) {
         report();
         return;
     }
+    let _hitch = crate::hitch::Kind::ThinSettle.enter();
+    let diag = queue_diag::enabled();
+    let mut times = queue_diag::SubmitTimes::default();
     add(N::ListsBehind, pending.len() as u64);
+    if SUBMIT_ORDER.load(Ordering::Relaxed) {
+        held(&READY).prioritize(&pending);
+    }
     while !pending.is_empty() {
         // Those no thread has begun, here, in order.
         for (rec, target) in &pending {
@@ -735,7 +1001,15 @@ pub(crate) fn submitted(lists: &[This]) {
             if state != RUNNING
                 && rec.state.compare_exchange(state, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
             {
+                let since = diag.then(std::time::Instant::now);
                 run(rec);
+                if let Some(since) = since {
+                    if state == QUEUED {
+                        times.queued += since.elapsed();
+                    } else {
+                        times.idle += since.elapsed();
+                    }
+                }
             }
         }
         pending.retain(|(rec, target)| rec.translated.load(Ordering::Acquire) < *target);
@@ -743,12 +1017,20 @@ pub(crate) fn submitted(lists: &[This]) {
             let guard = held(&rec.lock);
             rec.waiters.fetch_add(1, Ordering::SeqCst);
             if rec.translated.load(Ordering::SeqCst) < *target && rec.state.load(Ordering::SeqCst) == RUNNING {
+                let since = diag.then(std::time::Instant::now);
                 let _ = rec.moved.wait_timeout(guard, std::time::Duration::from_millis(1));
+                if let Some(since) = since {
+                    times.running += since.elapsed();
+                }
             }
             rec.waiters.fetch_sub(1, Ordering::SeqCst);
         }
     }
-    add(N::SubmitUs, t0.elapsed().as_micros() as u64);
+    let elapsed = t0.elapsed();
+    if diag {
+        times.record(elapsed);
+    }
+    add(N::SubmitUs, elapsed.as_micros() as u64);
     report();
 }
 
@@ -939,9 +1221,146 @@ struct Upload {
     size: u64,
 }
 
+/// Adjacent draw packets may use a single GPU range if both consume all
+/// their records. Independent GPU counts each truncate their own range.
+fn merged_draw_max(a: &[u64], b: &[u64], stride: u32, bytes: u64) -> Option<u32> {
+    if a[0] != b[0] || a[2] != b[2] || a[4] != 0 || b[4] != 0
+        || a[1] == 0 || b[1] == 0 || stride == 0 || !stride.is_multiple_of(4) || !a[3].is_multiple_of(4)
+    {
+        return None;
+    }
+    let stride = u64::from(stride);
+    let next = a[3].checked_add(a[1].checked_mul(stride)?)?;
+    let end = next.checked_add(b[1].checked_mul(stride)?)?;
+    if next != b[3] || end > bytes {
+        return None;
+    }
+    u32::try_from(a[1].checked_add(b[1])?).ok()
+}
+
+/// Each indirect packet has six argument words after its header.
+const INDIRECT_PACKET_WORDS: usize = 7;
+
+impl Reader {
+    fn following_indirect(&self, target: u64) -> impl Iterator<Item = &[u64; 6]> {
+        let mut pos = self.pos;
+        let mut left = target - self.total;
+        std::iter::from_fn(move || {
+            if left < INDIRECT_PACKET_WORDS as u64 {
+                return None;
+            }
+            // SAFETY: target is published. NEXT has a header of its own
+            // before the block changes; no packet straddles a block.
+            let header = unsafe { (*self.block).words.add(pos) };
+            if unsafe { header.read() } != (6u64 << 16 | u64::from(EXECUTE_INDIRECT)) {
+                return None;
+            }
+            pos += INDIRECT_PACKET_WORDS;
+            left -= INDIRECT_PACKET_WORDS as u64;
+            // SAFETY: the header covers these six published words and
+            // translation holds their recording alive.
+            Some(unsafe { &*header.add(1).cast::<[u64; 6]>() })
+        })
+    }
+}
+
+fn merge_draws_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(feature = "diagnostics") && xiaohu_core::switch::on("XIAOHU_EI_MERGE")
+            && super::list_cut() == 0 && !crate::cardzones::is_on() && !crate::host::dred_on()
+            && crate::perf_flags::fast_indirect() == crate::perf_flags::SwitchMode::On
+            && crate::perf_flags::indirect_state_cache() && crate::perf_flags::opt_indirect_no_arc()
+            && crate::perf_flags::bind_stage_skip().is_on()
+    })
+}
+
+/// The number of compatible following packets, excluding the current call.
+enum MergeRun {
+    Executed(usize),
+    Replay(usize),
+}
+
+fn try_merge_draws<const CAMERA: bool>(this: This, r: &Reader, target: u64, first: &[u64]) -> Option<MergeRun> {
+    if first[4] != 0 {
+        return None;
+    }
+    let mut following = r.following_indirect(target);
+    let second = following.next()?;
+    if first[0] != second[0] || first[2] != second[2] || second[4] != 0 {
+        return None;
+    }
+    let (kind, stride, sig) = crate::signature::cached_single(first[0] as This)?;
+    if kind == 2 || stride < crate::indirect::min_stride(kind)? || sig.get()?.is_none() {
+        return None;
+    }
+    let (base, bytes) = crate::resource::buffer_bytes(first[2] as This)?;
+    let bytes = bytes.min(u64::MAX - base as u64);
+    let mut max = merged_draw_max(first, second, stride, bytes)?;
+    let address = (base as u64).checked_add(first[3])?;
+    let fed = crate::heapfeed::copy_holding(address, u64::from(max) * u64::from(stride))?;
+    if !fed.offset(address).is_multiple_of(4) {
+        return None;
+    }
+    let bytes = bytes.min(first[3].saturating_add(fed.left(address)));
+    let mut combined: [u64; 6] = first.try_into().ok()?;
+    let mut merged = None;
+    super::with_state(this, |list, state| {
+        if !state.can_merge_indirect_draws(list, kind) {
+            return;
+        }
+        let mut extra = 1;
+        for packet in following {
+            combined[1] = u64::from(max);
+            let Some(next) = merged_draw_max(&combined, packet, stride, bytes) else { break };
+            max = next;
+            extra += 1;
+        }
+        if state.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, None, Some(sig)) {
+            for _ in 0..extra {
+                crate::draw::add_drawn();
+            }
+            merged = Some(MergeRun::Executed(extra));
+        } else {
+            merged = Some(MergeRun::Replay(extra));
+        }
+    });
+    merged
+}
+
 /// Runs the calls of `rec`'s stream up to `target` on its list.
 fn translate(rec: &Rec, r: &mut Reader, target: u64) {
+    if !*xiaohu_core::mod_api::ENABLED {
+        translate_mode::<false, false>(rec, r, target);
+    } else if *super::CAMERA_DUMP {
+        translate_mode::<true, true>(rec, r, target);
+    } else {
+        translate_mode::<true, false>(rec, r, target);
+    }
+}
+
+fn translate_mode<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, target: u64) {
     let this = rec.list as This;
+    let merge_draws = merge_draws_enabled();
+    let merged = translate_packets::<DUMP>(
+        r, target, merge_draws,
+        |r, w| try_merge_draws::<CAMERA>(this, r, target, w),
+        |r, op, w| call::<CAMERA, DUMP>(rec, r, this, op, w),
+    );
+    if merged != 0 {
+        add(N::IndirectCallsSaved, merged);
+    }
+}
+
+fn translate_packets<const DUMP: bool>(
+    r: &mut Reader,
+    target: u64,
+    merge_draws: bool,
+    mut try_merge: impl FnMut(&Reader, &[u64]) -> Option<MergeRun>,
+    mut ordinary: impl FnMut(&mut Reader, u16, &[u64]),
+) -> u64 {
+    let mut replay_end = 0;
+    let mut merged = 0;
     while r.total < target {
         // SAFETY: published words of a live block.
         let head = unsafe { (*r.block).words.add(r.pos).read() };
@@ -957,11 +1376,27 @@ fn translate(rec: &Rec, r: &mut Reader, target: u64) {
         let w = unsafe { std::slice::from_raw_parts((*r.block).words.add(r.pos + 1), len) };
         r.pos += 1 + len;
         r.total += 1 + len as u64;
-        call(rec, r, this, op, w);
+        // A dump samples each original indirect call with its replay-time state.
+        if !DUMP && merge_draws && op == EXECUTE_INDIRECT && r.total > replay_end {
+            match try_merge(r, w) {
+                Some(MergeRun::Executed(extra)) => {
+                    let words = extra * INDIRECT_PACKET_WORDS;
+                    r.pos += words;
+                    r.total += words as u64;
+                    merged += extra as u64;
+                    continue;
+                }
+                // Replay the rejected packets individually without scanning their suffixes.
+                Some(MergeRun::Replay(extra)) => replay_end = r.total + (extra * INDIRECT_PACKET_WORDS) as u64,
+                None => {}
+            }
+        }
+        ordinary(r, op, w);
     }
+    merged
 }
 
-fn call(rec: &Rec, r: &mut Reader, this: This, op: u16, w: &[u64]) {
+fn call<const CAMERA: bool, const DUMP: bool>(rec: &Rec, r: &mut Reader, this: This, op: u16, w: &[u64]) {
     let b = |i: usize| w[i] != 0;
     let lo = |i: usize| w[i] as u32;
     let hi = |i: usize| (w[i] >> 32) as u32;
@@ -979,7 +1414,8 @@ fn call(rec: &Rec, r: &mut Reader, this: This, op: u16, w: &[u64]) {
         }
         CLOSE => {
             super::close(this);
-            rec.done.store(true, Ordering::SeqCst);
+            // A table writer that observes completion must see the translated close.
+            rec.done.store(true, Ordering::Release);
             // `rec` is an `Arc`'s inside; unregistering compares pointers.
             let refs = std::mem::take(&mut *held(&rec.refs));
             if rec.registered.swap(false, Ordering::SeqCst) {
@@ -1044,12 +1480,14 @@ fn call(rec: &Rec, r: &mut Reader, this: This, op: u16, w: &[u64]) {
             let t = Targets::read(w);
             state::targets_resolved(this, &t.handles, &t.views, t.depth, t.depth_view);
         }
-        DRAW => state::draw(this, lo(0), lo(1), lo(2), lo(3)),
-        DRAW_INDEXED => state::draw_indexed(this, lo(0), lo(1), lo(2), lo(3) as i32, lo(4)),
-        DISPATCH => state::dispatch(this, lo(0), lo(1), lo(2)),
-        DISPATCH_X => super::dispatch_x(this, lo(0), lo(1), lo(2), lo(3)),
-        DISPATCH_MESH => state::dispatch_mesh(this, lo(0), lo(1), lo(2)),
-        DISPATCH_MESH_X => state::dispatch_mesh_x(this, lo(0), w[1], w[2], w[3]),
+        DRAW => state::draw_mode::<CAMERA>(this, lo(0), lo(1), lo(2), lo(3)),
+        DRAW_INDEXED => state::draw_indexed_mode::<CAMERA>(this, lo(0), lo(1), lo(2), lo(3) as i32, lo(4)),
+        DISPATCH => state::dispatch_mode::<CAMERA>(this, lo(0), lo(1), lo(2)),
+        DISPATCH_X => super::dispatch_x_mode::<CAMERA>(this, lo(0), lo(1), lo(2), lo(3)),
+        DISPATCH_MESH if DUMP => super::camera_mesh(this, lo(0), lo(1), lo(2)),
+        DISPATCH_MESH => state::dispatch_mesh_mode::<CAMERA>(this, lo(0), lo(1), lo(2)),
+        DISPATCH_MESH_X if DUMP => super::camera_mesh_x(this, lo(0), w[1], w[2], w[3]),
+        DISPATCH_MESH_X => state::dispatch_mesh_x_mode::<CAMERA>(this, lo(0), w[1], w[2], w[3]),
         SET_PIPELINE => {
             let pipeline = w[0] as This;
             with_state(this, |_, s| s.set_pipeline(pipeline));
@@ -1105,7 +1543,8 @@ fn call(rec: &Rec, r: &mut Reader, this: This, op: u16, w: &[u64]) {
         BEGIN_QUERY => super::begin_query(this, w[0] as This, lo(1), lo(2)),
         END_QUERY => super::end_query(this, w[0] as This, lo(1), lo(2)),
         RESOLVE_QUERIES => super::resolve_queries(this, w[0] as This, lo(1), lo(2), lo(3), w[4] as This, w[5]),
-        EXECUTE_INDIRECT => super::execute_indirect(this, w[0] as This, lo(1), w[2] as This, w[3], w[4] as This, w[5]),
+        EXECUTE_INDIRECT if DUMP => super::camera_indirect(this, w[0] as This, lo(1), w[2] as This, w[3], w[4] as This, w[5]),
+        EXECUTE_INDIRECT => super::execute_indirect_mode::<CAMERA>(this, w[0] as This, lo(1), w[2] as This, w[3], w[4] as This, w[5]),
         COPY_MEMORY => super::copy_memory(this, w[0], w[1], w[2], lo(3)),
         WRITE32 => super::write32(this, w[0], lo(1), lo(2), lo(3)),
         WRITE64 => super::write64(this, w[0], w[1], lo(2), lo(3)),
@@ -1192,7 +1631,8 @@ const MOST_RECORDS: u32 = 1024;
 #[inline]
 fn open_front<'a>(this: This) -> Option<&'a mut Front> {
     let front = front_of(this)?;
-    if front.open && front.rec.is_some() {
+    front.rec.as_ref()?;
+    if front.open {
         return Some(front);
     }
     settle_list(this);
@@ -1200,10 +1640,10 @@ fn open_front<'a>(this: This) -> Option<&'a mut Front> {
 }
 
 macro_rules! plain {
-    ($($name:ident = $was:path, $op:ident, ($($a:ident: $t:ty),*) => [$($w:expr),*] $(, retain($($r:ident),*))?;)*) => {
+    ($($name:ident = $was:expr, $op:ident, ($($a:ident: $t:ty),*) => [$($w:expr),*] $(, retain($($r:ident),*))?;)*) => {
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let Some(f) = open_front(this) else {
-                return $was(this $(, $a)*);
+                return ($was)(this $(, $a)*);
             };
             $($(f.retain($r);)*)?
             f.put($op, &[$($w),*], &[]);
@@ -1224,15 +1664,15 @@ plain! {
     t_draw_indexed = state::draw_indexed, DRAW_INDEXED, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) => [u64::from(indices), u64::from(instances), u64::from(first), u64::from(base as u32), u64::from(first_instance)];
     t_dispatch = state::dispatch, DISPATCH, (x: u32, y: u32, z: u32) => [u64::from(x), u64::from(y), u64::from(z)];
     t_dispatch_x = super::dispatch_x, DISPATCH_X, (x: u32, y: u32, z: u32, flags: u32) => [u64::from(x), u64::from(y), u64::from(z), u64::from(flags)];
-    t_dispatch_mesh = state::dispatch_mesh, DISPATCH_MESH, (x: u32, y: u32, z: u32) => [u64::from(x), u64::from(y), u64::from(z)];
-    t_dispatch_mesh_x = state::dispatch_mesh_x, DISPATCH_MESH_X, (x: u32, flags: u64, indirect: u64, payload: u64) => [u64::from(x), flags, indirect, payload];
+    t_dispatch_mesh = if *super::CAMERA_DUMP { super::camera_mesh } else { state::dispatch_mesh }, DISPATCH_MESH, (x: u32, y: u32, z: u32) => [u64::from(x), u64::from(y), u64::from(z)];
+    t_dispatch_mesh_x = if *super::CAMERA_DUMP { super::camera_mesh_x } else { state::dispatch_mesh_x }, DISPATCH_MESH_X, (x: u32, flags: u64, indirect: u64, payload: u64) => [u64::from(x), flags, indirect, payload];
     t_copy_buffer_region = super::copy_buffer_region, COPY_BUFFER, (dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) => [dst as u64, dst_offset, src as u64, src_offset, len], retain(dst, src);
     t_copy_resource = super::copy_resource, COPY_RESOURCE, (dst: This, src: This) => [dst as u64, src as u64], retain(dst, src);
     t_resolve = super::resolve, RESOLVE, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) => [dst as u64, u64::from(dst_sub), src as u64, u64::from(src_sub), u64::from(format)], retain(dst, src);
     t_begin_query = super::begin_query, BEGIN_QUERY, (heap: This, kind: u32, index: u32) => [heap as u64, u64::from(kind), u64::from(index)], retain(heap);
     t_end_query = super::end_query, END_QUERY, (heap: This, kind: u32, index: u32) => [heap as u64, u64::from(kind), u64::from(index)], retain(heap);
     t_resolve_queries = super::resolve_queries, RESOLVE_QUERIES, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) => [heap as u64, u64::from(kind), u64::from(first), u64::from(count), buffer as u64, offset], retain(heap, buffer);
-    t_execute_indirect = super::execute_indirect, EXECUTE_INDIRECT, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64) => [signature as u64, u64::from(max), arguments as u64, offset, count as u64, count_offset], retain(signature, arguments, count);
+    t_execute_indirect = if *super::CAMERA_DUMP { super::camera_indirect } else { super::execute_indirect }, EXECUTE_INDIRECT, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64) => [signature as u64, u64::from(max), arguments as u64, offset, count as u64, count_offset], retain(signature, arguments, count);
     t_copy_memory = super::copy_memory, COPY_MEMORY, (dst: u64, src: u64, len: u64, flags: u32) => [dst, src, len, u64::from(flags)];
     t_write32 = super::write32, WRITE32, (address: u64, value: u32, flush: u32, flags: u32) => [address, u64::from(value), u64::from(flush), u64::from(flags)];
     t_write64 = super::write64, WRITE64, (address: u64, value: u64, flush: u32, flags: u32) => [address, value, u64::from(flush), u64::from(flags)];
@@ -1271,9 +1711,14 @@ extern "system" fn t_reset(this: This, allocator: This, pipeline: This) -> HRESU
     // translated as it was at its calls), then the reset is made here, at
     // once, as without the switch.
     settle_list(this);
+    let inline = front.rec.as_ref().is_some_and(|rec| rec.late_at_submit.load(Ordering::Relaxed));
     front.end();
     let hr = super::reset(this, allocator, pipeline);
-    front.begin(this);
+    // Without a stream the thin methods use their ordinary inline implementations.
+    // The following reset probes deferred recording again.
+    if !inline {
+        front.begin(this);
+    }
     hr
 }
 
@@ -1562,21 +2007,43 @@ extern "system" fn t_copy_texture_region_x(
     t_copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+// Both clear commands have five scalar words split around a fixed-size view.
+fn clear_packet(header: &[u64], record: &Option<RtvRecord>, tail: &[u64]) -> [u64; 5 + RECORD_WORDS] {
+    let mut packet = [0; 5 + RECORD_WORDS];
+    packet[..header.len()].copy_from_slice(header);
+    let (slot, after) = packet[header.len()..].split_at_mut(RECORD_WORDS);
+    let bytes = record_bytes(record);
+    // SAFETY: the slot is rounded up to hold one record and is zeroed for None.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot.as_mut_ptr().cast::<u8>(), bytes.len()) };
+    after.copy_from_slice(tail);
+    packet
+}
+
+fn put_clear(f: &mut Front, op: u16, header: &[u64], record: &Option<RtvRecord>, tail: &[u64], rects: &[u8]) {
+    static STACK: OnceLock<bool> = OnceLock::new();
+    if *STACK.get_or_init(|| std::env::var("XIAOHU_STACK_CLEAR_PACKETS").as_deref() == Ok("1")) {
+        f.put(op, &clear_packet(header, record, tail), &[rects]);
+    } else {
+        let mut words = header.to_vec();
+        push_record(&mut words, record);
+        words.extend_from_slice(tail);
+        f.put(op, &words, &[rects]);
+    }
+}
+
 extern "system" fn t_clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
     let Some(f) = open_front(this) else {
         return super::clear_rtv(this, handle, color, count, rects);
     };
     let record = crate::descriptor::rtv_record(handle);
     let rects_count = if rects.is_null() { 0 } else { count as usize };
-    let mut words = vec![u64::from(record.is_some()), u64::from(!color.is_null()), u64::from(count)];
-    push_record(&mut words, &record);
+    let header = [u64::from(record.is_some()), u64::from(!color.is_null()), u64::from(count)];
     let mut color_words = [0u64; 2];
     if !color.is_null() {
         // SAFETY: the title passes four floats.
         unsafe { std::ptr::copy_nonoverlapping(color.cast::<u8>(), color_words.as_mut_ptr().cast::<u8>(), 16) };
     }
-    words.extend_from_slice(&color_words);
-    f.put(CLEAR_RTV, &words, &[bytes_of(rects, rects_count)]);
+    put_clear(f, CLEAR_RTV, &header, &record, &color_words, bytes_of(rects, rects_count));
 }
 
 extern "system" fn t_clear_dsv(
@@ -1593,15 +2060,14 @@ extern "system" fn t_clear_dsv(
     };
     let record = crate::descriptor::dsv_record(handle);
     let rects_count = if rects.is_null() { 0 } else { count as usize };
-    let mut words = vec![
+    let header = [
         u64::from(record.is_some()),
         u64::from(flags),
         u64::from(depth.to_bits()),
         u64::from(stencil),
         u64::from(count),
     ];
-    push_record(&mut words, &record);
-    f.put(CLEAR_DSV, &words, &[bytes_of(rects, rects_count)]);
+    put_clear(f, CLEAR_DSV, &header, &record, &[], bytes_of(rects, rects_count));
 }
 
 extern "system" fn t_allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {

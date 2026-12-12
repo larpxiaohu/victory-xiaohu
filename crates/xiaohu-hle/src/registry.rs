@@ -12,6 +12,19 @@ pub struct HleExport {
     pub address: usize,
 }
 
+impl HleExport {
+    #[doc(hidden)]
+    pub fn instrumentable(
+        name: &'static str,
+        address: usize,
+        entry: usize,
+        count: &'static std::sync::atomic::AtomicU64,
+    ) -> Self {
+        let address = crate::export_counts::register(address, entry, count);
+        Self { name, address }
+    }
+}
+
 /// A group of implementations and the DLL names they answer for.
 #[derive(Debug)]
 pub struct HleModule {
@@ -38,15 +51,30 @@ impl HleModule {
 /// Declares an export whose Rust name equals the imported name.
 #[macro_export]
 macro_rules! hle_export {
-    ($f:ident) => {
-        $crate::HleExport {
-            name: stringify!($f),
-            address: $f as *const () as usize,
+    ($f:ident) => { $crate::hle_export!(stringify!($f), $f) };
+    ($name:expr, $f:path) => {{
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // Win64 passes no arguments in the arithmetic flags. Keep all registers,
+        // stack arguments and the original return address (used by Sleep).
+        #[unsafe(naked)]
+        unsafe extern "system" fn entry() {
+            core::arch::naked_asm!(
+                "lock inc qword ptr [rip + {count}]",
+                "jmp {target}",
+                count = sym CALLS, target = sym $f,
+            )
         }
-    };
+        $crate::HleExport::instrumentable($name, $f as *const () as usize, entry as *const () as usize, &CALLS)
+    }};
 }
 
-static REGISTRY: LazyLock<Vec<HleModule>> = LazyLock::new(modules::all);
+static REGISTRY: LazyLock<Vec<HleModule>> = LazyLock::new(|| {
+    if xiaohu_gpu::diag_hle_calls() {
+        crate::export_counts::instrument(modules::all)
+    } else {
+        modules::all()
+    }
+});
 
 /// All modules we implement.
 pub fn registry() -> &'static [HleModule] {
@@ -54,7 +82,15 @@ pub fn registry() -> &'static [HleModule] {
 }
 
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
-    registry()
+    lookup_in(registry(), dll, name)
+}
+
+/// The address `name` in `dll` resolves to among `modules`: the first module
+/// that serves `dll` and exports it, in the order given. Split out of
+/// [`lookup`] so that precedence between two modules serving the same name can
+/// be tested without the process's own registry.
+pub(crate) fn lookup_in(modules: &[HleModule], dll: &str, name: &str) -> Option<usize> {
+    modules
         .iter()
         .filter(|m| m.serves(dll))
         .flat_map(|m| m.exports.iter())
